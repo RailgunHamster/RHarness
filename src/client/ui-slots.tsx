@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { Button, Icon, Input, Modal, StateDot, Tag } from './controls.tsx'
 import {
   MAX_PANEL_IMAGES,
@@ -2694,7 +2695,15 @@ interface ToolkitFileEntryUI {
   sizeMb: number
   modifiedAt: string
   isMedia: boolean
+  isVideo?: boolean
   folder: string
+}
+
+interface ToolkitFolderHistoryItemUI {
+  path: string
+  name: string
+  lastUsed: string
+  count: number
 }
 
 interface ToolkitOverviewUI {
@@ -2736,6 +2745,7 @@ interface ToolkitOverviewUI {
     sizeMb: number
     createdAt: string
   }[]
+  folderHistory?: ToolkitFolderHistoryItemUI[]
   recentHistory: { timestamp: string; command: string; success: boolean; fileCount: number }[]
   activeZipJob: {
     jobId: string
@@ -2749,10 +2759,23 @@ interface ToolkitOverviewUI {
   } | null
 }
 
+const TOOLKIT_VIDEO_EXT_RE = /\.(mp4|webm|mkv|avi|mov|flv|wmv)$/i
+const TOOLKIT_PLAYBACK_SPEEDS = [1, 1.25, 1.5, 2, 0.75] as const
+
+function isToolkitVideoFile(file: ToolkitFileEntryUI): boolean {
+  return typeof file.isVideo === 'boolean' ? file.isVideo : TOOLKIT_VIDEO_EXT_RE.test(file.name)
+}
+
+function toolkitFileVersion(file: ToolkitFileEntryUI): string {
+  const mtime = Date.parse(file.modifiedAt)
+  return `${file.sizeBytes}-${Number.isFinite(mtime) ? mtime : 0}`
+}
+
 /**
  * Optional Private-Pack Top-Bar View Slot (`🧰 云端工具箱`).
- * Provides Bilibili/UP-space/Twitter/yt-dlp downloads, inline HTML5 Range video player,
- * background ZIP packaging, and 7z directory backups when mounted via `~/.rharness/private-pack`.
+ * Provides Bilibili/UP-space/Twitter/yt-dlp downloads, visual thumbnail grid,
+ * RHVideo-style fullscreen HTML5 Range video player, background ZIP packaging,
+ * and 7z directory backups with folder history when mounted via `~/.rharness/private-pack`.
  */
 export function RHToolkitSlotView({ lang }: { lang: Lang }) {
   const [subTab, setSubTab] = useState<'download' | 'library' | 'backup'>('download')
@@ -2768,16 +2791,28 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
   const [spaceResult, setSpaceResult] = useState<{ uid: string; username: string; folderName: string; total: number; bvIds: string[] } | null>(null)
   const [spaceBusy, setSpaceBusy] = useState(false)
 
-  // Library filter & inline player
+  // Library filter, thumbnails, pagination & fullscreen player
   const [selectedFolder, setSelectedFolder] = useState<string>('ALL')
   const [searchQ, setSearchQ] = useState('')
+  const [folderLimits, setFolderLimits] = useState<Record<string, number>>({})
+  const [failedThumbs, setFailedThumbs] = useState<Record<string, true>>({})
   const [playingFile, setPlayingFile] = useState<ToolkitFileEntryUI | null>(null)
+  const [playerLoop, setPlayerLoop] = useState(false)
+  const [playerSpeed, setPlayerSpeed] = useState<number>(1)
+  const [playerRotated, setPlayerRotated] = useState(false)
+  const [playerBuffering, setPlayerBuffering] = useState(false)
+  const [playerError, setPlayerError] = useState('')
+  const [playerRetryNonce, setPlayerRetryNonce] = useState(0)
+  const [rotatedDims, setRotatedDims] = useState<{ width: number; height: number } | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const touchStartRef = useRef<{ x: number; y: number; ignore: boolean } | null>(null)
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null)
   const [newFolderName, setNewFolderName] = useState('')
 
-  // Backup form
+  // Backup form & history
   const [backupSource, setBackupSource] = useState('')
   const [backupName, setBackupName] = useState('')
+  const backupSourceTouchedRef = useRef(false)
 
   const refreshState = async (silent = false) => {
     if (!silent) setLoading(true)
@@ -2795,6 +2830,14 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
   useEffect(() => {
     void refreshState(false)
   }, [])
+
+  // Default the backup source input to the most recently backed-up folder from history.
+  useEffect(() => {
+    const latestPath = state?.folderHistory?.[0]?.path
+    if (latestPath && !backupSourceTouchedRef.current && !backupSource) {
+      setBackupSource(latestPath)
+    }
+  }, [state?.folderHistory, backupSource])
 
   useEffect(() => {
     const isBusy = Boolean(
@@ -2914,14 +2957,40 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
     }
   }
 
-  const submitBackup = async (e: FormEvent) => {
-    e.preventDefault()
-    if (!backupSource.trim()) return
+  const startBackupForFolder = async (sourceFolder: string, archivePrefix?: string) => {
+    const cleaned = sourceFolder.trim()
+    if (!cleaned) return
     setLoading(true)
+    setFeedback('')
     try {
       const res = await standaloneFetch<{ ok: boolean; message: string }>('rhtoolkit/backup', 'POST', {
-        sourceFolder: backupSource.trim(),
-        ...(backupName.trim() ? { backupName: backupName.trim() } : {}),
+        sourceFolder: cleaned,
+        ...(archivePrefix?.trim() ? { backupName: archivePrefix.trim() } : {}),
+      })
+      if (res.ok) {
+        setFeedback(res.message)
+        setError('')
+      } else {
+        setError(res.message || '启动备份失败')
+      }
+      await refreshState(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const submitBackup = async (e: FormEvent) => {
+    e.preventDefault()
+    await startBackupForFolder(backupSource, backupName)
+  }
+
+  const removeFolderHistoryItem = async (path: string) => {
+    setLoading(true)
+    try {
+      const res = await standaloneFetch<{ ok: boolean; message: string }>('rhtoolkit/backup-history-delete', 'POST', {
+        path,
       })
       setFeedback(res.message)
       await refreshState(true)
@@ -2968,12 +3037,149 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
     }
   }
 
-  const streamUrl = (kind: 'download' | 'backup' | 'zip', path: string, dl = false) =>
-    `/orchestrator/standalone/rhtoolkit/stream?kind=${kind}&path=${encodeURIComponent(path)}${dl ? '&dl=1' : ''}`
+  const streamUrl = (kind: 'download' | 'backup' | 'zip', path: string, dl = false, version?: string) =>
+    `/orchestrator/standalone/rhtoolkit/stream?kind=${kind}&path=${encodeURIComponent(path)}${dl ? '&dl=1' : ''}${version ? `&v=${encodeURIComponent(version)}` : ''}`
+
+  const thumbUrl = (file: ToolkitFileEntryUI) =>
+    `/orchestrator/standalone/rhtoolkit/thumb?path=${encodeURIComponent(file.relativePath)}&v=${encodeURIComponent(toolkitFileVersion(file))}`
 
   const visibleFolders = (state?.folders ?? []).filter(
     g => selectedFolder === 'ALL' || g.folder === selectedFolder,
   )
+
+  const trimmedQuery = searchQ.trim().toLowerCase()
+  const visibleFolderGroups = visibleFolders
+    .map(group => ({
+      group,
+      matchedFiles: group.files.filter(f => !trimmedQuery || f.name.toLowerCase().includes(trimmedQuery)),
+    }))
+    .filter(item => item.matchedFiles.length > 0)
+
+  const playableList = visibleFolderGroups.flatMap(item => item.matchedFiles.filter(f => f.isMedia))
+  const currentPlayIndex = playingFile
+    ? playableList.findIndex(f => f.relativePath === playingFile.relativePath)
+    : -1
+
+  const openPlayer = (file: ToolkitFileEntryUI) => {
+    setPlayingFile(file)
+    setPlayerError('')
+    setPlayerBuffering(true)
+    setPlayerRotated(false)
+    setRotatedDims(null)
+    setPlayerRetryNonce(0)
+  }
+
+  const closePlayer = () => {
+    const vid = videoRef.current
+    if (vid) {
+      try {
+        vid.pause()
+      } catch {}
+    }
+    setPlayingFile(null)
+    setPlayerError('')
+    setPlayerBuffering(false)
+    setPlayerRotated(false)
+    setRotatedDims(null)
+  }
+
+  const navigatePlayer = (delta: number) => {
+    if (playableList.length <= 1) return
+    const base = currentPlayIndex >= 0 ? currentPlayIndex : 0
+    const nextIdx = (base + delta + playableList.length) % playableList.length
+    const next = playableList[nextIdx]
+    if (next) openPlayer(next)
+  }
+
+  const cyclePlaybackSpeed = () => {
+    const idx = TOOLKIT_PLAYBACK_SPEEDS.indexOf(playerSpeed as (typeof TOOLKIT_PLAYBACK_SPEEDS)[number])
+    const next = TOOLKIT_PLAYBACK_SPEEDS[(idx + 1) % TOOLKIT_PLAYBACK_SPEEDS.length] ?? 1
+    setPlayerSpeed(next)
+  }
+
+  const requestNativeFullscreen = () => {
+    const vid = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null
+    if (!vid) return
+    if (typeof vid.requestFullscreen === 'function') {
+      void vid.requestFullscreen().catch(() => {})
+    } else if (typeof vid.webkitEnterFullscreen === 'function') {
+      try {
+        vid.webkitEnterFullscreen()
+      } catch {}
+    }
+  }
+
+  // Lock page scroll while fullscreen player overlay is active.
+  useEffect(() => {
+    if (!playingFile) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prevOverflow
+    }
+  }, [playingFile])
+
+  // Keyboard shortcuts matching RHVideo's fullscreen viewer.
+  useEffect(() => {
+    if (!playingFile) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        closePlayer()
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        e.stopPropagation()
+        navigatePlayer(-1)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        e.stopPropagation()
+        navigatePlayer(1)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  })
+
+  // Apply loop / playbackRate and kick off playback on open or track switch.
+  useEffect(() => {
+    const vid = videoRef.current
+    if (!vid || !playingFile) return
+    vid.loop = playerLoop
+    vid.playbackRate = playerSpeed
+  }, [playingFile, playerLoop, playerSpeed])
+
+  useEffect(() => {
+    const vid = videoRef.current
+    if (!vid || !playingFile) return
+    vid.loop = playerLoop
+    vid.playbackRate = playerSpeed
+    const timer = window.setTimeout(() => {
+      if (videoRef.current === vid && vid.paused) {
+        void vid.play().catch(() => {})
+      }
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [playingFile?.relativePath, playerRetryNonce])
+
+  // Compute fitted dimensions when rotated 90 degrees so rotated videos fill the viewport cleanly.
+  useEffect(() => {
+    if (!playingFile || !playerRotated) {
+      setRotatedDims(null)
+      return
+    }
+    const recompute = () => {
+      const vw = Math.max(240, window.innerWidth - 24)
+      const vh = Math.max(240, window.innerHeight - 130)
+      setRotatedDims({ width: vh, height: vw })
+    }
+    recompute()
+    window.addEventListener('resize', recompute)
+    return () => window.removeEventListener('resize', recompute)
+  }, [playingFile, playerRotated])
+
+  const folderHistory = state?.folderHistory ?? []
 
   return (
     <div className="dt-form">
@@ -3142,33 +3348,6 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
 
         {subTab === 'library' && (
           <div className="dt-form">
-            {playingFile && (
-              <div className="dt-form dt-block">
-                <div className="dt-live-head">
-                  <div>
-                    <h3 className="dt-block-title">▶ {playingFile.name}</h3>
-                    <span className="dt-hint">{playingFile.relativePath} · {playingFile.sizeMb} MB（支持 HTTP Range 拖动进度条）</span>
-                  </div>
-                  <div className="dt-row-buttons">
-                    <a className="dt-btn dt-btn-outline dt-btn-sm" href={streamUrl('download', playingFile.relativePath, true)}>
-                      {lang === 'zh' ? '⬇ 保存原文件到手机/电脑' : '⬇ Save File'}
-                    </a>
-                    <Button size="sm" variant="ghost" onClick={() => setPlayingFile(null)}>
-                      {lang === 'zh' ? '✕ 关闭播放器' : '✕ Close Player'}
-                    </Button>
-                  </div>
-                </div>
-                <video
-                  key={playingFile.relativePath}
-                  controls
-                  autoPlay
-                  playsInline
-                  style={{ width: '100%', maxHeight: '62dvh', borderRadius: 12, background: '#000' }}
-                  src={streamUrl('download', playingFile.relativePath, false)}
-                />
-              </div>
-            )}
-
             <div className="dt-live-head">
               <div className="dt-row-buttons">
                 <Button
@@ -3178,7 +3357,7 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
                 >
                   {lang === 'zh' ? `全部目录 (${state?.folders.length ?? 0})` : `All (${state?.folders.length ?? 0})`}
                 </Button>
-                {(state?.folders ?? []).slice(0, 10).map(g => (
+                {(state?.folders ?? []).map(g => (
                   <Button
                     key={g.folder}
                     size="sm"
@@ -3201,11 +3380,10 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
               </div>
             </div>
 
-            {visibleFolders.map(group => {
-              const matchedFiles = group.files.filter(
-                f => !searchQ.trim() || f.name.toLowerCase().includes(searchQ.trim().toLowerCase()),
-              )
-              if (matchedFiles.length === 0) return null
+            {visibleFolderGroups.map(({ group, matchedFiles }) => {
+              const limit = folderLimits[group.folder] ?? 60
+              const shownFiles = matchedFiles.slice(0, limit)
+              const remaining = matchedFiles.length - shownFiles.length
               return (
                 <div key={group.folder} className="dt-form dt-block">
                   <div className="dt-live-head">
@@ -3249,43 +3427,91 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
                       </div>
                     )}
                   </div>
-                  <div className="dt-pipeline-list">
-                    {matchedFiles.slice(0, 50).map(file => (
-                      <div key={file.relativePath} className="dt-msg-receipt">
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
-                          <strong style={{ wordBreak: 'break-word' }}>{file.name}</strong>
-                          <span className="dt-hint">
-                            {file.sizeMb} MB · {formatSmartTimestamp(file.modifiedAt, lang)}
-                          </span>
-                        </div>
-                        <div className="dt-row-buttons">
-                          {file.isMedia && (
-                            <Button
-                              size="sm"
-                              variant="primary"
-                              onClick={() => setPlayingFile(file)}
+                  <div className="dt-tk-media-grid">
+                    {shownFiles.map(file => {
+                      const isVideo = isToolkitVideoFile(file)
+                      const showThumb = isVideo && !failedThumbs[file.relativePath]
+                      const version = toolkitFileVersion(file)
+                      return (
+                        <article key={file.relativePath} className="dt-tk-media-card">
+                          {file.isMedia ? (
+                            <button
+                              type="button"
+                              className="dt-tk-thumb-wrap"
+                              aria-label={`${lang === 'zh' ? '播放' : 'Play'} ${file.name}`}
+                              onClick={() => openPlayer(file)}
                             >
-                              {lang === 'zh' ? '▶ 在线播放' : '▶ Play'}
-                            </Button>
+                              {showThumb ? (
+                                <img
+                                  className="dt-tk-thumb-img"
+                                  src={thumbUrl(file)}
+                                  alt={file.name}
+                                  loading="lazy"
+                                  decoding="async"
+                                  onError={() => {
+                                    setFailedThumbs(prev => (prev[file.relativePath] ? prev : { ...prev, [file.relativePath]: true }))
+                                  }}
+                                />
+                              ) : (
+                                <span className="dt-tk-thumb-fallback" aria-hidden="true">
+                                  {isVideo ? '🎬' : '🎵'}
+                                </span>
+                              )}
+                              <span className="dt-tk-thumb-play" aria-hidden="true">▶</span>
+                              <span className="dt-tk-thumb-badge">{file.sizeMb} MB</span>
+                            </button>
+                          ) : (
+                            <div className="dt-tk-thumb-wrap dt-tk-thumb-static">
+                              <span className="dt-tk-thumb-fallback" aria-hidden="true">📄</span>
+                              <span className="dt-tk-thumb-badge">{file.sizeMb} MB</span>
+                            </div>
                           )}
-                          <a
-                            className="dt-btn dt-btn-outline dt-btn-sm"
-                            href={streamUrl('download', file.relativePath, true)}
-                          >
-                            {lang === 'zh' ? '⬇ 下载' : '⬇ Download'}
-                          </a>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={loading}
-                            onClick={() => { void deleteItem('download', file.relativePath) }}
-                          >
-                            {lang === 'zh' ? '删除' : 'Delete'}
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
+                          <div className="dt-tk-card-body">
+                            <strong className="dt-tk-card-title" title={file.name}>{file.name}</strong>
+                            <span className="dt-hint dt-tk-card-meta">
+                              {file.sizeMb} MB · {formatSmartTimestamp(file.modifiedAt, lang)}
+                            </span>
+                            <div className="dt-row-buttons dt-tk-card-actions">
+                              {file.isMedia && (
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  onClick={() => openPlayer(file)}
+                                >
+                                  {lang === 'zh' ? '▶ 播放' : '▶ Play'}
+                                </Button>
+                              )}
+                              <a
+                                className="dt-btn dt-btn-outline dt-btn-sm"
+                                href={streamUrl('download', file.relativePath, true, version)}
+                              >
+                                {lang === 'zh' ? '⬇ 下载' : '⬇ Download'}
+                              </a>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={loading}
+                                onClick={() => { void deleteItem('download', file.relativePath) }}
+                              >
+                                {lang === 'zh' ? '删除' : 'Delete'}
+                              </Button>
+                            </div>
+                          </div>
+                        </article>
+                      )
+                    })}
                   </div>
+                  {remaining > 0 && (
+                    <div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setFolderLimits(prev => ({ ...prev, [group.folder]: limit + 60 }))}
+                      >
+                        {lang === 'zh' ? `展开更多（剩余 ${remaining} 个文件）` : `Show more (${remaining} remaining)`}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )
             })}
@@ -3295,16 +3521,32 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
         {subTab === 'backup' && (
           <div className="dt-form">
             <form className="dt-form dt-block" onSubmit={e => { void submitBackup(e) }}>
-              <h3 className="dt-block-title">
-                {lang === 'zh' ? '🗄 创建服务器目录 7z 压缩备份' : '🗄 Create Server Directory 7z Backup'}
-              </h3>
+              <div className="dt-live-head">
+                <h3 className="dt-block-title">
+                  {lang === 'zh' ? '🗄 创建服务器目录 7z 压缩备份' : '🗄 Create Server Directory 7z Backup'}
+                </h3>
+                {state && (
+                  <Tag tone={state.backupTask.running ? 'info' : state.backupTask.error ? 'danger' : 'success'}>
+                    {state.backupTask.running
+                      ? (lang === 'zh' ? `压缩中 ${state.backupTask.progress}%` : `Compressing ${state.backupTask.progress}%`)
+                      : state.backupTask.error
+                        ? (lang === 'zh' ? `异常: ${state.backupTask.error}` : `Error: ${state.backupTask.error}`)
+                        : state.backupTask.filename
+                          ? (lang === 'zh' ? `已完成: ${state.backupTask.filename}${state.backupTask.sizeMb != null ? ` (${state.backupTask.sizeMb} MB)` : ''}` : `Done: ${state.backupTask.filename}`)
+                          : (lang === 'zh' ? '空闲就绪' : 'Ready')}
+                  </Tag>
+                )}
+              </div>
               <div className="dt-grid3">
                 <label className="dt-field" style={{ gridColumn: 'span 2' }}>
-                  <span>{lang === 'zh' ? '服务器源目录路径' : 'Source Folder Path'}</span>
+                  <span>{lang === 'zh' ? '服务器源目录路径（默认使用上次备份目录）' : 'Source Folder Path (defaults to last used)'}</span>
                   <Input
                     value={backupSource}
-                    onChange={e => setBackupSource(e.target.value)}
-                    placeholder="/srv/data"
+                    onChange={e => {
+                      backupSourceTouchedRef.current = true
+                      setBackupSource(e.target.value)
+                    }}
+                    placeholder={folderHistory[0]?.path || '/srv/data'}
                   />
                 </label>
                 <label className="dt-field">
@@ -3317,13 +3559,87 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
                 </label>
               </div>
               <div>
-                <Button type="submit" variant="primary" disabled={loading || Boolean(state?.backupTask.running)}>
+                <Button type="submit" variant="primary" disabled={loading || Boolean(state?.backupTask.running) || !backupSource.trim()}>
                   {state?.backupTask.running
                     ? (lang === 'zh' ? '正在执行 7z 压缩…' : 'Compressing…')
                     : (lang === 'zh' ? '📦 开始 7z 备份归档' : '📦 Start 7z Backup')}
                 </Button>
               </div>
             </form>
+
+            <div className="dt-form dt-block">
+              <div className="dt-live-head">
+                <h3 className="dt-block-title">
+                  {lang === 'zh' ? `🕘 历史备份目录 (${folderHistory.length})` : `🕘 Backup Folder History (${folderHistory.length})`}
+                </h3>
+                <span className="dt-hint">
+                  {lang === 'zh' ? '默认自动填入上次目录；点选可切换目录或直接一键备份' : 'Defaults to the last backed-up folder; click any item to fill or start backup'}
+                </span>
+              </div>
+              {folderHistory.length === 0 ? (
+                <p className="dt-hint">
+                  {lang === 'zh' ? '暂无历史备份目录记录，执行一次 7z 备份后会自动保存在这里。' : 'No backup folder history yet.'}
+                </p>
+              ) : (
+                <div className="dt-tk-history-list">
+                  {folderHistory.map(item => {
+                    const isSelected = backupSource.trim() === item.path
+                    return (
+                      <div key={item.path} className="dt-msg-receipt dt-tk-history-item" data-active={isSelected}>
+                        <button
+                          type="button"
+                          className="dt-tk-history-select"
+                          onClick={() => {
+                            backupSourceTouchedRef.current = true
+                            setBackupSource(item.path)
+                          }}
+                        >
+                          <strong>📁 {item.name}</strong>
+                          <code className="dt-code dt-tk-history-path">{item.path}</code>
+                          <span className="dt-hint">
+                            {lang === 'zh'
+                              ? `已备份 ${item.count} 次${item.lastUsed ? ` · ${formatSmartTimestamp(item.lastUsed, lang)}` : ''}`
+                              : `Used ${item.count}x${item.lastUsed ? ` · ${formatSmartTimestamp(item.lastUsed, lang)}` : ''}`}
+                          </span>
+                        </button>
+                        <div className="dt-row-buttons">
+                          <Button
+                            size="sm"
+                            variant={isSelected ? 'primary' : 'outline'}
+                            onClick={() => {
+                              backupSourceTouchedRef.current = true
+                              setBackupSource(item.path)
+                            }}
+                          >
+                            {lang === 'zh' ? (isSelected ? '已选中' : '选用') : (isSelected ? 'Selected' : 'Use')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={loading || Boolean(state?.backupTask.running)}
+                            onClick={() => {
+                              backupSourceTouchedRef.current = true
+                              setBackupSource(item.path)
+                              void startBackupForFolder(item.path)
+                            }}
+                          >
+                            {lang === 'zh' ? '▶ 立即备份' : '▶ Backup Now'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={loading}
+                            onClick={() => { void removeFolderHistoryItem(item.path) }}
+                          >
+                            {lang === 'zh' ? '移除' : 'Remove'}
+                          </Button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
 
             <div className="dt-form dt-block">
               <h3 className="dt-block-title">
@@ -3359,6 +3675,211 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
           </div>
         )}
       </section>
+
+      {playingFile && typeof document !== 'undefined' && createPortal(
+        <div
+          className="dt-tk-viewer"
+          role="dialog"
+          aria-modal="true"
+          aria-label={playingFile.name}
+          onClick={e => {
+            if (e.target === e.currentTarget) closePlayer()
+          }}
+          onTouchStart={e => {
+            if (e.touches.length !== 1) return
+            const touch = e.touches[0]!
+            const target = e.target as HTMLElement | null
+            const inBottomBar = Boolean(target?.closest('.dt-tk-viewer-bottom'))
+            const inVideoControls = Boolean(
+              target?.tagName === 'VIDEO' && touch.clientY > window.innerHeight - 160,
+            )
+            touchStartRef.current = { x: touch.clientX, y: touch.clientY, ignore: inBottomBar || inVideoControls }
+          }}
+          onTouchEnd={e => {
+            const start = touchStartRef.current
+            touchStartRef.current = null
+            if (!start || start.ignore || e.changedTouches.length !== 1) return
+            const end = e.changedTouches[0]!
+            const dx = end.clientX - start.x
+            const dy = end.clientY - start.y
+            if (Math.abs(dx) >= 64 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+              navigatePlayer(dx < 0 ? 1 : -1)
+            }
+          }}
+        >
+          <button
+            type="button"
+            className="dt-tk-viewer-close"
+            aria-label={lang === 'zh' ? '关闭全屏播放器' : 'Close fullscreen player'}
+            onClick={e => {
+              e.stopPropagation()
+              closePlayer()
+            }}
+          >
+            ×
+          </button>
+
+          {playableList.length > 1 && (
+            <>
+              <button
+                type="button"
+                className="dt-tk-viewer-nav dt-tk-viewer-nav-prev"
+                aria-label={lang === 'zh' ? '上一个视频' : 'Previous video'}
+                onClick={e => {
+                  e.stopPropagation()
+                  navigatePlayer(-1)
+                }}
+              >
+                ‹
+              </button>
+              <button
+                type="button"
+                className="dt-tk-viewer-nav dt-tk-viewer-nav-next"
+                aria-label={lang === 'zh' ? '下一个视频' : 'Next video'}
+                onClick={e => {
+                  e.stopPropagation()
+                  navigatePlayer(1)
+                }}
+              >
+                ›
+              </button>
+            </>
+          )}
+
+          <div
+            className="dt-tk-viewer-stage"
+            onClick={e => {
+              if (e.target === e.currentTarget) closePlayer()
+            }}
+          >
+            <video
+              ref={videoRef}
+              key={`${playingFile.relativePath}#${playerRetryNonce}`}
+              className={`dt-tk-viewer-video${playerRotated ? ' is-rotated' : ''}`}
+              style={playerRotated && rotatedDims ? { width: rotatedDims.width, height: rotatedDims.height } : undefined}
+              controls
+              playsInline
+              preload="auto"
+              poster={isToolkitVideoFile(playingFile) && !failedThumbs[playingFile.relativePath] ? thumbUrl(playingFile) : undefined}
+              src={streamUrl('download', playingFile.relativePath, false, toolkitFileVersion(playingFile))}
+              onLoadStart={() => {
+                setPlayerBuffering(true)
+                setPlayerError('')
+              }}
+              onWaiting={() => setPlayerBuffering(true)}
+              onCanPlay={() => {
+                setPlayerBuffering(false)
+                setPlayerError('')
+              }}
+              onPlaying={() => {
+                setPlayerBuffering(false)
+                setPlayerError('')
+              }}
+              onError={e => {
+                setPlayerBuffering(false)
+                const code = e.currentTarget.error?.code
+                const detail =
+                  code === 2
+                    ? (lang === 'zh' ? '网络中断或远端连接超时' : 'Network error')
+                    : code === 3
+                      ? (lang === 'zh' ? '视频解码失败' : 'Decode error')
+                      : code === 4
+                        ? (lang === 'zh' ? '浏览器不支持该视频格式或源地址不可用' : 'Unsupported format or source unavailable')
+                        : (lang === 'zh' ? '视频加载失败' : 'Playback failed')
+                setPlayerError(detail)
+              }}
+            />
+
+            {playerBuffering && !playerError && (
+              <div className="dt-tk-viewer-status" role="status">
+                {lang === 'zh' ? '正在缓冲视频流…' : 'Buffering video…'}
+              </div>
+            )}
+
+            {playerError && (
+              <div className="dt-tk-viewer-error" role="alert">
+                <span>{playerError}</span>
+                <div className="dt-row-buttons">
+                  <button
+                    type="button"
+                    className="dt-tk-viewer-btn"
+                    onClick={e => {
+                      e.stopPropagation()
+                      setPlayerError('')
+                      setPlayerBuffering(true)
+                      setPlayerRetryNonce(n => n + 1)
+                    }}
+                  >
+                    {lang === 'zh' ? '↻ 重试播放' : '↻ Retry'}
+                  </button>
+                  <a
+                    className="dt-tk-viewer-btn"
+                    href={streamUrl('download', playingFile.relativePath, true, toolkitFileVersion(playingFile))}
+                    onClick={e => e.stopPropagation()}
+                  >
+                    {lang === 'zh' ? '⬇ 直接下载' : '⬇ Download'}
+                  </a>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="dt-tk-viewer-bottom" onClick={e => e.stopPropagation()}>
+            {playableList.length > 0 && (
+              <span className="dt-tk-viewer-counter">
+                {(currentPlayIndex >= 0 ? currentPlayIndex : 0) + 1} / {playableList.length}
+              </span>
+            )}
+            <span className="dt-tk-viewer-title" title={playingFile.relativePath}>
+              {playingFile.name} · {playingFile.sizeMb} MB
+            </span>
+            <div className="dt-tk-viewer-controls">
+              <button
+                type="button"
+                className={`dt-tk-viewer-btn${playerLoop ? ' is-active' : ''}`}
+                title={lang === 'zh' ? '循环播放' : 'Loop'}
+                aria-pressed={playerLoop}
+                onClick={() => setPlayerLoop(v => !v)}
+              >
+                🔁
+              </button>
+              <button
+                type="button"
+                className="dt-tk-viewer-btn"
+                title={lang === 'zh' ? '切换播放速度' : 'Playback speed'}
+                onClick={cyclePlaybackSpeed}
+              >
+                {playerSpeed}x
+              </button>
+              <button
+                type="button"
+                className={`dt-tk-viewer-btn${playerRotated ? ' is-active' : ''}`}
+                title={lang === 'zh' ? '旋转 90°' : 'Rotate 90°'}
+                aria-pressed={playerRotated}
+                onClick={() => setPlayerRotated(v => !v)}
+              >
+                {playerRotated ? '↺' : '↻'}
+              </button>
+              <button
+                type="button"
+                className="dt-tk-viewer-btn"
+                title={lang === 'zh' ? '系统全屏' : 'Native fullscreen'}
+                onClick={requestNativeFullscreen}
+              >
+                ⛶
+              </button>
+              <a
+                className="dt-tk-viewer-btn"
+                href={streamUrl('download', playingFile.relativePath, true, toolkitFileVersion(playingFile))}
+                title={lang === 'zh' ? '保存原文件' : 'Save original file'}
+              >
+                ⬇
+              </a>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   )
 }

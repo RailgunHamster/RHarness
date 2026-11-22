@@ -127,7 +127,9 @@ describe('clean-room public deployment & external private pack isolation', () =>
         `
 export const DEFAULT_RHTOOLKIT_CONFIG = { rootDir: '/tmp/demo', remoteEndpoint: 'http://127.0.0.1:1', proxyUrl: '', compressionLevel: 5 };
 export const isToolkitHostedLocally = () => true;
-export const getLocalToolkitOverview = () => ({ hostedLocally: true, nodeHost: 'mock-node', rootDir: '/tmp/demo', diskFreeGb: 50, diskTotalGb: 100, memFreeMb: 1024, memTotalMb: 2048, toolsAvailable: { bbdown: true, ytdlp: true, sevenZip: true }, downloadTask: { running: false, progress: 0, command: '', error: null, outputTail: '', recentFiles: [] }, backupTask: { running: false, progress: 0, currentFolder: null, filename: null, sizeMb: null, error: null }, folders: [], totalDownloadFiles: 7, totalDownloadSizeMb: 42, backups: [], recentHistory: [], activeZipJob: null });
+export const getLocalToolkitOverview = () => ({ hostedLocally: true, nodeHost: 'mock-node', rootDir: '/tmp/demo', diskFreeGb: 50, diskTotalGb: 100, memFreeMb: 1024, memTotalMb: 2048, toolsAvailable: { bbdown: true, ytdlp: true, sevenZip: true }, downloadTask: { running: false, progress: 0, command: '', error: null, outputTail: '', recentFiles: [] }, backupTask: { running: false, progress: 0, currentFolder: null, filename: null, sizeMb: null, error: null }, folders: [], totalDownloadFiles: 7, totalDownloadSizeMb: 42, backups: [], folderHistory: [{ path: '/srv/data', name: 'data', lastUsed: '2026-11-22T10:00:00Z', count: 2 }], recentHistory: [], activeZipJob: null });
+export const serveLocalToolkitThumb = (_req, res, target) => { res.writeHead(200, { 'content-type': 'image/jpeg', 'x-thumb-path': target.relativePath }); res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9])); };
+export const deleteLocalBackupHistory = (input) => ({ ok: true, message: 'removed ' + (input.path ?? input.index) });
 export const buildRHToolkitPluginDescriptor = (enabled) => ({ id: 'dsh-rhtoolkit', packageName: '@custom/rhtoolkit', title: { zh: '私有工具箱', en: 'Private Toolkit' }, description: { zh: '测试', en: 'Test' }, category: 'assistant', enabled, canToggle: true, roles: ['assistant', 'ui-slot'], tools: ['toolkit_status'] });
 export const buildRHToolkitPluginTools = () => [{ name: 'toolkit_status', description: 'Mock toolkit status', parameters: { type: 'object', properties: {} }, execute: async () => ({ ok: true }) }];
 `,
@@ -172,9 +174,25 @@ export const buildRHToolkitPluginTools = () => [{ name: 'toolkit_status', descri
           headers: { 'x-orchestrator-request': '1' },
         })
         expect(res.status).toBe(200)
-        const body = (await res.json()) as { nodeHost: string; totalDownloadFiles: number }
+        const body = (await res.json()) as { nodeHost: string; totalDownloadFiles: number; folderHistory: { path: string }[] }
         expect(body.nodeHost).toBe('mock-node')
         expect(body.totalDownloadFiles).toBe(7)
+        expect(body.folderHistory[0]?.path).toBe('/srv/data')
+
+        const thumbRes = await fetch(`${srv.url}/orchestrator/standalone/rhtoolkit/thumb?path=${encodeURIComponent('demo/clip.mp4')}`, {
+          headers: { 'x-orchestrator-request': '1' },
+        })
+        expect(thumbRes.status).toBe(200)
+        expect(thumbRes.headers.get('content-type')).toBe('image/jpeg')
+        expect(thumbRes.headers.get('x-thumb-path')).toBe('demo/clip.mp4')
+
+        const delHistRes = await fetch(`${srv.url}/orchestrator/standalone/rhtoolkit/backup-history-delete`, {
+          method: 'POST',
+          headers: { 'x-orchestrator-request': '1', 'content-type': 'application/json' },
+          body: JSON.stringify({ path: '/srv/data' }),
+        })
+        expect(delHistRes.status).toBe(200)
+        expect(await delHistRes.json()).toEqual({ ok: true, message: 'removed /srv/data' })
       } finally {
         await srv.stop()
       }
