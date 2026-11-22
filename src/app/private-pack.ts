@@ -88,6 +88,7 @@ export interface RHToolkitDynamicModule {
   startLocalBilibiliSpaceBatchDownload: (input: { uid: string; username?: string; bvIds: string[] }, cfg?: Record<string, unknown>) => unknown
   prepareLocalZipJob: (input: { folder?: string; videosOnly?: boolean }, cfg?: Record<string, unknown>) => unknown
   startLocalFolderBackup: (input: { sourceFolder: string; backupName?: string }, cfg?: Record<string, unknown>) => unknown
+  deleteLocalBackupHistory?: (input: { path?: string; index?: number }, cfg?: Record<string, unknown>) => unknown
   deleteLocalToolkitItem: (input: { kind: 'download' | 'backup'; relativePath: string }, cfg?: Record<string, unknown>) => unknown
   renameLocalToolkitFolder: (input: { oldFolder: string; newFolder: string }, cfg?: Record<string, unknown>) => unknown
   serveLocalToolkitStream: (
@@ -96,6 +97,12 @@ export interface RHToolkitDynamicModule {
     target: { kind: 'download' | 'backup' | 'zip'; relativePath: string; asAttachment?: boolean },
     cfg?: Record<string, unknown>,
   ) => void
+  serveLocalToolkitThumb?: (
+    req: IncomingMessage,
+    res: ServerResponse,
+    target: { relativePath: string },
+    cfg?: Record<string, unknown>,
+  ) => Promise<void> | void
   proxyToolkitJsonToRemote: <T = unknown>(
     remoteEndpoint: string,
     subpath: string,

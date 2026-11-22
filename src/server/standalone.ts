@@ -5450,6 +5450,25 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             return
           }
 
+          if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'rhtoolkit/thumb') {
+            const relPath = url.searchParams.get('path') ?? ''
+            if (localHost) {
+              if (typeof privateToolkitMod.serveLocalToolkitThumb === 'function') {
+                await privateToolkitMod.serveLocalToolkitThumb(req, res, { relativePath: relPath }, rawCfg)
+              } else {
+                sendJson(res, 404, { error: 'Thumbnail generation is not supported by this toolkit module' })
+              }
+            } else {
+              privateToolkitMod.proxyToolkitStreamToRemote(
+                remoteEp,
+                `/orchestrator/standalone/rhtoolkit/thumb?${url.searchParams.toString()}`,
+                req,
+                res,
+              )
+            }
+            return
+          }
+
           if (req.method === 'GET' && sub === 'rhtoolkit/state') {
             const state = localHost
               ? privateToolkitMod.getLocalToolkitOverview(rawCfg)
@@ -5533,6 +5552,23 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                   rawCfg,
                 )
               : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/backup', 'POST', body)
+            sendJson(res, 200, out)
+            return
+          }
+
+          if (req.method === 'POST' && sub === 'rhtoolkit/backup-history-delete') {
+            const body = await readJsonBody(req, 64 * 1024)
+            const out = localHost
+              ? typeof privateToolkitMod.deleteLocalBackupHistory === 'function'
+                ? privateToolkitMod.deleteLocalBackupHistory(
+                    {
+                      ...(typeof body.path === 'string' ? { path: body.path } : {}),
+                      ...(typeof body.index === 'number' ? { index: body.index } : {}),
+                    },
+                    rawCfg,
+                  )
+                : { ok: false, message: 'Backup history deletion is not supported by this toolkit module' }
+              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/backup-history-delete', 'POST', body)
             sendJson(res, 200, out)
             return
           }
