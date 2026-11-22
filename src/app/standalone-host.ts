@@ -22,7 +22,7 @@ import {
   runDshTurn,
   type DiscoveredCatalog,
 } from './local-drivers.ts'
-import { assistantText, projectLiveTrace } from './session-events.ts'
+import { assistantText, projectLiveTrace, queuedStickerId } from './session-events.ts'
 
 export interface RegisteredToolSpec {
   registration?: { plugin: string; enabled: () => boolean }
@@ -405,6 +405,7 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
       const driverTurn = turn
       let lastReply: { messageId: string; text: string } | undefined
       let toolResultIndex = 0
+      let stickerOnlyReply = false
       const onEvent = (type: string, data: unknown) => {
         if (turn !== driverTurn) return
         if (type === 'assistant/step' || type === 'assistant/message') {
@@ -418,6 +419,7 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
             ...(typeof value.step === 'number' ? { step: value.step } : {}), turn: driverTurn })
         } else if ((type === 'tool/call' || type === 'tool/result') && data && typeof data === 'object') {
           const value = data as Record<string, unknown>
+          if (type === 'tool/result' && sessionId === 'claw-assistant-main' && queuedStickerId(value)) stickerOnlyReply = true
           const callId = value.toolCallId ?? value.callId
           const toolCallId = callId ? `turn:${driverTurn}:${String(callId)}` : undefined
           const message = type === 'tool/result' && !value.message
@@ -445,7 +447,7 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
           message: { role: 'assistant', content: [{ type: 'text', text: `[Tool ${toolName}] ${JSON.stringify(result)}` }] } }),
       })).then(replyText => {
         if (turn !== driverTurn) return
-        if (typeof replyText === 'string' && replyText.trim()) {
+        if (typeof replyText === 'string' && (replyText.trim() || stickerOnlyReply)) {
           session.append('assistant/message', {
             turn: driverTurn,
             model: activeModel,

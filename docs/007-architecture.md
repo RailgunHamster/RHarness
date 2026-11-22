@@ -502,6 +502,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/private-pack.spec.ts` | Clean-room public deployment isolation (zero private IPs, domains, paths, seed memories or private plugins when `RHARNESS_PRIVATE_PACK_DIR=none`) and dynamic out-of-tree private pack loading |
 | `tests/rhtoolkit-ui.spec.tsx` | Cloud Toolkit UI first-frame video thumbnails, fullscreen portal video player controls and navigation, and 7z directory backup folder history selection |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
+| `tests/assistant-boundaries.spec.ts` | Personal assistant driver and media restrictions, reviewed SiYuan writes and turn-scoped sticker delivery |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 

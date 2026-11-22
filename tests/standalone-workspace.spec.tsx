@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StandaloneRoot } from '../src/client/standalone-web.tsx'
+import { WorkspaceDocuments } from '../src/client/workspace-records.tsx'
 import { formatSmartTimestamp } from '../src/client/standalone-api.ts'
 
 vi.mock('../src/client/app.tsx', () => ({ App: () => <div data-testid="management-content">Management content</div> }))
@@ -119,6 +120,30 @@ beforeEach(() => {
         }), { status: 200, headers: { 'content-type': 'application/json' } })))
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals() })
+
+it('shows the intended SiYuan library, path and exact body before approval and opens the confirmed note', async () => {
+  const url = 'siyuan://blocks/20260101000000-abcdefg'
+  let record = { id: 'proposal', title: '思源归档 · Plan', kind: 'action', tool: 'siyuan_archive', owner: 'assistant', state: 'review', revision: 1, result: '',
+    text: JSON.stringify({ action: 'append', instance: 'siyuan-rh', notebookName: 'My notes', path: '/Plan', markdown: 'Line 1\nLine 2' }) }
+  const transport = vi.fn(async (path: string, req: RequestInit) => {
+    if (path.endsWith('/decide')) {
+      expect(JSON.parse(req.body as string)).toEqual({ id: 'proposal', revision: 1, approve: true })
+      record = { ...record, state: 'done', revision: 3, result: JSON.stringify({ url }) }
+    }
+    return Response.json(path.endsWith('/workspace') ? { items: [record] } : record)
+  })
+  vi.stubGlobal('fetch', transport)
+  await act(async () => root.render(<WorkspaceDocuments open close={() => {}} lang="zh" />))
+  const button = (text: string) => [...document.querySelectorAll('button')].find(el => el.textContent?.includes(text))!
+  await act(async () => button(record.title).click())
+  expect(document.body.textContent).toContain('追加到笔记')
+  expect(document.body.textContent).toContain('个人私有库 · My notes · /Plan')
+  expect(document.querySelector('pre')?.textContent).toBe('Line 1\nLine 2')
+  expect(document.querySelector('a[href^="siyuan:"]')).toBeNull()
+  await act(async () => button('确认执行此版本').click())
+  expect(document.querySelector('a[href^="siyuan:"]')?.getAttribute('href')).toBe(url)
+  expect(button('确认执行此版本')).toBeUndefined()
+})
 
 it('distinguishes unloaded personal records from an empty history and keeps loaded data on a later failure', async () => {
   const healthyFetch = globalThis.fetch

@@ -12,6 +12,7 @@ import { basename, extname, join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { createStandaloneHost, type RegisteredToolSpec } from '../app/standalone-host.ts'
+import { queuedStickerId } from '../app/session-events.ts'
 import { SettingsSchema } from '../policy.ts'
 import { Store } from '../app/store.ts'
 import { feishuKind } from '../sources/feishu.ts'
@@ -188,6 +189,7 @@ import {
   addFeishuMessageReaction,
   buildClawFeedPluginTools,
   buildPersonalSkillsPluginTools,
+  assistantMediaFile,
   createFeishuStreamingCardSession,
   executePersonalSkillLocal, localPersonalTarget, resolvePersonalTarget, hasLocalClawPersonalAssets as hasPersonalTarget, needsWriteReview,
   executePersonalSkillWithRemoteFallback,
@@ -745,41 +747,35 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     } catch { /* store may already be closed during shutdown/tests */ }
   }
   /** If the model appended `[sticker:...]`, validates it against the gallery + frequency/cooldown policy and attaches it. */
-  const attachStickerToBotText = (rawText: string): { text: string; sticker?: StickerRecord } => {
+  const attachStickerToBotText = (rawText: string, selectedId?: string): { text: string; sticker?: StickerRecord } => {
     const records = getStickerRecords()
-    if (!records.length) return { text: rawText }
     const parsed = parseStickerMarker(rawText, records)
-    // Fallback: models often paste the sticker's ID from sticker_list into the reply instead of emitting the
-    // `[sticker:...]` marker. Any explicit sticker ID in the text is treated as intent to send that sticker.
-    let sticker = parsed.sticker
-    if (!sticker) {
-      const idMatch = /stk-\d{10,}-[a-z0-9]{4,}/.exec(rawText)
-      if (idMatch) sticker = records.find(r => r.id === idMatch[0] && !r.deletedAt)
-    }
+    const sticker = selectedId ? records.find(r => r.id === selectedId && !r.deletedAt) : parsed.sticker
+    if (selectedId && !sticker) return { text: '表情包已不可用，未能附到本条回复。' }
     if (!sticker) return { text: parsed.cleanText }
     const cfg = getPersonaConfig()
     const recentBotFlags = (runtime.store.get(KV.assistant.messages) ?? []).filter(m => m.bot).slice(-6).map(m => Boolean(m.sticker))
     // Cooldown/frequency curbs casual-chat spam, but must not eat a sticker the user explicitly asked for
     // ("再来一张" right after a previous sticker should still send).
-    const lastUserText = [...(runtime.store.get(KV.assistant.messages) ?? [])].reverse().find(m => !m.bot)?.text ?? ''
-    const explicitUserRequest = /(表情|贴纸|sticker|再来一?[张个]|来一?[张个]|发一?[张个]|丢一?[张个])/i.test(lastUserText)
+    const lastUserText = (runtime.store.get(KV.assistant.messages) ?? []).find(m => m.id === activeAssistantMessageId)?.text ?? ''
+    const explicitUserRequest = /(表情|贴纸|sticker|gif|再来一?[张个]|来一?[张个]|发一?[张个]|丢一?[张个])/i.test(lastUserText)
+      || (lastUserText.includes(sticker.name) && /发|来|贴|send|show/i.test(lastUserText))
     if (!explicitUserRequest && !stickerAllowedByPolicy(cfg, recentBotFlags)) return { text: parsed.cleanText }
+    if (!readStickerFile(sticker)) return { text: '表情包原图缺失，未能附到本条回复。' }
     const used: StickerRecord = { ...sticker, useCount: sticker.useCount + 1, lastUsedAt: new Date().toISOString() }
     setStickerRecords(records.map(r => (r.id === used.id ? used : r)))
     return { text: parsed.cleanText, sticker: used }
   }
   /** Sends the attached sticker as a real Feishu image (uploaded once per sticker, `image_key` cached on the record). */
   const deliverFeishuSticker = async (sticker: StickerRecord): Promise<void> => {
-    try {
-      let key = sticker.feishuImageKey
-      if (!key) {
-        const bytes = readStickerFile(sticker)
-        if (!bytes) return
-        key = await uploadFeishuImage(bytes)
-        if (key) setStickerRecords(getStickerRecords().map(r => (r.id === sticker.id ? { ...r, feishuImageKey: key } : r)))
-      }
-      if (key) await sendFeishuImageMessage(key)
-    } catch {}
+    let key = sticker.feishuImageKey
+    if (!key) {
+      const bytes = readStickerFile(sticker)
+      if (!bytes) throw new Error('表情包原图缺失')
+      key = await uploadFeishuImage(bytes, sticker.mediaType)
+      setStickerRecords(getStickerRecords().map(r => (r.id === sticker.id ? { ...r, feishuImageKey: key } : r)))
+    }
+    await sendFeishuImageMessage(key)
   }
   /** Accumulates persistence changes made/staged during the active `claw-assistant-main` turn, flushed onto `replyMeta.persistenceChanges`. */
   const inFlightPersistenceChanges: PersistenceChangeRecord[] = []
@@ -1632,6 +1628,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     streamCard: FeishuStreamingCardSession
   }
   const pendingFeishuDmQueue: PendingFeishuDmTurn[] = []
+  let activeAssistantMessageId: string | undefined
+  let replyStickerId: string | undefined
   const trackedFeishuHandoffTriggers = new Set<string>()
 
   const startFeishuEngineeringHandoffTracker = (
@@ -1983,7 +1981,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       tryAutoMergeTicket(session.id)
     }
     if (session.id === ASSISTANT_SESSION_ID && runtime) {
-      const activeFeishu = pendingFeishuDmQueue[0]
+      if (event.type === 'user/message') {
+        activeAssistantMessageId = (event.data as { id?: string })?.id
+        replyStickerId = undefined
+      }
+      if (event.type === 'tool/result' && event.data) replyStickerId = queuedStickerId(event.data) ?? replyStickerId
+      const activeFeishu = pendingFeishuDmQueue.find(item => item.assistantMsgId === activeAssistantMessageId)
       if (activeFeishu) {
         if (event.type === 'tool/call') {
           const toolName = String(event.data?.tool ?? event.data?.name ?? '').trim()
@@ -2003,7 +2006,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           activeFeishu.streamCard.update(event.data.text)
         } else if (event.type === 'turn/error') {
           inFlightPersistenceChanges.length = 0
-          const failedTurn = pendingFeishuDmQueue.shift()
+          const [failedTurn] = pendingFeishuDmQueue.splice(pendingFeishuDmQueue.indexOf(activeFeishu), 1)
           if (failedTurn) {
             void (async () => {
               try {
@@ -2023,8 +2026,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           .map(part => (part.type === 'text' && typeof part.text === 'string' ? part.text : ''))
           .join('')
           .trim()
-        if (rawText) {
-          const { text, sticker } = attachStickerToBotText(rawText)
+        if (rawText || replyStickerId) {
+          const { text, sticker } = attachStickerToBotText(rawText, replyStickerId)
+          replyStickerId = undefined
           const turnChanges = inFlightPersistenceChanges.splice(0)
           const list = runtime.store.get(KV.assistant.messages) ?? []
           const baseMeta = buildAssistantReplyMeta(event.data?.turn, event.data?.model, text)
@@ -2032,8 +2036,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             ...baseMeta,
             ...(turnChanges.length > 0 ? { persistenceChanges: turnChanges } : {}),
           }
+          const replyId = `asst-reply-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
           list.push({
-            id: `asst-reply-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            id: replyId,
             sender: 'claw-assistant',
             bot: true,
             text,
@@ -2043,7 +2048,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           })
           runtime.store.set(KV.assistant.messages, list)
           void broadcastAssistantStateToPeers('merge')
-          const pendingFeishu = pendingFeishuDmQueue.shift()
+          const pendingFeishu = activeFeishu && pendingFeishuDmQueue.splice(pendingFeishuDmQueue.indexOf(activeFeishu), 1)[0]
           if (pendingFeishu) {
             const linkedUserMsg = list.find(m => m.id === pendingFeishu.assistantMsgId)
             if (linkedUserMsg?.handoff) {
@@ -2052,8 +2057,16 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             const feishuText = `${text}${formatFeishuPersistenceFooter(turnChanges)}`
             void (async () => {
               try {
-                await pendingFeishu.streamCard.finish(feishuText)
-                if (sticker) await deliverFeishuSticker(sticker)
+                let deliveryError = ''
+                if (sticker) {
+                  try { await deliverFeishuSticker(sticker) } catch (err) {
+                    deliveryError = err instanceof Error ? err.message : '飞书表情包投递失败'
+                    const current = runtime.store.get(KV.assistant.messages) ?? []
+                    runtime.store.set(KV.assistant.messages, current.map(m => m.id === replyId ? { ...m, text: [m.text, deliveryError].filter(Boolean).join('\n\n') } : m))
+                    void broadcastAssistantStateToPeers('merge')
+                  }
+                }
+                await pendingFeishu.streamCard.finish([feishuText || sticker?.name, deliveryError].filter(Boolean).join('\n\n'))
               } finally {
                 if (pendingFeishu.reactionId) {
                   await removeFeishuMessageReaction(pendingFeishu.messageId, pendingFeishu.reactionId)
@@ -2073,15 +2086,14 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       refreshLosslessIndex()
       void broadcastAssistantStateToPeers('merge')
       void broadcastMemoriesStateToPeers('merge')
-      setTimeout(() => {
-        while (pendingFeishuDmQueue.length > 0) {
-          const item = pendingFeishuDmQueue.shift()!
-          void item.streamCard.abort()
-          if (item.reactionId) {
-            void removeFeishuMessageReaction(item.messageId, item.reactionId)
-          }
-        }
-      }, 400)
+      const index = pendingFeishuDmQueue.findIndex(item => item.assistantMsgId === activeAssistantMessageId)
+      if (index >= 0) {
+        const [item] = pendingFeishuDmQueue.splice(index, 1)
+        void item!.streamCard.abort()
+        if (item!.reactionId) void removeFeishuMessageReaction(item!.messageId, item!.reactionId)
+      }
+      replyStickerId = undefined
+      activeAssistantMessageId = undefined
     }
   }) as never)
 
@@ -2281,8 +2293,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         return { state: record.state, id: record.id, revision: record.revision, target, message: 'Pending user review in Workspace documents. The action has not run.' }
       },
       (source, transcript) => workspaceRecords().save(transcriptDocument(source, transcript), agent.id),
+      isAssistant,
     )
     for (const pst of personalSkillTools) {
+      if (pst.name === 'siyuan_archive' && !isAssistant) continue
       registerPluginTool('dsh-personal-skills', pst)
     }
     const clawFeedTools = buildClawFeedPluginTools({
@@ -2326,7 +2340,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     })) {
       registerPluginTool('dsh-progress-card', pct)
     }
-    for (const dst of buildDataSqlPluginTools(() => isPluginEnabled('dsh-data-sql'))) {
+    for (const dst of buildDataSqlPluginTools(() => isPluginEnabled('dsh-data-sql'), isAssistant ? path => assistantMediaFile(path, ['.csv']) : undefined)) {
       registerPluginTool('dsh-data-sql', dst)
     }
     if (privateToolkitMod) {

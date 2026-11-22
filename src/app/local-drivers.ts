@@ -22,6 +22,10 @@ export type { LiveTraceStep } from './session-events.ts'
 
 const providerEndpoints = new Map<string, string>()
 
+function isPersonalAssistant(sessionId?: string) {
+  return sessionId === 'claw-assistant-main' || Boolean(sessionId?.startsWith('btw-'))
+}
+
 export function runNativeModelTurn(input: Parameters<typeof runDshTurn>[0]): Promise<string> {
   const endpoint = input.provider === 'ollama-local' ? new URL(ollamaBase()).origin : providerEndpoints.get(input.provider) ?? input.provider
   const foreground = !input.sessionId?.startsWith('worker-')
@@ -639,6 +643,7 @@ export async function discoverFullLocalCatalog(cacheFile?: string): Promise<Disc
 /** Execute a turn using the local Codex App Server (`codex app-server`) with dynamic tools bridged to the Session's tools. */
 export async function runCodexTurn(input: {
   diagnostic?: boolean
+  sessionId?: string
   model: string
   reasoningEffort?: string
   cwd: string
@@ -650,6 +655,7 @@ export async function runCodexTurn(input: {
   onEvent?: (type: string, data: unknown) => void
 }): Promise<string> {
   input.signal.throwIfAborted()
+  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。当前 Codex CLI 无法保证这个工具范围，请选择 DSH 或 Ollama 模型。')
   const command = findCodexExecutable()
   if (!command) throw new Error('Local codex executable not found')
 
@@ -840,7 +846,6 @@ export async function runDshTurn(input: {
   const installation = findDshInstallation()
   if (!installation) throw new Error('Local @deepseek-ai/dsh installation not found')
 
-  mkdirSync(input.cwd, { recursive: true })
   const req = createRequire(join(installation, 'package.json'))
   const load = (name: string) => import(pathToFileURL(req.resolve(name)).href)
   const boot = await load('@deepseek-ai/dsh-app-boot')
@@ -874,7 +879,9 @@ export async function runDshTurn(input: {
   const configPath = join(temp, 'cordis.json')
   writeFileSync(configPath, '[]')
 
-  const isAssistantSession = input.sessionId === 'claw-assistant-main'
+  const isAssistantSession = isPersonalAssistant(input.sessionId)
+  const workspaceRoot = isAssistantSession ? join(temp, 'workspace') : input.cwd
+  mkdirSync(workspaceRoot, { recursive: true })
   const isOrchestratorSession = Boolean(input.sessionId?.startsWith('orchestrator-'))
 
   const roleOverrides = (input.diagnostic || isAssistantSession)
@@ -921,7 +928,7 @@ export async function runDshTurn(input: {
     { id: 'agent-loop', config: { agents: [] } },
     { id: 'session-persistence-jsonl', config: { root: join(temp, 'sessions') } },
     { id: 'approval', config: { policy: 'never' } },
-    { id: 'sandbox-policy', config: { mode: input.diagnostic ? 'read-only' : 'danger-full-access', workspaceRoot: input.cwd } },
+    { id: 'sandbox-policy', config: { mode: input.diagnostic || isAssistantSession ? 'read-only' : 'danger-full-access', workspaceRoot } },
     { id: 'system-prompt', config: { [personaField]: input.systemPrompt } },
     ...roleOverrides,
   ]
@@ -963,7 +970,7 @@ export async function runDshTurn(input: {
 
     handle = await ctx.get('agents').create({
       sessionId: `dsh-superagent-${Date.now()}`,
-      meta: { cwd: input.cwd },
+      meta: { cwd: workspaceRoot },
       agentOptions: { provider: selection.provider, model: selection.model },
       setup: (agentCtx: unknown) => {
         core.installModelSelection(agentCtx, { current: selection, assembled: undefined })
@@ -971,6 +978,7 @@ export async function runDshTurn(input: {
     })
 
     const agent = handle.agent
+    if (isAssistantSession) agent.ctx.tools.restrict({ allow: [...input.tools.keys()] })
     onAbort = () => agent.cancel({ kind: 'parent' })
     input.signal.addEventListener('abort', onAbort, { once: true })
 
@@ -1059,43 +1067,49 @@ function decodeZstdLog(buf: Buffer): string {
 /** Historical fallback only. Active turns publish in-memory frames, since an unfinished zstd frame is not readable. */
 export function readLiveDshTrace(sessionId: string, cwd: string): LiveTraceStep[] {
   if (!cwd) return []
-  const slug = `--${cwd.replace(/[^A-Za-z0-9.]+/g, '-').replace(/^-+|-+$/g, '')}--`
   // A cwd can host several sessions. Never scan unrelated dsh-turn-* directories by cwd alone.
-  const root = join(tmpdir(), `dsh-turn-session-${encodeURIComponent(sessionId)}`, 'sessions', slug)
+  const temp = join(tmpdir(), `dsh-turn-session-${encodeURIComponent(sessionId)}`)
+  const workspaces = new Set(isPersonalAssistant(sessionId) ? [cwd, join(temp, 'workspace')] : [cwd])
   const steps: LiveTraceStep[] = []
-  try {
-    for (const sub of readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!sub.isDirectory()) continue
-      const directory = join(root, sub.name)
-      const file = ['session.v4.jsonl.zstd', 'session.v4.jsonl', 'session.jsonl'].map(name => join(directory, name)).find(existsSync)
-      if (!file) continue
-      const events: SessionExecutionEvent[] = []
-      let at = ''
-      const collector = createDshEventCollector((type, data) => events.push({ type, data, at }))
-      try {
-        const buffer = readFileSync(file)
-        const text = file.endsWith('.zstd') ? decodeZstdLog(buffer) : buffer.toString('utf8')
-        for (const line of text.split('\n')) {
-          if (!line.trim()) continue
-          try {
-            const event = JSON.parse(line) as { type: string; data?: unknown; seq?: number; time?: number; at?: string }
-            at = event.time ? new Date(event.time).toISOString() : event.at ?? ''
-            collector.sessionEvent(event)
-          } catch { /* The writer can leave an unfinished last JSON line. Keep all preceding complete events. */ }
-        }
-        collector.flush()
-        const prefix = sub.name.startsWith('dsh-superagent-') ? '' : `[Subagent ${sub.name.slice(0, 6)}] `
-        steps.push(...projectLiveTrace(events).map(step => ({ ...step, id: `${sub.name}:${step.id}`, title: `${prefix}${step.title}` })))
-      } catch { /* The live writer may be rotating or finishing a compressed frame. */ }
-      finally { collector.close() }
-    }
-  } catch { return [] }
+  for (const workspace of workspaces) {
+    const slug = `--${workspace.replace(/[^A-Za-z0-9.]+/g, '-').replace(/^-+|-+$/g, '')}--`
+    const root = join(temp, 'sessions', slug)
+    if (!existsSync(root)) continue
+    try {
+      for (const sub of readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!sub.isDirectory()) continue
+        const directory = join(root, sub.name)
+        const file = ['session.v4.jsonl.zstd', 'session.v4.jsonl', 'session.jsonl'].map(name => join(directory, name)).find(existsSync)
+        if (!file) continue
+        const events: SessionExecutionEvent[] = []
+        let at = ''
+        const collector = createDshEventCollector((type, data) => events.push({ type, data, at }))
+        try {
+          const buffer = readFileSync(file)
+          const text = file.endsWith('.zstd') ? decodeZstdLog(buffer) : buffer.toString('utf8')
+          for (const line of text.split('\n')) {
+            if (!line.trim()) continue
+            try {
+              const event = JSON.parse(line) as { type: string; data?: unknown; seq?: number; time?: number; at?: string }
+              at = event.time ? new Date(event.time).toISOString() : event.at ?? ''
+              collector.sessionEvent(event)
+            } catch { /* The writer can leave an unfinished last JSON line. Keep all preceding complete events. */ }
+          }
+          collector.flush()
+          const prefix = sub.name.startsWith('dsh-superagent-') ? '' : `[Subagent ${sub.name.slice(0, 6)}] `
+          steps.push(...projectLiveTrace(events).map(step => ({ ...step, id: `${sub.name}:${step.id}`, title: `${prefix}${step.title}` })))
+        } catch { /* The live writer may be rotating or finishing a compressed frame. */ }
+        finally { collector.close() }
+      }
+    } catch { /* A historical directory may have been removed during a read. */ }
+  }
   return steps.sort((a, b) => a.at.localeCompare(b.at) || a.seq - b.seq).map((step, seq) => ({ ...step, seq }))
 }
 
 /** Execute a turn using the local Cursor Agent CLI (`cursor-agent --print --force --trust --model <model>`). */
 export async function runCursorTurn(input: {
   diagnostic?: boolean
+  sessionId?: string
   model: string
   cwd: string
   systemPrompt: string
@@ -1104,6 +1118,7 @@ export async function runCursorTurn(input: {
   onEvent?: (type: string, data: unknown) => void
 }): Promise<string> {
   input.signal.throwIfAborted()
+  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。当前 Cursor CLI 无法保证这个工具范围，请选择 DSH 或 Ollama 模型。')
   if (localMessageImages(input.messages).length) throw new Error('This Cursor CLI adapter does not support image input; select Codex or an image-capable DSH model')
   const bundle = findCursorAgentBundle()
   const token = resolveCursorAuthToken()

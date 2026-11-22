@@ -80,7 +80,8 @@ export class WorkspaceRecords {
   }
 
   propose(owner: string, tool: string, target: string, args: Record<string, unknown>) {
-    return this.append({ id: randomUUID(), owner, tool, target, title: tool, text: JSON.stringify(args, null, 2), evidence: [], kind: 'action', state: 'review', revision: 0, at: '' }, 0)
+    const title = tool === 'siyuan_archive' ? '思源归档 · ' + String(args.path).split('/').at(-1) : tool
+    return this.append({ id: randomUUID(), owner, tool, target, title, text: JSON.stringify(args, null, 2), evidence: [], kind: 'action', state: 'review', revision: 0, at: '' }, 0)
   }
 
   async decide(id: string, base: number, approve: boolean, perform: (item: WorkspaceRecord) => Promise<unknown>) {
