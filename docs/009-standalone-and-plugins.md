@@ -186,3 +186,11 @@ Stop-ScheduledTask -TaskName "RHarnessGateway"; Start-ScheduledTask -TaskName "R
 
 - 当 `~/.rharness/private-pack/manifest.json` **不存在**时（任何人 `git clone` 后的默认状态）：`RHarness` 运行在 100% 纯净通用模式，不包含任何个人路径、私有 IP 或私有插件。
 - 当你在自己的机器上创建 `~/.rharness/private-pack/manifest.json` 时：`RHarness` 启动时会自动发现并挂载你的私有配置、初始种子记忆与自定义 ESM 插件模块，升级公共仓库代码（`git pull`）时永远不会产生冲突或泄露隐私。
+
+## 7. 个人助理工具与归档
+
+个人助理和临时追问（`/btw`）使用宿主为该会话注册的工具。DSH 采用只读沙箱和工具白名单，Ollama 通过宿主调用工具。个人助理模型可在模型配置中独立选择。原生 Codex 和 Cursor CLI 用于工程角色。个人助理处理的 PDF、音视频放在连接器的 `~/.rharness/media`，也可以用 `RHARNESS_ASSISTANT_MEDIA_DIR` 指定媒体目录。
+
+需要发送表情包时，助理通过 `sticker_list` 查找条目，再调用 `sticker_send` 将原图附在本轮回复上。网页展示图片，飞书私聊会另外收到图片消息。单独引用图库 ID 只显示文字。
+
+思源检索和阅读可以直接使用。归档时先指定共享库 `siyuan` 或私有库 `siyuan-rh`，选择笔记本和文档路径。在「草稿与确认」核对新建或追加操作及完整正文，点击确认后执行。确认时会重新检查目标。成功后可点击结果打开思源笔记。

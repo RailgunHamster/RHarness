@@ -20,6 +20,17 @@ type Emit = (type: string, data: Record<string, unknown>) => void
 const record = (value: unknown): Record<string, any> => value && typeof value === 'object' ? value as Record<string, any> : {}
 const printable = (value: unknown): string => typeof value === 'string' ? value : JSON.stringify(value ?? '')
 
+/** Native drivers may serialize a successful sticker tool result as JSON text. */
+export function queuedStickerId(event: { tool?: unknown; output?: unknown; isError?: unknown }): string | undefined {
+  if (event.tool !== 'sticker_send' || event.isError) return
+  let output = event.output
+  if (typeof output === 'string') {
+    try { output = JSON.parse(output) } catch { return }
+  }
+  const result = record(output)
+  if (result.status === 'queued-for-reply' && typeof result.stickerId === 'string') return result.stickerId
+}
+
 /** Only text blocks are assistant speech; reasoning, replay state and stream records are deliberately excluded. */
 export function assistantText(data: unknown): string {
   const value = record(data)

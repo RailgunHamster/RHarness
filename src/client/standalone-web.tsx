@@ -493,7 +493,7 @@ function ModelProfilesModal({
           idPrefix={`${currentGroup.id}-assistant`}
           roleTitle={lang === 'zh' ? '角色 1：个人助理模型 (Claw Assistant)' : 'Role 1: Personal Assistant (Claw)'}
           config={currentGroup.assistant ?? currentGroup.eval}
-          catalog={catalog}
+          catalog={catalog && { ...catalog, groups: catalog.groups.filter(g => g.id !== 'codex' && g.id !== 'cursor') }}
           lang={lang}
           onChange={nextAsst => updateGroup(currentIdx, { assistant: nextAsst })}
         />

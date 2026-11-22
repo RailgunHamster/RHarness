@@ -7,6 +7,19 @@ const labels = {
   draft: ['草稿', 'Draft'], review: ['待确认', 'Needs approval'], running: ['执行中', 'Running'],
   done: ['已执行', 'Completed'], dismissed: ['已取消', 'Dismissed'], uncertain: ['须核对结果', 'Verify outcome'],
 }
+function archivePreview(record: WorkspaceRecord, zh: boolean) {
+  try {
+    const { instance, notebookName, path, markdown, action } = JSON.parse(record.text)
+    if (!['siyuan', 'siyuan-rh'].includes(instance) || ![notebookName, path, markdown].every(value => typeof value === 'string')) return
+    const scope = instance === 'siyuan' ? (zh ? '家庭共用库' : 'Shared library') : (zh ? '个人私有库' : 'Private library')
+    const url = record.state === 'done' && record.result && JSON.parse(record.result).url
+    return <>
+      <strong>{action === 'append' ? (zh ? '追加到笔记' : 'Append to note') : (zh ? '新建笔记' : 'Create note')}</strong>
+      <span>{scope} · {notebookName} · {path}</span><pre>{markdown}</pre>
+      {typeof url === 'string' && /^siyuan:\/\/blocks\/\d{14}-[a-z0-9]{7}$/.test(url) && <a href={url}>{zh ? '在思源中打开' : 'Open in SiYuan'}</a>}
+    </>
+  } catch { return }
+}
 export function WorkspaceDocuments({ open, close, lang }: { open: boolean; close: () => void; lang: Lang }) {
   const zh = lang === 'zh'
   const [items, setItems] = useState<RecordSummary[]>([])
@@ -59,6 +72,7 @@ export function WorkspaceDocuments({ open, close, lang }: { open: boolean; close
   }
   const state = item && labels[item.state][zh ? 0 : 1]
   const action = item?.kind === 'action'
+  const archive = item?.tool === 'siyuan_archive' && archivePreview(item, zh)
   const latest = items.find(row => row.id === item?.id)?.revision ?? item?.revision ?? 0
   return <Modal open={open} title={zh ? '工作文档与确认' : 'Documents & approvals'} closeLabel={zh ? '关闭' : 'Close'}
     onClose={() => { if (!busy && mayLeave()) { show(); close() } }} className="dt-record-modal">
@@ -73,8 +87,8 @@ export function WorkspaceDocuments({ open, close, lang }: { open: boolean; close
           <label>{zh ? '版本 ' : 'Revision '}<select value={item.revision} disabled={busy} onChange={e => void select(item.id, Number(e.target.value))}>
             {Array.from({ length: latest }, (_, i) => latest - i).map(v => <option key={v} value={v}>v{v}</option>)}</select></label></div>}
         {item?.attachment ? <><strong>{item.attachment.name}</strong><p>{item.text}</p><small>{item.attachment.validation} · {item.attachment.bytes.toLocaleString()} B</small>
-          <Button variant="primary" onClick={() => void download(item)}>{zh ? '下载此版本' : 'Download this revision'}</Button></> : action ? <><strong>{item.title}</strong><span>{zh ? '目标账户' : 'Destination'} · {item.target}</span><pre>{item.text}</pre>
-          {item.result && <p role="status">{item.result}</p>}
+          <Button variant="primary" onClick={() => void download(item)}>{zh ? '下载此版本' : 'Download this revision'}</Button></> : action ? <>{archive || <><strong>{item.title}</strong><span>{zh ? '目标账户' : 'Destination'} · {item.target}</span><pre>{item.text}</pre></>}
+          {item.result && (!archive || item.state !== 'done') && <p role="status">{item.result}</p>}
           {item.state === 'review' && item.revision === latest && <div className="dt-row-buttons"><Button variant="primary" disabled={busy} onClick={() => void submit(true)}>{zh ? '确认执行此版本' : 'Approve this revision'}</Button>
           <Button variant="outline" disabled={busy} onClick={() => void submit(false)}>{zh ? '取消操作' : 'Dismiss'}</Button></div>}</>
           : <><label>{zh ? '标题' : 'Title'}<input value={title} disabled={busy} maxLength={200} onChange={e => setTitle(e.target.value)} /></label>

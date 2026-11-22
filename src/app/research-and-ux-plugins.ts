@@ -205,7 +205,7 @@ export function buildWebResearchPluginTools(
   })
 
   const readabilitySchema = z.object({
-    url: z.string().url().describe('HTTP/HTTPS webpage URL to fetch and extract clean Markdown from.'),
+    url: z.httpUrl().describe('HTTP/HTTPS webpage URL to fetch and extract clean Markdown from.'),
     max_chars: z.number().int().min(1000).max(30000).optional().describe('Maximum extracted Markdown characters (default 16000).'),
   })
 
@@ -626,19 +626,19 @@ export function executeReadonlyDataSql(input: {
   }
 }
 
-export function buildDataSqlPluginTools(isEnabled: () => boolean): RegisteredToolSpec[] {
+export function buildDataSqlPluginTools(isEnabled: () => boolean, resolveCsv?: (input: string) => string): RegisteredToolSpec[] {
   const schema = z.object({
     dataset: z
       .enum(['orders', 'interests', 'csv'])
       .describe('"orders" queries table `orders` (platform, order_no, order_time, total_amount, status, shop, product, qty, category); "interests" queries table `interests` from interests.csv; "csv" queries table `data` from `csv_path`.'),
     sql: z.string().min(1).max(2000).describe('Read-only SQL SELECT / aggregate query (e.g. "SELECT platform, SUM(total_amount) AS spend FROM orders WHERE order_time >= \'2026-01\' GROUP BY platform").'),
-    csv_path: z.string().optional().describe('Required only when dataset="csv": local path to the CSV file.'),
+    csv_path: z.string().optional().describe(resolveCsv ? 'CSV file in the assistant media directory.' : 'Local path for dataset="csv".'),
   })
 
   return [
     {
       name: 'data_sql_query',
-      description: 'Run fast, exact read-only SQL analytics (`SUM`, `GROUP BY`, `AVG`, date filtering) over `orders.db` (`orders`), `interests.csv` (`interests`), or any local CSV file (`duckdb` community skill pattern). Never do mental math—use SQL!',
+      description: 'Run read-only SQL aggregates and date filtering on the configured orders or interests dataset, or a permitted CSV file.',
       parameters: z.toJSONSchema(schema),
       execute: async (rawArgs: unknown) => {
         if (!isEnabled()) throw new Error('Data SQL Analytics plugin (dsh-data-sql) is disabled')
@@ -646,7 +646,7 @@ export function buildDataSqlPluginTools(isEnabled: () => boolean): RegisteredToo
         return executeReadonlyDataSql({
           dataset: args.dataset,
           sql: args.sql,
-          ...(args.csv_path ? { csvPath: args.csv_path } : {}),
+          ...(args.dataset === 'csv' && args.csv_path ? { csvPath: resolveCsv ? resolveCsv(args.csv_path) : args.csv_path } : {}),
         })
       },
     },

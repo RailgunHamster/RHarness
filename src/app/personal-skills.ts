@@ -7,10 +7,10 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { homedir, hostname } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Duplex } from 'node:stream'
 import { promisify } from 'node:util'
@@ -401,6 +401,7 @@ export async function callSiyuanApi<T = unknown>(
   instance: SiyuanInstanceId,
   route: string,
   body: Record<string, unknown> = {},
+  retryRead = true,
 ): Promise<T> {
   const cfg = loadSiyuanCredentials()
   if (!cfg) {
@@ -472,11 +473,44 @@ export async function callSiyuanApi<T = unknown>(
     }
   }
 
+  if (!retryRead) return attemptOnce(false)
   try {
     return await attemptOnce(false)
   } catch {
     return await attemptOnce(true)
   }
+}
+
+const siyuanId = z.string().regex(/^\d{14}-[a-z0-9]{7}$/)
+const archiveDestination = {
+  instance: z.enum(['siyuan', 'siyuan-rh']),
+  notebookId: siyuanId,
+  path: z.string().trim().min(2).max(700).refine(p => p.startsWith('/') && p.slice(1).split('/').every(part =>
+    part.trim() === part && part.length > 0 && part !== '.' && part !== '..' && !/[\\\x00-\x1f]/.test(part)), 'Expected a full SiYuan note path'),
+  markdown: z.string().min(1).max(60_000).refine(text => Boolean(text.trim()), 'Empty archive'),
+}
+const siyuanArchiveSchema = z.object({ ...archiveDestination, action: z.enum(['create', 'append']), documentId: siyuanId.optional() })
+
+/** Resolve the destination again at approval time. A timed-out write must never be replayed. */
+export async function processSiyuanArchive(raw: Record<string, unknown>, write: boolean, api = callSiyuanApi) {
+  const args = siyuanArchiveSchema.parse(raw)
+  const { instance, notebookId, path, markdown } = args
+  const list = await api<{ notebooks: { id: string; name: string; closed?: boolean }[] }>(instance, '/api/notebook/lsNotebooks')
+  const book = list.notebooks.find(n => n.id === notebookId && !n.closed)
+  if (!book || isSiyuanNotebookBlocked(notebookId, book.name) || isSiyuanPathBlocked(path)) throw new Error('目标笔记本或路径不可用于归档')
+  if (write && raw.notebookName !== book.name) throw new Error('目标笔记本已变更，请重新预览')
+  const ids = z.array(siyuanId).nullable().parse(await api(instance, '/api/filetree/getIDsByHPath', { notebook: notebookId, path })) ?? []
+  if (args.action === 'create' && ids.length) throw new Error('同名笔记已存在，请选择追加或另取标题')
+  if (args.action === 'append' && (!args.documentId || !ids.includes(args.documentId))) throw new Error('目标笔记已移动或不存在，请重新选择')
+  if (!write) return { notebookName: book.name }
+  let id: string
+  if (args.action === 'create') {
+    id = siyuanId.parse(await api<string>(instance, '/api/filetree/createDocWithMd', { notebook: notebookId, path, markdown }, false))
+  } else {
+    id = siyuanId.parse(args.documentId)
+    await api(instance, '/api/block/appendBlock', { parentID: id, dataType: 'markdown', data: markdown }, false)
+  }
+  return { ok: true, instance, notebookName: book.name, path, url: 'siyuan://blocks/' + id }
 }
 
 export function hasLocalClawPersonalAssets(): boolean {
@@ -635,14 +669,14 @@ export async function sendFeishuDirectMessage(
 }
 
 /** Uploads a local sticker/image file to Feishu and returns its `image_key` for `msg_type: "image"` delivery. */
-export async function uploadFeishuImage(imageBytes: Buffer): Promise<string | undefined> {
+export async function uploadFeishuImage(imageBytes: Buffer, mediaType = 'image/png'): Promise<string> {
   const cred = loadStandaloneFeishuCredentials()
-  if (!cred || !imageBytes.length) return undefined
+  if (!cred || !imageBytes.length) throw new Error('飞书上传缺少凭据或图片内容')
   try {
     const token = await getFeishuTenantToken(cred)
     const form = new FormData()
     form.append('image_type', 'message')
-    form.append('image', new Blob([new Uint8Array(imageBytes)]), 'sticker.png')
+    form.append('image', new Blob([new Uint8Array(imageBytes)], { type: mediaType }), 'sticker.' + mediaType.split('/')[1])
     const res = await fetch('https://open.feishu.cn/open-apis/im/v1/images', {
       method: 'POST',
       headers: { authorization: `Bearer ${token}` },
@@ -650,14 +684,15 @@ export async function uploadFeishuImage(imageBytes: Buffer): Promise<string | un
       signal: AbortSignal.timeout(20_000),
     })
     const data = (await res.json()) as { code?: number; data?: { image_key?: string } }
-    return data.code === 0 && typeof data.data?.image_key === 'string' ? data.data.image_key : undefined
-  } catch { return undefined }
+    if (!res.ok || data.code !== 0 || !data.data?.image_key) throw new Error(`HTTP ${res.status}, code ${data.code ?? '?'}`)
+    return data.data.image_key
+  } catch (err) { throw new Error('飞书图片上传失败：' + (err instanceof Error ? err.message : String(err))) }
 }
 
 /** Sends a real image message to the Feishu owner DM (used for sticker delivery after the text/card reply). */
-export async function sendFeishuImageMessage(imageKey: string): Promise<boolean> {
+export async function sendFeishuImageMessage(imageKey: string): Promise<void> {
   const cred = loadStandaloneFeishuCredentials()
-  if (!cred || !imageKey) return false
+  if (!cred || !imageKey) throw new Error('飞书投递缺少凭据或图片标识')
   try {
     const token = await getFeishuTenantToken(cred)
     const res = await fetch('https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id', {
@@ -667,8 +702,8 @@ export async function sendFeishuImageMessage(imageKey: string): Promise<boolean>
       signal: AbortSignal.timeout(15_000),
     })
     const data = (await res.json()) as { code?: number }
-    return data.code === 0
-  } catch { return false }
+    if (!res.ok || data.code !== 0) throw new Error(`HTTP ${res.status}, code ${data.code ?? '?'}`)
+  } catch (err) { throw new Error('飞书图片消息投递失败：' + (err instanceof Error ? err.message : String(err))) }
 }
 
 /** Downloads an image resource attached to an inbound Feishu message (`GET .../resources/:image_key?type=image`). */
@@ -1081,14 +1116,25 @@ async function runCommandCapture(
   }
 }
 
-/**
- * Executes a personal business skill locally on `claw`.
- */
+export function assistantMediaFile(input: string, extensions: readonly string[]) {
+  const dir = process.env.RHARNESS_ASSISTANT_MEDIA_DIR || defaultHomeFile('media')
+  if (!existsSync(dir)) throw new Error('个人助理媒体目录尚未创建：' + dir)
+  const root = realpathSync(dir)
+  const path = realpathSync(resolve(root, input))
+  const rel = relative(root, path)
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) || rel.includes(':') ||
+      !extensions.includes(extname(path).toLowerCase()) || !statSync(path).isFile()) throw new Error('请选择个人助理媒体目录内的对应类型文件')
+  return path
+}
+
+/** Executes a personal business skill on the connector that owns its assets. */
 export async function executePersonalSkillLocal(
   toolName: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
   switch (toolName) {
+    case 'siyuan_archive_preview': return processSiyuanArchive(args, false)
+    case 'siyuan_archive': return processSiyuanArchive(args, true)
     case 'todo_list': {
       const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', CLAW_PATHS.todoListPs1]
       if (args.include_completed === true) psArgs.push('-IncludeCompleted')
@@ -1496,7 +1542,7 @@ export async function executePersonalSkillLocal(
     }
 
     case 'pdf_archive': {
-      const inputPath = String(args.path ?? '').trim()
+      const inputPath = args.assistantMedia ? assistantMediaFile(String(args.path ?? ''), ['.pdf']) : String(args.path ?? '').trim()
       if (!inputPath) throw new Error('PDF file path is required')
       const res = await runCommandCapture(
         'uv',
@@ -1525,7 +1571,8 @@ export async function executePersonalSkillLocal(
     }
 
     case 'audio_transcribe': {
-      const audioPath = String(args.audio_path ?? '').trim()
+      const audioPath = args.assistantMedia ? assistantMediaFile(String(args.audio_path ?? ''), ['.mp3', '.m4a', '.wav', '.ogg', '.opus', '.flac', '.aac', '.mp4', '.webm', '.mov', '.mkv']) : String(args.audio_path ?? '').trim()
+      if (args.assistantMedia && args.out_txt) throw new Error('个人助理转写结果保存在工作文档中')
       if (!audioPath) throw new Error('audio_path is required')
       const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', CLAW_PATHS.transcribePs1, '-AudioPath', audioPath]
       if (typeof args.out_txt === 'string' && args.out_txt.trim()) {
@@ -1823,7 +1870,7 @@ export async function executePersonalSkillLocal(
  * Executes a personal business skill locally if on `claw`, or transparently proxies over HTTP to `claw` node.
  */
 export function needsWriteReview(name: string, args: Record<string, unknown>): boolean {
-  return name === 'todo_write' || name === 'feishu_send_dm' || (name === 'calendar_add' && args.action !== 'status')
+  return name === 'siyuan_archive' || name === 'todo_write' || name === 'feishu_send_dm' || (name === 'calendar_add' && args.action !== 'status')
     || (name === 'orders_report' && (args.action === 'add' || args.recompute === true))
     || (name === 'interest_dedup' && Boolean(args.append_title)) || name === 'pdf_archive'
 }
@@ -1911,12 +1958,21 @@ export function buildPersonalSkillsPluginTools(
   isEnabled: () => boolean,
   review?: (name: string, target: string, parsed: Record<string, unknown>) => unknown,
   onTranscript?: (path: string, transcript: string) => unknown,
+  assistant = false,
 ): RegisteredToolSpec[] {
   const guard = async (name: string, rawArgs: unknown, schema: z.ZodType) => {
     if (!isEnabled()) {
       throw new Error('The Personal Business Skills plugin (dsh-personal-skills) is currently disabled')
     }
     const parsed = schema.parse(rawArgs ?? {}) as Record<string, unknown>
+    if (assistant && (name === 'audio_transcribe' || name === 'pdf_archive')) parsed.assistantMedia = true
+    if (name === 'siyuan_archive') {
+      if (!review) throw new Error('思源归档需要用户确认')
+      const target = await resolvePersonalTarget(getNodes)
+      const preview = await executePersonalSkillWithRemoteFallback('siyuan_archive_preview', parsed, getNodes, target) as { notebookName?: string }
+      if (!preview?.notebookName) throw new Error('无法确认目标笔记本')
+      return review(name, target, { ...parsed, notebookName: preview.notebookName })
+    }
     if (review && needsWriteReview(name, parsed)) return review(name, await resolvePersonalTarget(getNodes), parsed)
     const result = await executePersonalSkillWithRemoteFallback(name, parsed, getNodes)
     if (onTranscript && name === 'audio_transcribe' && result && typeof result === 'object' && 'ok' in result && result.ok && 'output' in result && typeof result.output === 'string' && result.output.trim()) {
@@ -1991,8 +2047,8 @@ export function buildPersonalSkillsPluginTools(
   })
 
   const audioTranscribeSchema = z.object({
-    audio_path: z.string().min(1).describe('Path to the audio or video file to transcribe via ASR.'),
-    out_txt: z.string().optional().describe('Optional output transcript .txt path.'),
+    audio_path: z.string().min(1).describe(assistant ? 'Audio or video file in the assistant media directory.' : 'Path to the audio or video file to transcribe via ASR.'),
+    ...(assistant ? {} : { out_txt: z.string().optional().describe('Optional output transcript .txt path.') }),
   })
 
   const siyuanNotebooksSchema = z.object({
@@ -2012,6 +2068,12 @@ export function buildPersonalSkillsPluginTools(
   })
 
   return [
+    {
+      name: 'siyuan_archive',
+      description: 'Prepare a reviewed SiYuan archive. Ask which instance when unspecified. Use the notebook ID and absolute document path from the user selection, plus the document ID for append. Present the preview in Drafts & approvals; only operator approval writes the note.',
+      parameters: z.toJSONSchema(siyuanArchiveSchema),
+      execute: raw => guard('siyuan_archive', raw, siyuanArchiveSchema),
+    },
     {
       name: 'siyuan_notebooks',
       description: 'List all notebooks and recent documents across configured SiYuan instances (`siyuan` shared workspace and `siyuan-rh` private workspace).',

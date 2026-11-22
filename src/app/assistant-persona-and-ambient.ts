@@ -462,6 +462,7 @@ export function buildPersonaPromptSection(
   } else {
     lines.push('- 颜文字：关闭，不要使用颜文字。')
   }
+  lines.push('- 用户要表情包时，用 sticker_list 查到原图 ID，再调用 sticker_send。工具成功后只需简短回复，图片会附在本轮消息上。仅讨论图片时不要调用。')
   if (config.stickerFrequency !== 'off' && stickers.length > 0) {
     const catalog = stickers.slice(0, 30).map(s => `${s.name}{${[...s.tags, ...(s.emotion ? [s.emotion] : [])].join('/') || '日常'}}`).join('、')
     lines.push(
@@ -1669,8 +1670,22 @@ export function buildAssistantPersonaAmbientTools(deps: PersonaAmbientToolDeps):
       },
     },
     {
+      name: 'sticker_send',
+      description: 'Attach one gallery image or animated GIF to the current reply. Look up its exact ID with sticker_list. The host delivers it in the originating chat after this turn completes.',
+      parameters: z.toJSONSchema(z.object({ id: z.string().min(1) })),
+      execute: async raw => {
+        guard()
+        const { id } = z.object({ id: z.string().min(1) }).parse(raw)
+        const sticker = deps.getStickers().find(s => s.id === id && !s.deletedAt)
+        if (!sticker) throw new Error('表情包不存在或已移入回收站')
+        const bytes = readStickerFile(sticker)
+        if (!bytes?.length || bytes.length !== sticker.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== sticker.sha256) throw new Error('表情包原图缺失或损坏')
+        return { stickerId: sticker.id, status: 'queued-for-reply' }
+      },
+    },
+    {
       name: 'sticker_list',
-      description: 'List stickers in the user-uploaded sticker gallery (~/.rharness/stickers), optionally filtered by name/tag/emotion query. Use before sticker_delete/update to resolve the exact sticker.',
+      description: 'Search the sticker gallery by name, tag or emotion. To send a result in this conversation, call sticker_send with its exact ID.',
       parameters: z.toJSONSchema(stickerListSchema),
       execute: async (raw: unknown) => {
         guard()

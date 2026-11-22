@@ -788,7 +788,7 @@ export function consolidateMemories(
 
 export const SIYUAN_DIRECTORY_PROMPT_SUMMARY = [
   '## SiYuan Dual-Instance Knowledge Base (`siyuan_search` / `siyuan_read` / `siyuan_notebooks`)',
-  'Long-form notes and reference documents can be queried read-only across configured SiYuan instances (`siyuan` shared workspace and `siyuan-rh` private workspace). Call `siyuan_search` and `siyuan_read` whenever the user asks about saved notes or documents:',
+  'Read notes with siyuan_search and siyuan_read. To archive Markdown, ask for the destination (shared siyuan or private siyuan-rh), then use siyuan_archive to prepare a create or append preview. The operator confirms the version in Drafts & approvals before it is written.',
   '- **`siyuan` (🏠 Shared Workspace, `instance: "siyuan"`)**',
   '- **`siyuan-rh` (🔒 Private Workspace, `instance: "siyuan-rh"`)**',
   '- **🔒 Privacy Guardrail**: Vault notebooks (`data`, `secret`, `vault`) and notes involving passwords, bank cards, ID cards, private keys, or 2FA recovery codes are blocked at the gateway level (`blockedByPrivacyGuard: true`) and inline secrets are automatically redacted.',
@@ -1083,7 +1083,7 @@ export function buildPluginCatalog(input: {
       enabled: isEnabled('dsh-assistant-persona'),
       canToggle: true,
       roles: ['assistant', 'ui-slot'],
-      tools: ['persona_get', 'persona_update', 'sticker_list', 'sticker_add_from_message', 'sticker_delete', 'sticker_restore', 'sticker_update', 'persona_learning_list', 'persona_learning_add', 'persona_learning_delete', 'ambient_get', 'ambient_set_home_city', 'ambient_save_address', 'ambient_delete_address', 'navigation_route', 'weather_query', 'news_brief'],
+      tools: ['persona_get', 'persona_update', 'sticker_list', 'sticker_send', 'sticker_add_from_message', 'sticker_delete', 'sticker_restore', 'sticker_update', 'persona_learning_list', 'persona_learning_add', 'persona_learning_delete', 'ambient_get', 'ambient_set_home_city', 'ambient_save_address', 'ambient_delete_address', 'navigation_route', 'weather_query', 'news_brief'],
       promptSection: 'rharness-assistant-persona-ambient',
       uiSlot: '顶栏「记忆与知识库」→ 🎭 人设·表情·城市 子标签页（个人助理标题栏亦有快捷入口）',
       stats: {
@@ -1105,7 +1105,7 @@ export function buildPluginCatalog(input: {
             enabled: isEnabled('dsh-personal-skills'),
             canToggle: true,
             roles: ['assistant', 'worker'] as ('assistant' | 'worker')[],
-            tools: ['siyuan_notebooks', 'siyuan_search', 'siyuan_read', 'todo_list', 'todo_write', 'email_check', 'email_read', 'calendar_add', 'market_summary', 'orders_report', 'pdf_archive', 'audio_transcribe', 'interest_dedup', 'feishu_send_dm'],
+            tools: ['siyuan_notebooks', 'siyuan_search', 'siyuan_read', 'siyuan_archive', 'todo_list', 'todo_write', 'email_check', 'email_read', 'calendar_add', 'market_summary', 'orders_report', 'pdf_archive', 'audio_transcribe', 'interest_dedup', 'feishu_send_dm'],
             stats: {
               zh: '14 项业务与知识库工具',
               en: '14 business & note tools',
