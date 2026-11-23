@@ -1071,11 +1071,21 @@ function WorkerNodesModal({
 
 const memoryScopes = {
   personal: ['仅个人助理', 'Personal assistant only'],
+  worker: ['仅工程 Worker', 'Engineering workers only'],
   shared: ['个人助理和工程 Worker', 'Assistant and engineering workers'],
   project: ['指定项目', 'Project'],
   device: ['指定设备', 'Device'],
-  role: ['指定角色', 'Role'],
+  role: ['个人助理角色', 'Assistant role'],
 } as const
+
+function scopeChoice(mem: MemoryEntryInfo): keyof typeof memoryScopes {
+  return mem.scope === 'role' && mem.scopeKey === 'worker' ? 'worker' : mem.scope ?? 'shared'
+}
+
+function scopePayload(choice: keyof typeof memoryScopes) {
+  if (choice === 'worker' || choice === 'role') return { scope: 'role', role: choice === 'worker' ? 'worker' : 'assistant' }
+  return { scope: choice }
+}
 
 function memoryOriginLabel(mem: MemoryEntryInfo, lang: Lang) {
   if (mem.extraction) return lang === 'zh' ? '从你的消息自动提取' : 'Extracted from your message'
@@ -1110,7 +1120,7 @@ function MemoryAndPluginsSection({
   const [title, setTitle] = useTextDraft('memory:add-title')
   const [content, setContent] = useTextDraft('memory:add-content')
   const [category, setCategory] = useState<MemoryCategoryInfo>('preference')
-  const [scope, setScope] = useState<NonNullable<MemoryEntryInfo['scope']>>('personal')
+  const [scope, setScope] = useState<keyof typeof memoryScopes>('personal')
   const sourceMessages = useMemo(() => new Map(messages?.filter(m => !m.bot).map(m => [m.id, m.text])), [messages])
   const [tags, setTags] = useTextDraft('memory:add-tags')
   const [pinned, setPinned] = useState(true)
@@ -1300,7 +1310,7 @@ function MemoryAndPluginsSection({
       const res = await standaloneFetch<{ memories: MemoryEntryInfo[]; memoryBackups?: MemoryBackupInfo[] }>('memories', 'POST', {
         title: title.trim(),
         content: content.trim(),
-        category, scope,
+        category, ...scopePayload(scope),
         tags,
         pinned,
         ...(milestonePayload ? { milestone: milestonePayload } : {}),
@@ -1365,7 +1375,7 @@ function MemoryAndPluginsSection({
     setEditCategory(mem.category)
     setEditTags(mem.tags.join(', '))
     setEditPinned(mem.pinned)
-    setEditScope(mem.scope ?? 'shared')
+    setEditScope(scopeChoice(mem))
     setEditFeedback('')
   }
 
@@ -1380,7 +1390,7 @@ function MemoryAndPluginsSection({
         category: editCategory,
         tags: editTags,
         pinned: editPinned,
-        scope: editScope,
+        ...scopePayload(editScope),
       })
       onMemoriesUpdated(res.memories)
       onMemoryBackupsUpdated(res.memoryBackups)
@@ -1939,7 +1949,7 @@ function MemoryAndPluginsSection({
                   )}
                   <strong>{mem.title}</strong>
                   {mem.tags.map(t => <span key={t} className="dt-mono dt-msg-receipt-branch">#{t}</span>)}
-                  <span className="dt-hint">{memoryScopes[mem.scope ?? 'shared'][lang === 'zh' ? 0 : 1]}{mem.scopeKey && ' · ' + mem.scopeKey}
+                  <span className="dt-hint">{memoryScopes[scopeChoice(mem)][lang === 'zh' ? 0 : 1]}{mem.scope !== 'role' && mem.scopeKey && ' · ' + mem.scopeKey}
                     {!mem.scope && (lang === 'zh' ? '（旧条目，范围待核对）' : ' (legacy scope, needs review)')}</span>
                   <span className="dt-hint">{memoryOriginLabel(mem, lang)}
                     {' · '}{formatSmartTimestamp(mem.updatedAt, lang)}{!mem.extraction && mem.provenance?.reference !== 'panel' && mem.provenance && ' · ' + mem.provenance.reference}</span>
