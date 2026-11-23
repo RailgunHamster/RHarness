@@ -488,7 +488,7 @@ it('edits a long-term memory inline as delete-old + add-new with the old version
   const editBtn = container.querySelector<HTMLButtonElement>('[data-testid="memory-edit-btn-mem-edit-1"]')!
   await act(async () => { editBtn.click() })
   const visibility = [...container.querySelectorAll('label')].find(label => label.textContent?.includes('谁能读取'))!.querySelector('select')!
-  await act(async () => { visibility.value = 'shared'; visibility.dispatchEvent(new Event('change', { bubbles: true })) })
+  await act(async () => { visibility.value = 'worker'; visibility.dispatchEvent(new Event('change', { bubbles: true })) })
   const contentBox = container.querySelector<HTMLTextAreaElement>('[data-testid="memory-edit-content-mem-edit-1"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(contentBox, '编辑后的新内容')
@@ -499,7 +499,7 @@ it('edits a long-term memory inline as delete-old + add-new with the old version
   await act(async () => { await new Promise(r => setTimeout(r, 30)) })
 
   expect(putBody?.content).toBe('编辑后的新内容')
-  expect(putBody?.scope).toBe('shared')
+  expect(putBody).toMatchObject({ scope: 'role', role: 'worker' })
   expect(container.textContent).toContain('编辑后的新内容')
   expect(container.textContent).toContain('旧版本')
   expect(container.textContent).toContain('编辑替换的前版本')

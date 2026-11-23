@@ -642,6 +642,16 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     runtime.store.set(KV.progressCards.bySession, next)
   }
 
+  const panelMemoryScope = (body: Record<string, unknown>, previous?: MemoryEntry) => {
+    const scope = memoryScopeSchema.optional().parse(body.scope) ?? (previous ? previous.scope ?? 'shared' : 'personal')
+    if (body.role !== undefined) {
+      if (scope !== 'role' || (body.role !== 'assistant' && body.role !== 'worker')) throw new Error('Invalid memory role')
+      return { scope, scopeKey: body.role }
+    }
+    const scopeKey = previous?.scope === scope && previous.scopeKey !== undefined ? previous.scopeKey
+      : memoryScopeKey(scope, { role: 'assistant', project: repoDir, device: getDeviceIdentity().deviceId })
+    return { scope, scopeKey }
+  }
   const getMemoryEntries = (): MemoryEntry[] => {
     if (!runtime) return defaultMemories()
     const existing = runtime.store.get(KV.memory.items)
@@ -4444,12 +4454,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           }
           const current = getMemoryEntries()
           const previous = current.find(entry => entry.id === body.id)
-          const scope = memoryScopeSchema.optional().parse(body.scope) ?? (previous ? previous.scope ?? 'shared' : 'personal')
-          if (previous && scope !== (previous.scope ?? 'shared')) {
+          const { scope, scopeKey } = panelMemoryScope(body, previous)
+          if (previous && (scope !== (previous.scope ?? 'shared') || scopeKey !== (previous.scopeKey ?? ''))) {
             sendJson(res, 409, { error: 'Edit the memory to change its scope' }); return
           }
           const { entry, list } = saveMemoryEntry(current, {
-            scope, scopeKey: previous?.scopeKey ?? memoryScopeKey(scope, { role: 'assistant', project: repoDir, device: getDeviceIdentity().deviceId }),
+            scope, scopeKey,
             ...(previous ? {} : { provenance: { reference: 'panel', verifiedAt: new Date().toISOString() } }),
             ...(typeof body.id === 'string' && body.id.trim() ? { id: body.id.trim() } : {}),
             title,
@@ -4533,9 +4543,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               if (!milestone.leadDays.length) milestone.leadDays = [...DEFAULT_MILESTONE_LEAD_DAYS]
             }
           }
-          const scope = memoryScopeSchema.optional().parse(body.scope)
+          const target = panelMemoryScope(body, old)
+          const updateScope = (body.scope !== undefined || body.role !== undefined) && (target.scope !== old.scope || target.scopeKey !== old.scopeKey)
           const { entry, list, replaced } = replaceMemoryEntry(current, memId, {
-            ...(scope && scope !== old.scope ? { scope, scopeKey: memoryScopeKey(scope, { role: 'assistant', project: repoDir, device: getDeviceIdentity().deviceId }) } : {}),
+            ...(updateScope ? target : {}),
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.content === 'string' ? { content: body.content } : {}),
             ...(category ? { category } : {}),
