@@ -97,8 +97,8 @@ import {
   consolidateMemories,
   defaultMemories,
   evaluateMilestoneCountdown,
-  extractDurableMemoryFromUserMessage,
-  formatPinnedMemoryPromptSection, memoryScopeKey, visibleMemory, type MemoryAudience, type MemoryScope,
+  rememberChatMessage, repairChatMemoryScopes,
+  formatPinnedMemoryPromptSection, memoryScopeKey, memoryScopeSchema, visibleMemory, type MemoryAudience,
   getUpcomingMilestones,
   listAndPurgeMemoryBackups,
   replaceMemoryEntry,
@@ -789,6 +789,18 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     return rec
   }
 
+  const saveChatMemory = (message: Pick<AssistantStoredMessage, 'id' | 'text' | 'at'>): void => {
+    if (!isPluginEnabled('dsh-memory')) return
+    const saved = rememberChatMessage(getMemoryEntries(), message)
+    if (!saved) return
+    setMemoryEntries(saved.list)
+    recordPersistenceChange({
+      domain: 'memory', mode: 'auto', status: 'applied', toolName: 'memory_auto_extract',
+      summary: `自动记住「${saved.entry.title}」：${saved.entry.content.slice(0, 60)}`,
+      patch: { domain: 'memory', op: 'add', entryId: saved.entry.id, after: saved.entry },
+    })
+  }
+
   const autoLearnPersonaFromUserText = (text: string): void => {
     if (!isPluginEnabled('dsh-assistant-persona')) return
     const cfg = getPersonaConfig()
@@ -963,19 +975,27 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     )
   }
 
+  const normalizeMemoryScopes = (entries: MemoryEntry[]) => entries.some(e => !e.scope && e.source === 'user')
+    ? repairChatMemoryScopes(entries, runtime.store.get(KV.assistant.messages) ?? []) : entries
+  const repairStoredMemoryScopes = () => {
+    const entries = runtime.store.get(KV.memory.items)
+    if (!entries) return
+    const normalized = normalizeMemoryScopes(entries)
+    if (normalized !== entries) runtime.store.set(KV.memory.items, normalized)
+  }
   const setMemoryEntries = (next: MemoryEntry[], syncMode: 'merge' | 'replace' | 'none' = 'merge'): void => {
     if (!runtime) return
     if (syncMode !== 'none') {
       const current = getMemoryEntries()
-      const ids = new Set(next.map(item => item.id))
+      const syncedIds = new Set(next.filter(item => item.scope !== 'device').map(item => item.id))
       const deleted = { ...(runtime.store.get(KV.memory.deletions) ?? {}) }
       const at = new Date().toISOString()
-      for (const item of current) if (!ids.has(item.id) && item.scope !== 'device') deleted[item.id] = at
+      for (const item of current) if (!syncedIds.has(item.id) && item.scope !== 'device') deleted[item.id] = at
       // A deliberate restore advances the record past its replicated tombstone.
       next = next.map(item => deleted[item.id] && item.updatedAt <= deleted[item.id]! ? { ...item, updatedAt: new Date(Math.max(Date.now(), Date.parse(deleted[item.id]!) + 1)).toISOString() } : item)
       runtime.store.set(KV.memory.deletions, deleted)
     }
-    runtime.store.set(KV.memory.items, next)
+    runtime.store.set(KV.memory.items, normalizeMemoryScopes(next))
     if (syncMode !== 'none') {
       void broadcastMemoriesStateToPeers(syncMode)
     }
@@ -2729,6 +2749,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const registerSources = (rt: Runtime) => {
+    repairStoredMemoryScopes()
     rt.sources.register(panelKind)
     rt.sources.register(feishuKind)
     rt.sources.register(githubKind)
@@ -2806,30 +2827,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             }
           }
 
-          if (isPluginEnabled('dsh-memory') && text.trim()) {
-            const candidate = extractDurableMemoryFromUserMessage(text)
-            if (candidate) {
-              const currentMems = getMemoryEntries()
-              const already = currentMems.some(
-                e =>
-                  e.title.toLowerCase() === candidate.title.toLowerCase() ||
-                  e.content.includes(candidate.content) ||
-                  candidate.content.includes(e.content),
-              )
-              if (!already) {
-                const saved = saveMemoryEntry(currentMems, { ...candidate, pinned: false, source: 'user' })
-                setMemoryEntries(saved.list)
-                recordPersistenceChange({
-                  domain: 'memory',
-                  mode: 'auto',
-                  status: 'applied',
-                  summary: `自动记住「${saved.entry.title}」：${saved.entry.content.slice(0, 60)}`,
-                  toolName: 'memory_auto_extract',
-                  patch: { domain: 'memory', op: 'add', entryId: saved.entry.id, after: saved.entry },
-                })
-              }
-            }
-          }
+          saveChatMemory({ id: msgId, at, text })
 
           const sc = host.ctx.get('sessionController')
           if (sc) {
@@ -3410,6 +3408,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             const merged = [...byId.values()].sort((a, b) => a.at.localeCompare(b.at))
             runtime.store.set(KV.assistant.messages, merged)
           }
+          repairStoredMemoryScopes()
           sendJson(res, 200, { ok: true })
           return
         }
@@ -3650,30 +3649,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               setLearnings(rec.list)
             }
           }
-          if (isPluginEnabled('dsh-memory') && newText) {
-            const candidate = extractDurableMemoryFromUserMessage(newText)
-            if (candidate) {
-              const currentMems = getMemoryEntries()
-              const already = currentMems.some(
-                e =>
-                  e.title.toLowerCase() === candidate.title.toLowerCase() ||
-                  e.content.includes(candidate.content) ||
-                  candidate.content.includes(e.content),
-              )
-              if (!already) {
-                const saved = saveMemoryEntry(currentMems, { ...candidate, pinned: false, source: 'user' })
-                setMemoryEntries(saved.list)
-                recordPersistenceChange({
-                  domain: 'memory',
-                  mode: 'auto',
-                  status: 'applied',
-                  summary: `自动记住「${saved.entry.title}」：${saved.entry.content.slice(0, 60)}`,
-                  toolName: 'memory_auto_extract',
-                  patch: { domain: 'memory', op: 'add', entryId: saved.entry.id, after: saved.entry },
-                })
-              }
-            }
-          }
+          saveChatMemory({ id: msgId, at, text: newText })
 
           const sc = host.ctx.get('sessionController')
           if (sc) {
@@ -3840,34 +3816,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           }
 
           // High-SNR automatic extraction of explicit preferences, dated reminders, or asset facts from user speech
-          if (isPluginEnabled('dsh-memory') && text.trim()) {
-            const candidate = extractDurableMemoryFromUserMessage(text)
-            if (candidate) {
-              const currentMems = getMemoryEntries()
-              const already = currentMems.some(
-                e =>
-                  e.title.toLowerCase() === candidate.title.toLowerCase() ||
-                  e.content.includes(candidate.content) ||
-                  candidate.content.includes(e.content),
-              )
-              if (!already) {
-                const saved = saveMemoryEntry(currentMems, {
-                  ...candidate,
-                  pinned: false,
-                  source: 'user',
-                })
-                setMemoryEntries(saved.list)
-                recordPersistenceChange({
-                  domain: 'memory',
-                  mode: 'auto',
-                  status: 'applied',
-                  summary: `自动记住「${saved.entry.title}」：${saved.entry.content.slice(0, 60)}`,
-                  toolName: 'memory_auto_extract',
-                  patch: { domain: 'memory', op: 'add', entryId: saved.entry.id, after: saved.entry },
-                })
-              }
-            }
-          }
+          saveChatMemory({ id: msgId, at, text })
 
           // Ensure the Personal Assistant session exists and deliver the user turn (including any attached images)
           const sc = host.ctx.get('sessionController')
@@ -4273,7 +4222,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             runtime.store.set(KV.memory.deletions, deleted)
           }
           const survives = (m: MemoryEntry) => m.scope === 'device' || !Object.hasOwn(deleted, m.id) || m.updatedAt > deleted[m.id]!
-          const incoming = (Array.isArray(body.memories) ? (body.memories as MemoryEntry[]) : []).filter(m => m.scope !== 'device' && survives(m))
+          const incoming = normalizeMemoryScopes((Array.isArray(body.memories) ? (body.memories as MemoryEntry[]) : []).filter(m => m.scope !== 'device' && survives(m)))
           if (mode === 'replace' && !replicated) {
             setMemoryEntries([...getMemoryEntries().filter(m => m.scope === 'device'), ...incoming], 'none')
           } else if (incoming.length > 0 || replicated) {
@@ -4283,7 +4232,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             for (const m of incoming) {
               // Match either by id or by normalized title
               const dupTitleEntry = [...byKey.values()].find(
-                e => e.id !== m.id && (e.scope ?? 'shared') === (m.scope ?? 'shared') && e.scopeKey === m.scopeKey && e.title.trim().toLowerCase() === m.title.trim().toLowerCase(),
+                e => e.id !== m.id && (e.scope ?? 'shared') === (m.scope ?? 'shared') && (e.scopeKey ?? '') === (m.scopeKey ?? '') && e.title.trim().toLowerCase() === m.title.trim().toLowerCase(),
               )
               if (dupTitleEntry) {
                 const winner = m.updatedAt >= dupTitleEntry.updatedAt ? m : dupTitleEntry
@@ -4291,7 +4240,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                 byKey.set(winner.id, winner)
               } else {
                 const prev = byKey.get(m.id)
-                byKey.set(m.id, prev && prev.updatedAt > m.updatedAt ? prev : m)
+                byKey.set(m.id, prev && (prev.updatedAt > m.updatedAt || (prev.updatedAt === m.updatedAt && prev.scope && !m.scope)) ? prev : m)
               }
             }
             const merged = [...byKey.values()].sort((a, b) => {
@@ -4493,10 +4442,15 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               milestone = { targetDate: td, recurrence: rec, leadDays: ld.length ? ld : [...DEFAULT_MILESTONE_LEAD_DAYS] }
             }
           }
-          const scope = (['personal','project','device','role','shared'] as MemoryScope[]).find(value => value === body.scope)
-          const { entry, list } = saveMemoryEntry(getMemoryEntries(), {
-            ...(scope ? { scope, scopeKey: memoryScopeKey(scope, { role: 'assistant', project: repoDir, device: getDeviceIdentity().deviceId }) } : {}),
-            provenance: { reference: 'panel', verifiedAt: new Date().toISOString() },
+          const current = getMemoryEntries()
+          const previous = current.find(entry => entry.id === body.id)
+          const scope = memoryScopeSchema.optional().parse(body.scope) ?? (previous ? previous.scope ?? 'shared' : 'personal')
+          if (previous && scope !== (previous.scope ?? 'shared')) {
+            sendJson(res, 409, { error: 'Edit the memory to change its scope' }); return
+          }
+          const { entry, list } = saveMemoryEntry(current, {
+            scope, scopeKey: previous?.scopeKey ?? memoryScopeKey(scope, { role: 'assistant', project: repoDir, device: getDeviceIdentity().deviceId }),
+            ...(previous ? {} : { provenance: { reference: 'panel', verifiedAt: new Date().toISOString() } }),
             ...(typeof body.id === 'string' && body.id.trim() ? { id: body.id.trim() } : {}),
             title,
             content,
@@ -4504,7 +4458,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             tags,
             pinned,
             ...(milestone !== undefined ? { milestone } : {}),
-            source: 'user',
+            source: previous?.source ?? 'user',
           })
           setMemoryEntries(list)
           sendJson(res, 200, {
@@ -4579,7 +4533,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               if (!milestone.leadDays.length) milestone.leadDays = [...DEFAULT_MILESTONE_LEAD_DAYS]
             }
           }
+          const scope = memoryScopeSchema.optional().parse(body.scope)
           const { entry, list, replaced } = replaceMemoryEntry(current, memId, {
+            ...(scope && scope !== old.scope ? { scope, scopeKey: memoryScopeKey(scope, { role: 'assistant', project: repoDir, device: getDeviceIdentity().deviceId }) } : {}),
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.content === 'string' ? { content: body.content } : {}),
             ...(category ? { category } : {}),

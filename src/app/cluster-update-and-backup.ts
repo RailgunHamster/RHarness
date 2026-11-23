@@ -647,14 +647,15 @@ export function computeRestoredDataCenterState(
   const memById = new Map<string, MemoryEntry>()
   for (const m of current.memories) memById.set(m.id, m)
   for (const m of incMemories) {
-    const dupTitle = [...memById.values()].find(e => e.id !== m.id && e.title.trim().toLowerCase() === m.title.trim().toLowerCase())
+    const dupTitle = [...memById.values()].find(e => e.id !== m.id && (e.scope ?? 'shared') === (m.scope ?? 'shared') &&
+      (e.scopeKey ?? '') === (m.scopeKey ?? '') && e.title.trim().toLowerCase() === m.title.trim().toLowerCase())
     if (dupTitle) {
       const winner = m.updatedAt >= dupTitle.updatedAt ? m : dupTitle
       memById.delete(dupTitle.id)
       memById.set(winner.id, winner)
     } else {
       const prev = memById.get(m.id)
-      memById.set(m.id, prev && prev.updatedAt > m.updatedAt ? prev : m)
+      memById.set(m.id, prev && (prev.updatedAt > m.updatedAt || (prev.updatedAt === m.updatedAt && prev.scope && !m.scope)) ? prev : m)
     }
   }
   const mergedMemories = [...memById.values()].sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt.localeCompare(a.updatedAt)))

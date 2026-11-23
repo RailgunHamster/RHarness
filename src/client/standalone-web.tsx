@@ -1069,10 +1069,27 @@ function WorkerNodesModal({
   </Modal>
 }
 
+const memoryScopes = {
+  personal: ['仅个人助理', 'Personal assistant only'],
+  shared: ['个人助理和工程 Worker', 'Assistant and engineering workers'],
+  project: ['指定项目', 'Project'],
+  device: ['指定设备', 'Device'],
+  role: ['指定角色', 'Role'],
+} as const
+
+function memoryOriginLabel(mem: MemoryEntryInfo, lang: Lang) {
+  if (mem.extraction) return lang === 'zh' ? '从你的消息自动提取' : 'Extracted from your message'
+  if (mem.provenance?.reference === 'panel') return lang === 'zh' ? '在面板保存' : 'Saved in the panel'
+  const labels = { assistant: ['助理保存', 'Saved by assistant'], worker: ['Worker 保存', 'Saved by worker'],
+    orchestrator: ['主控保存', 'Saved by orchestrator'], user: ['来自用户，写入方式未记录', 'User source, capture method unknown'] }
+  return labels[mem.source][lang === 'zh' ? 0 : 1]
+}
+
 function MemoryAndPluginsSection({
   lang,
   section,
   memories,
+  messages,
   memoryBackups,
   plugins,
   onMemoriesUpdated,
@@ -1083,6 +1100,7 @@ function MemoryAndPluginsSection({
   /** Which registered view of this workbench to render: plugin center, memory library, or SiYuan KB. */
   section: 'plugins' | 'memory' | 'siyuan'
   memories: MemoryEntryInfo[]
+  messages?: AssistantMessageInfo[]
   memoryBackups: MemoryBackupInfo[]
   plugins: PluginDescriptorInfo[]
   onMemoriesUpdated: (next: MemoryEntryInfo[]) => void
@@ -1093,6 +1111,7 @@ function MemoryAndPluginsSection({
   const [content, setContent] = useTextDraft('memory:add-content')
   const [category, setCategory] = useState<MemoryCategoryInfo>('preference')
   const [scope, setScope] = useState<NonNullable<MemoryEntryInfo['scope']>>('personal')
+  const sourceMessages = useMemo(() => new Map(messages?.filter(m => !m.bot).map(m => [m.id, m.text])), [messages])
   const [tags, setTags] = useTextDraft('memory:add-tags')
   const [pinned, setPinned] = useState(true)
   const [milestoneDate, setMilestoneDate] = useTextDraft('memory:add-milestone-date')
@@ -1336,6 +1355,7 @@ function MemoryAndPluginsSection({
   const [editCategory, setEditCategory] = useState<MemoryCategoryInfo>('preference')
   const [editTags, setEditTags] = useState('')
   const [editPinned, setEditPinned] = useState(false)
+  const [editScope, setEditScope] = useState<keyof typeof memoryScopes>('personal')
   const [editFeedback, setEditFeedback] = useState('')
 
   const startEditMem = (mem: MemoryEntryInfo) => {
@@ -1345,6 +1365,7 @@ function MemoryAndPluginsSection({
     setEditCategory(mem.category)
     setEditTags(mem.tags.join(', '))
     setEditPinned(mem.pinned)
+    setEditScope(mem.scope ?? 'shared')
     setEditFeedback('')
   }
 
@@ -1359,6 +1380,7 @@ function MemoryAndPluginsSection({
         category: editCategory,
         tags: editTags,
         pinned: editPinned,
+        scope: editScope,
       })
       onMemoriesUpdated(res.memories)
       onMemoryBackupsUpdated(res.memoryBackups)
@@ -1775,7 +1797,7 @@ function MemoryAndPluginsSection({
           <label className="dt-field">
             <span className="dt-field-head">{lang === 'zh' ? '适用范围' : 'Scope'}</span>
             <select className="dt-select" value={scope} onChange={event => setScope(event.target.value as typeof scope)}>
-              {Object.entries({ personal: '仅个人助理', project: '当前项目', device: '当前设备', role: '助理角色', shared: '共享' }).map(([key, label]) => <option key={key} value={key}>{lang === 'zh' ? label : key}</option>)}
+              {Object.entries(memoryScopes).map(([key, label]) => <option key={key} value={key}>{label[lang === 'zh' ? 0 : 1]}</option>)}
             </select>
           </label>
           <label className="dt-field">
@@ -1879,6 +1901,12 @@ function MemoryAndPluginsSection({
                   <Input value={editTags} onChange={e => setEditTags(e.target.value)} />
                 </label>
                 <label className="dt-field">
+                  <span className="dt-field-head">{lang === 'zh' ? '谁能读取' : 'Who can read'}</span>
+                  <select className="dt-select" value={editScope} onChange={e => setEditScope(e.target.value as keyof typeof memoryScopes)}>
+                    {Object.entries(memoryScopes).map(([key, label]) => <option key={key} value={key}>{label[lang === 'zh' ? 0 : 1]}</option>)}
+                  </select>
+                </label>
+                <label className="dt-field">
                   <span className="dt-field-head">{lang === 'zh' ? '常驻注入 Prompt' : 'Pinned'}</span>
                   <select className="dt-select" value={editPinned ? 'yes' : 'no'} onChange={e => setEditPinned(e.target.value === 'yes')}>
                     <option value="yes">{lang === 'zh' ? '📌 常驻' : 'Pinned'}</option>
@@ -1911,9 +1939,16 @@ function MemoryAndPluginsSection({
                   )}
                   <strong>{mem.title}</strong>
                   {mem.tags.map(t => <span key={t} className="dt-mono dt-msg-receipt-branch">#{t}</span>)}
-                  <span className="dt-mono dt-hint">{mem.scope ?? 'shared'} · {mem.source} · {formatSmartTimestamp(mem.updatedAt, lang)}{mem.provenance && ' · ' + mem.provenance.reference}</span>
+                  <span className="dt-hint">{memoryScopes[mem.scope ?? 'shared'][lang === 'zh' ? 0 : 1]}{mem.scopeKey && ' · ' + mem.scopeKey}
+                    {!mem.scope && (lang === 'zh' ? '（旧条目，范围待核对）' : ' (legacy scope, needs review)')}</span>
+                  <span className="dt-hint">{memoryOriginLabel(mem, lang)}
+                    {' · '}{formatSmartTimestamp(mem.updatedAt, lang)}{!mem.extraction && mem.provenance?.reference !== 'panel' && mem.provenance && ' · ' + mem.provenance.reference}</span>
                 </div>
                 <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{mem.content}</div>
+                {mem.extraction && <details><summary>{lang === 'zh' ? '查看来源消息' : 'View source message'}</summary>
+                  <p style={{ whiteSpace: 'pre-wrap' }}>{sourceMessages.get(mem.extraction.messageId ?? '') ??
+                    (lang === 'zh' ? '当前聊天记录中找不到对应原话。' : 'The source message is unavailable in this chat history.')}</p>
+                </details>}
               </div>
               <div className="dt-row-buttons">
                 <Button size="sm" variant="outline" disabled={busy} onClick={() => startEditMem(mem)} data-testid={`memory-edit-btn-${mem.id}`}>
@@ -3012,6 +3047,7 @@ export function StandaloneRoot() {
         {viewMode === 'memory-library' && hasSnapshot && <MemoryAndPluginsSection
           lang={lang}
           section="memory"
+          messages={assistantMessages}
           memories={memories}
           memoryBackups={memoryBackups}
           plugins={plugins}

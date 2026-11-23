@@ -16,6 +16,7 @@ import { z } from 'zod'
 import { inspectClawFeedPluginRepo } from './personal-skills.ts'
 import { loadPrivatePack } from './private-pack.ts'
 import type { RegisteredToolSpec } from './standalone-host.ts'
+import type { AssistantStoredMessage } from './claw-assistant.ts'
 
 export const MEMORY_BACKUP_RETENTION_DAYS = 30
 export const MEMORY_BACKUP_RETENTION_MS = MEMORY_BACKUP_RETENTION_DAYS * 24 * 60 * 60 * 1000
@@ -44,7 +45,8 @@ export interface MilestoneCountdownStatus {
   stageLabel: string
 }
 
-export type MemoryScope = 'shared' | 'personal' | 'project' | 'device' | 'role'
+export const memoryScopeSchema = z.enum(['personal', 'project', 'device', 'role', 'shared'])
+export type MemoryScope = z.infer<typeof memoryScopeSchema>
 export interface MemoryAudience { role: 'assistant' | 'worker'; project: string; device: string }
 
 export function memoryScopeKey(scope: MemoryScope, audience: MemoryAudience) {
@@ -58,6 +60,7 @@ export function visibleMemory(entry: MemoryEntry, audience: MemoryAudience): boo
 }
 
 export interface MemoryEntry {
+  extraction?: { messageId?: string }
   scope?: MemoryScope
   scopeKey?: string
   provenance?: { reference: string; verifiedAt: string }
@@ -436,6 +439,7 @@ export function saveMemoryEntry(
     scope?: MemoryScope
     scopeKey?: string
     provenance?: MemoryEntry['provenance']
+    extraction?: MemoryEntry['extraction']
     category?: MemoryCategory
     tags?: string[]
     pinned?: boolean
@@ -460,6 +464,7 @@ export function saveMemoryEntry(
     ...(prev && (prev.title !== input.title.trim() || prev.content !== input.content.trim()) ? { embedding: undefined } : {}),
     ...(input.scope ? { scope: input.scope, scopeKey: input.scopeKey ?? '' } : {}),
     ...(input.provenance ? { provenance: input.provenance } : {}),
+    ...(input.extraction ? { extraction: input.extraction } : {}),
     id: prev?.id ?? input.id ?? `mem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     title: input.title.trim() || '未命名记忆',
     content: input.content.trim(),
@@ -491,6 +496,8 @@ export function replaceMemoryEntry(
   entries: readonly MemoryEntry[],
   id: string,
   input: {
+    scope?: MemoryScope
+    scopeKey?: string
     title?: string
     content?: string
     category?: MemoryCategory
@@ -505,10 +512,18 @@ export function replaceMemoryEntry(
   const title = (input.title ?? old.title).trim()
   const content = (input.content ?? old.content).trim()
   if (!title || !content) throw new Error('Memory title and content are required')
+  if (input.scope && title === old.title && content === old.content && (input.category ?? old.category) === old.category &&
+      (input.pinned ?? old.pinned) === old.pinned && (!input.tags || JSON.stringify(input.tags) === JSON.stringify(old.tags)) &&
+      input.milestone === undefined && input.source === undefined) {
+    const entry = { ...old, scope: input.scope, scopeKey: input.scopeKey ?? '',
+      updatedAt: new Date(Math.max(Date.now(), Date.parse(old.updatedAt) + 1)).toISOString() }
+    return { entry, list: entries.map(e => e.id === old.id ? entry : e), replaced: old }
+  }
   const milestone = input.milestone === null ? undefined : (input.milestone ?? old.milestone)
   const entry: MemoryEntry = {
     id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    scope: old.scope, scopeKey: old.scopeKey, supersedes: old.id, provenance: old.provenance,
+    scope: input.scope ?? old.scope, scopeKey: input.scopeKey ?? old.scopeKey, supersedes: old.id, provenance: old.provenance,
+    ...(old.extraction ? { extraction: old.extraction } : {}),
     title,
     content,
     category: input.category ?? (milestone ? 'milestone' : old.category),
@@ -694,6 +709,42 @@ export function extractDurableMemoryFromUserMessage(
   return undefined
 }
 
+/** Used by live chat, edited messages, Feishu, and reprocessing the chat archive. */
+export function rememberChatMessage(entries: readonly MemoryEntry[], message: Pick<ArchivedChatMessage, 'id' | 'text' | 'at' | 'bot'>) {
+  if (message.bot) return
+  const candidate = extractDurableMemoryFromUserMessage(message.text.replace(/^📱 \[飞书私聊\] /, ''))
+  if (!candidate || entries.some(e => e.extraction?.messageId === message.id || (e.scope === 'personal' &&
+      (e.title.toLowerCase() === candidate.title.toLowerCase() || e.content.includes(candidate.content) || candidate.content.includes(e.content))))) return
+  return saveMemoryEntry(entries, { ...candidate, scope: 'personal', source: 'user', pinned: false,
+    extraction: { messageId: message.id }, provenance: { reference: message.id, verifiedAt: message.at } })
+}
+
+/** An old entry without a scope could also have been shared manually. Require the original
+ * extraction receipt before changing its visibility. Keep its ID and all user content. */
+export function repairChatMemoryScopes(entries: MemoryEntry[], messages: readonly AssistantStoredMessage[]): MemoryEntry[] {
+  const candidates = new Map(entries.filter(e => !e.scope && e.source === 'user').map(e => [e.id, e]))
+  if (!candidates.size) return entries
+  const byText = new Map<string, AssistantStoredMessage | null>()
+  const repaired = new Map<string, MemoryEntry>()
+  for (const message of messages) {
+    if (!message.bot) {
+      const text = message.text.replace(/^📱 \[飞书私聊\] /, '').trim()
+      byText.set(text, byText.has(text) ? null : message)
+      continue
+    }
+    for (const change of message.replyMeta?.persistenceChanges ?? []) {
+      const patch = change.patch
+      if (change.toolName !== 'memory_auto_extract' || patch.domain !== 'memory' || patch.op !== 'add' || !patch.after) continue
+      const entry = candidates.get(patch.entryId)
+      if (!entry || entry.createdAt !== patch.after.createdAt || entry.content !== patch.after.content || entry.title !== patch.after.title) continue
+      const original = byText.get(entry.content)
+      repaired.set(entry.id, { ...entry, scope: 'personal', scopeKey: '', extraction: original ? { messageId: original.id } : {},
+        provenance: { reference: original?.id ?? change.id, verifiedAt: original?.at ?? change.createdAt } })
+    }
+  }
+  return repaired.size ? entries.map(e => repaired.get(e.id) ?? e) : entries
+}
+
 /**
  * Practical Memory Consolidation (replaces OpenClaw's prose-poetry `Dreaming` cron):
  * 1. Purges any low-SNR heartbeat/poem garbage (`HEARTBEAT_OK`, `心跳检查：无新变化`, etc.);
@@ -726,7 +777,7 @@ export function consolidateMemories(
     const normTitle = item.title.trim().toLowerCase().replace(/\s+/g, ' ')
     const dupIdx = deduped.findIndex(existing => {
       const exTitle = existing.title.trim().toLowerCase().replace(/\s+/g, ' ')
-      if ((existing.scope ?? 'shared') !== (item.scope ?? 'shared') || existing.scopeKey !== item.scopeKey) return false
+      if ((existing.scope ?? 'shared') !== (item.scope ?? 'shared') || (existing.scopeKey ?? '') !== (item.scopeKey ?? '')) return false
       if (exTitle === normTitle) return true
       if (existing.category === item.category && existing.content.trim() === item.content.trim()) return true
       return false
@@ -753,22 +804,8 @@ export function consolidateMemories(
   let working = [...deduped]
   const extractedEntries: MemoryEntry[] = []
   for (const msg of chatMessages) {
-    if (msg.bot) continue
-    const candidate = extractDurableMemoryFromUserMessage(msg.text)
-    if (!candidate) continue
-    const alreadyExists = working.some(
-      e =>
-        e.title.toLowerCase() === candidate.title.toLowerCase() ||
-        e.content.includes(candidate.content) ||
-        candidate.content.includes(e.content),
-    )
-    if (alreadyExists) continue
-    const saved = saveMemoryEntry(working, {
-      ...candidate,
-      scope: 'personal', provenance: { reference: msg.id, verifiedAt: msg.at },
-      pinned: false,
-      source: 'assistant',
-    })
+    const saved = rememberChatMessage(working, msg)
+    if (!saved) continue
     working = saved.list
     extractedEntries.push(saved.entry)
   }
@@ -865,7 +902,7 @@ export function buildMemoryPluginTools(
 ): RegisteredToolSpec[] {
   const saveSchema = z.object({
     id: z.string().optional().describe('Optional existing memory ID to update.'),
-    scope: z.enum(['personal', 'project', 'device', 'role', 'shared']).optional(),
+    scope: memoryScopeSchema.optional(),
     evidence: z.string().max(300).optional().describe('Source message, document or ticket reference.'),
     title: z.string().min(1).max(160).describe('Concise title of the memory entry.'),
     content: z.string().min(1).max(4000).describe('Fact, preference, or note to remember across sessions.'),
@@ -900,7 +937,7 @@ export function buildMemoryPluginTools(
             }
           : undefined
         const existing = args.id ? readEntries().find(entry => entry.id === args.id) : undefined
-        const scope = args.scope ?? existing?.scope ?? (context ? (role === 'assistant' ? 'personal' : 'project') : 'shared')
+        const scope = args.scope ?? (existing ? existing.scope ?? 'shared' : role === 'assistant' ? 'personal' : context ? 'project' : 'shared')
         if (scope === 'personal' && role !== 'assistant') throw new Error('Personal memory belongs to the assistant')
         const { entry, list } = saveMemoryEntry(readEntries(), {
           ...args, scope, scopeKey: context ? memoryScopeKey(scope, context.audience) : '',
