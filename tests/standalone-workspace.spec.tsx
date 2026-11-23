@@ -459,7 +459,8 @@ it('edits a long-term memory inline as delete-old + add-new with the old version
     if (url.endsWith('/sessions') || url.includes('/sessions?')) {
       const res = await baseFetch(url, init)
       const payload = (await res.clone().json()) as Record<string, unknown>
-      payload.memories = [{ id: 'mem-edit-1', title: '汇报偏好', content: '旧版内容', category: 'preference', tags: ['style'], pinned: true, source: 'user', createdAt: '2026-11-16T00:00:00Z', updatedAt: '2026-11-16T00:00:00Z' }]
+      payload.memories = [{ id: 'mem-edit-1', title: '汇报偏好', content: '旧版内容', category: 'preference', tags: ['style'], pinned: true, scope: 'personal', extraction: { messageId: 'sample-msg' }, source: 'user', createdAt: '2026-11-16T00:00:00Z', updatedAt: '2026-11-16T00:00:00Z' }]
+      payload.assistantMessages = [{ id: 'sample-msg', sender: 'operator', text: '以后请用中文汇报', at: '2026-11-16T00:00:00Z' }]
       payload.memoryBackups = []
       payload.plugins = []
       return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -478,12 +479,16 @@ it('edits a long-term memory inline as delete-old + add-new with the old version
   // 🎭 人设·表情·城市 maintenance lives as the third sub-tab of the same knowledge tab bar.
   expect(container.querySelector('[data-testid="view-subtab-persona-ambient"]')).not.toBeNull()
   expect(container.textContent).toContain('旧版内容')
+  expect(container.textContent).toContain('从你的消息自动提取')
+  expect(container.textContent).toContain('以后请用中文汇报')
   // Plugin Center is its own separate top-level tab now (no longer mixed into the memory view)
   expect(container.querySelector('[data-testid="view-tab-plugin-center"]')).not.toBeNull()
   expect(container.textContent).not.toContain('一等公民插件中心')
 
   const editBtn = container.querySelector<HTMLButtonElement>('[data-testid="memory-edit-btn-mem-edit-1"]')!
   await act(async () => { editBtn.click() })
+  const visibility = [...container.querySelectorAll('label')].find(label => label.textContent?.includes('谁能读取'))!.querySelector('select')!
+  await act(async () => { visibility.value = 'shared'; visibility.dispatchEvent(new Event('change', { bubbles: true })) })
   const contentBox = container.querySelector<HTMLTextAreaElement>('[data-testid="memory-edit-content-mem-edit-1"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(contentBox, '编辑后的新内容')
@@ -494,6 +499,7 @@ it('edits a long-term memory inline as delete-old + add-new with the old version
   await act(async () => { await new Promise(r => setTimeout(r, 30)) })
 
   expect(putBody?.content).toBe('编辑后的新内容')
+  expect(putBody?.scope).toBe('shared')
   expect(container.textContent).toContain('编辑后的新内容')
   expect(container.textContent).toContain('旧版本')
   expect(container.textContent).toContain('编辑替换的前版本')

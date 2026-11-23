@@ -5,12 +5,65 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { runCodexTurn, runCursorTurn } from '../src/app/local-drivers.ts'
 import { assistantMediaFile, needsWriteReview, processSiyuanArchive, sendFeishuImageMessage, uploadFeishuImage, type callSiyuanApi } from '../src/app/personal-skills.ts'
 import { WorkspaceRecords } from '../src/app/workspace-records.ts'
+import { consolidateMemories, rememberChatMessage, repairChatMemoryScopes, visibleMemory } from '../src/app/memory-plugin.ts'
+import type { AssistantStoredMessage } from '../src/app/claw-assistant.ts'
 import { buildDataSqlPluginTools } from '../src/app/research-and-ux-plugins.ts'
 import { startStandaloneServer } from '../src/server/standalone.ts'
 
 const dirs: string[] = []
 function temp() { const dir = mkdtempSync(join(tmpdir(), 'rh-assistant-')); dirs.push(dir); return dir }
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+it('keeps chat extraction personal across Feishu and consolidation, and repairs only a verifiable legacy capture', () => {
+  const message: AssistantStoredMessage = { id: 'asst-feishu-demo', sender: 'operator', text: '📱 [飞书私聊] 以后请用浅色背景', at: new Date().toISOString() }
+  const captured = rememberChatMessage([], message)!.entry
+  expect(captured).toMatchObject({ scope: 'personal', source: 'user', content: '以后请用浅色背景', extraction: { messageId: message.id } })
+  const worker = { role: 'worker' as const, device: 'A', project: 'B' }
+  expect(visibleMemory(captured, worker)).toBe(false)
+  expect(consolidateMemories([captured], [message]).extractedCount).toBe(0)
+  expect(consolidateMemories([], [message]).extractedEntries[0]).toMatchObject({ provenance: captured.provenance, scope: 'personal' })
+
+  const { scope: _scope, scopeKey: _key, provenance: _provenance, extraction: _extraction, ...legacy } = captured
+  const unknown = { ...legacy, id: 'unknown' }
+  const explicitlyShared = { ...legacy, scope: 'shared' as const }
+  const receipt = { id: 'receipt-id', toolName: 'memory_auto_extract', createdAt: message.at,
+    patch: { domain: 'memory', op: 'add', entryId: legacy.id, after: legacy } }
+  const reply = { bot: true, replyMeta: { persistenceChanges: [receipt] } } as AssistantStoredMessage
+  const fixed = repairChatMemoryScopes([legacy, unknown], [message, reply])
+  expect(fixed[0]).toMatchObject({ id: legacy.id, content: legacy.content, scope: 'personal', extraction: captured.extraction })
+  expect(fixed[1]).toBe(unknown)
+  expect(repairChatMemoryScopes(fixed, [message, reply])).toBe(fixed)
+  expect(repairChatMemoryScopes([explicitlyShared], [message, reply])[0]).toBe(explicitlyShared)
+})
+
+it('defaults new assistant memories to personal and preserves the original source through pinning and scope edits', async () => {
+  vi.stubEnv('RHARNESS_PRIVATE_PACK_DIR', 'none')
+  const server = await startStandaloneServer({ port: 0, stateDir: temp(), liveAgents: false, driver: async () => 'OK' })
+  const call = async (path: string, method: string, body?: unknown) => {
+    const res = await fetch(server.url + '/orchestrator/standalone/' + path, { method,
+      headers: { 'x-orchestrator-request': '1', 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+    expect(res.status).toBe(200)
+    return res.json()
+  }
+  try {
+    const { message: { id } } = await call('assistant/messages', 'POST', { text: '以后请用浅色背景' })
+    expect(id).toBeTruthy()
+    const captured = (await call('memories', 'GET')).memories.find((m: { extraction?: { messageId: string } }) => m.extraction?.messageId === id)
+    expect(captured).toMatchObject({ scope: 'personal', provenance: { reference: id } })
+    const pin = await call('memories', 'POST', { id: captured.id, title: captured.title, content: captured.content, pinned: true })
+    expect(pin.memory).toMatchObject({ scope: 'personal', pinned: true, provenance: captured.provenance, extraction: captured.extraction })
+    const changed = await call('memories/' + captured.id, 'PUT', { scope: 'shared' })
+    expect(changed.memory).toMatchObject({ id: captured.id, scope: 'shared', extraction: captured.extraction })
+    expect(visibleMemory(changed.memory, { role: 'worker', device: 'A', project: 'B' })).toBe(true)
+    const manual = await call('memories', 'POST', { title: '颜色', content: '蓝色' })
+    expect(manual.memory).toMatchObject({ scope: 'personal', provenance: { reference: 'panel' } })
+    await call('assistant/messages/' + id + '/edit-resend', 'POST', { text: '以后请附上测试结果' })
+    const revised = (await call('assistant/messages', 'GET')).messages.find((m: { text: string }) => m.text === '以后请附上测试结果')
+    expect(revised.id).not.toBe(id)
+    const afterEdit = (await call('memories', 'GET')).memories
+    expect(afterEdit).toContainEqual(expect.objectContaining({ scope: 'personal', extraction: { messageId: revised.id } }))
+  } finally { await server.stop() }
+})
 
 it.each(['claw-assistant-main', 'btw-123'])('rejects unrestricted native drivers before starting a process for %s', async sessionId => {
   const input = { sessionId, cwd: temp(), systemPrompt: '', model: 'auto', messages: [], tools: new Map(), signal: AbortSignal.timeout(5000) }

@@ -170,7 +170,9 @@ export interface MilestoneReminderRuleInfo {
   leadDays: number[]
 }
 export interface MemoryEntryInfo {
+  extraction?: { messageId?: string }
   scope?: 'personal' | 'project' | 'device' | 'role' | 'shared'
+  scopeKey?: string
   provenance?: { reference: string; verifiedAt: string }
   supersedes?: string
   id: string

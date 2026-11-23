@@ -189,6 +189,8 @@ Stop-ScheduledTask -TaskName "RHarnessGateway"; Start-ScheduledTask -TaskName "R
 
 ## 7. 个人助理工具与归档
 
+网页对话、编辑重发、飞书私聊和聊天整理提取的长期记忆，默认仅对个人助理可见。打开「记忆与知识库」中的「长期记忆库」，可以查看写入方式、访问范围和可用的来源消息，或在「编辑」里调整谁能读取。已确认由旧版自动提取的条目按原有 ID 修正范围。无法确定写入方式的旧条目支持逐条核对。
+
 个人助理和临时追问（`/btw`）使用宿主为该会话注册的工具。DSH 采用只读沙箱和工具白名单，Ollama 通过宿主调用工具。个人助理模型可在模型配置中独立选择。原生 Codex 和 Cursor CLI 用于工程角色。个人助理处理的 PDF、音视频放在连接器的 `~/.rharness/media`，也可以用 `RHARNESS_ASSISTANT_MEDIA_DIR` 指定媒体目录。
 
 需要发送表情包时，助理通过 `sticker_list` 查找条目，再调用 `sticker_send` 将原图附在本轮回复上。网页展示图片，飞书私聊会另外收到图片消息。单独引用图库 ID 只显示文字。
