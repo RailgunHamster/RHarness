@@ -331,11 +331,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
 | `src/app/local-images.ts` | Projects local image references into DSH attachments and Codex native local-image input |
-| `src/app/local-drivers.ts` | Real local model catalog discovery and turn execution for `@deepseek-ai/dsh` (`~/.dsh/profiles/web`) and `codex app-server` |
-| `src/app/standalone-host.ts` | The standalone multi-provider agent host (`dsh`, `codex`, `claude`, `cursor` and `human`), session inspector and incremental execution-event cursor |
+| `src/app/local-drivers.ts` | Local model discovery and turn routing for DSH, Antigravity, Cursor and Ollama, with Codex support for existing sessions |
+| `src/app/standalone-host.ts` | The standalone multi-provider agent host, session inspector and incremental execution-event cursor |
 | `src/app/worktree-merge.ts` | Inspects a Ticket's isolated Git worktree branch and merges its commits back into the main repository branch |
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
+| `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |
 | `src/app/model-queue.ts` | Endpoint admission, foreground priority, tool-time slot release, cancellation and rate-limit backoff |
@@ -492,7 +493,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/personal-notices.spec.ts` | Scheduled message filtering, pagination, deduplication, cache retries and peer fallback |
 | `tests/persona-ambient.spec.tsx` | Persona presets & prompt, sticker gallery file CRUD and marker/cooldown policy, persona learning extraction/dedupe, lunar/solar-term/weather/news ambient helpers, Assistant-only persona tools, and the 🎭 Persona/Sticker/Learning/Home-City workbench UI |
 | `tests/panel-draft.spec.ts` | Text and preference storage recovery, topic/path isolation, corrupt/unavailable storage and ordered image transactions; generic field drafts and the global input-draft safety net (save-on-type, refill-after-remount, programmatic-clear sync) |
-| `tests/standalone.spec.ts` | The standalone server, multi-provider catalog (`dsh`, `codex`, `claude`, `cursor` and `human`), Local Panel Source and Session Console |
+| `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
+| `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |
 | `tests/standalone-events.spec.ts` | Incremental event cursors, live provider text/tool collectors, full-body trace snapshots, privacy, deduplication and session-isolated DSH log fallback |
 | `tests/worktree-merge.spec.ts` | Ticket Git worktree inspection and one-click merge into the main repository branch |
 | `tests/workspace-records.spec.ts` | Version conflicts, owner isolation, exact action approval and concurrent decisions |

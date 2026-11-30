@@ -2,6 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { runAntigravityTurn } from '../src/app/antigravity-driver.ts'
 import { runCodexTurn, runCursorTurn } from '../src/app/local-drivers.ts'
 import { assistantMediaFile, needsWriteReview, processSiyuanArchive, sendFeishuImageMessage, uploadFeishuImage, type callSiyuanApi } from '../src/app/personal-skills.ts'
 import { WorkspaceRecords } from '../src/app/workspace-records.ts'
@@ -75,6 +76,7 @@ it('defaults new assistant memories to personal and preserves the original sourc
 it.each(['claw-assistant-main', 'btw-123'])('rejects unrestricted native drivers before starting a process for %s', async sessionId => {
   const input = { sessionId, cwd: temp(), systemPrompt: '', model: 'auto', messages: [], tools: new Map(), signal: AbortSignal.timeout(5000) }
   await expect(runCodexTurn(input)).rejects.toThrow('业务工具')
+  await expect(runAntigravityTurn({ ...input, provider: 'antigravity' })).rejects.toThrow('业务工具')
   await expect(runCursorTurn(input)).rejects.toThrow('业务工具')
 })
 

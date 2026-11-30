@@ -1,8 +1,5 @@
 /**
- * Real local model discovery and turn execution for:
- * 1. Local DeepSeek Harness installation (`@deepseek-ai/dsh` + `~/.dsh/profiles/web/cordis.patch.yml`)
- * 2. Local OpenAI Codex App Server (`codex app-server` JSON-RPC over stdio)
- * 3. Human-in-the-loop Session Console (`human`)
+ * Local model discovery and turn routing for DSH, CLI hosts, Ollama and the Human Console.
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { createDecipheriv } from 'node:crypto'
@@ -13,6 +10,7 @@ import { delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
+import { discoverAntigravity, runAntigravityTurn } from './antigravity-driver.ts'
 import { discoverOllama, ollamaBase, runOllamaTurn } from './ollama-driver.ts'
 import { nativeModelQueue } from './model-queue.ts'
 import { codexTurnContent, dshTurnContent, localMessageImages } from './local-images.ts'
@@ -36,6 +34,7 @@ export function runNativeModelTurn(input: Parameters<typeof runDshTurn>[0]): Pro
       tools.set(name, { ...tool, execute: (args, context) => duringTool(() => tool.execute(args, context)) })
     }
     const turn = { ...input, tools }
+    if (input.provider === 'antigravity') return runAntigravityTurn(turn)
     if (input.provider === 'codex') return runCodexTurn(turn)
     if (input.provider === 'cursor') return runCursorTurn(turn)
     if (input.provider === 'human') throw new Error('Human sessions require the Session Console')
@@ -65,7 +64,10 @@ export interface CatalogGroup {
   models: CatalogModel[]
 }
 
+export const LOCAL_CATALOG_VERSION = 2
+
 export interface DiscoveredCatalog {
+  catalogVersion?: number
   default: { provider: string; model: string; reasoningEffort?: string }
   routableProviders: string[]
   groups: CatalogGroup[]
@@ -277,21 +279,6 @@ export async function discoverDshCatalog(): Promise<{
           p.id && ['llm-pi-ai', 'agent-default-model', 'compaction-basic', 'permission'].includes(p.id))
       : []) as { id?: string; config?: { providers?: Record<string, unknown> } }[]
 
-    // Ensure DSH's built-in `anthropic` (Claude) catalog in `@deepseek-ai/dsh-llm-pi-ai` is declared and routable
-    const piAiPatch = userPatches.find(p => p.id === 'llm-pi-ai')
-    if (piAiPatch) {
-      piAiPatch.config ??= {}
-      piAiPatch.config.providers = {
-        anthropic: { displayName: 'Claude (Anthropic)' },
-        ...(piAiPatch.config.providers ?? {}),
-      }
-    } else {
-      userPatches.push({
-        id: 'llm-pi-ai',
-        config: { providers: { anthropic: { displayName: 'Claude (Anthropic)' } } },
-      })
-    }
-
     const temp = mkdtempSync(join(tmpdir(), 'dsh-catalog-'))
     const configPath = join(temp, 'cordis.json')
     writeFileSync(configPath, '[]')
@@ -362,118 +349,6 @@ export async function discoverDshCatalog(): Promise<{
     }
   } finally {
     await ctx?.fiber.dispose().catch(() => {})
-  }
-}
-
-/** Query the local Codex App Server (`codex app-server`) for its live model list. */
-export async function discoverCodexCatalog(): Promise<CatalogGroup | undefined> {
-  const command = findCodexExecutable()
-  if (!command) return undefined
-
-  const child = spawn(command, ['app-server'], {
-    windowsHide: true,
-    shell: false,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  })
-  child.stdout.setEncoding('utf8')
-  child.stderr.setEncoding('utf8')
-
-  let nextId = 1
-  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>()
-  let buffer = ''
-
-  const cleanup = () => {
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timer)
-      entry.reject(new Error('Codex discovery closed'))
-    }
-    pending.clear()
-    try { child.stdin.end() } catch {}
-    try { child.kill() } catch {}
-  }
-
-  child.stdout.on('data', (chunk: string) => {
-    buffer += chunk
-    let idx: number
-    while ((idx = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, idx).trim()
-      buffer = buffer.slice(idx + 1)
-      if (!line) continue
-      try {
-        const msg = JSON.parse(line) as { id?: number; method?: string; result?: unknown; error?: { message?: string } }
-        if (msg.id !== undefined && !msg.method) {
-          const entry = pending.get(msg.id)
-          if (!entry) continue
-          pending.delete(msg.id)
-          clearTimeout(entry.timer)
-          if (msg.error) entry.reject(new Error(msg.error.message ?? 'Codex RPC error'))
-          else entry.resolve(msg.result)
-        }
-      } catch {
-        /* ignore non-json diagnostic */
-      }
-    }
-  })
-
-  const request = <T>(method: string, params: unknown, timeoutMs = 15_000): Promise<T> => {
-    const id = nextId++
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id)
-        reject(new Error(`Codex ${method} timed out`))
-      }, timeoutMs)
-      pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
-      child.stdin.write(JSON.stringify({ id, method, params }) + '\n')
-    })
-  }
-
-  try {
-    await request('initialize', {
-      clientInfo: { name: 'dsh-superagent', title: 'dsh-superagent', version: '0.1.0' },
-      capabilities: { experimentalApi: true },
-    }, 20_000)
-    child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n')
-
-    interface CodexModelEntry {
-      id?: string
-      model?: string
-      displayName?: string
-      description?: string
-      supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[]
-    }
-    const rawModels: CodexModelEntry[] = []
-    let cursor: string | null = null
-    do {
-      const page: { data: CodexModelEntry[]; nextCursor: string | null } = await request('model/list', {
-        limit: 100,
-        cursor,
-        includeHidden: false,
-      })
-      rawModels.push(...(page.data ?? []))
-      cursor = page.nextCursor ?? null
-    } while (cursor && rawModels.length < 500)
-
-    const models: CatalogModel[] = rawModels.map(m => {
-      const id = m.model ?? m.id ?? ''
-      const efforts = (m.supportedReasoningEfforts ?? []).map(e => formatEffort(e.reasoningEffort, e.description))
-      return {
-        id,
-        name: m.displayName ?? id,
-        ...(m.description ? { description: m.description } : {}),
-        ...(efforts.length ? { reasoning: { efforts } } : {}),
-      }
-    }).filter(m => m.id)
-
-    if (!models.length) return undefined
-    return {
-      id: 'codex',
-      name: 'Codex App Server (本地 CLI)',
-      models,
-    }
-  } catch {
-    return undefined
-  } finally {
-    cleanup()
   }
 }
 
@@ -597,20 +472,19 @@ export async function discoverCursorCatalog(): Promise<CatalogGroup | undefined>
   }
 }
 
-/** Build the complete live catalog combining local DSH providers (including Claude), local Codex App Server, local Cursor Agent CLI, and Human Console. */
+/** Discover configured DSH/API models, installed CLI hosts, Ollama and the Human Console. */
 export async function discoverFullLocalCatalog(cacheFile?: string): Promise<DiscoveredCatalog> {
-  const [dsh, codexGroup, cursorGroup, ollama] = await Promise.all([
+  const failures: DiscoveredCatalog['failures'] = []
+  const [dsh, agy, cursorGroup, ollama] = await Promise.all([
     discoverDshCatalog(),
-    discoverCodexCatalog(),
+    discoverAntigravity().catch(error => { failures.push({ id: 'antigravity', name: 'Antigravity CLI', message: String(error) }); return undefined }),
     discoverCursorCatalog(),
     discoverOllama(),
   ])
 
   const groups: CatalogGroup[] = [...dsh.groups]
   if (ollama && !groups.some(group => group.id === ollama.id)) groups.push(ollama)
-  if (codexGroup) {
-    groups.push(codexGroup)
-  }
+  if (agy) groups.push(agy)
   if (cursorGroup) {
     groups.push(cursorGroup)
   }
@@ -628,10 +502,11 @@ export async function discoverFullLocalCatalog(cacheFile?: string): Promise<Disc
       : { provider: 'human', model: 'human-operator' })
 
   const result: DiscoveredCatalog = {
+    catalogVersion: LOCAL_CATALOG_VERSION,
     default: defaultSelection,
     routableProviders: groups.map(g => g.id),
     groups,
-    failures: dsh.failures,
+    failures: [...dsh.failures, ...failures],
   }
 
   if (cacheFile) {
@@ -860,20 +735,6 @@ export async function runDshTurn(input: {
     ? boot.loadOverlayPatches('dsh', webPatchPath).filter((p: { id?: string }) =>
         p.id && ['llm-pi-ai', 'agent-default-model', 'compaction-basic', 'permission'].includes(p.id))
     : []) as { id?: string; config?: { providers?: Record<string, unknown> } }[]
-  const piAiPatch = userPatches.find(p => p.id === 'llm-pi-ai')
-  if (piAiPatch) {
-    piAiPatch.config ??= {}
-    piAiPatch.config.providers = {
-      anthropic: { displayName: 'Claude (Anthropic)' },
-      ...(piAiPatch.config.providers ?? {}),
-    }
-  } else {
-    userPatches.push({
-      id: 'llm-pi-ai',
-      config: { providers: { anthropic: { displayName: 'Claude (Anthropic)' } } },
-    })
-  }
-
   const temp = join(tmpdir(), `dsh-turn-session-${encodeURIComponent(input.sessionId ?? String(Date.now()))}`)
   mkdirSync(temp, { recursive: true })
   const configPath = join(temp, 'cordis.json')

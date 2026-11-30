@@ -3,9 +3,10 @@
  * (`agents`, `sessionController`, `sessionPersistence`, `workspaceRegistry`, `permissionPresets`, `subprocess`,
  * `webServer`, `llm`, `jobs`, `subagents`), backed by live local discovery and execution of:
  * - Local DeepSeek Harness (`@deepseek-ai/dsh` + `~/.dsh/profiles/web/cordis.patch.yml` providers & models)
- * - Local OpenAI Codex App Server (`codex app-server` JSON-RPC over stdio)
+ * - Antigravity and Cursor CLI hosts, plus the Codex App Server for existing sessions
  * - Human Operator in Panel Session Console (`human`)
  */
+import { runAntigravityTurn } from './antigravity-driver.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
@@ -15,6 +16,7 @@ import { join } from 'node:path'
 import {
   applyLiveDshPatchOverlay,
   discoverFullLocalCatalog,
+  LOCAL_CATALOG_VERSION,
   getDshConfigMtimeMs,
   readLiveDshTrace,
   runCodexTurn,
@@ -58,7 +60,7 @@ export interface StandaloneSessionRecord {
 
 export const FALLBACK_CATALOG: DiscoveredCatalog = {
   default: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
-  routableProviders: ['deepseek-official', 'codex', 'human'],
+  routableProviders: ['deepseek-official', 'human'],
   groups: [
     {
       id: 'deepseek-official',
@@ -66,14 +68,6 @@ export const FALLBACK_CATALOG: DiscoveredCatalog = {
       models: [
         { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] } },
         { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] } },
-      ],
-    },
-    {
-      id: 'codex',
-      name: 'Codex App Server (本地 CLI)',
-      models: [
-        { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }, { id: 'xhigh', name: 'XHigh' }, { id: 'max', name: 'Max' }, { id: 'ultra', name: 'Ultra' }] } },
-        { id: 'gpt-6-astra', name: 'GPT-6-Astra', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }, { id: 'xhigh', name: 'XHigh' }, { id: 'max', name: 'Max' }, { id: 'ultra', name: 'Ultra' }] } },
       ],
     },
     {
@@ -115,7 +109,7 @@ export interface StandaloneHostOptions {
 
 /**
  * Builds a standalone Cordis Context providing all host services expected by `Runtime`, plus live local model discovery
- * (`@deepseek-ai/dsh` + `codex app-server`) and interactive session control methods.
+ * and interactive session control methods.
  */
 export function createStandaloneHost(options: StandaloneHostOptions) {
   const ctx = new Context()
@@ -124,10 +118,12 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
   mkdirSync(sessionsDir, { recursive: true })
 
   let cachedCatalog: DiscoveredCatalog | undefined
+  let discoveredThisRun = false
   let lastSyncedDshMtimeMs = 0
   if (existsSync(catalogCacheFile)) {
     try {
       cachedCatalog = JSON.parse(readFileSync(catalogCacheFile, 'utf8')) as DiscoveredCatalog
+      if (cachedCatalog.catalogVersion !== LOCAL_CATALOG_VERSION) cachedCatalog = undefined
       lastSyncedDshMtimeMs = statSync(catalogCacheFile).mtimeMs
     } catch { /* ignore corrupt cache */ }
   }
@@ -139,7 +135,8 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
     }
     discoveringCatalog ??= discoverFullLocalCatalog(catalogCacheFile)
       .then(cat => {
-        cachedCatalog = cat.groups.length > 1 ? cat : (cachedCatalog ?? cat)
+        discoveredThisRun = true
+        cachedCatalog = cat
         lastSyncedDshMtimeMs = Math.max(Date.now(), getDshConfigMtimeMs())
         return cachedCatalog
       })
@@ -151,7 +148,7 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
     if (
       cachedCatalog &&
       cachedCatalog.groups.length > 1 &&
-      (!options.liveAgents || (cachedCatalog.groups.some(g => g.id === 'anthropic') && cachedCatalog.groups.some(g => g.id === 'cursor')))
+      (!options.liveAgents || discoveredThisRun)
     ) {
       if (options.liveAgents) {
         const currentDshMtime = getDshConfigMtimeMs()
@@ -348,6 +345,7 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
       // Native drivers already emit structured tool results. Do not also append the bridge callback's result.
       const { onToolResult: _onToolResult, ...nativeRequest } = req
       if (req.provider === 'codex') return await runCodexTurn(nativeRequest)
+      if (req.provider === 'antigravity') return await runAntigravityTurn(nativeRequest)
       if (req.provider === 'cursor') return await runCursorTurn(nativeRequest)
       return await runDshTurn(nativeRequest)
     } : undefined)
@@ -583,9 +581,9 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
       }
       return config
     },
-    resolveModelInfo: async (_provider: string, model: string) => ({
+    resolveModelInfo: async (provider: string, model: string) => ({
       id: model,
-      inputModalities: ['text', 'image'],
+      inputModalities: provider === 'antigravity' ? ['text'] : ['text', 'image'],
     }),
   }
 
@@ -612,7 +610,7 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
       return !!data?.messageId || data?.toolCallId?.startsWith('turn:')
     })
     const provider = loadPersisted(sessionId)?.model?.provider
-    if (captured || provider === 'codex' || provider === 'cursor' || provider === 'human') return trace
+    if (captured || provider === 'antigravity' || provider === 'codex' || provider === 'cursor' || provider === 'human') return trace
     // Old hosts may already have a final reply, but no native live-event collector. Its presence must not hide newer disk facts.
     const nativeTrace = readLiveDshTrace(sessionId, cwd)
     return nativeTrace.length ? nativeTrace : trace

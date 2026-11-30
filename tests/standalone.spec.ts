@@ -39,18 +39,21 @@ describe('standalone server and multi-provider actors', () => {
         health: { runtime: { state: 'ready' }, panel: { state: 'ready' } },
       })
 
-      // 2. Models endpoint exposes DSH, Codex, and Human providers
+      // 2. Models endpoint exposes offline DSH and Human providers
       const models = await api('GET', '/orchestrator/api/models')
       expect(models.status).toBe(200)
       const groups = (models.body.groups as { id: string }[]).map(g => g.id)
       expect(groups).toEqual(FALLBACK_CATALOG.groups.map(g => g.id))
 
-      // 3. Role models can be configured to different providers (e.g., Codex for Eval, Human for Executor)
+      expect(groups).not.toContain('codex')
+      expect(groups).not.toContain('claude')
+
+      // 3. Role models can be configured to different providers (e.g., DSH for Eval, Human for Executor)
       const settingsBefore = await api('GET', '/orchestrator/api/settings')
       const blocks = settingsBefore.body.blocks as Record<string, { revision: number; value: Record<string, unknown> }>
       const evalSave = await api('PUT', '/orchestrator/api/settings/eval', {
         revision: blocks.eval!.revision,
-        value: { ...blocks.eval!.value, model: { provider: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' } },
+        value: { ...blocks.eval!.value, model: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' } },
       })
       expect(evalSave.status).toBe(200)
 

@@ -1,6 +1,6 @@
 # RHarness (`dsh-superagent`)
 
-> **迈向更自主的智能体系统（Towards a More Autonomous Agent System）。** 基于 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) 架构构建，支持独立常驻服务、全模块化插件架构（涵盖 **个人助理 Claw**、**工程对话**、**长期记忆**、**前端 UI 视图插槽 `ctx.slots`**、**RHFiles/RHRemote 多路径分布式设备组** 与 **角色分时模型配置组**），并支持在 **DSH**、**Codex**、**Claude**、**Cursor** 与 **Human（人工控制台）** 之间按角色独立选型。
+> **迈向更自主的智能体系统（Towards a More Autonomous Agent System）。** 基于 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) 架构构建，支持独立常驻服务、全模块化插件架构（涵盖 **个人助理 Claw**、**工程对话**、**长期记忆**、**前端 UI 视图插槽 `ctx.slots`**、**RHFiles/RHRemote 多路径分布式设备组** 与 **角色分时模型配置组**），并支持在 **DSH**、**Antigravity CLI**、**Cursor** 与 **Human（人工控制台）** 之间按角色独立选型。
 
 `RHarness`（`dsh-superagent`）是一套主动式研发与日常协同智能体系统：
 
@@ -27,7 +27,7 @@ pnpm start
 默认监听 `http://127.0.0.1:4318`（可通过 `--port` / `DSH_SUPERAGENT_PORT`、`--host 0.0.0.0` 与 `--state-dir` / `DSH_SUPERAGENT_STATE_DIR` 覆盖；停止后台服务可执行 `pnpm stop`）。完整的单机/多机部署、手机端 PWA 接入与全套插件说明请直接阅读 **[009 Standalone Deployment & Plugin Guide（独立部署与全套插件指南）](docs/009-standalone-and-plugins.md)**。
 
 - **内置消息源（Sources）**：默认启用本地面板源（`panel`），支持文字与多图粘贴/拖拽；飞书源（`feishu`）与 GitHub 仓库源（`github`）可在「系统管理 → 设置 → 来源」或「🧩 插件中心」中随时启用。
-- **角色模型与分时配置组**：通过顶栏「配置组」或「系统管理 → 设置 → 评估 / 执行」，采用统一的可视化列表为 `Eval`（主控评估）和 `Worker`（工单执行器）选择 `dsh`、`codex`、`claude`、`cursor` 或 `human` 模型及高低峰自动切换时段。
+- **角色模型与分时配置组**：通过顶栏「配置组」或「系统管理 → 设置 → 评估 / 执行」，采用统一的可视化列表为 `Eval`（主控评估）和 `Worker`（工单执行器）选择 `dsh`、`antigravity`、`cursor` 或 `human` 模型及高低峰自动切换时段。
 
 ## 初始化配置（Setup）
 
@@ -64,7 +64,7 @@ pnpm start
 
 # dsh-superagent (English)
 
-> **Towards a More Autonomous Agent System.** Redesigned from [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) with standalone service support, a built-in Local Panel Source alongside Feishu (and optional GitHub), and multi-provider role selection across **DSH**, **Codex**, **Claude**, **Cursor**, and **Human-in-the-loop**.
+> **Towards a More Autonomous Agent System.** Redesigned from [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) with standalone service support, a built-in Local Panel Source alongside Feishu (and optional GitHub), and multi-provider role selection across **DSH**, **Antigravity CLI**, **Cursor**, and **Human-in-the-loop**.
 
 `dsh-superagent` is a proactive coding agent system. It listens to Sources (**Local Panel**, **Feishu**, and optionally **GitHub**). When someone allowed asks the agent for work, or when a written Policy rule matches an observed event, it opens a **Ticket** with an immutable **Mandate**, assigns it to an isolated **Executor Session** and worktree directory, and answers in the original conversation. A web panel shows what needs a person.
 
@@ -81,7 +81,7 @@ pnpm start
 By default, the standalone server listens on `http://127.0.0.1:3082` (override with `--port` / `DSH_SUPERAGENT_PORT` and `--state-dir` / `DSH_SUPERAGENT_STATE_DIR`).
 
 - **Built-in Sources**: `panel` (Local Panel direct requests & threads) and `feishu` are enabled out of the box; `github` is also registered and can be enabled in **Settings → Source** whenever needed.
-- **Role-specific Actors / Models**: In **Settings → Eval** (Main Session / Orchestrator) and **Settings → Execution** (Worker Executor Session), each role can independently choose a model from `dsh`, `codex`, `claude`, `cursor`, or `human` (manual human-in-the-loop via the Session Console).
+- **Role-specific Actors / Models**: In **Settings → Eval** (Main Session / Orchestrator) and **Settings → Execution** (Worker Executor Session), each role can independently choose a model from `dsh`, `antigravity`, `cursor`, or `human` (manual human-in-the-loop via the Session Console).
 - **DSH Plugin Bundle**: Also exports the standard DeepSeek Harness bundle entries (`.`, `./client`, `./feishu-watch`, `./github-watch`, `./panel-watch`) and `cordis.patch.yml`.
 
 ## Setup
