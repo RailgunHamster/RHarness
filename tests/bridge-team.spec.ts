@@ -164,6 +164,48 @@ it('resumes an interrupted audit of the same candidate without rerunning the wor
   expect(workers).toBe(1)
 })
 
+it('pauses a quota-limited worker and resumes its existing checkout with the newly selected model', async () => {
+  const visits: { session: string; cwd: string; model: string }[] = []
+  const teams = await start(async (r) => {
+    if (r.sessionId.startsWith('team-bridge-')) {
+      if (r.tools.has('assign_workers'))
+        await invoke(r, 'assign_workers', { assignments: [{ title: 'prepare file', acceptance: 'draft exists' }] })
+      return 'OK'
+    }
+    if (r.sessionId.startsWith('worker-team-')) {
+      visits.push({ session: r.sessionId, cwd: r.cwd, model: r.model })
+      if (visits.length === 1) {
+        await invoke(r, 'edit_file', { path: 'draft', content: 'saved' })
+        throw new Error('429 quota exhausted')
+      }
+      return 'Ready for audit'
+    }
+    const file = await invoke(r, 'inspect_candidate', { kind: 'read', path: 'draft' })
+    expect(file).toMatchObject({ text: 'saved' })
+    await invoke(r, 'record_audit', { outcome: 'accept', findings: 'Verified saved draft' })
+    return 'verified'
+  })
+  const id = randomUUID()
+  await teams.create(repo, 'make draft', id)
+  await vi.waitFor(() => expect(teams.view(id).paused && !teams.busy).toBe(true), { timeout: 8000 })
+  const job = teams.view(id).jobs[0]!
+  expect(teams.view(id)).toMatchObject({
+    error: '429 quota exhausted',
+    failedTurn: { role: 'worker', model: selection('deepseek-flash', 'low'), job: job.id },
+    jobs: [{ stage: 'queued', attempt: 1 }],
+  })
+  await teams.configure({ role: 'worker', selection: selection('deepseek-v4-pro', 'low') })
+  expect(teams.view(id).paused).toBe(true)
+  expect(visits).toHaveLength(1)
+  teams.resume(id)
+  await vi.waitFor(() => expect(teams.view(id).jobs[0]?.stage).toBe('accepted'), { timeout: 8000 })
+  expect(visits).toEqual([visits[0], { ...visits[0], model: 'deepseek-v4-pro' }])
+  expect(teams.view(id).failedTurn).toBeUndefined()
+  expect(teams.events(id, 0, job.id)).toContainEqual(
+    expect.objectContaining({ role: 'worker', kind: 'error', text: expect.stringContaining('429 quota exhausted') }),
+  )
+})
+
 it('exposes independent model settings via the workbench API and rejects unsupported role/effort combinations', async () => {
   const srv = await startStandaloneServer({ port: 0, repoDir: repo, stateDir: state, liveAgents: false })
   try {

@@ -113,7 +113,7 @@ export const BUILTIN_UI_VIEW_SLOTS: UIViewSlotPlugin[] = [
     order: 20,
     label: lang => (lang === 'zh' ? '工程对话' : 'Engineering Chat'),
   },
-  { id: 'bridge-team', pluginId: 'ui-workbench', order: 21, label: lang => lang === 'zh' ? '桥接团队' : 'Bridge team' },
+  { id: 'bridge-team', pluginId: 'ui-workbench', order: 21, label: lang => lang === 'zh' ? '工作组' : 'Teamwork' },
   {
     id: 'clawfeed',
     pluginId: 'dsh-clawfeed',

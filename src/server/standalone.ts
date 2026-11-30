@@ -524,7 +524,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   let bridgeTeams: BridgeTeams | undefined
   const teams = () => bridgeTeams ??= new BridgeTeams(stateDir, async req => {
     if (options.driver) return options.driver(req)
-    if (!liveAgents) throw new Error('桥接团队需要可调用的模型')
+    if (!liveAgents) throw new Error('工作组需要可调用的模型')
     return (await import('../app/local-drivers.ts')).runNativeModelTurn(req)
   }, () => host.getCatalog(), () => Math.min(2, runtime.store.settings().executor.maxWorkers))
   const pullUrl = options.pullHub?.url ?? (liveAgents ? process.env.RHARNESS_PULL_HUB : undefined)
@@ -2473,7 +2473,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   const isNodeBusyForUpdate = (): { busy: boolean; reasons: string[] } => {
     const reasons: string[] = []
-    if (bridgeTeams?.busy) reasons.push('桥接团队正在执行')
+    if (bridgeTeams?.busy) reasons.push('工作组正在执行')
     if (summarizeSessionLiveRun(ASSISTANT_SESSION_ID)) reasons.push('个人助理正在回复')
     if (pendingFeishuDmQueue.length > 0) reasons.push('飞书流式卡片正在输出')
     if (runtime && summarizeSessionLiveRun(runtime.masterId)) reasons.push('Eval 正在评估')

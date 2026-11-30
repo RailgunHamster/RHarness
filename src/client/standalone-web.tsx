@@ -70,7 +70,7 @@ function makeTranslator(dict: Record<string, string>): T {
 }
 
 const workspaceIcons: Record<string, IconName> = {
-  assistant: 'message', workbench: 'session', clawfeed: 'inbox', rhtoolkit: 'hash',
+  assistant: 'message', workbench: 'session', 'bridge-team': 'team', clawfeed: 'inbox', rhtoolkit: 'hash',
   knowledge: 'review', 'persona-ambient': 'user', 'plugin-center': 'settings',
   'live-inspector': 'running', pipeline: 'pull', management: 'shield',
 }

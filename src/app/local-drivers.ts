@@ -846,6 +846,9 @@ export async function runDshTurn(input: {
     ctx.on('session/event', (sess: unknown, event: { type: string; data: unknown; seq?: number }) => {
       if (sess === agent.session) events.sessionEvent(event)
     })
+    ctx.on('agent/error', (payload: { agent: unknown; error: unknown }) => {
+      if (payload.agent === agent) events.agentError(payload.error)
+    })
     ctx.on('agent/assistant-stream', (payload: { agent: unknown; frame: unknown }) => {
       if (payload.agent === agent) events.streamFrame(payload.frame)
     })
@@ -862,6 +865,8 @@ export async function runDshTurn(input: {
 
     await agent.whenIdle()
     const transcript = agent.session.snapshotEvents() as { type: string; data: unknown }[]
+    input.signal.throwIfAborted()
+    if (events.failure) throw events.failure
     const stepTexts: string[] = []
     for (const event of transcript) {
       if (event.type !== 'assistant/message') continue

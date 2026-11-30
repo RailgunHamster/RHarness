@@ -57,6 +57,16 @@ interface Input {
   seq?: number
   notice?: boolean
 }
+type TurnContext = { role: BridgeRole; model: ModelSelection; job?: string }
+/** Retains the selected model and assignment when a role's invocation fails. */
+class TeamTurnError extends Error {
+  constructor(
+    readonly turn: TurnContext,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+  }
+}
 export interface BridgeThread {
   id: string
   root: string
@@ -65,6 +75,7 @@ export interface BridgeThread {
   title: string
   paused: boolean
   error?: string
+  failedTurn?: TurnContext
   pending: Input[]
   jobs: Job[]
   usage?: Partial<Record<BridgeRole, { turns: number; input: number; output: number }>>
@@ -161,7 +172,7 @@ export class BridgeTeams {
   }
   get(id: string) {
     const t = this.threads.get(id)
-    if (!t) throw new Error('桥接对话不存在')
+    if (!t) throw new Error('工作组对话不存在')
     return t
   }
   view(id: string): BridgeThreadView {
@@ -232,12 +243,15 @@ export class BridgeTeams {
     }
     this.schedule(t, true)
   }
-  pause(id: string, reason = '已暂停') {
+  pause(id: string, reason = '已暂停', failedTurn?: TurnContext) {
     const t = this.get(id)
     t.paused = true
     t.error = reason
+    if (failedTurn) t.failedTurn = failedTurn
+    else delete t.failedTurn
     this.save(t)
     this.event(t, 'system', 'status', reason)
+    if (failedTurn) this.event(t, failedTurn.role, 'error', display(failedTurn.model) + '\n' + reason, failedTurn.job)
     for (const [key, run] of this.runs) if (key.startsWith(id + '/')) run.controller.abort()
   }
   resume(id: string) {
@@ -247,6 +261,7 @@ export class BridgeTeams {
     if (!t.paused) return
     t.paused = false
     delete t.error
+    delete t.failedTurn
     this.save(t)
     this.schedule(t)
   }
@@ -256,7 +271,12 @@ export class BridgeTeams {
       .then(() => fn(controller.signal))
       .catch((err) => {
         recover?.()
-        if (!controller.signal.aborted) this.pause(t.id, err instanceof Error ? err.message : String(err))
+        if (!controller.signal.aborted)
+          this.pause(
+            t.id,
+            err instanceof Error ? err.message : String(err),
+            err instanceof TeamTurnError ? err.turn : undefined,
+          )
         this.save(t)
       })
       .finally(() => {
@@ -308,7 +328,10 @@ export class BridgeTeams {
     job?: Job,
   ) {
     const selected = this.models[role]
-    await this.validate(role, selected)
+    const interrupted = (cause: unknown): never => {
+      throw new TeamTurnError({ role, model: selected, ...(job && { job: job.id }) }, cause)
+    }
+    await this.validate(role, selected).catch(interrupted)
     signal.throwIfAborted()
     const sessionId =
       role === 'worker'
@@ -330,7 +353,7 @@ export class BridgeTeams {
     usage.input += estimateTokenCount(systemPrompt + prompt)
     this.save(t)
     const steps = new Map<string, number>()
-    const out = await this.driver({
+    const request: Parameters<Driver>[0] = {
       ...selected,
       sessionId,
       systemPrompt,
@@ -350,7 +373,13 @@ export class BridgeTeams {
           if (key) steps.set(key, row)
         }
       },
-    })
+    }
+    let out
+    try {
+      out = await this.driver(request)
+    } catch (cause) {
+      return interrupted(cause)
+    }
     signal.throwIfAborted()
     if (out) {
       this.event(t, role, 'output', out, job?.id)
@@ -411,7 +440,7 @@ export class BridgeTeams {
       signal,
       input.notice ? [] : [dispatch, amend],
     )
-    if (!reply && !jobs.length) throw new Error('桥接模型没有回复')
+    if (!reply && !jobs.length) throw new Error('协调员没有回复')
     this.db.exec('BEGIN')
     try {
       for (const [id, requirements] of amendments) {
