@@ -339,11 +339,13 @@ function ModelProfilesModal({
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
-  const wasOpenRef = useRef(false)
+  const initialized = useRef(false)
 
-  // Only initialize local state when the modal transitions from closed -> open (never overwrite while open during background polls!)
+  // The user may open the dialog before the first snapshot arrives.
   useEffect(() => {
-    if (open && !wasOpenRef.current && profilesState?.config?.profiles) {
+    if (!open) initialized.current = false
+    else if (!initialized.current && profilesState?.config?.profiles.length) {
+      initialized.current = true
       setProfiles(profilesState.config.profiles)
       setActiveProfileId(profilesState.config.activeProfileId)
       setSelectedTabId(profilesState.config.activeProfileId)
@@ -351,7 +353,6 @@ function ModelProfilesModal({
       setFeedback('')
       setError('')
     }
-    wasOpenRef.current = open
   }, [open, profilesState])
 
   // Load the visual model catalog when modal opens
@@ -423,7 +424,7 @@ function ModelProfilesModal({
         <Button
           type="button"
           variant="primary"
-          disabled={busy}
+          disabled={busy || !profiles.length}
           onClick={() => { void persistImmediately(profiles, activeProfileId, dayModeOverride, true) }}
         >
           {lang === 'zh' ? '保存并关闭' : 'Save & Close'}
