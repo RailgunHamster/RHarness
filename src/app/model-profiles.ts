@@ -4,6 +4,11 @@
  */
 import type { RoleModelsSummary } from '../client/standalone-api.ts'
 
+export function isConfigurableProvider(provider: string, personalAssistant = false): boolean {
+  return !['codex', 'claude', 'codex-cli', 'claude-cli', 'openai-codex'].includes(provider)
+    && !(personalAssistant && provider === 'cursor')
+}
+
 export interface ModelSelection {
   provider: string
   model: string

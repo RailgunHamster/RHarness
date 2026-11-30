@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
 import { discoverAntigravity, runAntigravityTurn } from './antigravity-driver.ts'
+import { isConfigurableProvider } from './model-profiles.ts'
 import { discoverOllama, ollamaBase, runOllamaTurn } from './ollama-driver.ts'
 import { nativeModelQueue } from './model-queue.ts'
 import { codexTurnContent, dshTurnContent, localMessageImages } from './local-images.ts'
@@ -64,7 +65,7 @@ export interface CatalogGroup {
   models: CatalogModel[]
 }
 
-export const LOCAL_CATALOG_VERSION = 2
+export const LOCAL_CATALOG_VERSION = 3
 
 export interface DiscoveredCatalog {
   catalogVersion?: number
@@ -192,6 +193,7 @@ export async function applyLiveDshPatchOverlay(base: DiscoveredCatalog): Promise
 
     providerEndpoints.clear()
     for (const [providerId, spec] of Object.entries(rawProviders)) {
+      if (!isConfigurableProvider(providerId)) continue
       if (spec?.baseURL) {
         try { providerEndpoints.set(providerId, new URL(spec.baseURL).origin) } catch {}
       }
@@ -236,7 +238,7 @@ export async function applyLiveDshPatchOverlay(base: DiscoveredCatalog): Promise
     const defaultPatch = patches.find(p => p.id === 'agent-default-model')?.config as
       | { provider?: string; model?: string; reasoningEffort?: string }
       | undefined
-    const nextDefault = defaultPatch?.provider && defaultPatch?.model
+    const nextDefault = defaultPatch?.provider && defaultPatch?.model && isConfigurableProvider(defaultPatch.provider)
       ? {
           provider: defaultPatch.provider,
           model: defaultPatch.model,
@@ -308,6 +310,7 @@ export async function discoverDshCatalog(): Promise<{
     const failures: { id: string; name: string; message: string }[] = []
 
     for (const provider of llm.listProviders()) {
+      if (!isConfigurableProvider(provider.id)) continue
       try {
         const rawModels = await llm.listModels(provider.id)
         const models: CatalogModel[] = []
@@ -341,7 +344,7 @@ export async function discoverDshCatalog(): Promise<{
         })
       }
     }
-    return { ...(defaultSelection ? { defaultSelection } : {}), groups, failures }
+    return { ...(defaultSelection && isConfigurableProvider(defaultSelection.provider) ? { defaultSelection } : {}), groups, failures }
   } catch (err) {
     return {
       groups: [],
@@ -530,7 +533,7 @@ export async function runCodexTurn(input: {
   onEvent?: (type: string, data: unknown) => void
 }): Promise<string> {
   input.signal.throwIfAborted()
-  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。当前 Codex CLI 无法保证这个工具范围，请选择 DSH 或 Ollama 模型。')
+  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。请选择 Antigravity、DSH 或 Ollama 模型。')
   const command = findCodexExecutable()
   if (!command) throw new Error('Local codex executable not found')
 
@@ -979,7 +982,7 @@ export async function runCursorTurn(input: {
   onEvent?: (type: string, data: unknown) => void
 }): Promise<string> {
   input.signal.throwIfAborted()
-  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。当前 Cursor CLI 无法保证这个工具范围，请选择 DSH 或 Ollama 模型。')
+  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。请选择 Antigravity、DSH 或 Ollama 模型。')
   if (localMessageImages(input.messages).length) throw new Error('This Cursor CLI adapter does not support image input; select Codex or an image-capable DSH model')
   const bundle = findCursorAgentBundle()
   const token = resolveCursorAuthToken()

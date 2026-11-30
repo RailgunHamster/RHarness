@@ -109,6 +109,7 @@ export function RHarnessLogo({ size = 24 }: { size?: number }) {
 
 function RoleScheduleEditor({
   roleTitle,
+  personalAssistant = false,
   config,
   catalog,
   lang,
@@ -116,6 +117,7 @@ function RoleScheduleEditor({
 }: {
   idPrefix?: string
   roleTitle: string
+  personalAssistant?: boolean
   config: RoleModelScheduleConfigInfo
   catalog: VisualModelCatalog | undefined
   lang: Lang
@@ -246,6 +248,7 @@ function RoleScheduleEditor({
 
     {/* Standalone Visual Configuration Dialog opened when clicking "设置" or "+ 添加时间段" */}
     <ModelConfigModal
+      personalAssistant={personalAssistant}
       open={editingTarget !== null}
       title={
         editingTarget?.kind === 'default'
@@ -493,7 +496,8 @@ function ModelProfilesModal({
           idPrefix={`${currentGroup.id}-assistant`}
           roleTitle={lang === 'zh' ? '角色 1：个人助理模型 (Claw Assistant)' : 'Role 1: Personal Assistant (Claw)'}
           config={currentGroup.assistant ?? currentGroup.eval}
-          catalog={catalog && { ...catalog, groups: catalog.groups.filter(g => !['codex', 'cursor', 'antigravity'].includes(g.id)) }}
+          personalAssistant
+          catalog={catalog}
           lang={lang}
           onChange={nextAsst => updateGroup(currentIdx, { assistant: nextAsst })}
         />

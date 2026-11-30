@@ -1574,10 +1574,10 @@ export function PersonalAssistantSlotView(props: {
                 {matchedAssistantSlot.label} ({matchedAssistantSlot.startTime}→{matchedAssistantSlot.endTime})
               </Tag>
             )}
-            {['codex', 'cursor', 'antigravity'].includes(activeAssistantModel?.provider ?? '') && (
+            {['codex', 'cursor'].includes(activeAssistantModel?.provider ?? '') && (
               <p className="dt-error" role="alert">{lang === 'zh'
-                ? '当前时段的个人助理使用了工程 CLI。请在「模型配置」中为个人助理选择 DSH 或 Ollama 模型，以启用受限业务工具。'
-                : 'The assistant is scheduled to use an engineering CLI. Select a DSH or Ollama model in model settings to enable its scoped tools.'}</p>
+                ? '当前时段的个人助理使用了工程 CLI。请在「模型配置」中选择 Antigravity、DSH 或 Ollama 以使用个人助理工具。'
+                : 'The assistant is scheduled to use an engineering CLI. Select Antigravity, DSH or Ollama in model settings to use assistant tools.'}</p>
             )}
             {displayAmbient && (
               <button type="button" className="dt-ambient-pill" data-testid="assistant-ambient-pill" onClick={() => setPersonaTab('ambient')} title={lang === 'zh' ? '常驻城市 / 天气 / 农历节气（点击打开「感知与城市」设置，助理也能自己改）' : 'Home city / weather / lunar (click to open Ambient settings)'}>
