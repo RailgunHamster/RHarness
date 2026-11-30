@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
+import { existsSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { runAntigravityTurn } from '../src/app/antigravity-driver.ts'
@@ -36,6 +37,7 @@ it('dispatches only a registered host tool and continues its own CLI conversatio
   expect(execute).toHaveBeenCalledExactlyOnceWith({ ready: true }, { signal: input.signal })
   const args = vi.mocked(spawn).mock.calls.map(call => call[1])
   expect(args[0]).toContain('selected-slug')
+  expect(args[0]).toContain('--json-schema')
   expect(args[0]).not.toContain('Private test prompt')
   expect(args[0]).not.toContain('--conversation')
   expect(args[1]).toContain('work-1')
@@ -46,5 +48,36 @@ it('rejects unregistered tools and never executes an action from an unsuccessful
     envelope({ status, conversation_id: 'work-1', structured_output: { kind: 'tool', name, argumentsJson: '{}' } })
     await expect(runAntigravityTurn(input)).rejects.toThrow()
   }
+  expect(execute).not.toHaveBeenCalled()
+})
+
+it.each(['claw-assistant-main', 'btw-123'])('confines %s to its registered tools across CLI continuations', async sessionId => {
+  const { input, execute } = turn()
+  envelope({ status: 'SUCCESS', conversation_id: 'assistant-1', response: '```json\n{"kind":"tool","name":"report","argumentsJson":"{}"}\n```' })
+  envelope({ status: 'SUCCESS', structured_output: { kind: 'reply', text: 'verified' } })
+  await expect(runAntigravityTurn({ ...input, sessionId })).resolves.toBe('verified')
+  expect(execute).toHaveBeenCalledOnce()
+  const calls = vi.mocked(spawn).mock.calls
+  const cwd = String(calls[0]![2]?.cwd)
+  expect(cwd).not.toBe(input.cwd)
+  for (const [, args, options] of calls) {
+    expect(options?.cwd).toBe(cwd)
+    expect(args).toEqual(expect.arrayContaining(['--agent', 'rharness-assistant', '--disable-slash-commands']))
+    expect(args).not.toContain('--json-schema')
+    const settings = JSON.parse(args![args!.indexOf('--settings') + 1]!)
+    expect(settings.toolPermission).toBe('strict')
+    expect(settings.permissions.deny).toEqual(expect.arrayContaining(['command(*)', 'read_file(*)', 'write_file(*)', 'mcp(*)']))
+  }
+  expect(existsSync(cwd)).toBe(false)
+})
+
+it('asks once for a single action in the same conversation before dispatching an ambiguous response', async () => {
+  const { input, execute } = turn()
+  const ambiguous = '{"kind":"tool","name":"report","argumentsJson":"{}"}\n{"kind":"reply","text":"done"}'
+  envelope({ status: 'SUCCESS', conversation_id: 'turn-1', response: ambiguous })
+  envelope({ status: 'SUCCESS', conversation_id: 'turn-1', response: ambiguous })
+  await expect(runAntigravityTurn(input)).rejects.toThrow()
+  expect(spawn).toHaveBeenCalledTimes(2)
+  expect(vi.mocked(spawn).mock.calls[1]?.[1]).toContain('turn-1')
   expect(execute).not.toHaveBeenCalled()
 })

@@ -15,7 +15,7 @@
 - **Git**：`2.32+`（用于工单独立 `git worktree` 分支隔离与跨节点合入）
 - **可选模型运行时（按需任选其一或多个）**：
   - `@deepseek-ai/dsh`（DeepSeek Harness 本地 Profile）
-  - Google Antigravity CLI（`agy models` 列出账户可选的模型与强度组合，刷新模型目录后可用于工程角色。自定义可执行文件使用绝对路径 `RHARNESS_ANTIGRAVITY_COMMAND`）。宿主通过标准输入传递文本，并在当前会话内执行注册的工单工具。
+  - Google Antigravity CLI（`agy models` 列出账户可选的模型与强度组合，可在个人助理、工程主控和工单执行器的默认模型或时段里选择。自定义可执行文件使用绝对路径 `RHARNESS_ANTIGRAVITY_COMMAND`）。宿主通过标准输入传递文本，并在当前会话内执行注册的工具。
   - `cursor` Agent CLI
   - `human`（无需任何模型 API，直接通过面板 Session Console 人工扮演评估或执行角色）
 
@@ -190,7 +190,7 @@ Stop-ScheduledTask -TaskName "RHarnessGateway"; Start-ScheduledTask -TaskName "R
 
 网页对话、编辑重发、飞书私聊和聊天整理提取的长期记忆，默认仅对个人助理可见。打开「记忆与知识库」中的「长期记忆库」，可以查看写入方式、访问范围和可用的来源消息，或在「编辑」里调整谁能读取。已确认由旧版自动提取的条目按原有 ID 修正范围。无法确定写入方式的旧条目支持逐条核对。
 
-个人助理和临时追问（`/btw`）使用宿主为该会话注册的工具。DSH 采用只读沙箱和工具白名单，Ollama 通过宿主调用工具。个人助理模型可在模型配置中独立选择。Antigravity 和 Cursor CLI 可在工程角色中选择。个人助理处理的 PDF、音视频放在连接器的 `~/.rharness/media`，也可以用 `RHARNESS_ASSISTANT_MEDIA_DIR` 指定媒体目录。
+个人助理和临时追问（`/btw`）使用宿主为该会话注册的工具。DSH 采用只读沙箱和工具白名单，Ollama 通过宿主调用工具。Antigravity 在独立临时目录启动个人助理，关闭 CLI 的原生工具，并将业务工具调用交给宿主。个人助理模型可在模型配置中独立选择。Cursor CLI 可用于工程角色。个人助理处理的 PDF、音视频放在连接器的 `~/.rharness/media`，也可以用 `RHARNESS_ASSISTANT_MEDIA_DIR` 指定媒体目录。
 
 需要发送表情包时，助理通过 `sticker_list` 查找条目，再调用 `sticker_send` 将原图附在本轮回复上。网页展示图片，飞书私聊会另外收到图片消息。单独引用图库 ID 只显示文字。
 

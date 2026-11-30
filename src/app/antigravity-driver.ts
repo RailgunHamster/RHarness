@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
@@ -47,6 +47,25 @@ const resultSchema = z.object({
 
 type Turn = Parameters<typeof runDshTurn>[0]
 
+const personalAgent = 'rharness-assistant'
+const personalAgentDefinition = `---
+name: rharness-assistant
+description: RHarness personal assistant
+mainAgent: true
+subagent: false
+tools: []
+mcpServers: []
+commandExecutionPolicy: 'off'
+---
+Use the conversation and the RHarness tools supplied by the host.
+`
+const personalSettings = JSON.stringify({
+  agentMode: '', toolPermission: 'strict',
+  permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)'] },
+})
+
+const actionInstructions = 'The RHarness host reads your entire response as one JSON object. To request a host tool, output {"kind":"tool","name":"TOOL_NAME","argumentsJson":"{}"} with the actual name and JSON-encoded arguments, then stop and wait for its result. To answer, output {"kind":"reply","text":"YOUR ANSWER"}. Output only one object.'
+
 function request(command: string, args: string[], input: Turn, prompt: string, step: number) {
   return new Promise<z.infer<typeof resultSchema>>((resolve, reject) => {
     const child = spawn(command, args, { cwd: input.cwd, signal: input.signal, windowsHide: true })
@@ -89,30 +108,58 @@ function request(command: string, args: string[], input: Turn, prompt: string, s
 
 export async function runAntigravityTurn(input: Turn) {
   input.signal.throwIfAborted()
-  if (input.sessionId === 'claw-assistant-main' || input.sessionId?.startsWith('btw-'))
-    throw new Error('个人助理需要仅开放业务工具的模型驱动。请选择 DSH 或 Ollama。')
   if (input.messages.some(m => m.content.some(part => part.type !== 'text')))
     throw new Error('Antigravity CLI stream input supports text only')
   const command = findAntigravity()
   if (!command) throw new Error('Antigravity CLI (agy) unavailable. Install it or set RHARNESS_ANTIGRAVITY_COMMAND to the executable path.')
-  await mkdir(input.cwd, { recursive: true })
   const args = ['--model', input.model, '--input-format', 'stream-json', '--output-format', 'stream-json']
   if (input.reasoningEffort) args.push('--effort', input.reasoningEffort)
+  if (input.sessionId === 'claw-assistant-main' || input.sessionId?.startsWith('btw-')) {
+    const workspace = await mkdtemp(join(tmpdir(), 'rharness-agy-asst-'))
+    try {
+      const agentsDir = join(workspace, '.agents', 'agents')
+      await mkdir(agentsDir, { recursive: true })
+      await writeFile(join(agentsDir, personalAgent + '.md'), personalAgentDefinition)
+      args.push('--agent', personalAgent, '--disable-slash-commands', '--settings', personalSettings)
+      return await runConversation(command, args, { ...input, cwd: workspace }, false)
+    } finally {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }
+  await mkdir(input.cwd, { recursive: true })
   if (input.diagnostic || input.sessionId?.startsWith('orchestrator-')) args.push('--mode', 'plan')
+  return runConversation(command, args, input, true)
+}
+
+async function runConversation(command: string, args: string[], input: Turn, nativeSchema: boolean) {
   let prompt = input.systemPrompt + '\n\n' + messageText(input.messages)
   if (input.tools.size) {
-    args.push('--json-schema', actionFormat)
+    // The tool-free personal agent returns its JSON action as text.
+    if (nativeSchema) args.push('--json-schema', actionFormat)
     const tools = [...input.tools.values()].map(t => ({ name: t.name, description: t.description, parameters: t.parameters }))
-    prompt += '\n\nFor an RHarness tool, return kind=tool with its name and arguments encoded in argumentsJson. The host executes it and returns its result. For the final answer return kind=reply and text. Available RHarness tools:\n' + JSON.stringify(tools)
+    prompt += '\n\nAvailable RHarness tools:\n' + JSON.stringify(tools) + '\n' + actionInstructions
   }
   let conversation: string | undefined
+  let retriedFormat = false
   for (let step = 0; step < 32; step++) {
     const result = await request(command, conversation ? [...args, '--conversation', conversation] : args, input, prompt, step)
     if (!input.tools.size) {
       if (!result.response?.trim()) throw new Error('Antigravity CLI returned no assistant text')
       return result.response.trim()
     }
-    const action = actionSchema.parse(result.structured_output ?? JSON.parse(result.response ?? 'null'))
+    const response = result.response?.trim() ?? ''
+    const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(response)
+    let action: z.infer<typeof actionSchema>
+    try {
+      action = actionSchema.parse(result.structured_output ?? JSON.parse(fenced?.[1] ?? response))
+    } catch (error) {
+      if (retriedFormat || !result.conversation_id || (conversation && conversation !== result.conversation_id)) throw error
+      conversation = result.conversation_id
+      retriedFormat = true
+      prompt = 'The host could not parse the response. No action was executed. ' + actionInstructions
+      continue
+    }
+    retriedFormat = false
     if (action.kind === 'reply') return action.text
     if (!result.conversation_id || (conversation && conversation !== result.conversation_id)) throw new Error('Missing or changed Antigravity conversation ID')
     conversation = result.conversation_id
@@ -125,7 +172,7 @@ export async function runAntigravityTurn(input: Turn) {
     const output = await tool.execute(parameters, { signal: input.signal })
     input.onEvent?.('tool/result', { ...event, output })
     input.onToolResult?.(tool.name, output)
-    prompt = 'RHarness tool result:\n' + JSON.stringify({ name: tool.name, output })
+    prompt = 'RHarness tool result:\n' + JSON.stringify({ name: tool.name, output }) + '\n' + actionInstructions
   }
   throw new Error('Antigravity turn reached its tool-step limit')
 }

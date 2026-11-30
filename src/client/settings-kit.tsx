@@ -1,4 +1,5 @@
 /** Shared settings context, block draft hook, form controls, Source schema field renderer, and configuration history. */
+import { isConfigurableProvider } from '../app/model-profiles.ts'
 import { cloneElement, createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement,
   type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
@@ -140,6 +141,7 @@ export function VisualModelPicker({
   allowInherit = false,
   showRawInputs = false,
   alwaysShowEfforts = false,
+  personalAssistant = false,
   labels,
 }: {
   id: string
@@ -149,6 +151,7 @@ export function VisualModelPicker({
   allowInherit?: boolean
   showRawInputs?: boolean
   alwaysShowEfforts?: boolean
+  personalAssistant?: boolean
   labels: {
     provider: string
     model: string
@@ -165,11 +168,11 @@ export function VisualModelPicker({
     onChange(provider.trim() || model.trim() || effort.trim() ? { provider, model, ...(effort ? { reasoningEffort: effort } : {}) } : null)
   }
 
-  const rawGroups = catalog?.groups ?? []
+  const rawGroups = catalog?.groups.filter(g => isConfigurableProvider(g.id, personalAssistant)) ?? []
   const groups = (() => {
     const p = current.provider.trim()
     const m = current.model.trim()
-    if (!p || ['codex', 'claude', 'codex-cli', 'claude-cli'].includes(p)) return rawGroups
+    if (!p || !isConfigurableProvider(p, personalAssistant)) return rawGroups
     const existingGroup = rawGroups.find(g => g.id === p)
     if (!existingGroup) {
       if (p === 'anthropic' || p === 'antigravity') return rawGroups
@@ -357,6 +360,7 @@ export function ModelConfigModal({
   catalog,
   value,
   slotWindow,
+  personalAssistant = false,
   allowInherit = false,
   lang = 'zh',
   labels,
@@ -368,6 +372,7 @@ export function ModelConfigModal({
   catalog: VisualModelCatalog | undefined
   value: RoleModel
   slotWindow?: SlotWindowDraft | undefined
+  personalAssistant?: boolean
   allowInherit?: boolean
   lang?: 'zh' | 'en'
   labels: {
@@ -394,7 +399,7 @@ export function ModelConfigModal({
 
   useEffect(() => {
     if (open && !wasOpen.current) {
-      setDraftModel(value)
+      setDraftModel(value && !isConfigurableProvider(value.provider, personalAssistant) ? null : value)
       setDraftSlot(slotWindow ? { ...slotWindow } : undefined)
       // Always fetch the latest catalog (synced with ~/.dsh/profiles/web/cordis.patch.yml) when opening
       fetch('/orchestrator/api/models', { headers: { 'x-orchestrator-request': '1' } })
@@ -403,7 +408,7 @@ export function ModelConfigModal({
         .catch(() => {})
     }
     wasOpen.current = open
-  }, [open, value, slotWindow])
+  }, [open, value, slotWindow, personalAssistant])
 
   const forceRefreshCatalog = async () => {
     if (refreshing) return
@@ -459,6 +464,7 @@ export function ModelConfigModal({
             <Button
               type="button"
               variant="primary"
+              disabled={!allowInherit && !draftModel?.model}
               onClick={() => {
                 onSave(draftModel, draftSlot)
                 onClose()
@@ -551,6 +557,7 @@ export function ModelConfigModal({
           allowInherit={allowInherit}
           showRawInputs={false}
           alwaysShowEfforts
+          personalAssistant={personalAssistant}
           labels={labels}
         />
       </div>

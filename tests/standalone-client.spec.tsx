@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-/** Verifies image-only conversation input and incremental live session rendering without the embedded App context. */
+/** Verifies the standalone workbench without the embedded App context. */
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ModelConfigModal } from '../src/client/settings-kit.tsx'
 import { PanelComposerModal, PanelConversation } from '../src/client/standalone-composer.tsx'
 import { readPanelDraft, readPanelPreferences, writePanelDraft, writePanelPreferences, readPanelDraftImages, writePanelDraftImages, type PanelImageDraft } from '../src/client/panel-draft.ts'
 
@@ -32,6 +33,28 @@ afterEach(() => {
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
 const render = async (node: ReactNode) => act(async () => { root.render(node) })
 const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent === name)!
+
+it('offers Antigravity for the personal assistant on open and rescan, even with an old ChatGPT selection', async () => {
+  const groups = ['openai-codex', 'openai-official', 'antigravity', 'cursor'].map(id => ({
+    id, name: id, models: [{ id: id + '-model', name: 'model' }],
+  }))
+  request.mockImplementation(async () => json({ groups }))
+  const save = vi.fn()
+  await render(<ModelConfigModal open personalAssistant title="Assistant" catalog={{ groups }}
+    value={{ provider: 'openai-codex', model: 'old' }} labels={{
+      provider: 'Provider', model: 'Model', effort: 'Effort', effortDefault: 'Default', inherit: 'Choose',
+    }} onClose={() => {}} onSave={save} />)
+  const providers = () => [...document.querySelectorAll('[aria-label="Provider"] [role="option"]')]
+  const visible = () => providers().map(node => node.querySelector('.dt-model-item-sub')?.textContent)
+  expect(visible()).toEqual(['openai-official', 'antigravity'])
+  expect(button('保存并关闭').disabled).toBe(true)
+  await act(async () => button('↻ 重新扫描 DSH / CLI 模型').click())
+  expect(request.mock.calls.some(([url]) => String(url).endsWith('/models/refresh'))).toBe(true)
+  expect(visible()).toEqual(['openai-official', 'antigravity'])
+  await act(async () => (providers()[1] as HTMLButtonElement).click())
+  await act(async () => button('保存并关闭').click())
+  expect(save).toHaveBeenCalledWith({ provider: 'antigravity', model: 'antigravity-model' }, undefined)
+})
 const png = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'screen.png', { type: 'image/png' })
 async function input(element: HTMLInputElement | HTMLTextAreaElement, text: string) {
   await act(async () => {
