@@ -9,6 +9,17 @@ export function isConfigurableProvider(provider: string, personalAssistant = fal
     && !(personalAssistant && provider === 'cursor')
 }
 
+export type BridgeRole = 'bridge' | 'worker' | 'auditor'
+export type BridgeModels = Record<BridgeRole, ModelSelection>
+
+export function bridgeProviderAllowed(provider: string, role: BridgeRole) {
+  return isConfigurableProvider(provider, true) && provider !== 'human'
+}
+
+export function scopedSession(id?: string) {
+  return id === 'claw-assistant-main' || !!id && ['btw-', 'team-bridge-', 'team-audit-', 'worker-team-'].some(prefix => id.startsWith(prefix))
+}
+
 export interface ModelSelection {
   provider: string
   model: string

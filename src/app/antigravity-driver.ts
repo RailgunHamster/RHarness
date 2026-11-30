@@ -8,6 +8,7 @@ import { promisify, stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
 import type { CatalogGroup, runDshTurn } from './local-drivers.ts'
 import { messageText } from './local-images.ts'
+import { scopedSession } from './model-profiles.ts'
 
 export function findAntigravity(): string | undefined {
   const override = process.env.RHARNESS_ANTIGRAVITY_COMMAND
@@ -114,7 +115,7 @@ export async function runAntigravityTurn(input: Turn) {
   if (!command) throw new Error('Antigravity CLI (agy) unavailable. Install it or set RHARNESS_ANTIGRAVITY_COMMAND to the executable path.')
   const args = ['--model', input.model, '--input-format', 'stream-json', '--output-format', 'stream-json']
   if (input.reasoningEffort) args.push('--effort', input.reasoningEffort)
-  if (input.sessionId === 'claw-assistant-main' || input.sessionId?.startsWith('btw-')) {
+  if (scopedSession(input.sessionId)) {
     const workspace = await mkdtemp(join(tmpdir(), 'rharness-agy-asst-'))
     try {
       const agentsDir = join(workspace, '.agents', 'agents')

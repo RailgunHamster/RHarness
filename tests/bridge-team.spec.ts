@@ -1,0 +1,269 @@
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { BridgeTeams } from '../src/app/bridge-team.ts'
+import { FALLBACK_CATALOG, type StandaloneHostOptions } from '../src/app/standalone-host.ts'
+import { startStandaloneServer } from '../src/server/standalone.ts'
+
+type Driver = NonNullable<StandaloneHostOptions['driver']>
+type Input = Parameters<Driver>[0]
+const invoke = (r: Input, name: string, args: unknown) => r.tools.get(name)!.execute(args, { signal: r.signal })
+let temp: string, repo: string, state: string, team: BridgeTeams | undefined
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim()
+beforeEach(() => {
+  temp = mkdtempSync(join(tmpdir(), 'bridge-integration-'))
+  repo = join(temp, 'project')
+  state = join(temp, 'state')
+  mkdirSync(repo)
+  mkdirSync(state)
+  git(repo, 'init', '-q')
+  writeFileSync(join(repo, 'README.md'), 'base\n')
+  git(repo, 'add', 'README.md')
+  git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'base')
+})
+afterEach(async () => {
+  await team?.close()
+  team = undefined
+  rmSync(temp, { recursive: true, force: true, maxRetries: 3 })
+})
+const selection = (model: string, reasoningEffort: string) => ({
+  provider: 'deepseek-official',
+  model,
+  reasoningEffort,
+})
+async function start(driver: Driver) {
+  team = new BridgeTeams(
+    state,
+    driver,
+    async () => FALLBACK_CATALOG,
+    () => 2,
+  )
+  await team.configure({ role: 'bridge', selection: selection('deepseek-v4-pro', 'low') })
+  await team.configure({ role: 'worker', selection: selection('deepseek-flash', 'low') })
+  await team.configure({ role: 'auditor', selection: selection('deepseek-v4-pro', 'high') })
+  return team
+}
+it('dispatches two real checkouts, returns a rejected submission to its owner and publishes only the audited combined revision', async () => {
+  const baseline = git(repo, 'rev-parse', 'HEAD')
+  const workers = new Map<string, string[]>(),
+    auditIds = new Set<string>()
+  let workerCount = 0,
+    release!: () => void
+  const bothStarted = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const teams = await start(async (r) => {
+    if (r.sessionId.startsWith('team-bridge-')) {
+      expect(r.reasoningEffort).toBe('low')
+      if (r.tools.has('assign_workers'))
+        await invoke(r, 'assign_workers', {
+          assignments: ['first', 'second'].map((title) => ({ title, acceptance: 'File must say verified' })),
+        })
+      return r.tools.size ? 'Assigned two deliverables' : 'Accepted both'
+    }
+    const spec = JSON.parse(r.messages[0]!.content[0]!.text!)
+    if (r.sessionId.startsWith('worker-')) {
+      expect(r.model).toBe('deepseek-flash')
+      expect(git(r.cwd, 'remote')).toBe('')
+      const visits = workers.get(spec.title) ?? []
+      visits.push(r.sessionId)
+      workers.set(spec.title, visits)
+      if (++workerCount === 2) release()
+      await bothStarted
+      await expect(invoke(r, 'edit_file', { path: '../outside.txt', content: 'no' })).rejects.toThrow()
+      await expect(invoke(r, 'edit_file', { path: '.git/config', content: 'no' })).rejects.toThrow()
+      await invoke(r, 'edit_file', {
+        path: spec.title + '.txt',
+        content: spec.title === 'first' && !spec.feedback ? 'incomplete\n' : 'verified\n',
+      })
+      return 'Worker report'
+    }
+    expect(r.reasoningEffort).toBe('high')
+    expect(auditIds.has(r.sessionId)).toBe(false)
+    auditIds.add(r.sessionId)
+    await expect(invoke(r, 'record_audit', { outcome: 'accept', findings: 'worker said so' })).rejects.toThrow(
+      'Inspect',
+    )
+    const result = (await invoke(r, 'inspect_candidate', { kind: 'read', path: spec.title + '.txt' })) as {
+      text: string
+    }
+    await invoke(r, 'record_audit', {
+      outcome: result.text === 'verified\n' ? 'accept' : 'rework',
+      findings: result.text === 'verified\n' ? 'Read the verified file' : 'Replace incomplete with verified',
+    })
+    return 'reviewed'
+  })
+  const id = randomUUID(),
+    t = await teams.create(repo, 'Prepare two files', id)
+  teams.message(id, 'Prepare two files', id)
+  await vi.waitFor(
+    () => {
+      expect(t.error).toBeUndefined()
+      expect(t.jobs.filter((j) => j.stage === 'accepted')).toHaveLength(2)
+      expect(teams.busy).toBe(false)
+    },
+    { timeout: 15000 },
+  )
+  expect(new Set(workers.get('first')).size).toBe(1)
+  expect(workers.get('first')).toHaveLength(2)
+  expect(workers.get('second')).toHaveLength(1)
+  expect(auditIds.size).toBe(3)
+  for (const name of ['first', 'second']) expect(git(repo, 'show', t.branch + ':' + name + '.txt')).toBe('verified')
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(baseline)
+  expect(
+    teams
+      .events(id)
+      .filter((e) => e.kind === 'rework')
+      .map((e) => e.job),
+  ).toEqual([t.jobs.find((j) => j.title === 'first')!.id])
+})
+
+it('resumes an interrupted audit of the same candidate without rerunning the worker', async () => {
+  let started!: () => void,
+    workers = 0
+  const reviewing = new Promise<void>((ok) => {
+    started = ok
+  })
+  const driver: Driver = async (r) => {
+    if (r.sessionId.startsWith('team-bridge-')) {
+      if (r.tools.has('assign_workers'))
+        await invoke(r, 'assign_workers', { assignments: [{ title: 'one', acceptance: 'x exists' }] })
+      return 'OK'
+    }
+    if (r.sessionId.startsWith('worker-')) {
+      workers++
+      await invoke(r, 'edit_file', { path: 'x', content: 'ok' })
+      return 'written'
+    }
+    started()
+    await new Promise<void>((_, fail) =>
+      r.signal.addEventListener('abort', () => fail(new Error('interrupted')), { once: true }),
+    )
+  }
+  const a = await start(driver),
+    id = randomUUID(),
+    t = await a.create(repo, 'make x', id)
+  await reviewing
+  const candidate = t.jobs[0]!.sha
+  await a.close()
+  team = undefined
+  const b = await start(async (r) => {
+    if (!r.sessionId.startsWith('team-audit-')) return driver(r)
+    const result = (await invoke(r, 'inspect_candidate', { kind: 'read', path: 'x' })) as { sha: string }
+    expect(result.sha).toBe(candidate)
+    await invoke(r, 'record_audit', { outcome: 'accept', findings: 'Read x' })
+    return 'verified'
+  })
+  expect(b.get(id).paused).toBe(true)
+  b.resume(id)
+  await vi.waitFor(() => expect(b.get(id).jobs[0]?.stage).toBe('accepted'))
+  expect(workers).toBe(1)
+})
+
+it('exposes independent model settings via the workbench API and rejects unsupported role/effort combinations', async () => {
+  const srv = await startStandaloneServer({ port: 0, repoDir: repo, stateDir: state, liveAgents: false })
+  try {
+    const put = (role: string, selection: unknown) =>
+      fetch(srv.url + '/orchestrator/standalone/bridge/models', {
+        method: 'PUT',
+        headers: { 'x-orchestrator-request': '1', 'content-type': 'application/json' },
+        body: JSON.stringify({ role, selection }),
+      })
+    const saved = await put('auditor', selection('deepseek-flash', 'max'))
+    expect(saved.ok).toBe(true)
+    const config = (await saved.json()) as Record<string, unknown>
+    expect(config.auditor).toEqual(selection('deepseek-flash', 'max'))
+    expect(config.bridge).toEqual(selection('deepseek-v4-pro', 'low'))
+    expect((await put('auditor', selection('deepseek-flash', 'invented'))).ok).toBe(false)
+    expect((await put('bridge', { provider: 'human', model: 'human-operator' })).ok).toBe(false)
+  } finally {
+    await srv.stop()
+  }
+})
+
+it('accepts clarification while paused and sends revised acceptance criteria to the original worker on resume', async () => {
+  let owners: string[] = []
+  const teams = await start(async (r) => {
+    const payload = JSON.parse(r.messages[0]!.content[0]!.text!)
+    if (r.sessionId.startsWith('team-bridge-')) {
+      if (payload.current === 'create')
+        await invoke(r, 'assign_workers', { assignments: [{ title: 'greeting', acceptance: 'Write a greeting' }] })
+      if (payload.current === 'use hello')
+        await invoke(r, 'amend_assignment', { id: payload.work[0].id, requirements: 'Use hello' })
+      return 'acknowledged'
+    }
+    if (r.sessionId.startsWith('worker-')) {
+      owners.push(r.sessionId)
+      await invoke(r, 'edit_file', {
+        path: 'greeting',
+        content: payload.acceptance.includes('Use hello') ? 'hello' : 'hi',
+      })
+      return 'written'
+    }
+    const { text } = (await invoke(r, 'inspect_candidate', { kind: 'read', path: 'greeting' })) as { text: string }
+    await invoke(r, 'record_audit', {
+      outcome: text === 'hello' ? 'accept' : 'blocked',
+      findings: 'Need the requested wording',
+    })
+    return 'checked'
+  })
+  const id = randomUUID(),
+    t = await teams.create(repo, 'create', id)
+  await vi.waitFor(() => expect(t.paused && !teams.busy).toBe(true), { timeout: 8000 })
+  teams.message(id, 'use hello', randomUUID())
+  await vi.waitFor(() => expect(t.jobs[0]?.acceptance).toContain('Use hello'))
+  expect(owners).toHaveLength(1)
+  teams.resume(id)
+  await vi.waitFor(() => expect(t.jobs[0]?.stage).toBe('accepted'), { timeout: 8000 })
+  expect(owners).toHaveLength(2)
+  expect(new Set(owners).size).toBe(1)
+})
+
+it('returns a conflicting change to its own worker on the updated branch and audits the resolved content', async () => {
+  let started = 0,
+    release!: () => void
+  const together = new Promise<void>((r) => {
+    release = r
+  })
+  const owners = new Map<string, string>()
+  const teams = await start(async (r) => {
+    if (r.sessionId.startsWith('team-bridge-')) {
+      if (r.tools.has('assign_workers'))
+        await invoke(r, 'assign_workers', {
+          assignments: ['red', 'blue'].map((title) => ({ title, acceptance: 'Include ' + title })),
+        })
+      return 'OK'
+    }
+    const spec = JSON.parse(r.messages[0]!.content[0]!.text!)
+    if (r.sessionId.startsWith('worker-')) {
+      if (++started === 2) release()
+      await together
+      if (spec.feedback) {
+        expect(owners.get(spec.title)).toBe(r.sessionId)
+        const prior = (await invoke(r, 'previous_diff', {})) as { text: string }
+        expect(prior.text).toContain(spec.title)
+      }
+      owners.set(spec.title, r.sessionId)
+      await invoke(r, 'edit_file', { path: 'README.md', content: spec.feedback ? 'red blue\n' : spec.title + '\n' })
+      return 'implemented'
+    }
+    await invoke(r, 'inspect_candidate', { kind: 'read', path: 'README.md' })
+    await invoke(r, 'record_audit', { outcome: 'accept', findings: 'Read merged contents' })
+    return 'audited'
+  })
+  const id = randomUUID(),
+    t = await teams.create(repo, 'Add both colours', id)
+  await vi.waitFor(
+    () => {
+      expect(t.error).toBeUndefined()
+      expect(t.jobs.filter((j) => j.stage === 'accepted')).toHaveLength(2)
+    },
+    { timeout: 12000 },
+  )
+  expect(started).toBe(3)
+  expect(git(repo, 'show', t.branch + ':README.md')).toBe('red blue')
+})

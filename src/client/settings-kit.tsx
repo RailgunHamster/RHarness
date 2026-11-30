@@ -1,5 +1,5 @@
 /** Shared settings context, block draft hook, form controls, Source schema field renderer, and configuration history. */
-import { isConfigurableProvider } from '../app/model-profiles.ts'
+import { bridgeProviderAllowed, isConfigurableProvider, type BridgeRole } from '../app/model-profiles.ts'
 import { cloneElement, createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement,
   type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
@@ -141,6 +141,7 @@ export function VisualModelPicker({
   allowInherit = false,
   showRawInputs = false,
   alwaysShowEfforts = false,
+  bridgeRole,
   personalAssistant = false,
   labels,
 }: {
@@ -151,6 +152,7 @@ export function VisualModelPicker({
   allowInherit?: boolean
   showRawInputs?: boolean
   alwaysShowEfforts?: boolean
+  bridgeRole?: BridgeRole
   personalAssistant?: boolean
   labels: {
     provider: string
@@ -168,11 +170,11 @@ export function VisualModelPicker({
     onChange(provider.trim() || model.trim() || effort.trim() ? { provider, model, ...(effort ? { reasoningEffort: effort } : {}) } : null)
   }
 
-  const rawGroups = catalog?.groups.filter(g => isConfigurableProvider(g.id, personalAssistant)) ?? []
+  const rawGroups = catalog?.groups.filter(g => bridgeRole ? bridgeProviderAllowed(g.id,bridgeRole) : isConfigurableProvider(g.id, personalAssistant)) ?? []
   const groups = (() => {
     const p = current.provider.trim()
     const m = current.model.trim()
-    if (!p || !isConfigurableProvider(p, personalAssistant)) return rawGroups
+    if (!p || bridgeRole || !isConfigurableProvider(p, personalAssistant)) return rawGroups
     const existingGroup = rawGroups.find(g => g.id === p)
     if (!existingGroup) {
       if (p === 'anthropic' || p === 'antigravity') return rawGroups
@@ -361,6 +363,7 @@ export function ModelConfigModal({
   value,
   slotWindow,
   personalAssistant = false,
+  bridgeRole,
   allowInherit = false,
   lang = 'zh',
   labels,
@@ -372,6 +375,7 @@ export function ModelConfigModal({
   catalog: VisualModelCatalog | undefined
   value: RoleModel
   slotWindow?: SlotWindowDraft | undefined
+  bridgeRole?: BridgeRole
   personalAssistant?: boolean
   allowInherit?: boolean
   lang?: 'zh' | 'en'
@@ -556,7 +560,8 @@ export function ModelConfigModal({
           onChange={setDraftModel}
           allowInherit={allowInherit}
           showRawInputs={false}
-          alwaysShowEfforts
+          alwaysShowEfforts={!bridgeRole}
+          bridgeRole={bridgeRole}
           personalAssistant={personalAssistant}
           labels={labels}
         />

@@ -11,6 +11,8 @@ import { homedir } from 'node:os'
 import { basename, extname, join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
+import { BridgeTeams } from '../app/bridge-team.ts'
+import { z } from 'zod'
 import { createStandaloneHost, type RegisteredToolSpec } from '../app/standalone-host.ts'
 import { queuedStickerId } from '../app/session-events.ts'
 import { SettingsSchema } from '../policy.ts'
@@ -513,11 +515,18 @@ export function recoverStaleStateLock(stateDir: string): boolean {
   return false
 }
 
+const bridgeInput = z.object({ id:z.uuid(), text:z.string().trim().min(1) })
 export async function startStandaloneServer(options: StandaloneServerOptions = {}) {
   const port = options.port ?? (Number(process.env.DSH_SUPERAGENT_PORT ?? process.env.PORT ?? 4318) || 4318)
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
   const repoDir = resolve(options.repoDir ?? process.cwd())
   const liveAgents = options.liveAgents ?? true
+  let bridgeTeams: BridgeTeams | undefined
+  const teams = () => bridgeTeams ??= new BridgeTeams(stateDir, async req => {
+    if (options.driver) return options.driver(req)
+    if (!liveAgents) throw new Error('桥接团队需要可调用的模型')
+    return (await import('../app/local-drivers.ts')).runNativeModelTurn(req)
+  }, () => host.getCatalog(), () => Math.min(2, runtime.store.settings().executor.maxWorkers))
   const pullUrl = options.pullHub?.url ?? (liveAgents ? process.env.RHARNESS_PULL_HUB : undefined)
   let outboundStatus: 'connecting' | 'idle' | 'working' | 'retrying' = 'connecting'
   const outbound = pullUrl ? pullConfig(pullUrl, options.pullHub?.hubId ?? process.env.RHARNESS_PULL_HUB_ID ?? '') : undefined
@@ -2464,6 +2473,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   const isNodeBusyForUpdate = (): { busy: boolean; reasons: string[] } => {
     const reasons: string[] = []
+    if (bridgeTeams?.busy) reasons.push('桥接团队正在执行')
     if (summarizeSessionLiveRun(ASSISTANT_SESSION_ID)) reasons.push('个人助理正在回复')
     if (pendingFeishuDmQueue.length > 0) reasons.push('飞书流式卡片正在输出')
     if (runtime && summarizeSessionLiveRun(runtime.masterId)) reasons.push('Eval 正在评估')
@@ -2962,6 +2972,34 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }
       try {
         await runtime.ready
+
+        if (sub === 'bridge' && req.method === 'GET') {
+          sendJson(res, 200, { threads: teams().list(), models: teams().models }); return
+        }
+        if (sub === 'bridge/models' && req.method === 'PUT') {
+          sendJson(res, 200, await teams().configure(await readJsonBody(req))); return
+        }
+        if (sub === 'bridge' && req.method === 'POST') {
+          const b = bridgeInput.extend({ path: z.string().trim().min(1) }).parse(await readJsonBody(req))
+          const t=await teams().create(b.path,b.text,b.id)
+          sendJson(res, 201, teams().view(t.id)); return
+        }
+        const teamRoute = /^bridge\/([\da-f-]{36})(?:\/(messages|pause|resume))?$/.exec(sub)
+        if (teamRoute) {
+          const id = teamRoute[1]!, action = teamRoute[2]
+          if (req.method === 'GET' && !action) {
+            const after = Number(url.searchParams.get('after') ?? 0)
+            sendJson(res, 200, { thread:teams().view(id), events:teams().events(id, Number.isSafeInteger(after) ? after : 0, url.searchParams.get('log') ?? undefined) }); return
+          }
+          if (req.method === 'POST' && action) {
+            if (action === 'messages') {
+              const b = bridgeInput.parse(await readJsonBody(req))
+              teams().message(id,b.text,b.id)
+            } else if (action === 'pause') teams().pause(id)
+            else teams().resume(id)
+            sendJson(res, 200, {id}); return
+          }
+        }
 
         if (req.method === 'POST' && ['device-group/create','device-group/invite','device-group/join','device-group/retag'].includes(sub) && !localOperator) {
           sendJson(res, 403, { error: '请在此节点本机的 localhost 面板管理设备组。Open this node’s local panel to manage pairing.' }); return
@@ -6937,6 +6975,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     get runtime() { return runtime },
     host,
     stop: async () => {
+      await bridgeTeams?.close()
       pollStop.abort()
       await pollLoop
       clearInterval(stickerInterval)

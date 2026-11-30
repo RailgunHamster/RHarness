@@ -21,6 +21,12 @@
 .dt-workbench-grid > .dt-live-workspace { grid-column: 1; grid-row: 2; }
 .dt-standalone-management { grid-column: 1 / -1; grid-row: 1; width: 100%; margin: 0; scroll-margin-top: 68px; min-width: 0; }
 .dt-standalone-root[data-view-mode='workbench'] .dt-standalone-management { display: none; }
+.dt-standalone-root[data-view-mode='bridge-team'] .dt-panel-conversation, .dt-standalone-root[data-view-mode='bridge-team'] .dt-live-workspace { display: none; }
+.dt-bridge-team { display: grid; gap: 16px; min-width: 0; }
+.dt-bridge-team form, .dt-bridge-team label { display: grid; gap: 8px; }
+.dt-bridge-team form button { justify-self: end; }
+.dt-bridge-team pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dt-bridge-team .dt-msg-receipt { display: block; }
 .dt-standalone-root[data-view-mode='assistant'] .dt-workbench-grid > .dt-panel-conversation { display: none; }
 .dt-standalone-root[data-view-mode='clawfeed'] .dt-workbench-grid > .dt-panel-conversation, .dt-standalone-root[data-view-mode='clawfeed'] .dt-workbench-grid > .dt-live-workspace { display: none; }
 .dt-standalone-root[data-view-mode='rhtoolkit'] .dt-workbench-grid > .dt-panel-conversation, .dt-standalone-root[data-view-mode='rhtoolkit'] .dt-workbench-grid > .dt-live-workspace { display: none; }

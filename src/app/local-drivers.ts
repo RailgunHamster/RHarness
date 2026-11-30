@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
 import { discoverAntigravity, runAntigravityTurn } from './antigravity-driver.ts'
-import { isConfigurableProvider } from './model-profiles.ts'
+import { isConfigurableProvider, scopedSession } from './model-profiles.ts'
 import { discoverOllama, ollamaBase, runOllamaTurn } from './ollama-driver.ts'
 import { nativeModelQueue } from './model-queue.ts'
 import { codexTurnContent, dshTurnContent, localMessageImages } from './local-images.ts'
@@ -21,9 +21,6 @@ export type { LiveTraceStep } from './session-events.ts'
 
 const providerEndpoints = new Map<string, string>()
 
-function isPersonalAssistant(sessionId?: string) {
-  return sessionId === 'claw-assistant-main' || Boolean(sessionId?.startsWith('btw-'))
-}
 
 export function runNativeModelTurn(input: Parameters<typeof runDshTurn>[0]): Promise<string> {
   const endpoint = input.provider === 'ollama-local' ? new URL(ollamaBase()).origin : providerEndpoints.get(input.provider) ?? input.provider
@@ -533,7 +530,7 @@ export async function runCodexTurn(input: {
   onEvent?: (type: string, data: unknown) => void
 }): Promise<string> {
   input.signal.throwIfAborted()
-  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。请选择 Antigravity、DSH 或 Ollama 模型。')
+  if (scopedSession(input.sessionId)) throw new Error('此角色需要仅开放业务工具的模型驱动。请选择 Antigravity、DSH 或 Ollama 模型。')
   const command = findCodexExecutable()
   if (!command) throw new Error('Local codex executable not found')
 
@@ -743,7 +740,7 @@ export async function runDshTurn(input: {
   const configPath = join(temp, 'cordis.json')
   writeFileSync(configPath, '[]')
 
-  const isAssistantSession = isPersonalAssistant(input.sessionId)
+  const isAssistantSession = scopedSession(input.sessionId)
   const workspaceRoot = isAssistantSession ? join(temp, 'workspace') : input.cwd
   mkdirSync(workspaceRoot, { recursive: true })
   const isOrchestratorSession = Boolean(input.sessionId?.startsWith('orchestrator-'))
@@ -933,7 +930,7 @@ export function readLiveDshTrace(sessionId: string, cwd: string): LiveTraceStep[
   if (!cwd) return []
   // A cwd can host several sessions. Never scan unrelated dsh-turn-* directories by cwd alone.
   const temp = join(tmpdir(), `dsh-turn-session-${encodeURIComponent(sessionId)}`)
-  const workspaces = new Set(isPersonalAssistant(sessionId) ? [cwd, join(temp, 'workspace')] : [cwd])
+  const workspaces = new Set(scopedSession(sessionId) ? [cwd, join(temp, 'workspace')] : [cwd])
   const steps: LiveTraceStep[] = []
   for (const workspace of workspaces) {
     const slug = `--${workspace.replace(/[^A-Za-z0-9.]+/g, '-').replace(/^-+|-+$/g, '')}--`
@@ -982,7 +979,7 @@ export async function runCursorTurn(input: {
   onEvent?: (type: string, data: unknown) => void
 }): Promise<string> {
   input.signal.throwIfAborted()
-  if (isPersonalAssistant(input.sessionId)) throw new Error('个人助理需要仅开放业务工具的模型驱动。请选择 Antigravity、DSH 或 Ollama 模型。')
+  if (scopedSession(input.sessionId)) throw new Error('此角色需要仅开放业务工具的模型驱动。请选择 Antigravity、DSH 或 Ollama 模型。')
   if (localMessageImages(input.messages).length) throw new Error('This Cursor CLI adapter does not support image input; select Codex or an image-capable DSH model')
   const bundle = findCursorAgentBundle()
   const token = resolveCursorAuthToken()
