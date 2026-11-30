@@ -225,6 +225,18 @@ describe('provider event projections', () => {
     expect(JSON.stringify(events)).not.toContain('duplicate')
   })
 
+  it('retains terminal DSH failures even after partial text and clears a recovered error on completion', () => {
+    const collector = createDshEventCollector(sink().emit)
+    collector.sessionEvent({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Starting' }] } } })
+    collector.sessionEvent({ type: 'turn/end', data: { reason: { kind: 'error', error: { message: '402 balance exhausted' } } } })
+    expect(collector.failure?.message).toBe('402 balance exhausted')
+    collector.agentError(new Error('429 quota exhausted'))
+    expect(collector.failure?.message).toBe('429 quota exhausted')
+    collector.sessionEvent({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    expect(collector.failure).toBeUndefined()
+    collector.close()
+  })
+
   it('accepts block-only DSH replies, modern and legacy tool results without output truncation', () => {
     const { events, emit } = sink()
     const collector = createDshEventCollector(emit)

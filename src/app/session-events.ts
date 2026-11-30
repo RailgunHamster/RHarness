@@ -74,13 +74,22 @@ export function createAssistantPublisher(emit: Emit) {
 export function createDshEventCollector(emit: Emit) {
   const publisher = createAssistantPublisher(emit)
   const calls = new Map<string, string>()
+  let failure: Error | undefined
   let active: { id: string; turn?: number; step?: number; lastIndex: number; blocks: Map<number, string> } | undefined
   let serial = 0
   const body = () => [...(active?.blocks ?? [])].sort(([a], [b]) => a - b).map(([, text]) => text).join('')
   return {
+    get failure() { return failure },
+    agentError(error: unknown) {
+      failure = error instanceof Error ? error : new Error(String(record(error).message ?? error))
+    },
     sessionEvent(event: { type: string; data?: unknown; seq?: number }) {
       const data = record(event.data)
-      if (event.type === 'step/start') {
+      if (event.type === 'turn/end') {
+        const reason = data.reason
+        if (reason?.kind === 'error') failure ??= new Error(String(reason.error?.message ?? reason.error?.code ?? 'DSH turn failed'))
+        else if (reason?.kind === 'completed') failure = undefined
+      } else if (event.type === 'step/start') {
         emit(event.type, { turn: data.turn, step: data.step })
       } else if (event.type === 'tool/call') {
         const toolCallId = data.callId ?? data.toolCallId
