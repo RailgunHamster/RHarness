@@ -11,6 +11,7 @@ import {
   type VisualModelCatalog,
 } from './settings-kit.tsx'
 import { PanelConversation } from './standalone-composer.tsx'
+import { BridgeTeamView } from './bridge-team.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
@@ -3096,7 +3097,8 @@ export function StandaloneRoot() {
           </div>
           <PipelineAuditSection rows={pipelineRows} lang={lang} onInspectSession={id => { handleInspectSession(id) }} />
         </section>}
-        <div className="dt-management-suite" hidden={viewMode === 'pipeline' || viewMode === 'memory-library' || viewMode === 'siyuan-kb' || viewMode === 'persona-ambient' || viewMode === 'plugin-center' || viewMode === 'live-inspector' || viewMode === 'assistant' || viewMode === 'clawfeed' || viewMode === 'rhtoolkit'}>
+        {viewMode === 'bridge-team' && <BridgeTeamView lang={lang} />}
+        <div className="dt-management-suite" hidden={viewMode === 'bridge-team' || viewMode === 'pipeline' || viewMode === 'memory-library' || viewMode === 'siyuan-kb' || viewMode === 'persona-ambient' || viewMode === 'plugin-center' || viewMode === 'live-inspector' || viewMode === 'assistant' || viewMode === 'clawfeed' || viewMode === 'rhtoolkit'}>
           <App t={t} openSession={async id => setActiveSession(id)} deploymentForm={undefined}
             renderSessionActivity={id => <TicketActivity key={id} sessionId={id} lang={lang} />} />
         </div>

@@ -336,6 +336,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/worktree-merge.ts` | Inspects a Ticket's isolated Git worktree branch and merges its commits back into the main repository branch |
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
+| `src/app/bridge-team.ts` | Persistent bridge dialogue, parallel assignments, independent review and targeted rework |
+| `src/app/bridge-repository.ts` | Isolated worker checkouts, candidate integration, read-only inspection and offline audit checks |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |
@@ -407,6 +409,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
+| `src/client/bridge-team.tsx` | Bridge chat, model settings and assignment audit history |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |
 | `src/client/ui-slots.tsx` | First-class UI slot plugin registry (`BUILTIN_UI_VIEW_SLOTS`) and the Claw Personal Assistant window with one-way verbatim engineering handoff cards |
 | `src/client/scheduled-reviews.tsx` | Schedule, pause and resume recurring or one-time reviews |
@@ -494,6 +497,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/persona-ambient.spec.tsx` | Persona presets & prompt, sticker gallery file CRUD and marker/cooldown policy, persona learning extraction/dedupe, lunar/solar-term/weather/news ambient helpers, Assistant-only persona tools, and the 🎭 Persona/Sticker/Learning/Home-City workbench UI |
 | `tests/panel-draft.spec.ts` | Text and preference storage recovery, topic/path isolation, corrupt/unavailable storage and ordered image transactions; generic field drafts and the global input-draft safety net (save-on-type, refill-after-remount, programmatic-clear sync) |
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
+| `tests/bridge-team.spec.ts` | Bridge dispatch, version-bound independent audits, rework, recovery and role selection |
 | `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |
 | `tests/standalone-events.spec.ts` | Incremental event cursors, live provider text/tool collectors, full-body trace snapshots, privacy, deduplication and session-isolated DSH log fallback |
 | `tests/worktree-merge.spec.ts` | Ticket Git worktree inspection and one-click merge into the main repository branch |
