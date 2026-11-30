@@ -1482,16 +1482,16 @@ export function buildPluginCatalog(input: {
     {
       id: 'dsh-multi-driver',
       packageName: '@rharness/plugin-multi-driver',
-      title: { zh: '多模型宿主驱动与人工控制台 (DSH / Codex / Claude / Cursor / Human)', en: 'Multi-Provider Session Host & Human Console' },
+      title: { zh: '多模型宿主驱动与人工控制台 (DSH / Antigravity / Cursor / Human)', en: 'Multi-Provider Session Host & Human Console' },
       description: {
-        zh: '统一 Session 宿主协议，支持为不同角色分别选择 DSH、Codex app-server、Claude、Cursor CLI 或人工通过调试控制台扮演角色。',
-        en: 'Unified multi-provider session driver supporting DSH, Codex, Claude, Cursor CLI, and Human console actors.',
+        zh: '统一 Session 宿主协议，支持为不同角色分别选择 DSH、Antigravity CLI、Cursor CLI 或人工通过调试控制台扮演角色。',
+        en: 'Unified multi-provider session driver supporting DSH, Antigravity CLI, Cursor CLI, and Human console actors.',
       },
       category: 'core',
       enabled: true,
       canToggle: false,
       roles: ['assistant', 'orchestrator', 'worker', 'ui-slot'],
-      tools: ['runDshTurn', 'runCodexTurn', 'runCursorTurn'],
+      tools: ['runDshTurn', 'runAntigravityTurn', 'runCursorTurn'],
       uiSlot: 'modal: 调试控制台 (Session Console)',
     },
     {

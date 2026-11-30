@@ -1574,7 +1574,7 @@ export function PersonalAssistantSlotView(props: {
                 {matchedAssistantSlot.label} ({matchedAssistantSlot.startTime}→{matchedAssistantSlot.endTime})
               </Tag>
             )}
-            {['codex', 'cursor'].includes(activeAssistantModel?.provider ?? '') && (
+            {['codex', 'cursor', 'antigravity'].includes(activeAssistantModel?.provider ?? '') && (
               <p className="dt-error" role="alert">{lang === 'zh'
                 ? '当前时段的个人助理使用了工程 CLI。请在「模型配置」中为个人助理选择 DSH 或 Ollama 模型，以启用受限业务工具。'
                 : 'The assistant is scheduled to use an engineering CLI. Select a DSH or Ollama model in model settings to enable its scoped tools.'}</p>

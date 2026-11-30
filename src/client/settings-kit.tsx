@@ -169,9 +169,10 @@ export function VisualModelPicker({
   const groups = (() => {
     const p = current.provider.trim()
     const m = current.model.trim()
-    if (!p) return rawGroups
+    if (!p || ['codex', 'claude', 'codex-cli', 'claude-cli'].includes(p)) return rawGroups
     const existingGroup = rawGroups.find(g => g.id === p)
     if (!existingGroup) {
+      if (p === 'anthropic' || p === 'antigravity') return rawGroups
       return [
         ...rawGroups,
         {
@@ -198,7 +199,9 @@ export function VisualModelPicker({
   const shownModels = activeGroup?.models ?? models
   const selectedModel = shownModels.find(model => model.id === (current.model.trim() || (!current.provider.trim() ? fallback?.model : '')))
   const rawEfforts = (models.find(model => model.id === current.model.trim()) ?? selectedModel)?.reasoning?.efforts ?? []
-  const efforts = rawEfforts.length > 0 ? rawEfforts : (alwaysShowEfforts ? DEFAULT_EFFORTS : [])
+  // agy lists effort variants as separate model IDs.
+  const showFallbackEfforts = alwaysShowEfforts && activeProviderId !== 'antigravity'
+  const efforts = rawEfforts.length > 0 ? rawEfforts : (showFallbackEfforts ? DEFAULT_EFFORTS : [])
 
   const input = (name: keyof typeof current, label: string, placeholder: string) => <Field label={label}>
     <Input spellCheck={false} placeholder={placeholder} value={current[name]}
@@ -279,7 +282,7 @@ export function VisualModelPicker({
                   aria-selected={selected}
                   className="dt-model-item"
                   onClick={() => {
-                    const keepEffort = effortList.some(e => e.id === current.effort) || (alwaysShowEfforts && current.effort)
+                    const keepEffort = effortList.some(e => e.id === current.effort) || (showFallbackEfforts && current.effort)
                       ? current.effort
                       : (model.reasoning?.defaultEffort ?? '')
                     set({ provider: activeProviderId, model: model.id, effort: keepEffort })
