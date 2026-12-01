@@ -170,6 +170,10 @@ function withTeamHistory<T>(stateDir: string, read: (db: DatabaseSync) => T): T 
   }
 }
 
+function hasTeamReplicas(db: DatabaseSync) {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='replica_teams'").get()
+}
+
 function teamMessage(e: BridgeEvent): Message {
   return {
     id: String(e.seq),
@@ -248,6 +252,7 @@ export class ConversationHistory {
   constructor(
     private readonly stateDir: string,
     private readonly resident: (id: string) => StandaloneSessionRecord | undefined,
+    private readonly replicaOwners: () => string[] = () => [],
   ) {
     this.sessionDir = join(stateDir, 'sessions')
   }
@@ -330,14 +335,25 @@ export class ConversationHistory {
       }
     }
     if (allowed.includes('teamwork')) {
-      const teams = withTeamHistory(this.stateDir, (db) =>
-        db
+      const teams = withTeamHistory(this.stateDir, (db) => {
+        const rows = db
           .prepare(
             `SELECT id, json_extract(state,'$.title') title,
         json_extract(state,'$.root') root, (SELECT at FROM events WHERE team=teams.id ORDER BY seq DESC LIMIT 1) at FROM teams`,
           )
-          .all(),
-      )
+          .all()
+        const owners = this.replicaOwners()
+        if (owners.length && hasTeamReplicas(db)) {
+          const used = new Set(rows.map(r => r.id))
+          for (const row of db.prepare(`SELECT id,owner,json_extract(state,'$.title') title,json_extract(state,'$.root') root,
+            (SELECT at FROM replica_events e WHERE e.owner=t.owner AND e.team=t.id ORDER BY seq DESC LIMIT 1) at
+            FROM replica_teams t WHERE owner IN (SELECT value FROM json_each(?)) ORDER BY owner`).all(JSON.stringify(owners))) {
+            rows.push({ ...row, id: used.has(row.id) ? row.owner + ':' + row.id : String(row.id) })
+            used.add(row.id)
+          }
+        }
+        return rows
+      })
       for (const row of teams ?? [])
         items.push(
           summary('teamwork', String(row.id), String(row.title), row.at ? String(row.at) : undefined, String(row.root)),
@@ -357,25 +373,34 @@ export class ConversationHistory {
   ) {
     if (source === 'teamwork') {
       return withTeamHistory(this.stateDir, (db) => {
-        const state = db.prepare('SELECT state FROM teams WHERE id=?').get(key)
+        let state = db.prepare('SELECT state FROM teams WHERE id=?').get(key)
+        let table = 'events', filter = 'team=?', bindings = [key]
+        if (!state && hasTeamReplicas(db)) {
+          const scoped = /^([a-f0-9]{64}):(.+)$/.exec(key)
+          const id = scoped?.[2] ?? key
+          const owners = this.replicaOwners().filter(owner => !scoped || owner === scoped[1])
+          state = db.prepare('SELECT state,owner FROM replica_teams WHERE id=? AND owner IN (SELECT value FROM json_each(?)) ORDER BY owner LIMIT 1')
+            .get(id, JSON.stringify(owners))
+          if (state) { table = 'replica_events'; filter = 'team=? AND owner=?'; bindings = [id, String(state.owner)] }
+        }
         if (!state) return
         const t: BridgeThread = JSON.parse(String(state.state))
-        const latest = db.prepare('SELECT at FROM events WHERE team=? ORDER BY seq DESC LIMIT 1').get(key)
+        const latest = db.prepare(`SELECT at FROM ${table} WHERE ${filter} ORDER BY seq DESC LIMIT 1`).get(...bindings)
         if (
           after !== null &&
           (!/^\d+$/.test(after) ||
             !Number.isSafeInteger(Number(after)) ||
-            !db.prepare('SELECT 1 FROM events WHERE team=? AND seq=? AND ' + publicTeamEvents).get(key, Number(after)))
+            !db.prepare(`SELECT 1 FROM ${table} WHERE ${filter} AND seq=? AND ${publicTeamEvents}`).get(...bindings, Number(after)))
         )
           return 'stale' as const
         const boundary = descending ? 'seq < ?' : 'seq > ?'
         const rows = db
           .prepare(
-            `SELECT seq,at,role,kind,job,text FROM events WHERE team=? AND ${boundary} AND ${publicTeamEvents}
+            `SELECT seq,at,role,kind,job,text FROM ${table} WHERE ${filter} AND ${boundary} AND ${publicTeamEvents}
           AND instr(lower(text),lower(?)) > 0 ORDER BY seq ${descending ? 'DESC' : 'ASC'} LIMIT ?`,
           )
           .all(
-            key,
+            ...bindings,
             Number(after ?? (descending ? Number.MAX_SAFE_INTEGER : 0)),
             query,
             limit + 1,

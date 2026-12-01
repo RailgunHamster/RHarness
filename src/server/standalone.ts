@@ -12,6 +12,7 @@ import { basename, extname, join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { BridgeTeams } from '../app/bridge-team.ts'
+import { exchangeTeamHistory, receiveTeamHistory } from '../app/teamwork-sync.ts'
 import { z } from 'zod'
 import { createStandaloneHost, type RegisteredToolSpec } from '../app/standalone-host.ts'
 import { queuedStickerId } from '../app/session-events.ts'
@@ -1035,6 +1036,42 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     return [identity.publicKeyB64, ...(packet ? verifyAndExtractGroupMembers(packet).map(member => member.publicKeyB64) : [])]
   }
 
+  const teamMembers = () => {
+    const packet = runtime.store.get(KV.deviceGroup.packet)
+    if (!packet) return []
+    const self = runtime.store.get(KV.deviceGroup.identity)?.deviceId
+    return verifyAndExtractGroupMembers(packet).filter(m => m.deviceId !== self)
+  }
+  const teamEndpoints = (m: ReturnType<typeof teamMembers>[number]) =>
+    [...new Set([...(m.endpoints.filter(ep => {
+      try { return m.tailscaleIps?.includes(new URL(ep).hostname) } catch { return false }
+    })), ...m.endpoints])].filter(ep => /^https?:\/\//i.test(ep))
+  const workingTeamEndpoints = new Map<string, string>()
+  const teamOrigins = () => teamMembers().map(m => ({ deviceId: m.deviceId, name: m.deviceName,
+    url: workingTeamEndpoints.get(m.deviceId) ?? teamEndpoints(m)[0] }))
+  const teamSyncStop = new AbortController()
+  const teamSyncJobs = new Map<string, Promise<void>>()
+  const syncTeamwork = () => {
+    if (teamSyncStop.signal.aborted) return
+    for (const peer of teamMembers()) {
+      if (teamSyncJobs.has(peer.deviceId)) continue
+      const sync = async () => {
+        const endpoints = teamEndpoints(peer)
+        const working = workingTeamEndpoints.get(peer.deviceId)
+        if (working && endpoints.includes(working)) endpoints.unshift(working)
+        for (const endpoint of new Set(endpoints)) {
+          if (teamSyncStop.signal.aborted) return
+          try {
+            await exchangeTeamHistory(getDeviceIdentity(), peer, teams().replica, endpoint, teamSyncStop.signal)
+            workingTeamEndpoints.set(peer.deviceId, endpoint)
+            return
+          } catch { /* Retry the other signed addresses, then the next scheduled round. */ }
+        }
+      }
+      teamSyncJobs.set(peer.deviceId, sync().finally(() => teamSyncJobs.delete(peer.deviceId)))
+    }
+  }
+
   const syncStickers = () => {
     if (stickerJob || stickerStop.signal.aborted || !runtime || isLocalDataCenter() || !isPluginEnabled('dsh-assistant-persona')) return stickerJob
     const packet = runtime.store.get(KV.deviceGroup.packet)
@@ -1362,7 +1399,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       return out
     },
   })
-  const conversationHistory = new ConversationHistory(stateDir, host.residentSession)
+  const conversationHistory = new ConversationHistory(stateDir, host.residentSession, () => teamMembers().map(m => m.deviceId))
   if (liveAgents) {
     void host.getCatalog().catch(() => {})
   }
@@ -2967,7 +3004,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
       const isLanWorkerCall =
-        sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' ||
+        sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' ||
         sub === 'personal-skills/execute' ||
         sub === 'browser/status' ||
         sub === 'clawfeed/ingest' ||
@@ -2995,8 +3032,23 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           await conversationHistory.serve(req, res, url, localOperator, runtime.store)
           return
         }
+        if (sub === 'bridge/replica' && req.method === 'POST') {
+          const envelope = await readJsonBody(req, 32 * 1024 * 1024)
+          const result = receiveTeamHistory(getDeviceIdentity(), teamMembers(), () => teams().replica, envelope)
+          if (!result) { sendJson(res, 403, { error: 'A paired Teamwork signature is required' }); return }
+          sendJson(res, 200, result); return
+        }
         if (sub === 'bridge' && req.method === 'GET') {
-          sendJson(res, 200, { threads: teams().list(), models: teams().models }); return
+          const service = teams()
+          sendJson(res, 200, { threads: [...service.list(), ...service.replica.list(teamOrigins())], models: service.models }); return
+        }
+        const replicaRoute = /^bridge\/replicas\/([a-f\d]{64})\/([\da-f-]{36})$/.exec(sub)
+        if (replicaRoute && req.method === 'GET') {
+          const origin = teamOrigins().find(o => o.deviceId === replicaRoute[1])
+          const after = z.coerce.number().int().nonnegative().parse(url.searchParams.get('after') ?? 0)
+          const copy = origin && teams().replica.read(origin.deviceId, replicaRoute[2]!, after)
+          if (!copy) { sendJson(res, 404, { error: '工作组对话不存在' }); return }
+          sendJson(res, 200, { ...copy, origin }); return
         }
         if (sub === 'bridge/models' && req.method === 'PUT') {
           sendJson(res, 200, await teams().configure(await readJsonBody(req))); return
@@ -6990,6 +7042,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const pollStop = new AbortController()
+  const teamSyncTimer = liveAgents ? setInterval(syncTeamwork, 8000) : undefined
+  teamSyncTimer?.unref()
+  if (liveAgents) syncTeamwork()
   const poll = outbound && createWorkerPoll(outbound, getDeviceIdentity, trustedPeers, receipts, runRemote)
   const pollLoop = poll && (async () => {
     let interval = 0
@@ -7015,6 +7070,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     get runtime() { return runtime },
     host,
     stop: async () => {
+      clearInterval(teamSyncTimer)
+      teamSyncStop.abort()
+      await Promise.allSettled(teamSyncJobs.values())
       await bridgeTeams?.close()
       pollStop.abort()
       await pollLoop

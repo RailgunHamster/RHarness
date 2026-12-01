@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import type { BridgeThreadView as BridgeThread, BridgeEvent, TeamRun, TeamActivityEvent } from '../app/bridge-team.ts'
 import type { BridgeModels, BridgeRole } from '../app/model-profiles.ts'
+import type { TeamOrigin } from '../app/teamwork-replica.ts'
 import { Button, Icon, Input, Modal, StateDot, Tag, type IconName } from './controls.tsx'
 import { InlineLiveAgentBubble } from './ui-slots.tsx'
 import { ModelConfigModal, formatModelSummary } from './settings-kit.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { formatSmartTimestamp, standaloneFetch } from './standalone-api.ts'
 
-type Summary = Pick<BridgeThread, 'id' | 'title' | 'branch' | 'paused'>
+type Summary = Pick<BridgeThread, 'id' | 'title' | 'branch' | 'paused'> & { origin?: TeamOrigin }
 type Index = { threads: Summary[]; models: BridgeModels }
+const teamKey = (t: Summary) => t.origin ? 'replicas/' + t.origin.deviceId + '/' + t.id : t.id
+export function linkedTeamId() {
+  return typeof window !== 'undefined' && /^#teamwork\/([a-f\d-]{36})$/i.exec(window.location.hash)?.[1] || ''
+}
 const roleNames = {
   bridge: ['协调员', 'Coordinator'],
   worker: ['执行员', 'Worker'],
@@ -110,7 +115,7 @@ function Assignments({
   thread: BridgeThread
   events: BridgeEvent[]
   lang: 'zh' | 'en'
-  inspect: (target: RoleTarget) => void
+  inspect?: (target: RoleTarget) => void
 }) {
   const zh = lang === 'zh'
   const jobs = thread.jobs
@@ -175,14 +180,14 @@ function Assignments({
                   </>
                 )}
                 {j.reviewed && <code>{j.reviewed}</code>}
-                <div className="dt-row-buttons">
+                {inspect && <div className="dt-row-buttons">
                   <Button size="sm" variant="outline" onClick={() => inspect({ role: 'worker', job: j.id })}>
                     {zh ? '执行员活动' : 'Worker activity'}
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => inspect({ role: 'auditor', job: j.id })}>
                     {zh ? '审计员活动' : 'Auditor activity'}
                   </Button>
-                </div>
+                </div>}
                 {events
                   .filter((e) => e.job === j.id)
                   .map((e) => (
@@ -193,7 +198,7 @@ function Assignments({
                       <pre>{e.text}</pre>
                     </details>
                   ))}
-                <ExecutionLog team={thread.id} job={j.id} zh={zh} />
+                {inspect && <ExecutionLog team={thread.id} job={j.id} zh={zh} />}
               </div>
             </details>
           ))}
@@ -558,6 +563,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
   const [updating, setUpdating] = useState(false)
   const [savingModel, setSavingModel] = useState(false)
   const [connectionError, setConnectionError] = useState('')
+  const [indexError, setIndexError] = useState('')
   const [refresh, setRefresh] = useState(0)
   const [attempt, setAttempt] = useState(0)
   const lastRequest = useRef({ key: '', id: '' })
@@ -567,20 +573,31 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
   const initialSelection = useRef(true)
   useEffect(() => {
     const abort = new AbortController()
-    standaloneFetch<Index>('bridge', 'GET', undefined, abort.signal)
-      .then((data) => {
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      try {
+        const data = await standaloneFetch<Index>('bridge', 'GET', undefined, abort.signal)
         if (!abort.signal.aborted) {
+          setIndexError('')
           setIndex(data)
           if (initialSelection.current) {
-            select(data.threads[0]?.id ?? '')
-            initialSelection.current = false
+            const linked = linkedTeamId()
+            const first = linked ? data.threads.find(t => t.id === linked) : data.threads[0]
+            if (first || !linked) {
+              select(first ? teamKey(first) : '')
+              initialSelection.current = false
+            }
+          } else {
+            select(prev => prev.startsWith('replicas/') && !data.threads.some(t => teamKey(t) === prev) ? '' : prev)
           }
         }
-      })
-      .catch((e) => {
-        if (!abort.signal.aborted) setError(String(e))
-      })
-    return () => abort.abort()
+      } catch (e) {
+        if (!abort.signal.aborted) setIndexError(String(e))
+      }
+      if (!abort.signal.aborted) timer = setTimeout(poll, 5000)
+    }
+    void poll()
+    return () => { abort.abort(); clearTimeout(timer) }
   }, [attempt])
   useEffect(() => {
     cursor.current = 0
@@ -608,8 +625,8 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
         setThread(data.thread)
         if (data.thread.active?.length) delay = 750
         setIndex((prev) =>
-          prev?.threads.some((t) => t.id === id && t.title !== data.thread.title)
-            ? { ...prev, threads: prev.threads.map((t) => (t.id === id ? { ...t, title: data.thread.title } : t)) }
+          prev?.threads.some((t) => teamKey(t) === id && t.title !== data.thread.title)
+            ? { ...prev, threads: prev.threads.map((t) => (teamKey(t) === id ? { ...t, title: data.thread.title } : t)) }
             : prev,
         )
         if (data.events.length) {
@@ -632,7 +649,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
     if (feed.current && followLatest.current) feed.current.scrollTop = feed.current.scrollHeight
   }, [events])
   async function send() {
-    if (!text.trim() || sending || (!id && !path.trim())) return
+    if (remote || !text.trim() || sending || (!id && !path.trim())) return
     setSending(true)
     setError('')
     const key = JSON.stringify([id, path, text])
@@ -679,7 +696,9 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
     }
   }
 
-  const current = thread?.id === id ? thread : undefined
+  const remote = id.startsWith('replicas/')
+  const origin = index?.threads.find(t => teamKey(t) === id)?.origin
+  const current = thread?.id === id.split('/').at(-1) ? thread : undefined
   const messages = current ? events.filter((e) => e.kind === 'message' || e.kind === 'preflight') : []
   const failure = current?.failedTurn
   const missingFile = /ENOENT|File not found/i.test(current?.error ?? '')
@@ -706,8 +725,8 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
             >
               <option value="">{zh ? '新对话' : 'New conversation'}</option>
               {index.threads.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.title}
+                <option key={teamKey(t)} value={teamKey(t)}>
+                  {t.title}{t.origin && ' · ' + t.origin.name}
                 </option>
               ))}
             </select>
@@ -718,10 +737,10 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
         )}
       </header>
 
-      {(error || connectionError) && (
+      {(error || connectionError || indexError) && (
         <div className="tw-notice" role="alert">
           <Icon name="alert" />
-          <div>{error || connectionError}</div>
+          <div>{error || connectionError || indexError}</div>
           <Button
             size="sm"
             variant="outline"
@@ -736,6 +755,19 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
         </div>
       )}
 
+      {remote && origin && (
+        <div className="tw-notice" role="status">
+          <Icon name="history" size={19} />
+          <div>
+            <strong>{zh ? '同步自 ' : 'Synced from '}{origin.name}</strong>
+            <p>{zh ? '可在这里阅读对话和工单进度。要发消息或查看实时角色活动，请打开来源节点。'
+              : 'Read the conversation and assignments here. Open the source node to send a message or inspect live activity.'}</p>
+          </div>
+          {origin.url && <a className="dt-btn dt-btn-outline dt-btn-sm" href={origin.url + '/#teamwork/' + id.split('/').at(-1)}>
+            {zh ? '在来源节点继续' : 'Continue on source node'}
+          </a>}
+        </div>
+      )}
       {current?.paused && (
         <div className="tw-notice" role="status">
           <Icon name="pause" size={19} />
@@ -759,7 +791,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
                   : 'Resuming checks the repository and verification environment before starting the worker.'}
               </p>
             )}
-            {current.blockedJob && (
+            {current.blockedJob && !remote && (
               <details>
                 <summary>{zh ? '工单选错了仓库？' : 'Wrong repository for this assignment?'}</summary>
                 <form
@@ -785,7 +817,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
                 </form>
               </details>
             )}
-            {failure && (
+            {failure && !remote && (
               <p>
                 {missingFile
                   ? zh
@@ -797,7 +829,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
               </p>
             )}
           </div>
-          <div className="dt-row-buttons">
+          {!remote && <div className="dt-row-buttons">
             {failure && !missingFile && (
               <Button variant="outline" size="sm" disabled={!index || locked} onClick={() => setEdit(failure.role)}>
                 {zh ? '更换模型' : 'Change model'}
@@ -812,7 +844,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
             >
               {current.blockedJob ? (zh ? '重新审计' : 'Retry audit') : zh ? '继续' : 'Resume'}
             </Button>
-          </div>
+          </div>}
         </div>
       )}
 
@@ -820,7 +852,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
         <section className="tw-card tw-chat" aria-labelledby="tw-chat-title">
           <header className="tw-card-head">
             <div>
-              {current ? (
+              {current && remote ? <h3 id="tw-chat-title">{current.title}</h3> : current ? (
                 <RenameConversation
                   key={current.id}
                   thread={current}
@@ -867,7 +899,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
                 )
               )}
             </div>
-            {current && !current.paused && (
+            {current && !current.paused && !remote && (
               <Button
                 variant="outline"
                 size="sm"
@@ -911,7 +943,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
           {current?.active?.map((run) => (
             <RunBubble key={run.role + '/' + run.job} run={run} thread={current} lang={lang} inspect={setInspect} />
           ))}
-          <form
+          {!remote && <form
             className="tw-compose"
             onSubmit={(e) => {
               e.preventDefault()
@@ -967,11 +999,11 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
                     : 'Start conversation'}
               <Icon name="chevron-right" size={15} />
             </Button>
-          </form>
+          </form>}
         </section>
 
         <aside className="tw-sidebar">
-          {current && (
+          {current && !remote && (
             <section className="tw-card" aria-labelledby="tw-role-activity">
               <h3 id="tw-role-activity">{zh ? '角色活动' : 'Role activity'}</h3>
               <div className="tw-role-nav">
@@ -989,9 +1021,9 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
               </div>
             </section>
           )}
-          {current && <Assignments thread={current} events={events} lang={lang} inspect={setInspect} />}
+          {current && <Assignments thread={current} events={events} lang={lang} inspect={remote ? undefined : setInspect} />}
 
-          <section className="tw-card" aria-labelledby="tw-models">
+          {!remote && <section className="tw-card" aria-labelledby="tw-models">
             <div className="tw-section-head">
               <h3 id="tw-models">{zh ? '角色与模型' : 'Roles and models'}</h3>
               <Icon name="settings" />
@@ -1020,8 +1052,8 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
                 <Icon name="chevron-right" size={15} />
               </button>
             ))}
-          </section>
-          {current && (
+          </section>}
+          {current && !remote && (
             <section key={current.id} className="tw-card tw-records">
               <h3>{zh ? '运行记录' : 'Run history'}</h3>
               {current.usage && (

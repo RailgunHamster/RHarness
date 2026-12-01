@@ -29,6 +29,7 @@ import {
 import { estimateTokenCount } from './runtime-guard-plugin.ts'
 import { assistantText } from './session-events.ts'
 import { TeamWorkspace } from './teamwork-preflight.ts'
+import { TeamworkReplica } from './teamwork-replica.ts'
 
 type Driver = NonNullable<StandaloneHostOptions['driver']>
 type Stage = 'queued' | 'working' | 'review' | 'auditing' | 'publishing' | 'accepted'
@@ -198,6 +199,7 @@ function tool<T extends z.ZodObject>(
 /** Persists bridge conversations and schedules isolated worker and audit turns against pinned Git revisions. */
 export class BridgeTeams {
   private db: DatabaseSync
+  readonly replica: TeamworkReplica
   private threads = new Map<string, BridgeThread>()
   private runs = new Map<string, { controller: AbortController; done: Promise<void>; activity: TeamRun }>()
   private closing = false
@@ -214,6 +216,7 @@ export class BridgeTeams {
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, team TEXT NOT NULL, at TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, job TEXT NOT NULL, text TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS team_events ON events(team,seq);
       CREATE TABLE IF NOT EXISTS inputs(team TEXT, id TEXT, PRIMARY KEY(team,id));`)
+    this.replica = new TeamworkReplica(this.db, id => this.view(id))
     for (const row of this.db.prepare('SELECT state FROM teams ORDER BY rowid').all()) {
       const thread: BridgeThread = JSON.parse(String(row.state))
       this.threads.set(thread.id, thread)
