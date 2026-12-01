@@ -1,6 +1,7 @@
 /** Inline local conversation with topic sidebar, per-message ticket receipt cards, persistent drafts, and image input. */
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button, Input, Modal, StateDot, Switch, Tag } from './controls.tsx'
+import { MessageApprovals, useMessageApprovals } from './workspace-records.tsx'
 import { MarkdownText as MarkdownLite } from './markdown-view.tsx'
 import {
   formatSmartTimestamp,
@@ -399,6 +400,7 @@ function ConversationForm({
   const [error, setError] = useState('')
   const [messages, setMessages] = useState<PanelMessage[]>([])
   const [receipts, setReceipts] = useState<Record<string, PanelMessageReceipt>>({})
+  const approvals = useMessageApprovals('panel:' + conversation)
   const [liveRuns, setLiveRuns] = useState<LiveSessionRunInfo[]>([])
   const [loaded, setLoaded] = useState(false)
   const [refresh, setRefresh] = useState(0)
@@ -610,6 +612,7 @@ function ConversationForm({
             </div>
           </div>
           <MarkdownLite text={message.text} />
+          <MessageApprovals items={approvals.get(message.id)} lang={lang} />
           <div className="dt-image-previews">{message.content?.filter(part => part.type === 'image').map((image, index) => <a key={index}
             href={imageSource(image)} download={image.name || 'image'} title={lang === 'zh' ? '下载原图' : 'Download original'}>
             <img src={imageSource(image)} alt={image.name || (lang === 'zh' ? '图片' : 'Image')} loading="lazy" /></a>)}</div>
@@ -698,6 +701,7 @@ function ConversationForm({
               )}
               <div className="dt-panel-message" data-bot={!!fullMsg.bot}>
                 <MarkdownLite text={fullMsg.text} />
+                <MessageApprovals items={approvals.get(fullMsg.id)} lang={lang} beforeOpen={() => setFullscreenMsgId(null)} />
                 <div className="dt-image-previews">
                   {fullMsg.content?.filter(part => part.type === 'image').map((image, index) => (
                     <a key={index} href={imageSource(image)} download={image.name || 'image'} title={lang === 'zh' ? '下载原图' : 'Download original'}>

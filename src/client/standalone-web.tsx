@@ -13,7 +13,7 @@ import {
 import { PanelConversation } from './standalone-composer.tsx'
 import { BridgeTeamView } from './bridge-team.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
-import { WorkspaceDocuments } from './workspace-records.tsx'
+import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
 import { readTextDraft, useGlobalInputDrafts, useTextDraft, writeTextDraft } from './panel-draft.ts'
 import { LiveWorkspace, SessionActivity, useLiveSession } from './standalone-activity.tsx'
@@ -2628,7 +2628,12 @@ export function StandaloneRoot() {
   const [nodesModalOpen, setNodesModalOpen] = useState(false)
   const [profilesModalOpen, setProfilesModalOpen] = useState(false)
   const [mdReaderTarget, setMdReaderTarget] = useState<{ path: string; line?: number }>()
-  const [workspaceOpen, setWorkspaceOpen] = useState(false)
+  const [workspaceSelection, setWorkspaceSelection] = useState<string | null>(null)
+  const inbox = useWorkspaceInbox(workspaceSelection !== null)
+  const approvals = useMemo(() => ({ pending: inbox.items.filter(item => item.state === 'review'), open: setWorkspaceSelection }), [inbox.items])
+  const pendingApprovals = approvals.pending
+  const approvalButton = <WorkspaceApprovalButton count={pendingApprovals.length} lang={lang}
+    onClick={() => setWorkspaceSelection(pendingApprovals[0]?.id ?? '')} />
   const [scheduleOpen, setScheduleOpen] = useState(false)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [diagnostics, setDiagnostics] = useState<{ build: string; platform: string; nodeVersion: string; protocol: number; outbound?: 'connecting' | 'idle' | 'working' | 'retrying'; probes: Record<string, { provider: string; model: string; passed: boolean; ms: number }>; models: { role: string; provider?: string; model?: string; available: boolean }[]; browserConnected: boolean; browserPaused: boolean; lastReceipt: { state: string; at: string } | null; modelQueue: { running: number; queued: number; cooldownMs: number }[] }>()
@@ -2872,7 +2877,7 @@ export function StandaloneRoot() {
   const isProfilesPluginEnabled = plugins.find(p => p.id === 'dsh-model-profiles')?.enabled !== false
   const isDeviceGroupPluginEnabled = plugins.find(p => p.id === 'dsh-device-group')?.enabled !== false
 
-  return <div className="dt-standalone-root" data-view-mode={viewMode}>
+  return <WorkspaceApprovals.Provider value={approvals}><div className="dt-standalone-root" data-view-mode={viewMode}>
     <div className="dt-standalone-bar">
       <div className="dt-standalone-brand">
         <div className="dt-brand-lockup"><RHarnessLogo size={32} />
@@ -2938,7 +2943,7 @@ export function StandaloneRoot() {
           </nav>
           </div>
         </details>
-          <Button variant="outline" size="sm" onClick={() => setWorkspaceOpen(true)}>{lang === 'zh' ? '草稿与确认' : 'Drafts & approvals'}</Button>
+          {approvalButton}
           {isDeviceGroupPluginEnabled && <Button variant="outline" size="sm" onClick={() => setNodesModalOpen(true)} data-testid="open-nodes-modal-btn">
             {lang === 'zh' ? `节点 (${onlineNodeCount})` : `Nodes (${onlineNodeCount})`}
           </Button>}
@@ -3020,6 +3025,7 @@ export function StandaloneRoot() {
         )}
         {viewMode === 'assistant' && hasSnapshot && <div className="dt-assistant-page"><PersonalAssistantSlotView
           lang={lang}
+          pendingApprovalsButton={pendingApprovals.length > 0 ? approvalButton : null}
           messages={assistantMessages}
           liveRun={assistantLiveRun}
           ambient={assistantAmbient}
@@ -3139,7 +3145,7 @@ export function StandaloneRoot() {
         <Button disabled={diagnosticBusy} onClick={() => void refreshDiagnostics()}>{diagnosticBusy ? (lang === 'zh' ? '检测中…' : 'Checking…') : (lang === 'zh' ? '重新检测' : 'Refresh')}</Button>
       </div>
     </Modal>
-    <WorkspaceDocuments open={workspaceOpen} close={() => setWorkspaceOpen(false)} lang={lang} />
+    {workspaceSelection !== null && <WorkspaceDocuments initialId={workspaceSelection} close={() => setWorkspaceSelection(null)} lang={lang} inbox={inbox} />}
     <ModelProfilesModal
       open={profilesModalOpen}
       lang={lang}
@@ -3173,7 +3179,7 @@ export function StandaloneRoot() {
         setMdReaderOpen(true)
       }}
     />
-  </div>
+  </div></WorkspaceApprovals.Provider>
 }
 
 const container = document.getElementById('root')

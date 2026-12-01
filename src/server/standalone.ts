@@ -2212,7 +2212,22 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }
     }
 
-    for (const spec of workspaceTools(workspaceRecords, agent.id)) agent.ctx.tools?.register(spec)
+    const approvalOrigin = () => {
+      if (isAssistant) return activeAssistantMessageId ? { conversation: 'assistant:main', messageId: activeAssistantMessageId } : undefined
+      if (!runtime) return
+      const { sessions, store } = runtime
+      const ticket = store.tickets.get(agent.id.slice('worker-'.length))
+      const event = host.residentSession(agent.id)?.events.findLast(event => event.type === 'user/message')
+      const messageId = (event?.data as { id?: string } | undefined)?.id
+      if (!ticket || !messageId) return
+      const input = ticket.inputs.find(input => sessions.promptedId(input.id) === messageId)
+      const triggerId = input?.kind === 'trigger' ? input.triggerId
+        : sessions.promptedId('assignment:' + ticket.id) === messageId ? ticket.origin.triggerId : undefined
+      const trigger = triggerId && store.triggers.get(triggerId)
+      if (trigger && trigger.source === PANEL_SOURCE && typeof trigger.meta.conversation === 'string' && typeof trigger.meta.messageId === 'string')
+        return { conversation: 'panel:' + trigger.meta.conversation, messageId: trigger.meta.messageId }
+    }
+    for (const spec of workspaceTools(workspaceRecords, agent.id, approvalOrigin)) agent.ctx.tools?.register(spec)
     const role: 'assistant' | 'worker' = isAssistant ? 'assistant' : 'worker'
     const memoryAudience = (): MemoryAudience => ({ role, project: repoDir, device: getDeviceIdentity().deviceId })
     const sessionMemories = () => getMemoryEntries().filter(entry => visibleMemory(entry, memoryAudience()))
@@ -2329,12 +2344,13 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     const personalSkillTools = buildPersonalSkillsPluginTools(
       getRegisteredNodes,
       () => isPluginEnabled('dsh-personal-skills'),
-      (name, target, parsed) => {
-        const record = workspaceRecords().propose(agent.id, name, target, parsed)
-        return { state: record.state, id: record.id, revision: record.revision, target, message: 'Pending user review in Workspace documents. The action has not run.' }
+      (name, target, parsed, origin) => {
+        const record = workspaceRecords().propose(agent.id, name, target, parsed, origin)
+        return { state: record.state, id: record.id, revision: record.revision, target, message: 'Awaiting approval. Use 查看并确认 (Review) on the chat message, or open 草稿与确认 (Drafts & approvals) in the RHarness top bar. The action has not run.' }
       },
       (source, transcript) => workspaceRecords().save(transcriptDocument(source, transcript), agent.id),
       isAssistant,
+      approvalOrigin,
     )
     for (const pst of personalSkillTools) {
       if (pst.name === 'siyuan_archive' && !isAssistant) continue
@@ -3099,8 +3115,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         }
         if (sub === 'workspace' && req.method === 'GET') {
           const id = url.searchParams.get('id')
-          if (!id) sendJson(res, 200, { items: workspaceRecords().list() })
-          else {
+          if (!id) {
+            const view = url.searchParams.get('view')
+            const records = workspaceRecords()
+            sendJson(res, 200, { items: view === 'pending' || view === 'inbox' ? records.approvalInbox(view === 'pending') : records.list() })
+          } else {
             const version = url.searchParams.get('revision')
             const item = workspaceRecords().get(id, version ? Number(version) : undefined)
             sendJson(res, item ? 200 : 404, item ?? { error: 'Unknown document revision' })

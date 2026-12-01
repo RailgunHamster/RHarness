@@ -19,6 +19,7 @@ import { loadPrivatePack } from './private-pack.ts'
 import type { RegisteredToolSpec } from './standalone-host.ts'
 import type { PeerOperation } from './device-group.ts'
 import type { WorkerNodeRecord } from './worker-nodes.ts'
+import type { WorkspaceRecord } from './workspace-records.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -1956,9 +1957,10 @@ export async function executePersonalSkillWithRemoteFallback(
 export function buildPersonalSkillsPluginTools(
   getNodes: () => readonly WorkerNodeRecord[],
   isEnabled: () => boolean,
-  review?: (name: string, target: string, parsed: Record<string, unknown>) => unknown,
+  review?: (name: string, target: string, parsed: Record<string, unknown>, origin?: WorkspaceRecord['origin']) => unknown,
   onTranscript?: (path: string, transcript: string) => unknown,
   assistant = false,
+  getOrigin?: () => WorkspaceRecord['origin'],
 ): RegisteredToolSpec[] {
   const guard = async (name: string, rawArgs: unknown, schema: z.ZodType) => {
     if (!isEnabled()) {
@@ -1968,12 +1970,16 @@ export function buildPersonalSkillsPluginTools(
     if (assistant && (name === 'audio_transcribe' || name === 'pdf_archive')) parsed.assistantMedia = true
     if (name === 'siyuan_archive') {
       if (!review) throw new Error('思源归档需要用户确认')
+      const origin = getOrigin?.()
       const target = await resolvePersonalTarget(getNodes)
       const preview = await executePersonalSkillWithRemoteFallback('siyuan_archive_preview', parsed, getNodes, target) as { notebookName?: string }
       if (!preview?.notebookName) throw new Error('无法确认目标笔记本')
-      return review(name, target, { ...parsed, notebookName: preview.notebookName })
+      return review(name, target, { ...parsed, notebookName: preview.notebookName }, origin)
     }
-    if (review && needsWriteReview(name, parsed)) return review(name, await resolvePersonalTarget(getNodes), parsed)
+    if (review && needsWriteReview(name, parsed)) {
+      const origin = getOrigin?.()
+      return review(name, await resolvePersonalTarget(getNodes), parsed, origin)
+    }
     const result = await executePersonalSkillWithRemoteFallback(name, parsed, getNodes)
     if (onTranscript && name === 'audio_transcribe' && result && typeof result === 'object' && 'ok' in result && result.ok && 'output' in result && typeof result.output === 'string' && result.output.trim()) {
       return { ...result, document: onTranscript(String(parsed.audio_path), result.output) }
