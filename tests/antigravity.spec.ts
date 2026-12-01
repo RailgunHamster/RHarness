@@ -51,6 +51,20 @@ it('rejects unregistered tools and never executes an action from an unsuccessful
   expect(execute).not.toHaveBeenCalled()
 })
 
+it('lets the same CLI conversation recover from a registered tool failure and records both outcomes', async () => {
+  const {input, execute} = turn()
+  execute.mockRejectedValueOnce(new Error('File was not found'))
+  const onEvent = vi.fn(), onToolResult = vi.fn()
+  const action = { status:'SUCCESS', conversation_id:'retry-1', structured_output:{ kind:'tool', name:'report', argumentsJson:'{}' } }
+  envelope(action)
+  envelope(action)
+  envelope({ ...action, structured_output: { kind:'reply', text:'recovered' } })
+  await expect(runAntigravityTurn({...input,onEvent,onToolResult})).resolves.toBe('recovered')
+  expect(onEvent).toHaveBeenCalledWith('tool/result', expect.objectContaining({isError:true,output:'File was not found'}))
+  expect(onToolResult).toHaveBeenCalledExactlyOnceWith('report','verified')
+  for (const call of vi.mocked(spawn).mock.calls.slice(1)) expect(call[1]).toContain('retry-1')
+})
+
 it.each(['claw-assistant-main', 'btw-123'])('confines %s to its registered tools across CLI continuations', async sessionId => {
   const { input, execute } = turn()
   envelope({ status: 'SUCCESS', conversation_id: 'assistant-1', response: '```json\n{"kind":"tool","name":"report","argumentsJson":"{}"}\n```' })

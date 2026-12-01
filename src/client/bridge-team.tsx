@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import type { BridgeThreadView as BridgeThread, BridgeEvent } from '../app/bridge-team.ts'
+import type { BridgeThreadView as BridgeThread, BridgeEvent, TeamRun, TeamActivityEvent } from '../app/bridge-team.ts'
 import type { BridgeModels, BridgeRole } from '../app/model-profiles.ts'
-import { Button, Icon, Input, Tag, type IconName } from './controls.tsx'
+import { Button, Icon, Input, Modal, StateDot, Tag, type IconName } from './controls.tsx'
+import { InlineLiveAgentBubble } from './ui-slots.tsx'
 import { ModelConfigModal, formatModelSummary } from './settings-kit.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { formatSmartTimestamp, standaloneFetch } from './standalone-api.ts'
@@ -100,7 +101,17 @@ function ExecutionLog({ team, job, zh }: { team: string; job: string; zh: boolea
     </details>
   )
 }
-function Assignments({ thread, events, lang }: { thread: BridgeThread; events: BridgeEvent[]; lang: 'zh' | 'en' }) {
+function Assignments({
+  thread,
+  events,
+  lang,
+  inspect,
+}: {
+  thread: BridgeThread
+  events: BridgeEvent[]
+  lang: 'zh' | 'en'
+  inspect: (target: RoleTarget) => void
+}) {
   const zh = lang === 'zh'
   const jobs = thread.jobs
   const accepted = jobs.filter((j) => j.stage === 'accepted').length
@@ -141,6 +152,14 @@ function Assignments({ thread, events, lang }: { thread: BridgeThread; events: B
                   </>
                 )}
                 {j.reviewed && <code>{j.reviewed}</code>}
+                <div className="dt-row-buttons">
+                  <Button size="sm" variant="outline" onClick={() => inspect({ role: 'worker', job: j.id })}>
+                    {zh ? '执行员活动' : 'Worker activity'}
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => inspect({ role: 'auditor', job: j.id })}>
+                    {zh ? '审计员活动' : 'Auditor activity'}
+                  </Button>
+                </div>
                 {events
                   .filter((e) => e.job === j.id)
                   .map((e) => (
@@ -167,6 +186,339 @@ function Assignments({ thread, events, lang }: { thread: BridgeThread; events: B
   )
 }
 
+type RoleTarget = { role: BridgeRole; job?: string }
+
+function RenameConversation({
+  thread,
+  zh,
+  saved,
+}: {
+  thread: BridgeThread
+  zh: boolean
+  saved: (title: string) => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [title, setTitle] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  if (!editing)
+    return (
+      <div className="tw-title-edit">
+        <h3 id="tw-chat-title">{thread.title}</h3>
+        <Button
+          size="sm"
+          onClick={() => {
+            setTitle(thread.title)
+            setError('')
+            setEditing(true)
+          }}
+        >
+          {zh ? '重命名' : 'Rename'}
+        </Button>
+      </div>
+    )
+  return (
+    <form
+      className="tw-title-edit"
+      aria-label={zh ? '重命名对话' : 'Rename conversation'}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !busy) setEditing(false)
+      }}
+      onSubmit={async (e) => {
+        e.preventDefault()
+        if (!title.trim() || busy) return
+        setBusy(true)
+        try {
+          const result = await standaloneFetch<{ title: string }>('bridge/' + thread.id, 'PATCH', {
+            title: title.trim(),
+          })
+          saved(result.title)
+          setEditing(false)
+        } catch (err) {
+          setError(String(err))
+        } finally {
+          setBusy(false)
+        }
+      }}
+    >
+      <Input
+        autoFocus
+        aria-label={zh ? '对话名称' : 'Conversation name'}
+        maxLength={120}
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+        disabled={busy}
+      />
+      <Button type="submit" size="sm" variant="primary" disabled={!title.trim() || busy}>
+        {zh ? '保存' : 'Save'}
+      </Button>
+      <Button size="sm" disabled={busy} onClick={() => setEditing(false)}>
+        {zh ? '取消' : 'Cancel'}
+      </Button>
+      {error && <span role="alert">{error}</span>}
+    </form>
+  )
+}
+
+const phases = {
+  preparing: ['准备中', 'Preparing'],
+  waiting: ['正在思考回复…', 'Working on a reply…'],
+  writing: ['正在回复…', 'Writing a reply…'],
+  tool: ['正在调用工具', 'Using tool'],
+  finishing: ['正在保存结果…', 'Saving result…'],
+} as const
+function RunBubble({
+  run,
+  thread,
+  lang,
+  inspect,
+}: {
+  run: TeamRun
+  thread: BridgeThread
+  lang: 'zh' | 'en'
+  inspect: (target: RoleTarget) => void
+}) {
+  const zh = lang === 'zh'
+  const role = roleName(run.role, zh)
+  const job = thread.jobs.find((j) => j.id === run.job)
+  const [cn, en] = phases[run.phase]
+  const detail = run.phase === 'tool' && run.tool ? ' · ' + run.tool : ''
+  return (
+    <div className="tw-run">
+      <InlineLiveAgentBubble
+        lang={lang}
+        authorLabel={job ? role + ' · ' + job.title : role}
+        run={{
+          sessionId: thread.id + '/' + run.role + '/' + run.job,
+          role: 'worker',
+          title: role,
+          startedAt: run.startedAt,
+          stepCount: run.stepCount,
+          ...(run.model && { model: run.model }),
+          phaseLabel: { zh: cn + detail, en: en + detail },
+          ...(run.text && { streamingText: run.text }),
+        }}
+      />
+      <div className="tw-run-actions">
+        {run.progress && <span>{run.progress}</span>}
+        <Button size="sm" variant="outline" onClick={() => inspect({ role: run.role, job: run.job })}>
+          {zh ? '查看角色过程' : 'Inspect activity'}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+const activityNames: Record<string, [string, string]> = {
+  model: ['开始模型调用', 'Model started'],
+  progress: ['进度更新', 'Progress update'],
+  assigned: ['收到工单', 'Assigned'],
+  amended: ['要求已更新', 'Requirements updated'],
+  report: ['执行报告', 'Worker report'],
+  accept: ['审计通过', 'Audit accepted'],
+  rework: ['退回修改', 'Changes requested'],
+  blocked: ['等待处理', 'Blocked'],
+  error: ['调用中断', 'Call failed'],
+  'assistant/step': ['回复片段', 'Reply in progress'],
+  output: ['模型答复', 'Model reply'],
+  message: ['消息', 'Message'],
+  'tool/call': ['调用工具', 'Tool call'],
+  'tool/result': ['工具完成', 'Tool result'],
+}
+
+function RoleTimeline({
+  thread,
+  role,
+  job,
+  before,
+  lang,
+  onOlder,
+}: {
+  thread: BridgeThread
+  role: BridgeRole
+  job: string
+  before: number | undefined
+  lang: 'zh' | 'en'
+  onOlder: (seq: number) => void
+}) {
+  const zh = lang === 'zh'
+  const [page, setPage] = useState<{ events: TeamActivityEvent[]; older: number | null }>()
+  const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
+  const live = thread.active.some((r) => r.role === role && (!job || job === r.job))
+  useEffect(() => {
+    const abort = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    const params = new URLSearchParams({ role })
+    if (job) params.set('job', job)
+    if (before) params.set('before', String(before))
+    const refresh = async () => {
+      try {
+        const data = await standaloneFetch<{ events: TeamActivityEvent[]; older: number | null }>(
+          'bridge/' + thread.id + '/activity?' + params,
+          'GET',
+          undefined,
+          abort.signal,
+        )
+        if (!abort.signal.aborted) {
+          setPage(data)
+          setError('')
+        }
+      } catch (err) {
+        if (!abort.signal.aborted) setError(String(err))
+      }
+      if (!abort.signal.aborted && !before) timer = setTimeout(refresh, live ? 900 : 3500)
+    }
+    void refresh()
+    return () => {
+      abort.abort()
+      clearTimeout(timer)
+    }
+  }, [thread.id, role, job, before, live, retry])
+  return (
+    <>
+      {error && (
+        <p role="alert">
+          {error}{' '}
+          <Button size="sm" onClick={() => setRetry((n) => n + 1)}>
+            {zh ? '重试' : 'Retry'}
+          </Button>
+        </p>
+      )}
+      {!page && !error && <p role="status">{zh ? '正在读取活动…' : 'Loading activity…'}</p>}
+      {page && !page.events.length && (
+        <p>{zh ? '这个角色还没有活动记录。' : 'No activity recorded for this role yet.'}</p>
+      )}
+      <ol className="tw-timeline">
+        {page?.events
+          .slice()
+          .reverse()
+          .filter((e, i, rows) => {
+            const newer = rows[i - 1]
+            return !(
+              newer &&
+              e.role === newer.role &&
+              e.job === newer.job &&
+              e.text === newer.text &&
+              ['output', 'assistant/step'].includes(e.kind)
+            )
+          })
+          .map((e) => (
+            <li key={e.seq}>
+              <div>
+                <strong>
+                  {e.role === 'user'
+                    ? roleName('user', zh)
+                    : e.failed
+                      ? zh
+                        ? '工具失败'
+                        : 'Tool failed'
+                      : (activityNames[e.kind]?.[zh ? 0 : 1] ?? e.kind)}
+                </strong>
+                <time dateTime={e.at}>{formatSmartTimestamp(e.at, lang)}</time>
+              </div>
+              {e.job && !job && <small>{thread.jobs.find((j) => j.id === e.job)?.title}</small>}
+              {e.tool && <code>{e.tool}</code>}
+              {e.text && <MarkdownText text={e.text} idPrefix={'role-activity-' + e.seq} />}
+            </li>
+          ))}
+      </ol>
+      {page?.older && (
+        <Button size="sm" variant="outline" onClick={() => onOlder(page.older!)}>
+          {zh ? '更早的记录' : 'Older activity'}
+        </Button>
+      )}
+    </>
+  )
+}
+
+function RoleInspector({
+  thread,
+  target,
+  lang,
+  close,
+}: {
+  thread: BridgeThread
+  target: RoleTarget
+  lang: 'zh' | 'en'
+  close: () => void
+}) {
+  const zh = lang === 'zh'
+  const [role, setRole] = useState(target.role)
+  const [job, setJob] = useState(target.job ?? '')
+  const [pages, setPages] = useState<number[]>([])
+  const before = pages.at(-1)
+  return (
+    <Modal
+      open
+      title={zh ? '角色活动' : 'Role activity'}
+      closeLabel={zh ? '关闭' : 'Close'}
+      onClose={close}
+      className="dt-session-modal"
+    >
+      <div className="tw-inspect-filters">
+        <select
+          className="dt-select"
+          aria-label={zh ? '选择角色' : 'Select role'}
+          value={role}
+          onChange={(e) => {
+            setRole(e.target.value as BridgeRole)
+            setJob('')
+            setPages([])
+          }}
+        >
+          {roles.map((r) => (
+            <option key={r} value={r}>
+              {roleName(r, zh)}
+            </option>
+          ))}
+        </select>
+        {role !== 'bridge' && (
+          <select
+            className="dt-select"
+            aria-label={zh ? '选择工单' : 'Select assignment'}
+            value={job}
+            onChange={(e) => {
+              setJob(e.target.value)
+              setPages([])
+            }}
+          >
+            <option value="">{zh ? '全部工单' : 'All assignments'}</option>
+            {thread.jobs.map((j) => (
+              <option key={j.id} value={j.id}>
+                {j.title}
+              </option>
+            ))}
+          </select>
+        )}
+        {before && (
+          <Button size="sm" onClick={() => setPages([])}>
+            {zh ? '返回最新' : 'Back to latest'}
+          </Button>
+        )}
+      </div>
+      {thread.active
+        .filter((r) => r.role === role && (!job || job === r.job))
+        .map((r) => (
+          <div className="tw-role-status" role="status" key={r.job}>
+            <StateDot state="ongoing" />
+            {phases[r.phase][zh ? 0 : 1]}
+            {r.phase === 'tool' && ' · ' + r.tool}
+          </div>
+        ))}
+      <RoleTimeline
+        key={[role, job, before].join('/')}
+        thread={thread}
+        role={role}
+        job={job}
+        before={before}
+        lang={lang}
+        onOlder={(seq) => setPages((p) => [...p, seq])}
+      />
+    </Modal>
+  )
+}
+
 export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
   const zh = lang === 'zh'
   const [index, setIndex] = useState<Index>()
@@ -176,6 +528,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
   const [path, setPath] = useState('')
   const [text, setText] = useState('')
   const [edit, setEdit] = useState<BridgeRole>()
+  const [inspect, setInspect] = useState<RoleTarget>()
   const [error, setError] = useState('')
   const [sending, setSending] = useState(false)
   const [updating, setUpdating] = useState(false)
@@ -209,6 +562,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
     cursor.current = 0
     setThread(undefined)
     setEvents([])
+    setInspect(undefined)
     setConnectionError('')
     followLatest.current = true
   }, [id])
@@ -228,6 +582,12 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
         if (abort.signal.aborted) return
         setConnectionError('')
         setThread(data.thread)
+        if (data.thread.active?.length) delay = 750
+        setIndex((prev) =>
+          prev?.threads.some((t) => t.id === id && t.title !== data.thread.title)
+            ? { ...prev, threads: prev.threads.map((t) => (t.id === id ? { ...t, title: data.thread.title } : t)) }
+            : prev,
+        )
         if (data.events.length) {
           cursor.current = data.events.at(-1)!.seq
           setEvents((prev) => [...prev, ...data.events])
@@ -294,6 +654,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
   const current = thread?.id === id ? thread : undefined
   const messages = current ? events.filter((e) => e.kind === 'message') : []
   const failure = current?.failedTurn
+  const missingFile = /ENOENT|File not found/i.test(current?.error ?? '')
   const locked = sending || updating || savingModel
 
   return (
@@ -359,14 +720,18 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
             {current.error && current.error !== '已暂停' && <p>{current.error}</p>}
             {failure && (
               <p>
-                {zh
-                  ? '可在模型恢复后继续，也可以先更换这个角色的模型。'
-                  : 'Resume when the model is available, or change this role’s model first.'}
+                {missingFile
+                  ? zh
+                    ? '继续后，执行员会重新核对仓库中的文件路径。'
+                    : 'Resume to let the worker check the repository path again.'
+                  : zh
+                    ? '可在模型恢复后继续，也可以先更换这个角色的模型。'
+                    : 'Resume when the model is available, or change this role’s model first.'}
               </p>
             )}
           </div>
           <div className="dt-row-buttons">
-            {failure && (
+            {failure && !missingFile && (
               <Button variant="outline" size="sm" disabled={!index || locked} onClick={() => setEdit(failure.role)}>
                 {zh ? '更换模型' : 'Change model'}
               </Button>
@@ -388,16 +753,34 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
         <section className="tw-card tw-chat" aria-labelledby="tw-chat-title">
           <header className="tw-card-head">
             <div>
-              <h3 id="tw-chat-title">
-                {current?.title ||
-                  (id || !index
+              {current ? (
+                <RenameConversation
+                  key={current.id}
+                  thread={current}
+                  zh={zh}
+                  saved={(title) => {
+                    setThread((prev) => (prev?.id === current.id ? { ...prev, title } : prev))
+                    setIndex(
+                      (prev) =>
+                        prev && {
+                          ...prev,
+                          threads: prev.threads.map((t) => (t.id === current.id ? { ...t, title } : t)),
+                        },
+                    )
+                    setRefresh((n) => n + 1)
+                  }}
+                />
+              ) : (
+                <h3 id="tw-chat-title">
+                  {id || !index
                     ? zh
                       ? '正在读取对话…'
                       : 'Loading conversation…'
                     : zh
                       ? '发起项目协作'
-                      : 'Start a project conversation')}
-              </h3>
+                      : 'Start a project conversation'}
+                </h3>
+              )}
               {current ? (
                 <div className="tw-repo">
                   <span>{current.root}</span>
@@ -452,6 +835,9 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
               ))}
             </div>
           )}
+          {current?.active?.map((run) => (
+            <RunBubble key={run.role + '/' + run.job} run={run} thread={current} lang={lang} inspect={setInspect} />
+          ))}
           <form
             className="tw-compose"
             onSubmit={(e) => {
@@ -512,7 +898,25 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
         </section>
 
         <aside className="tw-sidebar">
-          {current && <Assignments thread={current} events={events} lang={lang} />}
+          {current && (
+            <section className="tw-card" aria-labelledby="tw-role-activity">
+              <h3 id="tw-role-activity">{zh ? '角色活动' : 'Role activity'}</h3>
+              <div className="tw-role-nav">
+                {roles.map((role) => {
+                  const active = current.active?.some((run) => run.role === role)
+                  return (
+                    <button type="button" key={role} onClick={() => setInspect({ role })}>
+                      <Icon name={roleIcons[role]} size={16} />
+                      <span>{roleName(role, zh)}</span>
+                      {active && <Tag tone="info">{zh ? '进行中' : 'Active'}</Tag>}
+                      <Icon name="chevron-right" size={14} />
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+          {current && <Assignments thread={current} events={events} lang={lang} inspect={setInspect} />}
 
           <section className="tw-card" aria-labelledby="tw-models">
             <div className="tw-section-head">
@@ -569,6 +973,15 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
           )}
         </aside>
       </div>
+      {current && inspect && (
+        <RoleInspector
+          key={current.id}
+          thread={current}
+          target={inspect}
+          lang={lang}
+          close={() => setInspect(undefined)}
+        />
+      )}
       {index && edit && (
         <ModelConfigModal
           open

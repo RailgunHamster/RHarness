@@ -80,6 +80,23 @@
 .tw-notice > svg { flex: none; margin-top: 2px; }
 .tw-notice > div:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .tw-notice p { margin-top: 4px; white-space: pre-wrap; }
+.tw-title-edit, .tw-run-actions, .tw-inspect-filters, .tw-role-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.tw-title-edit input { width: min(100%, 30ch); min-width: 0; }
+.tw-run { margin: 12px 16px; padding: 12px; border: 1px solid #cfdff1; border-radius: 12px; background: #f5f9fe; overflow-wrap: anywhere; }
+.tw-run-actions { justify-content: space-between; margin-top: 8px; color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.tw-role-nav { display: grid; margin-top: 6px; }
+.tw-role-nav button { display: flex; align-items: center; gap: 9px; padding: 9px 6px; border: 0; border-radius: 7px; background: transparent; color: #304967; font: inherit; font-size: 13px; text-align: start; cursor: pointer; }
+.tw-role-nav button:hover { background: #f1f6fc; }
+.tw-role-nav button > span:first-of-type { flex: 1; }
+.tw-inspect-filters { padding-bottom: 10px; }
+.tw-inspect-filters select { max-width: 100%; width: auto; }
+.tw-role-status { color: #255988; font-size: 13px; }
+.tw-timeline { list-style: none; padding: 0 0 0 14px; margin: 16px 0; }
+.tw-timeline li { position: relative; padding: 0 0 16px 14px; border-left: 1px solid #d6e2ef; font-size: 13px; overflow-wrap: anywhere; }
+.tw-timeline li::before { position: absolute; left: -4px; top: 5px; width: 7px; height: 7px; border-radius: 50%; background: #7394b9; content: ''; }
+.tw-timeline li > div:first-child { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.tw-timeline time, .tw-timeline small { color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.tw-timeline li > code, .tw-timeline li > small { display: block; margin: 3px 0; }
 @container (max-width: 700px) {
   .tw-columns { grid-template-columns: minmax(0, 1fr); }
   .tw-header { align-items: start; flex-wrap: wrap; }

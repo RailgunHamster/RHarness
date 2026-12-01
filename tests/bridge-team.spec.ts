@@ -164,6 +164,139 @@ it('resumes an interrupted audit of the same candidate without rerunning the wor
   expect(workers).toBe(1)
 })
 
+it('recovers a missing document inside the checkout and delivers the findings from the audited version', async () => {
+  const nested = 'rh/docs/handoff.md'
+  mkdirSync(join(repo, 'rh', 'docs'), { recursive: true })
+  writeFileSync(join(repo, nested), 'Three modules remain.')
+  git(repo, 'add', nested)
+  git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'document')
+  const teams = await start(async (r) => {
+    if (r.tools.has('assign_workers')) {
+      await invoke(r, 'assign_workers', {
+        assignments: [{ title: 'Read handoff', acceptance: 'Discuss remaining work' }],
+      })
+      return 'I will check the document.'
+    }
+    if (r.tools.has('read_file')) {
+      const missing = await invoke(r, 'read_file', { path: 'docs/handoff.md' })
+      expect(missing).toMatchObject({ ok: false, candidates: [nested] })
+      const file = await invoke(r, 'read_file', { path: nested })
+      expect(file).toMatchObject({ text: 'Three modules remain.' })
+      return 'The document lists three remaining modules.'
+    }
+    if (r.tools.has('inspect_candidate')) {
+      await invoke(r, 'inspect_candidate', { kind: 'read', path: nested })
+      await invoke(r, 'record_audit', { outcome: 'accept', findings: 'Verified the tracked document.' })
+      return 'Verified.'
+    }
+    expect(JSON.parse(r.messages[0]!.content[0]!.text!).work[0].report).toBe(
+      'The document lists three remaining modules.',
+    )
+    return 'We can discuss the three remaining modules.'
+  })
+  const t = await teams.create(repo, 'Discuss docs/handoff.md', randomUUID())
+  await vi.waitFor(
+    () => {
+      expect(t.error).toBeUndefined()
+      expect(teams.events(t.id).at(-1)).toMatchObject({
+        role: 'bridge',
+        kind: 'message',
+        text: 'We can discuss the three remaining modules.',
+      })
+    },
+    { timeout: 12000 },
+  )
+  expect(t.jobs[0]).toMatchObject({ stage: 'accepted', attempt: 1 })
+  expect(git(repo, 'diff', 'HEAD', t.branch)).toBe('')
+})
+
+it('keeps concurrent worker activity separate, coalesces visible reply text and pages durable history after restart', async () => {
+  const hold = Promise.withResolvers<void>()
+  const driver: Driver = async (r) => {
+    if (r.tools.has('assign_workers')) {
+      await invoke(r, 'assign_workers', {
+        assignments: ['alpha', 'beta'].map((title) => ({ title, acceptance: 'inspect README' })),
+      })
+      return 'Delegated.'
+    }
+    if (r.tools.has('read_file')) {
+      const { title } = JSON.parse(r.messages[0]!.content[0]!.text!)
+      await invoke(r, 'report_progress', { text: 'Inspecting ' + title })
+      for (let i = 0; i < 22; i++) {
+        r.onEvent?.('tool/call', { tool: 'read_file', arguments: { path: 'README.md' } })
+        r.onEvent?.('tool/result', {
+          tool: 'read_file',
+          output: JSON.stringify({ ok: false, error: 'Missing', candidates: ['rh/docs/handoff.md'] }),
+        })
+      }
+      r.onEvent?.('assistant/step', { messageId: 'same', text: 'Partial' })
+      r.onEvent?.('assistant/step', {
+        messageId: 'same',
+        message: {
+          content: [
+            { type: 'reasoning', text: 'private-block' },
+            { type: 'text', text: 'Findings for ' + title },
+          ],
+        },
+      })
+      await hold.promise
+      return 'Report for ' + title
+    }
+    if (r.tools.has('inspect_candidate')) {
+      await invoke(r, 'inspect_candidate', { kind: 'read', path: 'README.md' })
+      await invoke(r, 'record_audit', { outcome: 'accept', findings: 'checked' })
+    }
+    return 'Done.'
+  }
+  const teams = await start(driver),
+    t = await teams.create(repo, 'Inspect both', randomUUID())
+  try {
+    await vi.waitFor(() => expect(teams.view(t.id).active.filter((r) => r.phase === 'writing')).toHaveLength(2), {
+      timeout: 10000,
+    })
+    for (const j of t.jobs) {
+      expect(teams.view(t.id).active).toContainEqual(
+        expect.objectContaining({
+          role: 'worker',
+          job: j.id,
+          phase: 'writing',
+          stepCount: 22,
+          text: 'Findings for ' + j.title,
+          progress: 'Inspecting ' + j.title,
+        }),
+      )
+      const recent = teams.activity(t.id, 'worker', j.id)
+      expect(recent.events).toHaveLength(40)
+      expect(recent.events.every((e) => e.job === j.id && e.role === 'worker')).toBe(true)
+      expect(recent.events.filter((e) => e.kind === 'assistant/step').map((e) => e.text)).toEqual([
+        'Findings for ' + j.title,
+      ])
+      expect(recent.events).toContainEqual(
+        expect.objectContaining({ kind: 'tool/result', failed: true, text: 'Missing\nrh/docs/handoff.md' }),
+      )
+      expect(JSON.stringify(recent)).not.toContain('private-block')
+      const older = teams.activity(t.id, 'worker', j.id, recent.older!)
+      expect(older.events).toContainEqual(expect.objectContaining({ kind: 'progress', text: 'Inspecting ' + j.title }))
+      expect(older.events.at(-1)!.seq).toBeLessThan(recent.events[0]!.seq)
+    }
+    expect(teams.activity(t.id, 'bridge').events.some((e) => e.role === 'worker')).toBe(false)
+    expect(() => teams.rename(t.id, ' ')).toThrow()
+    expect(() => teams.rename(t.id, 'x'.repeat(121))).toThrow()
+    expect(teams.rename(t.id, '  文档复核  ').title).toBe('文档复核')
+  } finally {
+    hold.resolve()
+  }
+  await vi.waitFor(() => expect(teams.busy).toBe(false), { timeout: 12000 })
+  expect(t.error).toBeUndefined()
+  await teams.close()
+  team = undefined
+  const reopened = await start(driver)
+  expect(reopened.view(t.id)).toMatchObject({ title: '文档复核', active: [] })
+  expect(reopened.activity(t.id, 'auditor', t.jobs[0]!.id).events).toContainEqual(
+    expect.objectContaining({ kind: 'accept' }),
+  )
+})
+
 it('pauses a quota-limited worker and resumes its existing checkout with the newly selected model', async () => {
   const visits: { session: string; cwd: string; model: string }[] = []
   const teams = await start(async (r) => {
@@ -222,6 +355,34 @@ it('exposes independent model settings via the workbench API and rejects unsuppo
     expect(config.bridge).toEqual(selection('deepseek-v4-pro', 'low'))
     expect((await put('auditor', selection('deepseek-flash', 'invented'))).ok).toBe(false)
     expect((await put('bridge', { provider: 'human', model: 'human-operator' })).ok).toBe(false)
+    await put('worker', selection('deepseek-flash', 'low'))
+    const api = srv.url + '/orchestrator/standalone/bridge'
+    const id = randomUUID(),
+      headers = { 'x-orchestrator-request': '1', 'content-type': 'application/json' }
+    expect(
+      (
+        await fetch(api, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ id, path: repo, text: 'Inspect the project' }),
+        })
+      ).status,
+    ).toBe(201)
+    const rename = await fetch(api + '/' + id, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ title: '  Project notes  ' }),
+    })
+    expect(await rename.json()).toEqual({ id, title: 'Project notes' })
+    expect((await (await fetch(api, { headers })).json()).threads).toContainEqual(
+      expect.objectContaining({ id, title: 'Project notes' }),
+    )
+    const activity = await fetch(api + '/' + id + '/activity?role=bridge', { headers })
+    expect(await activity.json()).toMatchObject({
+      events: expect.arrayContaining([expect.objectContaining({ role: 'user', text: 'Inspect the project' })]),
+    })
+    expect((await fetch(api + '/' + id + '/activity?role=invalid', { headers })).ok).toBe(false)
+    expect((await fetch(api + '/' + id + '/activity?role=worker&job=unknown', { headers })).ok).toBe(false)
   } finally {
     await srv.stop()
   }

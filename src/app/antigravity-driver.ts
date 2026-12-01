@@ -170,7 +170,16 @@ async function runConversation(command: string, args: string[], input: Turn, nat
     input.signal.throwIfAborted()
     const event = { tool: tool.name, toolCallId: 'agy-' + step }
     input.onEvent?.('tool/call', { ...event, arguments: parameters })
-    const output = await tool.execute(parameters, { signal: input.signal })
+    let output: unknown
+    try {
+      output = await tool.execute(parameters, { signal: input.signal })
+    } catch (error) {
+      input.signal.throwIfAborted()
+      const message = error instanceof Error ? error.message : String(error)
+      input.onEvent?.('tool/result', { ...event, isError: true, output: message })
+      prompt = 'RHarness tool failed:\n' + JSON.stringify({ name: tool.name, error: message }) + '\n' + actionInstructions
+      continue
+    }
     input.onEvent?.('tool/result', { ...event, output })
     input.onToolResult?.(tool.name, output)
     prompt = 'RHarness tool result:\n' + JSON.stringify({ name: tool.name, output }) + '\n' + actionInstructions

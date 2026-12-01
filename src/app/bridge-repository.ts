@@ -200,9 +200,27 @@ export async function searchWorkerFiles(cwd: string, query: string, offset: numb
     throw err
   }
 }
-export async function readWorkerFile(cwd: string, path: string, offset: number) {
+export async function readWorkerFile(cwd: string, path: string, offset: number, signal: AbortSignal) {
   const file = await projectFile(cwd, path)
-  const stat = await lstat(file)
+  const stat = await lstat(file).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== 'ENOENT') throw e
+    return undefined
+  })
+  if (!stat) {
+    const name = path.split('/').at(-1)!.replace(/\[/g, '[[]')
+    const matches = await gitOutput(
+      cwd,
+      ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', ':(icase,glob)**/' + name],
+      signal,
+    )
+    const candidates = matches.split('\0').filter(Boolean).slice(0, 20)
+    return {
+      ok: false,
+      path,
+      error: 'File not found in this checkout. Check the candidate paths or use list_files.',
+      candidates,
+    }
+  }
   if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error('Select a text file under 8 MiB')
   const text = await readFile(file, 'utf8')
   return { text: text.slice(offset, offset + 30000), remaining: Math.max(0, text.length - offset - 30000) }
@@ -264,7 +282,8 @@ export async function testCandidate(root: string, sha: string, image: string, ar
   const proc = spawn(
     'docker',
     [
-      '--host', endpoint,
+      '--host',
+      endpoint,
       'run',
       '--rm',
       '--name',
@@ -319,6 +338,7 @@ export async function testCandidate(root: string, sha: string, image: string, ar
     return { sha, ran: false, output: String(err) }
   } finally {
     archive.kill()
-    if (signal.aborted) await exec('docker', ['--host', endpoint, 'rm', '-f', name], { windowsHide: true, timeout: 5000 }).catch(() => {})
+    if (signal.aborted)
+      await exec('docker', ['--host', endpoint, 'rm', '-f', name], { windowsHide: true, timeout: 5000 }).catch(() => {})
   }
 }

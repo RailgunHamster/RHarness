@@ -2990,14 +2990,23 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const t=await teams().create(b.path,b.text,b.id)
           sendJson(res, 201, teams().view(t.id)); return
         }
-        const teamRoute = /^bridge\/([\da-f-]{36})(?:\/(messages|pause|resume))?$/.exec(sub)
+        const teamRoute = /^bridge\/([\da-f-]{36})(?:\/(messages|pause|resume|activity))?$/.exec(sub)
         if (teamRoute) {
           const id = teamRoute[1]!, action = teamRoute[2]
+          if (!action && req.method === 'PATCH') {
+            const { title } = z.object({ title: z.string() }).parse(await readJsonBody(req))
+            sendJson(res, 200, teams().rename(id, title)); return
+          }
+          if (req.method === 'GET' && action === 'activity') {
+            const role = z.enum(['bridge','worker','auditor']).parse(url.searchParams.get('role'))
+            const before = z.coerce.number().int().positive().optional().parse(url.searchParams.get('before') ?? undefined)
+            sendJson(res, 200, teams().activity(id, role, url.searchParams.get('job') || undefined, before)); return
+          }
           if (req.method === 'GET' && !action) {
             const after = Number(url.searchParams.get('after') ?? 0)
             sendJson(res, 200, { thread:teams().view(id), events:teams().events(id, Number.isSafeInteger(after) ? after : 0, url.searchParams.get('log') ?? undefined) }); return
           }
-          if (req.method === 'POST' && action) {
+          if (req.method === 'POST' && action && action !== 'activity') {
             if (action === 'messages') {
               const b = bridgeInput.parse(await readJsonBody(req))
               teams().message(id,b.text,b.id)
