@@ -383,7 +383,7 @@ export class ConversationHistory {
         return {
           conversation: summary(source, key, t.title, latest ? String(latest.at) : undefined, t.root),
           messages: rows.map(teamMessage),
-          jobs: t.jobs.map(({ id, title, stage }) => ({ id, title, stage })),
+          jobs: t.jobs.map(({ id, title, stage, repository }) => ({ id, title, stage, ...(repository && {repository}) })),
         }
       })
     }

@@ -417,6 +417,7 @@ it('accepts clarification while paused and sends revised acceptance criteria to 
   const id = randomUUID(),
     t = await teams.create(repo, 'create', id)
   await vi.waitFor(() => expect(t.paused && !teams.busy).toBe(true), { timeout: 8000 })
+  await expect(teams.retarget(id, t.jobs[0]!.id, 'engine')).rejects.toThrow('候选包含源码改动')
   teams.message(id, 'use hello', randomUUID())
   await vi.waitFor(() => expect(t.jobs[0]?.acceptance).toContain('Use hello'))
   expect(owners).toHaveLength(1)
@@ -425,6 +426,119 @@ it('accepts clarification while paused and sends revised acceptance criteria to 
   expect(owners).toHaveLength(2)
   expect(new Set(owners).size).toBe(1)
 })
+
+it('recovers a blocked legacy assignment in an ignored nested repo and keeps both repositories and their histories separate', async () => {
+  const child = join(repo, 'rh', 'engine')
+  mkdirSync(child, { recursive: true })
+  writeFileSync(join(repo, '.gitignore'), '/rh/engine/\n')
+  git(repo, 'add', '.gitignore')
+  git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'workspace')
+  git(child, 'init', '-q')
+  writeFileSync(join(child, 'engine.txt'), 'baseline')
+  git(child, 'add', 'engine.txt')
+  git(child, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'engine')
+  const outerHead = git(repo, 'rev-parse', 'HEAD'),
+    innerHead = git(child, 'rev-parse', 'HEAD')
+  writeFileSync(join(repo, 'README.md'), 'uncommitted parent notes')
+  writeFileSync(join(child, 'engine.txt'), 'uncommitted engine work')
+  const driver: Driver = async (r) => {
+    if (r.tools.has('assign_workers')) {
+      const current = JSON.parse(r.messages[0]!.content[0]!.text!).current
+      if (current === 'follow up') {
+        await invoke(r, 'assign_workers', {
+          assignments: [{ title: 'follow up', acceptance: 'Read prior change', repository: 'rh/engine' }],
+        })
+      } else {
+        await invoke(r, 'assign_workers', { assignments: [{ title: 'recover', acceptance: 'Fix engine' }] })
+      }
+      return 'Assigned.'
+    }
+    if (!r.tools.size) return 'Reported.'
+    const request = JSON.parse(r.messages[0]!.content[0]!.text!)
+    if (r.tools.has('read_file')) {
+      if (!r.tools.has('read_workspace_file')) return 'Engine is outside this snapshot.'
+      expect(await invoke(r, 'read_workspace_file', { path: 'README.md' })).toMatchObject({
+        sha: outerHead,
+        text: 'base\n',
+      })
+      expect(request.repository).toBe('rh/engine')
+      expect(await invoke(r, 'read_file', { path: 'engine.txt' })).toMatchObject({
+        text: request.title === 'recover' ? 'baseline' : 'fixed',
+      })
+      await invoke(r, 'edit_file', { path: 'engine.txt', content: request.title === 'recover' ? 'fixed' : 'verified' })
+      return 'Updated.'
+    }
+    if (r.tools.has('read_workspace_file')) {
+      expect(await invoke(r, 'read_workspace_file', { path: 'README.md' })).toMatchObject({
+        sha: outerHead,
+        text: 'base\n',
+      })
+      expect(await invoke(r, 'inspect_candidate', { kind: 'read', path: 'engine.txt' })).toMatchObject({
+        text: request.title === 'recover' ? 'fixed' : 'verified',
+      })
+      await invoke(r, 'record_audit', { outcome: 'accept', findings: 'Checked engine snapshot.' })
+    } else await invoke(r, 'record_audit', { outcome: 'blocked', findings: 'Wrong repository.' })
+    return 'Checked.'
+  }
+  const first = await start(driver),
+    id = randomUUID(),
+    t = await first.create(repo, 'implement', id)
+  await vi.waitFor(() => expect(t.paused && !first.busy).toBe(true), { timeout: 7000 })
+  const job = t.jobs[0]!.id,
+    previous = t.jobs[0]!.sha
+  expect(first.view(id).blockedJob).toBe(job)
+  for (const path of ['rh', '../other', '.git', 'C:\\other']) {
+    await expect(first.retarget(id, job, path)).rejects.toThrow()
+    expect(first.view(id).blockedJob).toBe(job)
+  }
+  await first.close()
+  team = undefined
+  const srv = await startStandaloneServer({ port: 0, repoDir: repo, stateDir: state, liveAgents: false, driver })
+  try {
+    const api = srv.url + '/orchestrator/standalone/bridge/' + id
+    const headers = { 'x-orchestrator-request': '1', 'content-type': 'application/json' }
+    const get = async () => (await (await fetch(api, { headers })).json()).thread
+    const bind = await fetch(api + '/jobs/' + job + '/repository', {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ repository: 'rh/engine' }),
+    })
+    expect(bind.ok).toBe(true)
+    expect(await bind.json()).toMatchObject({
+      paused: true,
+      active: [],
+      head: outerHead,
+      jobs: [{ id: job, stage: 'queued', attempt: 1, repository: 'rh/engine' }],
+    })
+    expect((await fetch(api + '/resume', { method: 'POST', headers })).ok).toBe(true)
+    await vi.waitFor(
+      async () => expect((await get()).jobs[0]).toMatchObject({ id: job, stage: 'accepted', attempt: 2 }),
+      { timeout: 8000 },
+    )
+    expect(
+      (
+        await fetch(api + '/messages', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ id: randomUUID(), text: 'follow up' }),
+        })
+      ).ok,
+    ).toBe(true)
+    await vi.waitFor(
+      async () =>
+        expect((await get()).jobs[1]).toMatchObject({ stage: 'accepted', attempt: 1, repository: 'rh/engine' }),
+      { timeout: 8000 },
+    )
+    expect(git(child, 'show', t.branch + ':engine.txt')).toBe('verified')
+    expect(git(repo, 'rev-parse', t.branch)).toBe(outerHead)
+    expect(git(repo, 'show', previous + ':README.md')).toBe('base')
+    expect(git(child, 'rev-parse', 'HEAD')).toBe(innerHead)
+    expect(git(child, 'status', '--short')).toContain('M engine.txt')
+    expect(git(repo, 'status', '--short')).toContain('M README.md')
+  } finally {
+    await srv.stop()
+  }
+}, 30000)
 
 it('returns a conflicting change to its own worker on the updated branch and audits the resolved content', async () => {
   let started = 0,

@@ -2990,6 +2990,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const t=await teams().create(b.path,b.text,b.id)
           sendJson(res, 201, teams().view(t.id)); return
         }
+        const jobRepositoryRoute = /^bridge\/([\da-f-]{36})\/jobs\/([\da-f-]{36})\/repository$/.exec(sub)
+        if (jobRepositoryRoute && req.method === 'PATCH') {
+          const { repository } = z.object({repository: z.string().trim().min(1)}).parse(await readJsonBody(req))
+          await teams().retarget(jobRepositoryRoute[1]!, jobRepositoryRoute[2]!, repository)
+          sendJson(res, 200, teams().view(jobRepositoryRoute[1]!)); return
+        }
         const teamRoute = /^bridge\/([\da-f-]{36})(?:\/(messages|pause|resume|activity))?$/.exec(sub)
         if (teamRoute) {
           const id = teamRoute[1]!, action = teamRoute[2]
