@@ -408,6 +408,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel-images.ts` | Validates panel image uploads, stores immutable local image references and restores images for conversation history |
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
+| `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores, execution sessions and Teamwork |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/bridge-team.tsx` | Bridge chat, model settings and assignment audit history |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |
@@ -498,6 +499,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-draft.spec.ts` | Text and preference storage recovery, topic/path isolation, corrupt/unavailable storage and ordered image transactions; generic field drafts and the global input-draft safety net (save-on-type, refill-after-remount, programmatic-clear sync) |
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
 | `tests/bridge-team.spec.ts` | Bridge dispatch, version-bound independent audits, rework, recovery and role selection |
+| `tests/conversations.spec.ts` | External conversation discovery, scope enforcement, pagination, formats and historical records |
 | `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |
 | `tests/standalone-events.spec.ts` | Incremental event cursors, live provider text/tool collectors, full-body trace snapshots, privacy, deduplication and session-isolated DSH log fallback |
 | `tests/worktree-merge.spec.ts` | Ticket Git worktree inspection and one-click merge into the main repository branch |

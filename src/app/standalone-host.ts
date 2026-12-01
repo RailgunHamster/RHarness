@@ -620,6 +620,7 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
     ctx,
     agents,
     routes,
+    residentSession: (id: string) => persisted.get(id),
     getCatalog,
     refreshCatalog,
     listSessions: () => [...agents.values()].map(a => {

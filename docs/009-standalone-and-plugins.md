@@ -18,6 +18,35 @@ Worker 通过宿主工具列出、搜索、读取和编辑项目文件。审计�
 
 ---
 
+## 外部 AI 读取对话
+
+服务提供按节点访问的只读 HTTP 接口。个人助理、工程面板、工程执行会话和工作组共用一份目录。服务直接读取当前消息、历史会话 JSON 和工作组记录。所有请求都要带 `x-orchestrator-request: 1`。
+
+| GET 接口 | 用法 |
+|---|---|
+| `/orchestrator/standalone/conversations` | 按最近活动列出对话。用 `q` 匹配标题、ID 或项目路径。用 `scope=personal\|engineering` 和 `source=assistant\|panel\|session\|teamwork` 筛选。每项给出 ID、标题、来源、最近活动时间、可用的项目路径及读取原文的 `href`。 |
+| 目录项的 `href`，即 `/orchestrator/standalone/conversations/<编码后的ID>/messages` | 按时间顺序读取原文。用 `order=desc` 从最新消息开始，用 `q` 在该对话的正文内搜索，用 `format=markdown` 获取可直接阅读的文本。默认返回 JSON。 |
+
+要跨对话搜索正文，向目录请求传入 `match=text&q=关键词`。返回的每个对话都有一个 `matchesHref`，沿此链接可从最新命中开始逐条阅读原文。搜索只覆盖调用者有权读取的范围。
+
+两种接口的 `limit` 都默认为 50，上限为 200。JSON 响应中的 `next` 是同节点的下一页路径，读到 `null` 即为最后一页。Markdown 用 HTTP `Link` 响应头给出下一页。每次请求读取当时的数据，翻页期间如果消息被删除、游标失效，服务返回 409，此时从第一页重新读取。
+
+在本机用 PowerShell 查目录，取最近有活动的工程对话并读最后十条消息：
+
+```powershell
+$nodeUrl = 'http://127.0.0.1:4318'
+$headers = @{ 'x-orchestrator-request' = '1' }
+$catalog = Invoke-RestMethod "$nodeUrl/orchestrator/standalone/conversations?scope=engineering&limit=1" -Headers $headers
+if ($catalog.conversations.Count) {
+  $href = $catalog.conversations[0].href
+  (Invoke-RestMethod "$nodeUrl${href}?order=desc&limit=10" -Headers $headers).messages
+}
+```
+
+消息提供本对话内的消息 ID、时间、角色、发言人、消息类型和原文。图片与表情包以附件描述表示。已关联的助理交接、工程派单可通过 `related` 路径追到对应对话。工程会话通过工具发起的答复和报告保留为 `tool/call`，与已送达消息可分别识别。工作组的 `jobs` 给出工单标题和阶段，执行报告和审计结论带同一 `jobId`。正式对话历史遵循各来源的编辑和删除行为，临时 `/btw` 旁问和删除恢复箱不纳入目录。
+
+默认仅直连本机回环地址的客户端可在此接口读取全部对话。要分别授权，在服务进程的环境中设置独立的 `RHARNESS_CONVERSATIONS_PERSONAL_TOKEN` 和／或 `RHARNESS_CONVERSATIONS_ENGINEERING_TOKEN`。启用任一令牌后，本机和远程请求都须附带 `Authorization: Bearer <对应令牌>`。个人令牌可读个人助理，工程令牌可读工程面板、执行会话和工作组。向仅有只读权限的远程 AI 提供 HTTPS 入口时，将代理路径限定在 `/orchestrator/standalone/conversations` 及其子路径。这些令牌仅用于这组对话接口，节点其他管理接口沿用各自的访问规则。
+
 ## 1. 环境准备与快速启动
 
 ### 1.1 运行环境要求

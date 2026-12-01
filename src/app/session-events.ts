@@ -253,7 +253,7 @@ export function createCursorEventCollector(emit: Emit) {
 }
 
 /** Reconstruct a complete visible snapshot. Stable message IDs replace partials instead of duplicating final replies. */
-export function projectLiveTrace(events: readonly SessionExecutionEvent[]): LiveTraceStep[] {
+export function projectLiveTrace(events: readonly SessionExecutionEvent[], { includeTools = true } = {}): LiveTraceStep[] {
   const steps: LiveTraceStep[] = []
   const byId = new Map<string, LiveTraceStep>()
   let lastAssistant: LiveTraceStep | undefined
@@ -279,6 +279,7 @@ export function projectLiveTrace(events: readonly SessionExecutionEvent[]): Live
     } else if (event.type === 'user/message') {
       lastAssistant = undefined
     } else if (event.type === 'tool/call' || event.type === 'tool/result') {
+      if (!includeTools) continue
       const result = event.type === 'tool/result'
       const callId = data.toolCallId ?? data.callId
       const id = `${result ? 'result' : 'call'}:${callId ?? seq}`

@@ -24,6 +24,7 @@ import { PANEL_MESSAGE_BODY_BYTES, panelContent, panelWireContent, readPanelImag
 import { health } from '../sources/host.ts'
 import { packagePath } from '../infra/paths.ts'
 import { sameOrigin } from '../app/http.ts'
+import { ConversationHistory } from './conversations.ts'
 import {
   ASSISTANT_SESSION_ID,
   ASSISTANT_SYSTEM_PROMPT,
@@ -1361,6 +1362,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       return out
     },
   })
+  const conversationHistory = new ConversationHistory(stateDir, host.residentSession)
   if (liveAgents) {
     void host.getCatalog().catch(() => {})
   }
@@ -2973,6 +2975,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       try {
         await runtime.ready
 
+        if (sub === 'conversations' || sub.startsWith('conversations/')) {
+          await conversationHistory.serve(req, res, url, localOperator, runtime.store)
+          return
+        }
         if (sub === 'bridge' && req.method === 'GET') {
           sendJson(res, 200, { threads: teams().list(), models: teams().models }); return
         }
