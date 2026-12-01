@@ -143,6 +143,11 @@ function Assignments({
                 <small>
                   {zh ? '执行轮次' : 'Attempt'} · {j.attempt}
                 </small>
+                {j.repository && (
+                  <small>
+                    {zh ? '工单仓库' : 'Assignment repository'} · <code>{j.repository}</code>
+                  </small>
+                )}
                 <strong>{zh ? '验收条件' : 'Acceptance criteria'}</strong>
                 <MarkdownText text={j.acceptance} />
                 {j.feedback && (
@@ -637,12 +642,16 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
     setError('')
   }
 
-  async function changeRunState() {
+  async function changeRunState(target?: { job: string; repository: string }) {
     if (!current || updating) return
     setUpdating(true)
     setError('')
     try {
-      await standaloneFetch('bridge/' + id + '/' + (current.paused ? 'resume' : 'pause'), 'POST', {})
+      if (target)
+        await standaloneFetch('bridge/' + id + '/jobs/' + target.job + '/repository', 'PATCH', {
+          repository: target.repository,
+        })
+      else await standaloneFetch('bridge/' + id + '/' + (current.paused ? 'resume' : 'pause'), 'POST', {})
       setRefresh((n) => n + 1)
     } catch (e) {
       setError(String(e))
@@ -713,11 +722,43 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
           <Icon name="pause" size={19} />
           <div>
             <strong>
-              {zh ? '对话已暂停' : 'Conversation paused'}
+              {current.blockedJob
+                ? zh
+                  ? '工单审计受阻'
+                  : 'Assignment audit blocked'
+                : zh
+                  ? '对话已暂停'
+                  : 'Conversation paused'}
               {failure && ' · ' + roleName(failure.role, zh)}
             </strong>
             {failure && <small>{formatModelSummary(failure.model)}</small>}
             {current.error && current.error !== '已暂停' && <p>{current.error}</p>}
+            {current.blockedJob && (
+              <details>
+                <summary>{zh ? '工单选错了仓库？' : 'Wrong repository for this assignment?'}</summary>
+                <form
+                  className="tw-title-edit"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const repository = String(new FormData(e.currentTarget).get('repository') ?? '').trim()
+                    if (repository && current.blockedJob) void changeRunState({ job: current.blockedJob, repository })
+                  }}
+                >
+                  <label>
+                    {zh ? '项目内的 Git 仓库路径' : 'Git repository within this workspace'}
+                    <Input
+                      name="repository"
+                      required
+                      placeholder={zh ? '例如 packages/engine' : 'e.g. packages/engine'}
+                      disabled={locked}
+                    />
+                  </label>
+                  <Button size="sm" type="submit" variant="outline" disabled={locked}>
+                    {zh ? '切换工单仓库' : 'Change assignment repository'}
+                  </Button>
+                </form>
+              </details>
+            )}
             {failure && (
               <p>
                 {missingFile
@@ -743,7 +784,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
               icon={<Icon name="play" />}
               onClick={() => void changeRunState()}
             >
-              {zh ? '继续' : 'Resume'}
+              {current.blockedJob ? (zh ? '重新审计' : 'Retry audit') : zh ? '继续' : 'Resume'}
             </Button>
           </div>
         </div>

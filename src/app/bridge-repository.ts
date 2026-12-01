@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 
@@ -35,6 +35,20 @@ export async function bridgeRepository(path: string) {
   const root = await realpath(await git(path, ['rev-parse', '--show-toplevel']))
   const head = await git(root, ['rev-parse', '--verify', 'HEAD^{commit}'])
   return { root, head }
+}
+
+/** Resolve an explicitly named nested checkout, never Git's implicit enclosing repository. */
+export async function nestedTeamRepository(workspace: string, name: string) {
+  const directory = await projectFile(workspace, name.replaceAll('\\', '/'))
+  const { root, head } = await bridgeRepository(directory)
+  if (relative(directory, root) !== '') throw new Error('请选择项目下独立 Git 仓库的根目录')
+  return { path: relative(workspace, root).split(sep).join('/'), root, head }
+}
+
+export async function sameCandidateTree(root: string, base: string, candidate: string) {
+  const trees = await git(root, ['rev-parse', base + '^{tree}', candidate + '^{tree}'])
+  const [original, submitted] = trees.split(/\r?\n/)
+  return !!original && original === submitted
 }
 
 export const teamBranch = (id: string) => 'rharness/team-' + id
