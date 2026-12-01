@@ -157,7 +157,7 @@ function sessionMessages(record: StandaloneSessionRecord): Message[] {
 
 // Only durable conversation turns and assignment receipts. Raw driver inputs may contain assembled prompts.
 const publicTeamEvents =
-  "kind IN ('message','assigned','amended','report','accept','accepted','rework','blocked','status','error')"
+  "kind IN ('message','progress','assigned','amended','report','accept','accepted','rework','blocked','status','error')"
 
 function withTeamHistory<T>(stateDir: string, read: (db: DatabaseSync) => T): T | undefined {
   const path = join(stateDir, 'bridge-teams.sqlite')

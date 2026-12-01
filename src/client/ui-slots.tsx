@@ -383,6 +383,7 @@ export function PendingDecisionsPanel({
  */
 export function InlineLiveAgentBubble({
   run,
+  authorLabel,
   fallbackRole = 'assistant',
   fallbackModel,
   startedAtFallback,
@@ -391,6 +392,7 @@ export function InlineLiveAgentBubble({
   bubbleStyle = false,
 }: {
   run?: LiveSessionRunInfo | null | undefined
+  authorLabel?: string
   fallbackRole?: 'assistant' | 'eval' | 'worker'
   fallbackModel?: { provider: string; model: string; reasoningEffort?: string } | null | undefined
   startedAtFallback?: number | undefined
@@ -437,7 +439,7 @@ export function InlineLiveAgentBubble({
     >
       <div className="dt-session-reply-head">
         <div className="dt-msg-receipt-main">
-          <strong>{authorTitle}</strong>
+          <strong>{authorLabel ?? authorTitle}</strong>
           {model && (
             <Tag tone="info">
               {model.provider} / {model.model}
