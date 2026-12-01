@@ -11,7 +11,7 @@ import {
   type VisualModelCatalog,
 } from './settings-kit.tsx'
 import { PanelConversation } from './standalone-composer.tsx'
-import { BridgeTeamView } from './bridge-team.tsx'
+import { BridgeTeamView, linkedTeamId } from './bridge-team.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
@@ -2808,6 +2808,7 @@ export function StandaloneRoot() {
   }, [viewMode, hasActiveAssistantOrHandoffRun, refreshAssistantMessages])
 
   const enabledSlots = useMemo(() => getEnabledUIViewSlots(plugins), [plugins])
+  const openLinkedTeam = useRef(!!linkedTeamId())
   const tabBarGroups = useMemo(() => groupUIViewSlotsIntoTabBars(enabledSlots), [enabledSlots])
   const [tabBarSelection, setTabBarSelection] = useState<Partial<Record<string, MainViewSlotId>>>({})
   const activeTabBar = tabBarGroups.find(g => g.members.some(m => m.id === viewMode))
@@ -2827,7 +2828,10 @@ export function StandaloneRoot() {
     setViewMode(target)
   }
   useEffect(() => {
-    if (!enabledSlots.some(s => s.id === viewMode)) {
+    if (openLinkedTeam.current && enabledSlots.some(s => s.id === 'bridge-team')) {
+      openLinkedTeam.current = false
+      setViewMode('bridge-team')
+    } else if (!enabledSlots.some(s => s.id === viewMode)) {
       setViewMode(enabledSlots[0]?.id ?? 'memory-library')
     }
   }, [enabledSlots, viewMode])
