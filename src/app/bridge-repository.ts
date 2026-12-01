@@ -17,7 +17,7 @@ const gitOptions = [
   'user.email=rharness@localhost',
 ]
 
-async function gitOutput(cwd: string, args: string[], signal?: AbortSignal) {
+export async function gitOutput(cwd: string, args: string[], signal?: AbortSignal) {
   const { stdout } = await exec('git', [...gitOptions, ...args], {
     cwd,
     signal,
@@ -169,7 +169,7 @@ export async function inspectCandidate(
   }
 }
 
-async function projectFile(cwd: string, path: string) {
+export async function projectFile(cwd: string, path: string) {
   const parts = path.split('/')
   if (
     parts.some(
@@ -282,10 +282,34 @@ export async function workerTestRevision(cwd: string, signal: AbortSignal) {
   return git(cwd, ['commit-tree', await git(cwd, ['write-tree'], signal), '-m', 'Check working files'], signal)
 }
 
+export const teamImages = ['node:24', 'python:3', 'golang:latest', 'rust:latest'] as const
+const dockerEndpoint = process.platform === 'win32' ? 'npipe:////./pipe/docker_engine' : 'unix:///var/run/docker.sock'
+
+export async function checkTeamRunner(requirement: string, signal: AbortSignal) {
+  if (requirement === 'inspection') return
+  if (!teamImages.some((image) => image === requirement))
+    return (
+      '本工作组的测试工具仅支持 Linux Docker，无法执行 ' +
+      requirement +
+      ' 正式验收。源码可以单独修改，正式验收仍待执行。'
+    )
+  try {
+    const { stdout } = await exec(
+      'docker',
+      ['--host', dockerEndpoint, 'image', 'inspect', '--format', '{{.Os}}', requirement],
+      { signal, timeout: 5000, windowsHide: true },
+    )
+    if (stdout.trim() === 'linux') return
+  } catch {
+    signal.throwIfAborted()
+  }
+  return '无法使用本机 Linux Docker 镜像 ' + requirement + '。请检查服务及本地镜像；要求的测试尚未运行。'
+}
+
 // Send only tracked candidate files on stdin. Project code runs without host mounts or credentials.
 export async function testCandidate(root: string, sha: string, image: string, argv: string[], outer: AbortSignal) {
   const name = 'rharness-audit-' + randomUUID()
-  const endpoint = process.platform === 'win32' ? 'npipe:////./pipe/docker_engine' : 'unix:///var/run/docker.sock'
+  const endpoint = dockerEndpoint
   const signal = AbortSignal.any([outer, AbortSignal.timeout(120000)])
   const archive = spawn('git', [...gitOptions, 'archive', sha], {
     cwd: root,

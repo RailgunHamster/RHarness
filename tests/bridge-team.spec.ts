@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { BridgeTeams } from '../src/app/bridge-team.ts'
+import * as repositoryTools from '../src/app/bridge-repository.ts'
 import { FALLBACK_CATALOG, type StandaloneHostOptions } from '../src/app/standalone-host.ts'
 import { startStandaloneServer } from '../src/server/standalone.ts'
 
@@ -61,7 +62,11 @@ it('dispatches two real checkouts, returns a rejected submission to its owner an
       expect(r.reasoningEffort).toBe('low')
       if (r.tools.has('assign_workers'))
         await invoke(r, 'assign_workers', {
-          assignments: ['first', 'second'].map((title) => ({ title, acceptance: 'File must say verified' })),
+          assignments: ['first', 'second'].map((title) => ({
+            title,
+            acceptance: 'File must say verified',
+            verification: 'inspection',
+          })),
         })
       return r.tools.size ? 'Assigned two deliverables' : 'Accepted both'
     }
@@ -131,7 +136,9 @@ it('resumes an interrupted audit of the same candidate without rerunning the wor
   const driver: Driver = async (r) => {
     if (r.sessionId.startsWith('team-bridge-')) {
       if (r.tools.has('assign_workers'))
-        await invoke(r, 'assign_workers', { assignments: [{ title: 'one', acceptance: 'x exists' }] })
+        await invoke(r, 'assign_workers', {
+          assignments: [{ title: 'one', acceptance: 'x exists', verification: 'inspection' }],
+        })
       return 'OK'
     }
     if (r.sessionId.startsWith('worker-')) {
@@ -173,7 +180,7 @@ it('recovers a missing document inside the checkout and delivers the findings fr
   const teams = await start(async (r) => {
     if (r.tools.has('assign_workers')) {
       await invoke(r, 'assign_workers', {
-        assignments: [{ title: 'Read handoff', acceptance: 'Discuss remaining work' }],
+        assignments: [{ title: 'Read handoff', acceptance: 'Discuss remaining work', verification: 'inspection' }],
       })
       return 'I will check the document.'
     }
@@ -215,7 +222,11 @@ it('keeps concurrent worker activity separate, coalesces visible reply text and 
   const driver: Driver = async (r) => {
     if (r.tools.has('assign_workers')) {
       await invoke(r, 'assign_workers', {
-        assignments: ['alpha', 'beta'].map((title) => ({ title, acceptance: 'inspect README' })),
+        assignments: ['alpha', 'beta'].map((title) => ({
+          title,
+          acceptance: 'inspect README',
+          verification: 'inspection',
+        })),
       })
       return 'Delegated.'
     }
@@ -302,7 +313,9 @@ it('pauses a quota-limited worker and resumes its existing checkout with the new
   const teams = await start(async (r) => {
     if (r.sessionId.startsWith('team-bridge-')) {
       if (r.tools.has('assign_workers'))
-        await invoke(r, 'assign_workers', { assignments: [{ title: 'prepare file', acceptance: 'draft exists' }] })
+        await invoke(r, 'assign_workers', {
+          assignments: [{ title: 'prepare file', acceptance: 'draft exists', verification: 'inspection' }],
+        })
       return 'OK'
     }
     if (r.sessionId.startsWith('worker-team-')) {
@@ -393,8 +406,10 @@ it('accepts clarification while paused and sends revised acceptance criteria to 
   const teams = await start(async (r) => {
     const payload = JSON.parse(r.messages[0]!.content[0]!.text!)
     if (r.sessionId.startsWith('team-bridge-')) {
-      if (payload.current === 'create')
-        await invoke(r, 'assign_workers', { assignments: [{ title: 'greeting', acceptance: 'Write a greeting' }] })
+      if (payload.current === 'create' || payload.existingAssignment)
+        await invoke(r, 'assign_workers', {
+          assignments: [{ title: 'greeting', acceptance: 'Write a greeting', verification: 'inspection' }],
+        })
       if (payload.current === 'use hello')
         await invoke(r, 'amend_assignment', { id: payload.work[0].id, requirements: 'Use hello' })
       return 'acknowledged'
@@ -443,13 +458,24 @@ it('recovers a blocked legacy assignment in an ignored nested repo and keeps bot
   writeFileSync(join(child, 'engine.txt'), 'uncommitted engine work')
   const driver: Driver = async (r) => {
     if (r.tools.has('assign_workers')) {
-      const current = JSON.parse(r.messages[0]!.content[0]!.text!).current
-      if (current === 'follow up') {
+      const { current, existingAssignment } = JSON.parse(r.messages[0]!.content[0]!.text!)
+      if (current === 'follow up' || existingAssignment) {
         await invoke(r, 'assign_workers', {
-          assignments: [{ title: 'follow up', acceptance: 'Read prior change', repository: 'rh/engine' }],
+          assignments: [
+            {
+              title: 'follow up',
+              acceptance: 'Read prior change',
+              targetFiles: ['engine.txt'],
+              verification: 'inspection',
+            },
+          ],
         })
       } else {
-        await invoke(r, 'assign_workers', { assignments: [{ title: 'recover', acceptance: 'Fix engine' }] })
+        await invoke(r, 'assign_workers', {
+          assignments: [
+            { title: 'recover', acceptance: 'Fix engine', targetFiles: ['README.md'], verification: 'inspection' },
+          ],
+        })
       }
       return 'Assigned.'
     }
@@ -540,6 +566,110 @@ it('recovers a blocked legacy assignment in an ignored nested repo and keeps bot
   }
 }, 30000)
 
+it('routes a fresh handoff by committed file ownership and reports a Windows prerequisite before any worker starts', async () => {
+  const child = join(repo, 'rh', 'engine')
+  mkdirSync(join(child, 'tests'), { recursive: true })
+  mkdirSync(join(repo, 'rh', 'docs'), { recursive: true })
+  writeFileSync(join(repo, '.gitignore'), '/rh/engine/\n')
+  writeFileSync(
+    join(repo, 'rh', 'docs', 'handoff.md'),
+    '## F12\nFix [gate](../engine/tests/RoadmapTests.cs) and run the Windows suite.',
+  )
+  git(repo, 'add', '.')
+  git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'handoff')
+  git(child, 'init', '-q')
+  writeFileSync(join(child, 'tests', 'RoadmapTests.cs'), 'gate')
+  writeFileSync(join(child, 'README.md'), 'engine')
+  git(child, 'add', '.')
+  git(child, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'engine')
+  writeFileSync(join(repo, 'rh', 'docs', 'handoff.md'), 'uncommitted override')
+  let others = 0
+  const teams = await start(async (r) => {
+    if (!r.tools.has('assign_workers')) {
+      others++
+      return 'unexpected'
+    }
+    const request = JSON.parse(r.messages[0]!.content[0]!.text!)
+    expect(request.repositories ?? []).toEqual([])
+    expect(await invoke(r, 'locate_targets', {})).toMatchObject({ repositories: ['.', 'rh/engine'] })
+    const doc = (await invoke(r, 'read_routing_document', { file: 'handoff.md', contains: 'F12' })) as {
+      links: string[]
+      text: string
+    }
+    expect(doc.text).toContain('Windows')
+    expect(doc.links).toEqual(['rh/engine/tests/RoadmapTests.cs'])
+    const dispatch = (fields: Record<string, unknown>) =>
+      invoke(r, 'assign_workers', {
+        assignments: [{ title: 'F12', acceptance: 'run Windows suite', verification: 'inspection', ...fields }],
+      })
+    expect(await dispatch({})).toMatchObject({ ok: false })
+    expect(await dispatch({ targetFiles: ['README.md'] })).toMatchObject({ ok: false })
+    expect(await dispatch({ repository: '.', targetFiles: ['RoadmapTests.cs'] })).toMatchObject({ ok: false })
+    expect(await dispatch({ targetFiles: doc.links, verification: 'windows' })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('rh/engine @'),
+    })
+    expect(await dispatch({ targetFiles: doc.links })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('windows'),
+    })
+    return '执行员尚未启动，正式验收需要 Windows。'
+  })
+  const t = await teams.create(repo, 'Implement F12 from handoff.md', randomUUID())
+  await vi.waitFor(() => expect(teams.busy).toBe(false), { timeout: 7000 })
+  expect(t.error).toBeUndefined()
+  expect(t.jobs).toHaveLength(0)
+  expect(others).toBe(0)
+  expect(
+    teams
+      .events(t.id)
+      .filter((e) => e.kind === 'preflight')
+      .at(-1)?.text,
+  ).toContain('无法执行 windows')
+  expect(git(child, 'branch', '--list', t.branch)).toBe('')
+})
+
+it('requires a passing receipt from the requested image on the audited revision', async () => {
+  const probe = vi.spyOn(repositoryTools, 'checkTeamRunner').mockResolvedValue(undefined)
+  const checks = vi
+    .spyOn(repositoryTools, 'testCandidate')
+    .mockImplementation(async (_root, sha, image, argv) => ({
+      sha,
+      code: argv[0] === 'pass' ? 0 : 1,
+      ran: true,
+      output: image,
+    }))
+  try {
+    const teams = await start(async (r) => {
+      if (r.tools.has('assign_workers')) {
+        await invoke(r, 'assign_workers', {
+          assignments: [{ title: 'gate', acceptance: 'Run gate', verification: 'node:24' }],
+        })
+        return 'Started.'
+      }
+      if (r.tools.has('read_file')) return 'Ready.'
+      if (r.tools.has('inspect_candidate')) {
+        await invoke(r, 'inspect_candidate', { kind: 'read', path: 'README.md' })
+        const accept = () => invoke(r, 'record_audit', { outcome: 'accept', findings: 'Checked exact revision.' })
+        await expect(accept()).rejects.toThrow('receipt')
+        await invoke(r, 'test_candidate', { image: 'python:3', argv: ['pass'] })
+        await invoke(r, 'test_candidate', { image: 'node:24', argv: ['fail'] })
+        await expect(accept()).rejects.toThrow('receipt')
+        await invoke(r, 'test_candidate', { image: 'node:24', argv: ['pass'] })
+        await accept()
+      }
+      return 'Done.'
+    })
+    const t = await teams.create(repo, 'Run the gate', randomUUID())
+    await vi.waitFor(() => expect(t.jobs[0]?.stage).toBe('accepted'), { timeout: 8000 })
+    expect(probe).toHaveBeenCalledWith('node:24', expect.any(AbortSignal))
+    expect(checks).toHaveBeenCalledTimes(3)
+  } finally {
+    checks.mockRestore()
+    probe.mockRestore()
+  }
+})
+
 it('returns a conflicting change to its own worker on the updated branch and audits the resolved content', async () => {
   let started = 0,
     release!: () => void
@@ -551,7 +681,11 @@ it('returns a conflicting change to its own worker on the updated branch and aud
     if (r.sessionId.startsWith('team-bridge-')) {
       if (r.tools.has('assign_workers'))
         await invoke(r, 'assign_workers', {
-          assignments: ['red', 'blue'].map((title) => ({ title, acceptance: 'Include ' + title })),
+          assignments: ['red', 'blue'].map((title) => ({
+            title,
+            acceptance: 'Include ' + title,
+            verification: 'inspection',
+          })),
         })
       return 'OK'
     }

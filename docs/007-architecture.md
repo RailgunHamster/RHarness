@@ -338,6 +338,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
 | `src/app/bridge-team.ts` | Persistent bridge dialogue, parallel assignments, independent review and targeted rework |
 | `src/app/bridge-repository.ts` | Isolated worker checkouts, candidate integration, read-only inspection and offline audit checks |
+| `src/app/teamwork-preflight.ts` | Read-only workspace discovery, handoff lookup and assignment ownership checks against Git snapshots |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |

@@ -143,12 +143,30 @@ function Assignments({
                 <small>
                   {zh ? '执行轮次' : 'Attempt'} · {j.attempt}
                 </small>
-                {j.repository && (
+                {(j.repository || j.base) && (
                   <small>
-                    {zh ? '工单仓库' : 'Assignment repository'} · <code>{j.repository}</code>
+                    {zh ? '工单仓库' : 'Assignment repository'} ·{' '}
+                    <code>
+                      {j.repository ?? '.'} {j.base && '@ ' + j.base.slice(0, 9)}
+                    </code>
+                  </small>
+                )}
+                {!!j.targetFiles?.length && (
+                  <small>
+                    {zh ? '定位文件' : 'Target files'} · {j.targetFiles.join(', ')}
                   </small>
                 )}
                 <strong>{zh ? '验收条件' : 'Acceptance criteria'}</strong>
+                {j.verification && (
+                  <small>
+                    {zh ? '验收方式' : 'Verification'} ·{' '}
+                    {j.verification === 'inspection'
+                      ? zh
+                        ? '源码或文档核对'
+                        : 'Source or document inspection'
+                      : j.verification}
+                  </small>
+                )}
                 <MarkdownText text={j.acceptance} />
                 {j.feedback && (
                   <>
@@ -315,6 +333,7 @@ function RunBubble({
 }
 
 const activityNames: Record<string, [string, string]> = {
+  preflight: ['派工预检', 'Assignment preflight'],
   model: ['开始模型调用', 'Model started'],
   progress: ['进度更新', 'Progress update'],
   assigned: ['收到工单', 'Assigned'],
@@ -661,7 +680,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
   }
 
   const current = thread?.id === id ? thread : undefined
-  const messages = current ? events.filter((e) => e.kind === 'message') : []
+  const messages = current ? events.filter((e) => e.kind === 'message' || e.kind === 'preflight') : []
   const failure = current?.failedTurn
   const missingFile = /ENOENT|File not found/i.test(current?.error ?? '')
   const locked = sending || updating || savingModel
@@ -733,6 +752,13 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
             </strong>
             {failure && <small>{formatModelSummary(failure.model)}</small>}
             {current.error && current.error !== '已暂停' && <p>{current.error}</p>}
+            {current.jobs.some((j) => j.stage === 'queued' && !j.verification) && (
+              <p>
+                {zh
+                  ? '继续时会先核对目标仓库和验收环境。'
+                  : 'Resuming checks the repository and verification environment before starting the worker.'}
+              </p>
+            )}
             {current.blockedJob && (
               <details>
                 <summary>{zh ? '工单选错了仓库？' : 'Wrong repository for this assignment?'}</summary>
@@ -868,7 +894,13 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
               {messages.map((e) => (
                 <article key={e.seq} className="tw-message" data-role={e.role}>
                   <div className="tw-byline">
-                    <strong>{roleName(e.role, zh)}</strong>
+                    <strong>
+                      {e.kind === 'preflight'
+                        ? zh
+                          ? '派工预检 · 未派发'
+                          : 'Preflight · not dispatched'
+                        : roleName(e.role, zh)}
+                    </strong>
                     <time dateTime={e.at}>{formatSmartTimestamp(e.at, lang)}</time>
                   </div>
                   <MarkdownText text={e.text} idPrefix={'bridge-' + e.seq} />
