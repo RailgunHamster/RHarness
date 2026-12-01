@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { MessageApprovals, useMessageApprovals } from './workspace-records.tsx'
 import { Button, Icon, Input, Modal, StateDot, Tag } from './controls.tsx'
 import {
   MAX_PANEL_IMAGES,
@@ -1080,6 +1081,7 @@ export function PersonaAmbientWorkbench({ lang, open, onClose, onAmbientChanged,
 }
 
 export function PersonalAssistantSlotView(props: {
+  pendingApprovalsButton?: ReactNode
   lang: Lang
   messages: AssistantMessageInfo[]
   liveRun?: LiveSessionRunInfo | null | undefined
@@ -1295,6 +1297,8 @@ export function PersonalAssistantSlotView(props: {
   }, [chatFullscreen])
 
   const showAssistantLiveBubble = Boolean(liveRun || pendingTurnSinceMs !== null)
+  const approvals = useMessageApprovals('assistant:main', messages)
+  const lastApprovalCount = approvals.get(messages.at(-1)?.id ?? '')?.length ?? 0
   const latestMsgKey = `${messages.length}:${messages.at(-1)?.id ?? ''}:${messages.at(-1)?.text.length ?? 0}:${showAssistantLiveBubble}:${liveRun?.phaseLabel.zh ?? ''}:${liveRun?.streamingText?.length ?? 0}`
   useEffect(() => {
     if (!follow || !historyRef.current) return
@@ -1304,7 +1308,7 @@ export function PersonalAssistantSlotView(props: {
       if (historyRef.current) historyRef.current.scrollTop = historyRef.current.scrollHeight
     })
     return () => cancelAnimationFrame(raf)
-  }, [follow, latestMsgKey, chatFullscreen])
+  }, [follow, latestMsgKey, chatFullscreen, lastApprovalCount])
 
   const toggleDetail = (msgId: string) => {
     setExpandedDetailIds(curr => ({ ...curr, [msgId]: !curr[msgId] }))
@@ -1588,6 +1592,7 @@ export function PersonalAssistantSlotView(props: {
               </button>
             )}
           </div>
+          {chatFullscreen && props.pendingApprovalsButton}
           <details className="dt-assistant-options"><summary>{lang === 'zh' ? '对话选项' : 'Chat options'}</summary>
           <div className="dt-row-buttons">
             <Button size="sm" variant="outline" onClick={() => setPersonaTab('persona')} data-testid="assistant-persona-btn" title={lang === 'zh' ? '人设风格、表情包图库、已学默契、常驻城市与新闻感知（助理也能通过工具自己改）' : 'Persona, stickers, learnings, home city & news'}>
@@ -2001,6 +2006,7 @@ export function PersonalAssistantSlotView(props: {
                     <MarkdownLite text={msg.text} />
                   )}
 
+                  <MessageApprovals items={approvals.get(msg.id)} lang={lang} />
                   {isBot && msg.sticker && (
                     <div data-testid={`assistant-sticker-${msg.id}`}>
                       <StickerImage sticker={msg.sticker} lang={lang} />
@@ -2446,6 +2452,7 @@ export function PersonalAssistantSlotView(props: {
               <div className="dt-form">
                 <div className="dt-panel-message" data-bot={fullBot}>
                   <MarkdownLite text={fullMsg.text} />
+                  <MessageApprovals items={approvals.get(fullMsg.id)} lang={lang} beforeOpen={() => setFullscreenMsgId(null)} />
                   <div className="dt-image-previews">
                     {fullImages.map((image, index) => {
                       const src = `data:${image.mediaType};base64,${image.data}`

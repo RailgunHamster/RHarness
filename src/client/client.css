@@ -790,11 +790,22 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-workspace-nav { display: flex; gap: 12px; flex-wrap: wrap; width: 100%; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l2); }
 .dt-workspace-nav a { color: var(--dsw-alias-link); text-decoration: none; font-size: 12px; }
 .dt-record-modal { width: min(900px, 95vw); }
+.dt-approval-trigger[data-pending] { background: #fff4dc; border: 1px solid #d69c44; color: #794409; font-weight: 600; gap: 6px; }
+.dt-approval-trigger[data-pending]:hover { background: #ffe9ba; }
+.dt-approval-count { display: inline-block; padding: 0 6px; border-radius: 10px; background: #8b4d0a; color: white; font-variant-numeric: tabular-nums; }
+.dt-message-approvals { display: grid; gap: 6px; }
+.dt-message-approval { display: flex; align-items: center; gap: 10px; max-width: 100%; min-width: 0; padding: 9px 12px; border: 1px solid #d69c44; border-radius: 10px; background: #fff7e7; color: #663b08; cursor: pointer; font: inherit; text-align: start; }
+.dt-message-approval:hover { background: #ffecc7; }
+.dt-message-approval > svg { flex: none; }
+.dt-message-approval > span { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dt-message-approval small { font-size: 12px; }
+.dt-message-approval b { display: inline-flex; align-items: center; flex: none; font-size: 13px; }
 .dt-record-browser { display: grid; grid-template-columns: minmax(140px, 24%) minmax(0, 1fr); gap: 16px; }
 .dt-record-index, .dt-record-editor { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .dt-record-index { max-height: 55vh; overflow: auto; }
 .dt-record-link { display: grid; gap: 4px; text-align: left; border: 0; border-radius: 8px; padding: 9px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-module-platform); cursor: pointer; overflow-wrap: anywhere; }
 .dt-record-link[aria-current='true'] { box-shadow: inset 3px 0 var(--dsw-alias-brand-primary); }
+.dt-record-link[data-pending] small { color: #794409; font-weight: 600; }
 .dt-record-link small, .dt-record-meta { color: var(--dsw-alias-label-secondary); }
 .dt-record-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
 .dt-record-editor label { display: grid; gap: 5px; }
@@ -810,7 +821,8 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-assistant-options[open] > .dt-row-buttons { position: absolute; right: 0; z-index: 12; width: min(320px, 80vw); box-sizing: border-box; padding: 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-elevation-prominent); }
 @media (max-width: 680px) {
   .dt-standalone-bar { position: relative; }
-  .dt-standalone-actions { flex-wrap: nowrap; overflow: visible; font-size: 12px; }
+  .dt-standalone-actions { flex-wrap: wrap; overflow: visible; font-size: 12px; }
+  .dt-standalone-actions > .dt-approval-trigger[data-pending] { order: -1; min-height: 36px; }
   .dt-standalone-actions > .dt-btn, .dt-runtime-menu summary { padding-inline: 6px; font-size: 12px; }
   .dt-assistant-stream { min-height: 125px; height: clamp(140px, 31dvh, 320px); max-height: none; }
   .dt-assistant-header { position: relative; }

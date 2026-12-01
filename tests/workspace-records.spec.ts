@@ -32,6 +32,24 @@ it('binds an approval to the displayed revision, account and payload before star
   await expect(records.decide(next.id, 1, true, perform)).rejects.toThrow(/reviewed/)
 })
 
+it('keeps pending approvals ahead of recent history and drops reviewed revisions from the queue', async () => {
+  const records = store()
+  const origin = { conversation: 'assistant:main', messageId: 'request-1' }
+  const old = records.propose('assistant', 'todo_write', 'test', { action: 'add', summary: '归还图书' }, origin)
+  for (let n = 0; n < 151; n++) {
+    records.save(draftInput.parse({ base: 0, title: 'Draft ' + n, text: '' }), 'worker')
+  }
+  const newer = records.propose('worker', 'calendar_add', 'claw', { summary: '本周例会' })
+  const pending = records.approvalInbox(true)
+  expect(pending.map(item => item.id)).toEqual([newer.id, old.id])
+  expect(pending[1]).toMatchObject({ title: 'todo_write', subject: '归还图书', origin })
+  expect(records.approvalInbox(false).slice(0, 2)).toEqual(pending)
+  await records.decide(newer.id, 1, false, async () => {})
+  await records.decide(old.id, 1, true, async () => 'ok')
+  expect(records.approvalInbox(true)).toEqual([])
+  expect(records.approvalInbox(false).filter(item => item.state === 'review')).toEqual([])
+})
+
 it('orders shared-endpoint turns, removes a cancelled waiter and allows another endpoint to proceed', async () => {
   const { ModelQueue } = await import('../src/app/model-queue.ts')
   const gate = new ModelQueue(1)

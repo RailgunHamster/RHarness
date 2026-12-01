@@ -4,7 +4,6 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StandaloneRoot } from '../src/client/standalone-web.tsx'
-import { WorkspaceDocuments } from '../src/client/workspace-records.tsx'
 import { formatSmartTimestamp } from '../src/client/standalone-api.ts'
 
 vi.mock('../src/client/app.tsx', () => ({ App: () => <div data-testid="management-content">Management content</div> }))
@@ -121,28 +120,91 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals() })
 
-it('shows the intended SiYuan library, path and exact body before approval and opens the confirmed note', async () => {
+it('surfaces new approvals in the toolbar and fullscreen chat, previews the exact note and clears the badge after approval', async () => {
   const url = 'siyuan://blocks/20260101000000-abcdefg'
+  const baseFetch = globalThis.fetch
+  let pending = false
   let record = { id: 'proposal', title: '思源归档 · Plan', kind: 'action', tool: 'siyuan_archive', owner: 'assistant', state: 'review', revision: 1, result: '',
     text: JSON.stringify({ action: 'append', instance: 'siyuan-rh', notebookName: 'My notes', path: '/Plan', markdown: 'Line 1\nLine 2' }) }
   const transport = vi.fn(async (path: string, req: RequestInit) => {
+    if (!path.includes('/standalone/workspace')) return baseFetch(path, req)
+    if (path.includes('view=')) return Response.json({ items: pending ? [record] : [] })
     if (path.endsWith('/decide')) {
       expect(JSON.parse(req.body as string)).toEqual({ id: 'proposal', revision: 1, approve: true })
       record = { ...record, state: 'done', revision: 3, result: JSON.stringify({ url }) }
     }
-    return Response.json(path.endsWith('/workspace') ? { items: [record] } : record)
+    return Response.json(record)
   })
   vi.stubGlobal('fetch', transport)
-  await act(async () => root.render(<WorkspaceDocuments open close={() => {}} lang="zh" />))
+  await act(async () => root.render(<StandaloneRoot />))
   const button = (text: string) => [...document.querySelectorAll('button')].find(el => el.textContent?.includes(text))!
-  await act(async () => button(record.title).click())
+  const trigger = () => container.querySelector<HTMLButtonElement>('.dt-approval-trigger')!
+  expect(trigger().textContent).toBe('草稿与确认')
+  pending = true
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  expect(trigger().textContent).toContain('1 待确认')
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!.click())
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="assistant-chat-fullscreen-btn"]')!.click())
+  const chatTrigger = container.querySelector<HTMLButtonElement>('[data-fullscreen="true"] .dt-approval-trigger')!
+  expect(chatTrigger.textContent).toContain('1 待确认')
+  await act(async () => chatTrigger.click())
+  expect(transport.mock.calls.some(([path]) => path.endsWith('/decide'))).toBe(false)
   expect(document.body.textContent).toContain('追加到笔记')
   expect(document.body.textContent).toContain('个人私有库 · My notes · /Plan')
-  expect(document.querySelector('pre')?.textContent).toBe('Line 1\nLine 2')
+  expect(document.querySelector('[role="dialog"] pre')?.textContent).toBe('Line 1\nLine 2')
   expect(document.querySelector('a[href^="siyuan:"]')).toBeNull()
   await act(async () => button('确认执行此版本').click())
   expect(document.querySelector('a[href^="siyuan:"]')?.getAttribute('href')).toBe(url)
   expect(button('确认执行此版本')).toBeUndefined()
+  expect(trigger().textContent).toBe('草稿与确认')
+  expect(container.querySelector('[data-fullscreen="true"] .dt-approval-trigger')).toBeNull()
+})
+
+it('opens the specific pending action from its chat turn and removes only that prompt after dismissal', async () => {
+  const baseFetch = globalThis.fetch
+  const common = { title: 'todo_write', tool: 'todo_write', kind: 'action', state: 'review', owner: 'claw-assistant-main', revision: 1, evidence: [] }
+  const current = { ...common, id: 'current', subject: '新待办', text: '{"summary":"新待办"}', origin: { conversation: 'assistant:main', messageId: 'request' } }
+  const legacy = { ...common, id: 'legacy', subject: '归还图书', text: '{"summary":"归还图书"}' }
+  const panel = { ...common, id: 'worker', owner: 'worker-1', subject: '工程事项', origin: { conversation: 'panel:main', messageId: 'm1' } }
+  const otherTopic = { ...panel, id: 'other', subject: '另一话题', origin: { conversation: 'panel:other', messageId: 'm1' } }
+  let items = [current, legacy, panel, otherTopic]
+  const receipt = JSON.stringify({ state: 'review', id: legacy.id, revision: 1 })
+  const history = [
+    { id: 'reply', bot: true, sender: 'Claw', text: '请确认', at: '2026-11-27T12:14:26Z',
+      replyMeta: { toolCalls: [{ name: 'todo_write', output: receipt }, { name: 'todo_write', output: receipt }] } },
+    { id: 'unrelated', bot: true, sender: 'Claw', text: '查阅草稿', at: '2026-11-28T12:14:26Z',
+      replyMeta: { toolCalls: [{ name: 'workspace_read', output: receipt }] } },
+    { id: 'request', sender: 'operator', text: '新请求', at: '2026-12-01T13:42:06Z' },
+  ]
+  const transport = vi.fn(async (path: string, req: RequestInit) => {
+    if (path.includes('/workspace?view=')) return Response.json({ items })
+    if (path.endsWith('/workspace?id=legacy')) return Response.json(legacy)
+    if (path.endsWith('/workspace/decide')) {
+      expect(JSON.parse(String(req.body))).toEqual({ id: legacy.id, revision: 1, approve: false })
+      items = items.filter(item => item.id !== legacy.id)
+      return Response.json({ ...legacy, state: 'dismissed', revision: 2 })
+    }
+    if (path.endsWith('/assistant/messages')) return Response.json({ messages: history })
+    const res = await baseFetch(path, req)
+    if (path.endsWith('/sessions')) return Response.json({ ...await res.json(), assistantMessages: history })
+    return res
+  })
+  vi.stubGlobal('fetch', transport)
+  await act(async () => root.render(<StandaloneRoot />))
+  const panelCards = container.querySelectorAll('#local-chat .dt-message-approval')
+  expect([...panelCards].map(card => card.textContent)).toEqual([expect.stringContaining('工程事项')])
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!.click())
+  const cards = (id: string) => container.querySelectorAll<HTMLButtonElement>(`[data-testid="assistant-msg-${id}"] .dt-message-approval`)
+  expect(cards('request')[0]?.textContent).toContain('新待办')
+  expect(cards('unrelated')).toHaveLength(0)
+  expect(cards('reply')).toHaveLength(1)
+  expect(cards('reply')[0]?.textContent).toContain('归还图书')
+  await act(async () => cards('reply')[0]!.click())
+  expect(document.querySelector('[role="dialog"] pre')?.textContent).toBe(legacy.text)
+  expect(transport.mock.calls.some(([path]) => path.endsWith('/decide'))).toBe(false)
+  await act(async () => [...document.querySelectorAll('button')].find(el => el.textContent === '取消操作')!.click())
+  expect(cards('reply')).toHaveLength(0)
+  expect(cards('request')).toHaveLength(1)
 })
 
 it('distinguishes unloaded personal records from an empty history and keeps loaded data on a later failure', async () => {

@@ -25,9 +25,21 @@ export interface WorkspaceRecord {
   kind: Draft['kind'] | 'action'; evidence: string[]; at: string
   state: 'draft' | 'review' | 'running' | 'done' | 'dismissed' | 'uncertain'
   target?: string; tool?: string; result?: string; attachment?: ReportFile
+  origin?: { conversation: string; messageId: string }
 }
 export interface WorkspaceArchive { records: WorkspaceRecord[]; files: { sha: string; data: string }[] }
-export type RecordSummary = Omit<WorkspaceRecord, 'text' | 'evidence' | 'result'>
+export type RecordSummary = Omit<WorkspaceRecord, 'text' | 'evidence' | 'result'> & { subject?: string }
+
+function summarizeRow(row: { data?: unknown }): RecordSummary {
+  const { text, evidence: _evidence, result: _result, ...summary } = JSON.parse(String(row.data)) as WorkspaceRecord
+  if (summary.tool === 'todo_write' || summary.tool === 'calendar_add') {
+    try {
+      const subject = JSON.parse(text).summary
+      if (typeof subject === 'string' && subject.trim()) return { ...summary, subject: subject.trim().slice(0, 200) }
+    } catch { /* Older previews can contain plain text. */ }
+  }
+  return summary
+}
 /** Signals a stale document version or a previously claimed action. */
 export class RevisionConflict extends Error {}
 
@@ -41,7 +53,8 @@ export class WorkspaceRecords {
       CREATE TABLE IF NOT EXISTS operations (key TEXT PRIMARY KEY, digest TEXT, status TEXT, result TEXT);
       CREATE TABLE IF NOT EXISTS attachments (sha TEXT PRIMARY KEY, content BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS filenames (owner TEXT, name TEXT, id TEXT, PRIMARY KEY (owner, name));
-      CREATE INDEX IF NOT EXISTS by_owner ON revisions(owner,id,revision);`)
+      CREATE INDEX IF NOT EXISTS by_owner ON revisions(owner,id,revision);
+      CREATE INDEX IF NOT EXISTS review_revisions ON revisions(id,revision) WHERE json_extract(data,'$.state')='review';`)
     const interrupted = this.db.prepare("SELECT id FROM revisions WHERE json_extract(data,'$.state')='running'").all()
     for (const { id } of interrupted) {
       const current = this.get(String(id))
@@ -58,10 +71,14 @@ export class WorkspaceRecords {
 
   list(owner?: string): RecordSummary[] {
     const rows = this.db.prepare(`SELECT data, MAX(revision) FROM revisions WHERE (? IS NULL OR owner=?) GROUP BY id ORDER BY json_extract(data,'$.at') DESC LIMIT 150`).all(owner ?? null, owner ?? null)
-    return rows.map(row => {
-      const { text: _text, evidence: _evidence, result: _result, ...summary } = JSON.parse(String(row.data)) as WorkspaceRecord
-      return summary
-    })
+    return rows.map(summarizeRow)
+  }
+
+  approvalInbox(pendingOnly: boolean): RecordSummary[] {
+    const pending = this.db.prepare(`SELECT r.data FROM revisions r WHERE json_extract(r.data,'$.state')='review'
+      AND NOT EXISTS (SELECT 1 FROM revisions newer WHERE newer.id=r.id AND newer.revision>r.revision)
+      ORDER BY json_extract(r.data,'$.at') DESC, r.id`).all().map(summarizeRow)
+    return pendingOnly ? pending : [...pending, ...this.list().filter(item => item.state !== 'review')]
   }
 
   private append(record: WorkspaceRecord, base: number) {
@@ -79,9 +96,9 @@ export class WorkspaceRecords {
     return this.append({ ...input, state: 'draft', id: input.id ?? randomUUID(), owner, revision: 0, at: '' }, input.base)
   }
 
-  propose(owner: string, tool: string, target: string, args: Record<string, unknown>) {
+  propose(owner: string, tool: string, target: string, args: Record<string, unknown>, origin?: WorkspaceRecord['origin']) {
     const title = tool === 'siyuan_archive' ? '思源归档 · ' + String(args.path).split('/').at(-1) : tool
-    return this.append({ id: randomUUID(), owner, tool, target, title, text: JSON.stringify(args, null, 2), evidence: [], kind: 'action', state: 'review', revision: 0, at: '' }, 0)
+    return this.append({ id: randomUUID(), owner, tool, target, title, ...(origin && { origin }), text: JSON.stringify(args, null, 2), evidence: [], kind: 'action', state: 'review', revision: 0, at: '' }, 0)
   }
 
   async decide(id: string, base: number, approve: boolean, perform: (item: WorkspaceRecord) => Promise<unknown>) {
@@ -154,6 +171,7 @@ export class WorkspaceRecords {
       kind: z.enum(['action','meeting','report','document']), state: z.enum(['draft','review','running','done','dismissed','uncertain']),
       title: z.string().max(240), text: z.string().max(240000), evidence: z.array(z.string().max(1200)).max(24),
       target: z.string().optional(), tool: z.string().optional(), result: z.string().optional(),
+      origin: z.object({ conversation: z.string(), messageId: z.string() }).optional(),
       attachment: z.object({ name: z.string(), bytes: z.number().int(), sha256: z.string(), validation: z.string() }).optional(),
     })
     const records = z.array(schema).parse(archive.records)
@@ -196,7 +214,7 @@ export class WorkspaceRecords {
   close() { this.db.close() }
 }
 
-export function workspaceTools(get: () => WorkspaceRecords, owner: string): RegisteredToolSpec[] {
+export function workspaceTools(get: () => WorkspaceRecords, owner: string, getOrigin?: () => WorkspaceRecord['origin']): RegisteredToolSpec[] {
   const read = z.object({ id: z.string().uuid().optional(), revision: z.number().int().positive().optional() })
   const patch = z.object({ id: z.string().uuid(), base: z.number().int().positive(), before: z.string().min(1), after: z.string() })
   return [
@@ -209,7 +227,7 @@ export function workspaceTools(get: () => WorkspaceRecords, owner: string): Regi
         const args = z.object({ id: z.string().uuid(), revision: z.number().int().positive(), excerpt: z.string().min(1).max(1600), request: z.string().min(1).max(2000) }).parse(raw)
         const note = get().get(args.id, args.revision)
         if (note?.owner !== owner || note.kind !== 'meeting' || !note.text.includes(args.excerpt)) throw new Error('Transcript excerpt unavailable')
-        return get().propose(owner, 'meeting_followup', 'panel/engineering', { ...args, title: note.title })
+        return get().propose(owner, 'meeting_followup', 'panel/engineering', { ...args, title: note.title }, getOrigin?.())
       } },
     { name: 'workspace_report_reference', description: 'Read a worker report shared by exact document ID and revision. Returns its validation evidence alongside the report.',
       parameters: z.toJSONSchema(z.object({ id: z.string().uuid(), revision: z.number().int().positive() })),
