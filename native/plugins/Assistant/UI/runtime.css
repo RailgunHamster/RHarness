@@ -18,12 +18,14 @@ button:focus-visible, summary:focus-visible, textarea:focus-visible { outline: 3
 .message small, .event small, .quiet, #send-state, #notice, #profile { color: #506461; font-size: .86rem; }
 .message p, .event p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .event { border-top: 1px solid #e1e9e6; padding: .9rem 0; } .event:first-child { margin-top: .8rem; }
-.event.critical h3 { color: #9c3835; }
+.event.critical summary { color: #9c3835; }
 form { border-top: 1px solid #dce5e1; padding-top: 1rem; } label { font-size: .88rem; font-weight: 650; }
 textarea { display: block; width: 100%; resize: vertical; padding: .7rem; margin: .3rem 0 .6rem; border: 1px solid #becdc8; border-radius: .55rem; }
 .send-row { display: flex; justify-content: space-between; align-items: center; gap: .8rem; }
 .send-row button { color: white; background: #12695e; border-color: #12695e; } .send-row button:hover { background: #0a5148; }
 details { margin-top: 1.25rem; padding-block: .9rem; } summary { cursor: pointer; font-weight: 620; }
+aside details { margin: 0; padding: .55rem 0; border: 0; border-top: 1px solid #e1e9e6; border-radius: 0; }
+aside details p { margin-top: .4rem; } .more-notices > summary { color: #12695e; font-size: .9rem; }
 .plugin { display: flex; justify-content: space-between; gap: 1rem; padding: .45rem 0; border-top: 1px solid #e4ebe8; overflow-wrap: anywhere; }
 #notice, #profile { margin-top: .6rem; } #profile { margin-bottom: .6rem; }
 @media (max-width: 44rem) { main { margin-top: 1rem; } .columns { grid-template-columns: minmax(0,1fr); gap: .85rem; } .history { max-height: 48vh; } }

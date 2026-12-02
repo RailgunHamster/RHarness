@@ -34,7 +34,8 @@ if (args.Length == 0)
     PluginHost.Run("assistant.chat", handlers);
     return;
 }
-if (args is not ["--session-port", var value] || !ushort.TryParse(value, out var port) || port == 0)
+if (args is not [var mode, var value] || mode is not ("--session-port" or "--notice-port") ||
+    !ushort.TryParse(value, out var port) || port == 0)
     throw new ArgumentException("Expected a local session service port");
 using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
 {
@@ -43,6 +44,14 @@ using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = fals
     MaxResponseContentBufferSize = 1024 * 1024
 };
 http.DefaultRequestHeaders.Add("x-orchestrator-request", "1");
+if (mode == "--notice-port")
+{
+    PluginHost.Run("assistant.notice-feed", new Dictionary<string, Func<JsonElement, object>>
+    {
+        ["notices.read"] = _ => Notices(database, http).GetAwaiter().GetResult()
+    });
+    return;
+}
 handlers["assistant.send"] = input => Send(database, http, input.GetProperty("body")).GetAwaiter().GetResult();
 PluginHost.Run("assistant.chat", handlers);
 
@@ -91,15 +100,9 @@ static object History(string database)
     return new { messages };
 }
 
-static async Task<object> Send(string database, HttpClient http, JsonElement body)
+static async Task VerifyNode(string database, HttpClient http, CancellationToken token)
 {
-    if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("text", out var property) ||
-        property.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(property.GetString()))
-        throw new InputError("Expected a text message");
-    if (body.EnumerateObject().Any(p => p.Name != "text"))
-        throw new InputError("This endpoint accepts only the text field");
-    var text = property.GetString()!;
-    using var identity = await http.GetAsync("device-group");
+    using var identity = await http.GetAsync("device-group", token);
     identity.EnsureSuccessStatusCode();
     var info = await identity.Content.ReadFromJsonAsync<JsonElement>();
     using (var db = Connect(database))
@@ -110,8 +113,29 @@ static async Task<object> Send(string database, HttpClient http, JsonElement bod
         if (string.IsNullOrEmpty(expected) || expected != info.GetProperty("identity").GetProperty("deviceId").GetString())
             throw new InvalidOperationException("The session service and plugin use different node identities");
     }
+}
+
+static async Task<object> Notices(string database, HttpClient http)
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+    await VerifyNode(database, http, deadline.Token);
+    using var reply = await http.GetAsync("personal-notices", deadline.Token);
+    reply.EnsureSuccessStatusCode();
+    return await reply.Content.ReadFromJsonAsync<JsonElement>(deadline.Token);
+}
+
+static async Task<object> Send(string database, HttpClient http, JsonElement body)
+{
+    if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("text", out var property) ||
+        property.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(property.GetString()))
+        throw new InputError("Expected a text message");
+    if (body.EnumerateObject().Any(p => p.Name != "text"))
+        throw new InputError("This endpoint accepts only the text field");
+    var text = property.GetString()!;
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+    await VerifyNode(database, http, deadline.Token);
     // Submit once through the normal assistant session so the original role, tool grants and receipts apply.
-    using var reply = await http.PostAsJsonAsync("assistant/messages", new { text });
+    using var reply = await http.PostAsJsonAsync("assistant/messages", new { text }, deadline.Token);
     reply.EnsureSuccessStatusCode();
     return await reply.Content.ReadFromJsonAsync<JsonElement>();
 }
