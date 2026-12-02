@@ -1,4 +1,4 @@
-use rh_cordis_abi::{HostV1, PluginV1, Slice, Write, ABI_V1};
+use rh_cordis_abi::{HandoverV2, HostV2, PluginV2, Slice, Write, ABI_V2};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::ffi::c_void;
@@ -36,11 +36,23 @@ fn call(input: &[u8]) -> Result<Value, String> {
 }
 const MANIFEST: &[u8] = br#"{"id":"assistant.events","version":"1.0.0","provides":[{"id":"assistant.events","version":"1.0.0"}]}"#;
 
-unsafe extern "C" fn start(_: *mut c_void, host: *const HostV1, instance: *mut *mut c_void) -> i32 {
-    if host.is_null() || instance.is_null() || unsafe { (*host).abi_version } != ABI_V1 {
+unsafe extern "C" fn start(
+    _: *mut c_void,
+    host: *const HostV2,
+    instance: *mut *mut c_void,
+    handover: *mut HandoverV2,
+) -> i32 {
+    if host.is_null()
+        || handover.is_null()
+        || instance.is_null()
+        || unsafe { (*host).abi_version } != ABI_V2
+    {
         return -1;
     }
-    unsafe { *instance = std::ptr::null_mut() };
+    unsafe {
+        *instance = std::ptr::null_mut();
+        *handover = HandoverV2::default();
+    }
     0
 }
 unsafe extern "C" fn stop(_: *mut c_void) {}
@@ -72,12 +84,12 @@ unsafe extern "C" fn invoke(
     .unwrap_or(-1)
 }
 
-struct Descriptor(PluginV1);
+struct Descriptor(PluginV2);
 // The descriptor only contains immutable static data and stateless C callbacks.
 unsafe impl Sync for Descriptor {}
-static DESCRIPTOR: Descriptor = Descriptor(PluginV1 {
-    abi_version: ABI_V1,
-    struct_size: std::mem::size_of::<PluginV1>() as u32,
+static DESCRIPTOR: Descriptor = Descriptor(PluginV2 {
+    abi_version: ABI_V2,
+    struct_size: std::mem::size_of::<PluginV2>() as u32,
     manifest: Slice {
         ptr: MANIFEST.as_ptr(),
         len: MANIFEST.len(),
@@ -89,6 +101,6 @@ static DESCRIPTOR: Descriptor = Descriptor(PluginV1 {
     release: None,
 });
 #[no_mangle]
-pub extern "C" fn cordis_plugin_v1() -> *const PluginV1 {
+pub extern "C" fn cordis_plugin_v2() -> *const PluginV2 {
     &DESCRIPTOR.0
 }

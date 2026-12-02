@@ -25,10 +25,10 @@ fn invoke(
     {
         return Err((404, "Method is not exported".into()));
     }
-    let worker = graph.worker(plugin).map_err(|e| (503, e))?;
+    let endpoint = graph.endpoint(plugin).map_err(|e| (503, e))?;
     drop(graph);
-    let (status, value) = worker
-        .request(method, request["params"].clone())
+    let (status, value) = endpoint
+        .with(|worker| worker.request(method, request["params"].clone()))
         .map_err(|e| (503, e))?;
     if status == 200 {
         Ok(value)

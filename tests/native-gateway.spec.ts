@@ -23,7 +23,7 @@ it('hot-swaps a packaged plugin on the existing Rust process and retains the las
   const status = async () => await node.request('','gateway.status') as Status
   try {
     const original = await status()
-    expect(original).toMatchObject({core:{name:'rh-cordis',version:'0.1.0'}})
+    expect(original).toMatchObject({core:{name:'rh-cordis',version:'0.1.1'}})
     expect(original.plugins).toEqual(expect.arrayContaining([
       expect.objectContaining({id:'workspace.records',state:'Active',manifest:expect.objectContaining({id:'workspace.records'})}),
     ]))

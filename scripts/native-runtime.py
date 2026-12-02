@@ -361,7 +361,7 @@ def verify():
                     assert "frame-ancestors 'none'" in asset.headers["Content-Security-Policy"]
             events = lambda: read(url, "assistant/events")
             status = lambda: read(url, "native/status")
-            assert status()["core"] == {"name": "rh-cordis", "version": "0.1.0"}
+            assert status()["core"] == {"name": "rh-cordis", "version": "0.1.1"}
             assert all(p["state"] == "Active" and p["manifest"]["id"] == p["id"] for p in status()["plugins"])
             def unchanged_pids():
                 return {p["id"]: p["pid"] for p in status()["plugins"] if p["id"] != "assistant.events"}
@@ -423,11 +423,29 @@ def verify():
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 flight = pool.submit(events)
                 until(lambda: (state / "entered").exists())
+                # The first slot switches privately. A later busy slot times out and rolls the group back.
+                staged = profile.with_suffix(".candidate")
+                write_profile(staged, plugin(APP, "blocked-group"))
+                batch = json.loads(staged.read_text(encoding="utf-8"))
+                next(p for p in batch["plugins"] if p["id"] == "assistant.chat")["revision"] = "unpublished-chat"
+                staged.write_text(json.dumps(batch), encoding="utf-8")
+                staged.replace(profile)
+                until(lambda: "provider switch timed out" in (status()["reloadError"] or ""))
+                assert revision() == "python-3" and unchanged_pids() == original_pids
+                assert "messages" in read(url, "native/assistant/messages")
                 write_profile(profile, plugin(APP, "csharp-4"))
-                until(lambda: revision() == "csharp-4")
-                assert events() == {"items":[sample]}
+                until(lambda: any(p["id"] == "assistant.events" and p["switching"] for p in status()["plugins"]))
+                assert revision() == "python-3"
+                assert read(url, "discovery")["processorAvailable"]
+                try:
+                    events()
+                    raise AssertionError("Admitted a new call during handover")
+                except urllib.error.HTTPError as error:
+                    assert error.code == 503 and "switching" in error.read().decode()
                 (state / "finish").touch()
                 assert flight.result(timeout=10) == {"generation":"python-3"}
+                until(lambda: revision() == "csharp-4")
+                assert events() == {"items":[sample]}
             assert unchanged_pids() == original_pids
             item = {"source": "机器🖥", "key": "job/7", "title": "备份失败", "text": "校验失败", "severity": "critical",
                     "type": "backup", "data": {"attempt": 1}, "origin": "untrusted", "at": "2026-12-02T02:03:04Z"}

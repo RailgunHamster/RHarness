@@ -696,7 +696,7 @@ Most built-in instructions live in `prompts/*.md`, with one sentence per line jo
 
 ## Native plugin runtime
 
-The standalone web gateway resolves native services through the Rust host on a private pipe. The host consumes the pinned rh-cordis runtime, hot replacement API and native ABI. A Cordis lease retains each worker for the accepted request. RHarness validates product routes and persists the last successful release group. The DSH session adapter continues to use its SDK Context.
+The standalone web gateway resolves native services through the Rust host on a private pipe. The host consumes the pinned rh-cordis runtime, hot replacement API and native ABI. The live Cordis binding admits each request and drains admitted calls before changing the provider. An affected route can return HTTP 503 during the switch. RHarness validates product routes and persists the last successful release group. The DSH session adapter continues to use its SDK Context.
 
 ## Configuration reload
 
