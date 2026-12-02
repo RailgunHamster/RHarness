@@ -148,9 +148,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "rh-cordis"
+version = "0.1.0"
+source = "git+https://github.com/RailgunHamster/rh-cordis.git?tag=v0.1.0#a574b9c2560917a7dfe55ea22da128978e9fcaa4"
+dependencies = [
+ "semver",
+ "serde",
+]
+
+[[package]]
+name = "rh-cordis-abi"
+version = "0.1.0"
+source = "git+https://github.com/RailgunHamster/rh-cordis.git?tag=v0.1.0#a574b9c2560917a7dfe55ea22da128978e9fcaa4"
+
+[[package]]
+name = "rh-cordis-hot"
+version = "0.1.0"
+source = "git+https://github.com/RailgunHamster/rh-cordis.git?tag=v0.1.0#a574b9c2560917a7dfe55ea22da128978e9fcaa4"
+dependencies = [
+ "rh-cordis",
+]
+
+[[package]]
+name = "rh-cordis-native"
+version = "0.1.0"
+source = "git+https://github.com/RailgunHamster/rh-cordis.git?tag=v0.1.0#a574b9c2560917a7dfe55ea22da128978e9fcaa4"
+dependencies = [
+ "libloading",
+ "rh-cordis",
+ "rh-cordis-abi",
+ "serde_json",
+]
+
+[[package]]
 name = "rharness-event-reader"
 version = "0.1.0"
 dependencies = [
+ "rh-cordis-abi",
  "rusqlite",
  "serde_json",
 ]
@@ -159,7 +193,9 @@ dependencies = [
 name = "rharness-kernel"
 version = "0.1.0"
 dependencies = [
- "libloading",
+ "rh-cordis",
+ "rh-cordis-hot",
+ "rh-cordis-native",
  "serde",
  "serde_json",
  "tiny_http",
@@ -187,6 +223,16 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
+]
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

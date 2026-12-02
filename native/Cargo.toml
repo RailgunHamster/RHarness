@@ -5,6 +5,9 @@ resolver = "2"
 [workspace.dependencies]
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-libloading = "0.8"
+rh-cordis = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.0" }
+rh-cordis-abi = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.0" }
+rh-cordis-native = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.0" }
+rh-cordis-hot = { git = "https://github.com/RailgunHamster/rh-cordis.git", tag = "v0.1.0" }
 tiny_http = "0.12"
 rusqlite = { version = "0.43", features = ["bundled"] }

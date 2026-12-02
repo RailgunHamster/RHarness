@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { json } from '../app/http.ts'
-import { ManagedPlugin, PluginError } from './native-plugin.ts'
+import { NativeRuntime, PluginError } from './native-plugin.ts'
 
 interface TranscriptResponse {
   format: 'json' | 'markdown'
@@ -10,14 +10,11 @@ interface TranscriptResponse {
 
 /** Serves the native read-only catalog using the existing web gateway's origin and operator checks. */
 export class ConversationHistory {
-  private readonly reader: ManagedPlugin
-  constructor(stateDir: string) {
-    this.reader = new ManagedPlugin(stateDir, 'conversations.reader', ['--conversations'])
-  }
+  constructor(private readonly runtime: NativeRuntime) {}
 
   async serve(req: IncomingMessage, res: ServerResponse, url: URL, local: boolean) {
     try {
-      const result = await this.reader.request('conversations.read', {
+      const result = await this.runtime.request('conversations.reader', 'conversations.read', {
         path: url.pathname, query: url.search, verb: req.method, authorization: req.headers.authorization, local,
       }) as TranscriptResponse
       if (result.format === 'json') return json(res, 200, result.body)
@@ -32,5 +29,4 @@ export class ConversationHistory {
     }
   }
 
-  stop() { return this.reader.stop() }
 }

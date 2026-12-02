@@ -1,3 +1,4 @@
+use rh_cordis_abi::{HostV1, PluginV1, Slice, Write, ABI_V1};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::ffi::c_void;
@@ -33,31 +34,61 @@ fn call(input: &[u8]) -> Result<Value, String> {
         _ => Err("Unknown method".into()),
     }
 }
-#[no_mangle]
-pub extern "C" fn rh_plugin_version() -> u32 {
-    1
-}
+const MANIFEST: &[u8] = br#"{"id":"assistant.events","version":"1.0.0","provides":[{"id":"assistant.events","version":"1.0.0"}]}"#;
 
-/// # Safety
-/// The host provides an immutable input slice for the duration of this synchronous call
-/// and a valid callback and context as specified in contracts/plugin.h.
-#[no_mangle]
-pub unsafe extern "C" fn rh_plugin_call(
-    data: *const u8,
-    size: usize,
-    ctx: *mut c_void,
-    write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32,
+unsafe extern "C" fn start(_: *mut c_void, host: *const HostV1, instance: *mut *mut c_void) -> i32 {
+    if host.is_null() || instance.is_null() || unsafe { (*host).abi_version } != ABI_V1 {
+        return -1;
+    }
+    unsafe { *instance = std::ptr::null_mut() };
+    0
+}
+unsafe extern "C" fn stop(_: *mut c_void) {}
+unsafe extern "C" fn invoke(
+    _: *mut c_void,
+    service: Slice,
+    input: Slice,
+    write: Write,
+    out: *mut c_void,
 ) -> i32 {
-    if data.is_null() || size > 2 * 1024 * 1024 {
+    if service.ptr.is_null()
+        || service.len != b"assistant.events".len()
+        || input.ptr.is_null()
+        || input.len > 2 * 1024 * 1024
+    {
         return -1;
     }
     std::panic::catch_unwind(|| {
-        let reply = match call(std::slice::from_raw_parts(data, size)) {
+        if unsafe { std::slice::from_raw_parts(service.ptr, service.len) } != b"assistant.events" {
+            return -1;
+        }
+        let reply = match call(unsafe { std::slice::from_raw_parts(input.ptr, input.len) }) {
             Ok(v) => json!({"result":v}),
             Err(e) => json!({"error":e}),
         }
         .to_string();
-        write(ctx, reply.as_ptr(), reply.len())
+        unsafe { write(out, Slice::new(reply.as_bytes())) }
     })
     .unwrap_or(-1)
+}
+
+struct Descriptor(PluginV1);
+// The descriptor only contains immutable static data and stateless C callbacks.
+unsafe impl Sync for Descriptor {}
+static DESCRIPTOR: Descriptor = Descriptor(PluginV1 {
+    abi_version: ABI_V1,
+    struct_size: std::mem::size_of::<PluginV1>() as u32,
+    manifest: Slice {
+        ptr: MANIFEST.as_ptr(),
+        len: MANIFEST.len(),
+    },
+    user: std::ptr::null_mut(),
+    start: Some(start),
+    call: Some(invoke),
+    stop: Some(stop),
+    release: None,
+});
+#[no_mangle]
+pub extern "C" fn cordis_plugin_v1() -> *const PluginV1 {
+    &DESCRIPTOR.0
 }

@@ -361,6 +361,8 @@ def verify():
                     assert "frame-ancestors 'none'" in asset.headers["Content-Security-Policy"]
             events = lambda: read(url, "assistant/events")
             status = lambda: read(url, "native/status")
+            assert status()["core"] == {"name": "rh-cordis", "version": "0.1.0"}
+            assert all(p["state"] == "Active" and p["manifest"]["id"] == p["id"] for p in status()["plugins"])
             def unchanged_pids():
                 return {p["id"]: p["pid"] for p in status()["plugins"] if p["id"] != "assistant.events"}
             original_pids = unchanged_pids()
@@ -406,7 +408,7 @@ def verify():
             cyclic = plugin(APP, "cycle")
             cyclic["requires"] = ["assistant.events"]
             write_profile(profile, cyclic)
-            until(lambda: "cyclic" in (status()["reloadError"] or ""))
+            until(lambda: "dependency cycle" in (status()["reloadError"] or ""))
             assert revision() == "rust-2" and events() == {"items":[sample]}
             slow = Path(__file__).resolve().parents[1] / "native/tests/drain-worker.py"
             write_profile(profile, plugin(sys.executable, "python-3", args=["-u", str(slow)]))

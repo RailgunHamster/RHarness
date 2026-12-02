@@ -1,6 +1,11 @@
 mod adapter;
+mod gateway;
+mod process_plugin;
 mod worker;
 
+use process_plugin::ProcessPlugin;
+use rh_cordis::{Lease, Runtime, State, VersionReq};
+use rh_cordis_hot::{Policy, Updates};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +33,8 @@ struct Plugin {
     #[serde(default)]
     lifecycle: bool,
     routes: BTreeMap<String, String>,
+    #[serde(default, rename = "privateMethods")]
+    private_methods: BTreeSet<String>,
     #[serde(default, rename = "bodyLimits")]
     body_limits: BTreeMap<String, usize>,
     #[serde(default)]
@@ -37,15 +44,57 @@ struct Plugin {
 #[serde(deny_unknown_fields)]
 struct Profile {
     version: u32,
+    #[serde(default)]
+    generation: Option<String>,
     plugins: Vec<Plugin>,
 }
 #[derive(Default, Clone)]
 struct Topology {
-    plugins: BTreeMap<String, (Plugin, Arc<Worker>)>,
+    generation: Option<String>,
+    plugins: BTreeMap<String, Plugin>,
+    runtime: Arc<Runtime>,
     routes: BTreeMap<String, (String, String)>,
 }
+type WorkerLease = Lease<Arc<Worker>>;
+impl Topology {
+    fn worker(&self, id: &str) -> Result<WorkerLease, String> {
+        self.runtime
+            .client()
+            .bind(id, VersionReq::STAR)
+            .get::<Arc<Worker>>()
+    }
+    fn status(&self, error: &ErrorState) -> Value {
+        let plugins:Vec<_> = self.runtime.diagnostics().into_iter().map(|diagnostic| {
+            let id=&diagnostic.manifest.id;
+            let worker=self.worker(id).ok();
+            let spec=&self.plugins[id];
+            json!({"id":id,"revision":spec.revision,"routes":spec.routes,"state":diagnostic.state,
+                "manifest":diagnostic.manifest,"running":worker.as_ref().is_some_and(|w|w.running()),
+                "pid":worker.and_then(|w|w.pid())})
+        }).collect();
+        let failure = error.read().unwrap();
+        json!({"protocol":1,"core":{"name":"rh-cordis","version":"0.1.0"},"pid":std::process::id(),
+            "generation":self.generation,"plugins":plugins,"reloadError":failure.as_ref().map(|f| &f.message),
+            "rejectedGeneration":failure.as_ref().and_then(|f| f.generation.as_ref())})
+    }
+}
 type Shared = Arc<RwLock<Topology>>;
-type ErrorState = Arc<RwLock<Option<String>>>;
+struct ReloadFailure {
+    message: String,
+    generation: Option<String>,
+}
+impl ReloadFailure {
+    fn for_profile(bytes: &[u8], message: String) -> Self {
+        let generation = serde_json::from_slice::<Profile>(bytes)
+            .ok()
+            .and_then(|p| p.generation);
+        Self {
+            message,
+            generation,
+        }
+    }
+}
+type ErrorState = Arc<RwLock<Option<ReloadFailure>>>;
 
 fn remember(profile: &Path, backup: &Path, contents: &[u8]) -> Result<(), String> {
     if fs::read(backup).is_ok_and(|existing| existing == contents) {
@@ -82,10 +131,14 @@ fn assemble(
     if profile.version != 1 {
         return Err("Unsupported assembly profile".into());
     }
-    let mut next = Topology::default();
-    let mut todo: BTreeMap<_, _> = BTreeMap::new();
+    let mut next = Topology {
+        generation: profile.generation,
+        ..Topology::default()
+    };
+    let mut runtime = Runtime::default();
+    let mut replacements = Vec::new();
     for p in profile.plugins {
-        if p.id.is_empty() || p.revision.is_empty() || todo.contains_key(&p.id) {
+        if p.id.is_empty() || p.revision.is_empty() || next.plugins.contains_key(&p.id) {
             return Err("Invalid or duplicate plugin declaration".into());
         }
         for (route, limit) in &p.body_limits {
@@ -111,76 +164,55 @@ fn assemble(
                 return Err(format!("Invalid or duplicate route {route}"));
             }
         }
-        todo.insert(p.id.clone(), p);
-    }
-    while !todo.is_empty() {
-        let id = todo
-            .values()
-            .find(|p| p.requires.iter().all(|r| next.plugins.contains_key(r)))
-            .map(|p| p.id.clone())
-            .ok_or("Missing or cyclic plugin dependency")?;
-        let p = todo.remove(&id).unwrap();
-        let worker = match previous.plugins.get(&id) {
-            Some((old, worker)) if old == &p && worker.running() => Arc::clone(worker),
-            _ => {
-                let path = base
-                    .join(&p.program)
-                    .canonicalize()
-                    .map_err(|e| format!("{id}: {e}"))?;
-                let (program, args) = if p.native {
-                    if !p.args.is_empty() {
-                        return Err("Native modules take no process arguments".into());
-                    }
-                    (
-                        env::current_exe().map_err(|e| e.to_string())?,
-                        vec!["native-worker".into(), path.to_string_lossy().into_owned()],
-                    )
-                } else {
-                    (path, p.args.clone())
-                };
-                let w = Worker::start(&program, &args, base, state)?;
-                let meta = w.call("describe", json!({}))?;
-                let methods: BTreeSet<_> = meta["methods"]
-                    .as_array()
-                    .ok_or("No declared methods")?
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect();
-                if meta["protocol"] != 1
-                    || meta["id"] != id
-                    || p.routes.values().any(|m| !methods.contains(m.as_str()))
-                    || (p.lifecycle
-                        && !["lifecycle.tick", "lifecycle.drain"]
-                            .iter()
-                            .all(|m| methods.contains(m)))
-                    || p.routes.values().any(|m| m.starts_with("lifecycle."))
-                {
-                    return Err(format!("{id}: incompatible plugin contract"));
+        // Cordis resolves required services, including providers registered later in this group.
+        // A candidate runtime keeps a multi-plugin release invisible until every declaration has activated.
+        let old = previous.plugins.get(&p.id).and_then(|spec| {
+            let lease = previous.worker(&p.id).ok()?;
+            (lease.running() && spec.requires == p.requires).then(|| (spec, Arc::clone(&lease)))
+        });
+        let seed = match old {
+            Some((spec, worker)) => {
+                if spec != &p {
+                    replacements.push(Arc::new(ProcessPlugin::new(&p, base, state, None)));
                 }
-                Arc::new(w)
+                ProcessPlugin::new(spec, base, state, Some(worker))
             }
+            None => ProcessPlugin::new(&p, base, state, None),
         };
-        next.plugins.insert(id, (p, worker));
+        runtime.mount(Arc::new(seed))?;
+        next.plugins.insert(p.id.clone(), p);
     }
+    if let Some(bad) = runtime
+        .diagnostics()
+        .into_iter()
+        .find(|d| d.state != State::Active)
+    {
+        return Err(format!("{}: {:?}", bad.manifest.id, bad.state));
+    }
+    let mut updates = Updates::default();
+    for plugin in replacements {
+        updates.stage(&mut runtime, plugin, Policy::Live)?;
+    }
+    next.runtime = Arc::new(runtime);
     Ok(next)
 }
 
-fn switch_topology(live: &Shared, next: Topology, retiring: &mut Vec<Arc<Worker>>) {
+fn switch_topology(live: &Shared, next: Topology, retiring: &mut Vec<WorkerLease>) {
     let mut active = live.write().unwrap();
-    for (id, (plugin, old)) in &active.plugins {
-        if plugin.lifecycle
-            && !next
-                .plugins
-                .get(id)
-                .is_some_and(|(_, new)| Arc::ptr_eq(old, new))
-        {
-            retiring.push(old.clone());
+    for (id, spec) in &active.plugins {
+        if !spec.lifecycle {
+            continue;
+        }
+        if let Ok(old) = active.worker(id) {
+            if !next.worker(id).is_ok_and(|new| Arc::ptr_eq(&old, &new)) {
+                retiring.push(old);
+            }
         }
     }
     *active = next;
 }
 
-fn drain_background(retiring: &mut Vec<Arc<Worker>>) {
+fn drain_background(retiring: &mut Vec<WorkerLease>) {
     retiring.retain(|worker| {
         worker.running()
             && worker
@@ -266,12 +298,7 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
     let top = topology.read().unwrap();
     let post = req.method() == &Method::Post;
     if !post && path == "/orchestrator/standalone/native/status" {
-        let plugins: Vec<_> = top
-            .plugins
-            .values()
-            .map(|(p, w)| json!({"id":p.id,"revision":p.revision,"running":w.running(),"pid":w.pid(),"routes":p.routes}))
-            .collect();
-        let data = json!({"protocol":1,"plugins":plugins,"reloadError":*err.read().unwrap()});
+        let data = top.status(err);
         drop(top);
         return send(req, 200, data);
     }
@@ -290,12 +317,11 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
         return send(req, 404, json!({"error":"Unknown route"}));
     };
     let catalog = id == "conversations.reader" && method == "conversations.read" && !post;
-    let (worker, method) = (Arc::clone(&top.plugins[id].1), method.clone());
-    let limit = *top.plugins[id]
-        .0
-        .body_limits
-        .get(pattern)
-        .unwrap_or(&32_768);
+    let Ok(worker) = top.worker(id) else {
+        return send(req, 503, json!({"error":"Plugin unavailable"}));
+    };
+    let method = method.clone();
+    let limit = *top.plugins[id].body_limits.get(pattern).unwrap_or(&32_768);
     let mut params = json!({"query":query,"path":path});
     if catalog {
         params["local"] = json!(true);
@@ -346,8 +372,8 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
 }
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.len() == 2 && args[0] == "native-worker" {
-        return adapter::run(Path::new(&args[1]));
+    if args.len() == 3 && args[0] == "native-worker" {
+        return adapter::run(Path::new(&args[1]), &args[2]);
     }
     let supervised = args.len() == 4 && args[3] == "--parent-stdin";
     if args.len() != 3 && !supervised {
@@ -361,7 +387,12 @@ fn run() -> Result<(), String> {
         .ok_or("Profile needs a parent directory")?
         .to_path_buf();
     let state = fs::canonicalize(&args[1]).map_err(|e| e.to_string())?;
-    let port: u16 = args[2].parse().map_err(|_| "Invalid port")?;
+    let ipc = args[2] == "--stdio" && !supervised;
+    let port: u16 = if ipc {
+        0
+    } else {
+        args[2].parse().map_err(|_| "Invalid port")?
+    };
     let mut last = fs::read(&file).map_err(|e| e.to_string())?;
     let mut backup_name = file.as_os_str().to_owned();
     backup_name.push(".last-good");
@@ -376,14 +407,23 @@ fn run() -> Result<(), String> {
             let saved = fs::read(&backup).map_err(|_| failure.clone())?;
             let previous =
                 activate(&saved).map_err(|old| format!("{failure}; previous profile: {old}"))?;
-            (previous, saved, Some(failure))
+            (
+                previous,
+                saved,
+                Some(ReloadFailure::for_profile(&last, failure)),
+            )
         }
     };
     let topology = Arc::new(RwLock::new(initial));
     let error = Arc::new(RwLock::new(diagnostic));
-    let listener = Arc::new(Server::http(("127.0.0.1", port)).map_err(|e| e.to_string())?);
-    let actual = listener.server_addr().to_ip().ok_or("Expected TCP")?.port();
-    println!("http://127.0.0.1:{actual}");
+    let socket = if ipc {
+        None
+    } else {
+        let listener = Arc::new(Server::http(("127.0.0.1", port)).map_err(|e| e.to_string())?);
+        let actual = listener.server_addr().to_ip().ok_or("Expected TCP")?.port();
+        println!("http://127.0.0.1:{actual}");
+        Some((listener, actual))
+    };
     let (t, e) = (topology.clone(), error.clone());
     let stopping = Arc::new(AtomicBool::new(false));
     if supervised {
@@ -420,12 +460,17 @@ fn run() -> Result<(), String> {
                             recovery_delay = Duration::from_secs(1);
                             continue;
                         }
-                        Err(failure) => *e.write().unwrap() = Some(failure),
+                        Err(failure) => {
+                            *e.write().unwrap() = Some(ReloadFailure::for_profile(&last, failure))
+                        }
                     }
                 }
             }
             if Instant::now() >= next_recovery
-                && previous.plugins.values().any(|(_, w)| !w.running())
+                && previous
+                    .plugins
+                    .keys()
+                    .any(|id| !previous.worker(id).is_ok_and(|w| w.running()))
             {
                 match assemble(&active, &base, &state, &previous) {
                     Ok(next) => {
@@ -435,7 +480,9 @@ fn run() -> Result<(), String> {
                             *e.write().unwrap() = None;
                         }
                     }
-                    Err(failure) => *e.write().unwrap() = Some(failure),
+                    Err(failure) => {
+                        *e.write().unwrap() = Some(ReloadFailure::for_profile(&active, failure))
+                    }
                 }
                 next_recovery = Instant::now() + recovery_delay;
                 recovery_delay = (2 * recovery_delay).min(Duration::from_secs(30));
@@ -445,8 +492,11 @@ fn run() -> Result<(), String> {
             if Instant::now() >= next_tick {
                 // Only a published graph may start background work.
                 let active = t.read().unwrap().clone();
-                for (p, worker) in active.plugins.values().filter(|(p, _)| p.lifecycle) {
-                    if let Err(reason) = worker.call("lifecycle.tick", json!({})) {
+                for p in active.plugins.values().filter(|p| p.lifecycle) {
+                    if let Err(reason) = active
+                        .worker(&p.id)
+                        .and_then(|w| w.call("lifecycle.tick", json!({})))
+                    {
                         eprintln!("{}: background tick failed: {reason}", p.id);
                     }
                 }
@@ -461,19 +511,26 @@ fn run() -> Result<(), String> {
             }
         }
     });
-    thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                while !stopping.load(Ordering::Acquire) {
-                    if let Ok(Some(req)) = listener.recv_timeout(Duration::from_millis(200)) {
-                        serve(req, &topology, &error, actual);
+    let serving = if let Some((listener, actual)) = socket {
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while !stopping.load(Ordering::Acquire) {
+                        if let Ok(Some(req)) = listener.recv_timeout(Duration::from_millis(200)) {
+                            serve(req, &topology, &error, actual);
+                        }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
+        Ok(())
+    } else {
+        let result = gateway::serve(&topology, &error);
+        stopping.store(true, Ordering::Release);
+        result
+    };
     reload.join().map_err(|_| "Profile watcher failed")?;
-    Ok(())
+    serving
 }
 fn main() {
     if let Err(err) = run() {

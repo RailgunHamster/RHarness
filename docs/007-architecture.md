@@ -520,6 +520,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/teamwork-sync.spec.ts` | Paired history backfill, pagination, reconnect, authorization and execution isolation |
 | `tests/teamwork-history-ui.spec.tsx` | Remote conversation discovery, in-place interaction, live role inspection and offline state |
 | `tests/conversations.spec.ts` | External conversation discovery, scope enforcement, pagination, formats and historical records |
+| `tests/native-gateway.spec.ts` | Rust gateway continuity, signed-build compatibility, rejected plugin profiles and cold recovery |
 | `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |
 | `tests/standalone-events.spec.ts` | Incremental event cursors, live provider text/tool collectors, full-body trace snapshots, privacy, deduplication and session-isolated DSH log fallback |
 | `tests/worktree-merge.spec.ts` | Ticket Git worktree inspection and one-click merge into the main repository branch |
@@ -692,6 +693,10 @@ There is no tool for dismissing an unavailable Decision, rerunning setup, refres
 Most built-in instructions live in `prompts/*.md`, with one sentence per line joined by `promptFile`. Source skills live in `skills/dsh-superagent-*/SKILL.md`. Tool descriptions and fixed notices such as restart recovery notes remain in code. Assessment instructions live only in `prompts/admission.md`.
 
 `tests/model-surface.spec.ts` checks these surfaces for drift. [004 Prompts](004-prompts.md) explains the team's editable parts.
+
+## Native plugin runtime
+
+The standalone web gateway resolves native services through the Rust host on a private pipe. The host consumes the pinned rh-cordis runtime, hot replacement API and native ABI. A Cordis lease retains each worker for the accepted request. RHarness validates product routes and persists the last successful release group. The DSH session adapter continues to use its SDK Context.
 
 ## Configuration reload
 
