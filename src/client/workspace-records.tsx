@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { RecordSummary, WorkspaceRecord } from '../app/workspace-records.ts'
 import { Button, Icon, Modal } from './controls.tsx'
+import { StoragePanel } from './storage-panel.tsx'
 import { standaloneFetch, type AssistantMessageInfo, type Lang } from './standalone-api.ts'
 
 const labels = {
@@ -179,7 +180,10 @@ export function WorkspaceDocuments({ initialId, close, lang, inbox }: {
             {Array.from({ length: latest }, (_, i) => latest - i).map(v => <option key={v} value={v}>v{v}</option>)}</select></label></div>}
         {item?.attachment ? <><strong>{item.attachment.name}</strong><p>{item.text}</p><small>{item.attachment.validation} · {item.attachment.bytes.toLocaleString()} B</small>
           <Button variant="primary" onClick={() => void download(item)}>{zh ? '下载此版本' : 'Download this revision'}</Button></> : action ? <>{archive || <><strong>{summary?.subject ?? item.title}</strong><span>{zh ? '目标账户' : 'Destination'} · {item.target}</span><pre>{item.text}</pre></>}
-          {item.result && (!archive || item.state !== 'done') && <p role="status">{item.result}</p>}
+          {item.tool === 'storage_run_selftest' && item.state === 'done' && item.target
+            ? <><p role="status">{zh ? '已下发自检。刷新存储数据可查看硬盘报告的进度和结果。' : 'Self-test requested. Refresh storage for progress and results.'}</p>
+                <StoragePanel key={item.id} lang={lang} target={item.target} device={JSON.parse(item.text).device} /></>
+            : item.result && (!archive || item.state !== 'done') && <p role="status">{item.result}</p>}
           {item.state === 'review' && item.revision === latest && <div className="dt-row-buttons"><Button variant="primary" disabled={busy} onClick={() => void submit(true)}>{zh ? '确认执行此版本' : 'Approve this revision'}</Button>
           <Button variant="outline" disabled={busy} onClick={() => void submit(false)}>{zh ? '取消操作' : 'Dismiss'}</Button></div>}</>
           : <><label>{zh ? '标题' : 'Title'}<input value={title} disabled={busy} maxLength={200} onChange={e => setTitle(e.target.value)} /></label>

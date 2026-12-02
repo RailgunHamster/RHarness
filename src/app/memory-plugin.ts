@@ -1403,6 +1403,13 @@ export function buildPluginCatalog(input: {
       uiSlot: 'topbar.tab#5: 系统管理',
     },
     {
+      id: 'dsh-storage-health', packageName: '@rharness/plugin-storage-health',
+      title: { zh:'节点存储健康', en:'Node storage health' },
+      description: {zh:'手动读取硬盘、镜像与卷，查看历史并确认自检。',en:'Read storage snapshots on demand, inspect history and approve self-tests.'},
+      category:'distributed', enabled:isEnabled('dsh-storage-health'), canToggle:true,
+      roles:['assistant','ui-slot'], tools:['storage_health_check','storage_run_selftest'],
+    },
+    {
       id: 'dsh-device-group',
       packageName: '@rharness/plugin-device-group',
       title: { zh: '分布式设备组与四重地址容灾 (RHFiles + RHRemote Device Group)', en: 'Distributed Device Group & Multi-Path Failover' },

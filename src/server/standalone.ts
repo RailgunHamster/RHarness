@@ -212,6 +212,8 @@ import {
   type FeishuStreamingCardSession,
 } from '../app/personal-skills.ts'
 import { createPersonalNoticeReader, readPeerPersonalNotices } from '../app/personal-notices.ts'
+import { AssistantEvents, eventInput, type AssistantEvent } from '../app/assistant-events.ts'
+import { StorageService, testInput as storageTestInput } from '../app/storage-service.ts'
 import {
   defaultLocalNode,
   dispatchTurnToRemoteNode,
@@ -1050,6 +1052,19 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       try { return m.tailscaleIps?.includes(new URL(ep).hostname) } catch { return false }
     })), ...m.endpoints])].filter(ep => /^https?:\/\//i.test(ep))
   const workingTeamEndpoints = new Map<string, string>()
+  let eventStore: AssistantEvents | undefined
+  const events = () => eventStore ??= new AssistantEvents(join(stateDir, 'assistant-events.sqlite'))
+  const storageIdentity = () => runtime.store.get(KV.deviceGroup.identity) ?? getDeviceIdentity()
+  const storage = new StorageService({ db: events, identity: storageIdentity, enabled: () => isPluginEnabled('dsh-storage-health'),
+    peers: () => teamMembers().map(m => ({ id:m.deviceId, name:m.deviceName, key:m.publicKeyB64, endpoints:teamEndpoints(m) })),
+    once: (key,digest,run) => workspaceRecords().performOnce(key,digest,run),
+    canDeliver: () => !!loadStandaloneFeishuCredentials()?.dmChatId,
+    deliver: async (event: AssistantEvent) => {
+      const name = storage.nodes().find(n => n.id === event.origin)?.name ?? event.source
+      const r = await sendFeishuDirectMessage(name + ' · ' + event.title + '\n' + event.text, undefined, 'chat_id', event.id.slice(0,32))
+      if (!r.ok) throw new Error(r.error ?? 'Feishu delivery failed')
+    },
+  })
   const connectivity = new NodeConnectivity(
     () => runtime.store.get(KV.deviceGroup.identity) ?? getDeviceIdentity(),
     () => {
@@ -2285,6 +2300,21 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         return { conversation: 'panel:' + trigger.meta.conversation, messageId: trigger.meta.messageId }
     }
     for (const spec of workspaceTools(workspaceRecords, agent.id, approvalOrigin)) agent.ctx.tools?.register(spec)
+    if (isAssistant) {
+      const query = z.object({node:z.string().optional(),refresh:z.boolean().optional()})
+      registerPluginTool('dsh-storage-health', {name:'storage_health_check', description:'List storage nodes or read recent disk, volume, mirror and self-test observations. Set refresh only when the user requests a fresh measurement.', parameters:z.toJSONSchema(query),
+        execute: async input => { const q = query.parse(input); return q.node ? storage.read(q.node,q.refresh) : storage.cached() },
+      })
+      registerPluginTool('dsh-storage-health', {name:'storage_run_selftest', description:'Propose a short or long disk self-test. Requires operator approval on the original message. Use the stable device id from storage_health_check.',parameters:z.toJSONSchema(storageTestInput),
+        execute: async input => {
+          const q = storageTestInput.parse(input), n = storage.resolve(q.node)
+          const disk = (await storage.read(n.id)).snapshot?.disks.find(d => d.id === q.device)
+          if (!disk) throw new Error('请先刷新目标节点并选择硬盘')
+          const record = workspaceRecords().propose(agent.id,'storage_run_selftest',n.id,{...q,node:n.name,model:disk.model},approvalOrigin())
+          return {id:record.id,revision:record.revision,state:record.state,message:'等待用户在对话卡片确认'}
+        },
+      })
+    }
     const role: 'assistant' | 'worker' = isAssistant ? 'assistant' : 'worker'
     const memoryAudience = (): MemoryAudience => ({ role, project: repoDir, device: getDeviceIdentity().deviceId })
     const sessionMemories = () => getMemoryEntries().filter(entry => visibleMemory(entry, memoryAudience()))
@@ -3024,7 +3054,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
       const isLanWorkerCall =
-        sub === 'network/peer' ||
+        sub === 'network/peer' || sub === 'storage/peer' ||
         sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' || sub === 'bridge/control' ||
         sub === 'personal-skills/execute' ||
         sub === 'browser/status' ||
@@ -3051,6 +3081,21 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
         if (sub === 'network/health' && req.method === 'GET') {
           sendJson(res, 200, await connectivity.health()); return
+        }
+        if (sub === 'storage/peer' && req.method === 'POST') {
+          const reply = await storage.receive(await readJsonBody(req, 128 * 1024))
+          sendJson(res,reply ? 200 : 403,reply ?? {error:'Paired signature required'}); return
+        }
+        if ((sub === 'storage/health' && req.method === 'GET') || (sub === 'storage/refresh' && req.method === 'POST')) {
+          if (!isPluginEnabled('dsh-storage-health')) {sendJson(res,404,{error:'Storage plugin disabled'}); return}
+          const node = url.searchParams.get('node')
+          if (!node && sub === 'storage/refresh') {sendJson(res,400,{error:'Select a node'}); return}
+          sendJson(res,200,node ? await storage.read(node,sub === 'storage/refresh') : {nodes:storage.cached()}); return
+        }
+        if (sub === 'assistant/events' && req.method === 'POST') {
+          if (!localOperator) {sendJson(res,403,{error:'Local operator required'}); return}
+          const event = events().publish(storageIdentity().deviceId,eventInput.parse(await readJsonBody(req,32 * 1024)))
+          sendJson(res,200,event); return
         }
         if (sub === 'network/test' && req.method === 'POST') {
           sendJson(res, 200, await connectivity.test()); return
@@ -3256,6 +3301,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (typeof body.approve !== 'boolean') throw new Error('A decision is required')
           const item = await workspaceRecords().decide(String(body.id), Number(body.revision), body.approve, async record => {
             const args = JSON.parse(record.text) as Record<string, unknown>
+            if (record.tool === 'storage_run_selftest' && record.target && isPluginEnabled('dsh-storage-health')) {
+              const q = storageTestInput.parse(args)
+              return storage.test(record.target,q.device,q.type,record.id)
+            }
             if (record.tool === 'meeting_followup' && record.target === 'panel/engineering') {
               const note = workspaceRecords().get(String(args.id), Number(args.revision))
               if (note?.kind !== 'meeting' || note.owner !== record.owner || !note.text.includes(String(args.excerpt))) throw new Error('Transcript reference changed')
@@ -4529,18 +4578,19 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
         if (req.method === 'GET' && sub === 'personal-notices') {
           const pack = loadPrivatePack()?.manifest
-          if (!pack?.enablePersonalSkillsPlugin || !isPluginEnabled('dsh-personal-skills')) {
-            sendJson(res, 404, { error: 'Personal skills are disabled' })
-            return
+          const legacy = async () => {
+            if (!pack?.enablePersonalSkillsPlugin || !isPluginEnabled('dsh-personal-skills')) return {items:[]}
+            const cred = loadStandaloneFeishuCredentials()
+            if (cred?.dmChatId) return readPersonalNotices(cred)
+            if (url.searchParams.get('localOnly') === '1') throw new Error('Feishu owner DM unavailable')
+            return readPeerPersonalNotices(pack.personalPaths?.peerFallbackEndpoints ?? [])
           }
-          const cred = loadStandaloneFeishuCredentials()
-          if (cred?.dmChatId) {
-            sendJson(res, 200, await readPersonalNotices(cred))
-          } else if (url.searchParams.get('localOnly') === '1') {
-            sendJson(res, 503, { error: 'Feishu owner DM is not configured on this node' })
-          } else {
-            sendJson(res, 200, await readPeerPersonalNotices(pack.personalPaths?.peerFallbackEndpoints ?? []))
-          }
+          if (url.searchParams.get('localOnly') === '1') { sendJson(res,200,await legacy()); return }
+          const [feed] = await Promise.all([legacy().catch(() => undefined), storage.syncEvents()])
+          const names = new Map(storage.nodes().map(n => [n.id,n.name]))
+          const native = events().list().map(e => ({...e,originName:names.get(e.origin)}))
+          const items = [...native, ...(feed?.items ?? [])].sort((a,b) => b.at.localeCompare(a.at)).slice(0,50)
+          sendJson(res,200,{items,partial:!feed})
           return
         }
 
@@ -7109,6 +7159,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   const pollStop = new AbortController()
   const teamSyncTimer = liveAgents ? setInterval(syncTeamwork, 8000) : undefined
+  const eventTimer = liveAgents ? setInterval(() => void storage.tick(),60_000) : undefined
+  eventTimer?.unref()
   teamSyncTimer?.unref()
   if (liveAgents) syncTeamwork()
   const poll = outbound && createWorkerPoll(outbound, getDeviceIdentity, trustedPeers, receipts, runRemote)
@@ -7137,6 +7189,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     host,
     stop: async () => {
       clearInterval(teamSyncTimer)
+      clearInterval(eventTimer)
+      await storage.close()
       teamSyncStop.abort()
       connectivity.close()
       await Promise.allSettled(teamSyncJobs.values())
@@ -7159,6 +7213,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       await new Promise<void>(r => httpServer.close(() => r()))
       await turnReceipts?.close()
       workspace?.close()
+      eventStore?.close()
       await runtime.stop()
       mailbox?.close()
     },

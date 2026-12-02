@@ -351,6 +351,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/turn-receipts.ts` | Durable dispatch receipts, reconnect cursors and interrupted-turn recovery |
 | `src/app/worker-nodes.ts` | Distributed LAN Worker Nodes registry, capability-based node selection, remote turn dispatch and P2P Git fast-forward merge |
 | `src/app/node-connectivity.ts` | Cached reachability and authenticated, directed HTTP latency and download measurements among paired nodes |
+| `src/app/storage-health.ts` | On-demand SMART, mirror and volume collection, standby handling and allowlisted disk self-tests |
+| `src/app/storage-service.ts` | Owner-signed storage requests, cached replicas, self-test receipts and severity-based Feishu delivery |
+| `src/app/assistant-events.ts` | Durable generic events, disk history and incident transitions in SQLite |
 | `src/app/device-group.ts` | Decentralized ECDSA P-256 device group identity, multi-address discovery (LAN IP + hostname + Tailscale MagicDNS + Tailscale IP) and one-use invitation URI pairing |
 | `src/app/cluster-update-and-backup.ts` | Data-Center-authoritative cluster auto-update (`git bundle` + `lib/` SHA-256 envelope, dirty-tree protection, drain-before-restart exit code `75`) and Data-Center portable backup, 14-slot rolling snapshots and `merge`/`replace` restore (including sticker binaries) |
 | `src/app/model-profiles.ts` | Named model configuration presets (Profile 1, 2, 3) with per-role N-segment time-of-day scheduling |
@@ -423,6 +426,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/workspace-records.tsx` | Document revision editor and connector action review |
 | `src/client/personal-notices.tsx` | Compact notice list beside the assistant, mobile disclosure and full message reader |
 | `src/client/node-connectivity.tsx` | Visible-page heartbeat, node badges and an interactive directed connection matrix |
+| `src/client/storage-panel.tsx` | Manual storage refresh, historical readings and self-test progress |
 | `src/client/standalone-api.ts` | Standalone HTTP transport and Session event types |
 | `src/client/standalone-activity.tsx` | Cursor-based Session polling and public assistant/tool activity in the main workspace and console |
 | `src/client/ticket-activity.tsx` | Embedded live Session activity panel on the Ticket detail page |
@@ -503,6 +507,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/standalone-workspace.spec.tsx` | Inline conversation-first workspace order, direct area navigation and language changes without losing the draft |
 | `tests/personal-notices.spec.ts` | Scheduled message filtering, pagination, deduplication, cache retries and peer fallback |
 | `tests/node-connectivity.spec.ts` | Three-node network measurements, address fallback, missing reports after shutdown and peer authentication |
+| `tests/storage-events.spec.ts` | Storage baselines and transitions, generic events, signed peer reads, offline history and approved self-tests |
 | `tests/persona-ambient.spec.tsx` | Persona presets & prompt, sticker gallery file CRUD and marker/cooldown policy, persona learning extraction/dedupe, lunar/solar-term/weather/news ambient helpers, Assistant-only persona tools, and the 🎭 Persona/Sticker/Learning/Home-City workbench UI |
 | `tests/panel-draft.spec.ts` | Text and preference storage recovery, topic/path isolation, corrupt/unavailable storage and ordered image transactions; generic field drafts and the global input-draft safety net (save-on-type, refill-after-remount, programmatic-clear sync) |
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |

@@ -104,7 +104,8 @@ export class WorkspaceRecords {
   }
 
   propose(owner: string, tool: string, target: string, args: Record<string, unknown>, origin?: WorkspaceRecord['origin']) {
-    const title = tool === 'siyuan_archive' ? '思源归档 · ' + String(args.path).split('/').at(-1) : tool
+    const title = tool === 'storage_run_selftest' ? String(args.node) + ' · ' + String(args.model) + (args.type === 'long' ? ' · 长自检' : ' · 短自检')
+      : tool === 'siyuan_archive' ? '思源归档 · ' + String(args.path).split('/').at(-1) : tool
     return this.append({ id: randomUUID(), owner, tool, target, title, ...(origin && { origin }), text: JSON.stringify(args, null, 2), evidence: [], kind: 'action', state: 'review', revision: 0, at: '' }, 0)
   }
 

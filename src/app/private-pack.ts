@@ -61,6 +61,7 @@ export interface PrivatePackRHToolkitSpec {
 }
 
 export interface PrivatePackManifest {
+  storageHealth?: { warningTemperatureC?: number; criticalTemperatureC?: number; feishuCritical?: boolean }
   packId?: string
   packName?: string
   /** Optional module entry relative to the manifest directory exporting custom tools/routes. */

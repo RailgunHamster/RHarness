@@ -420,6 +420,28 @@ it('opens a scheduled notice beside the assistant without adding it to either co
   expect(document.querySelector('[role="dialog"]')).toBeNull()
 })
 
+it('shows arbitrary events without personal skills and only collects storage when the operator clicks refresh', async () => {
+  const originalFetch=fetch, requested:string[]=[]
+  const node={id:'win',name:'Windows',history:[]}
+  vi.stubGlobal('fetch',async (url:string)=>{
+    requested.push(url)
+    if(url.endsWith('/personal-notices')) return Response.json({items:[{kind:'event',id:'job',title:'备份完成',source:'backup',text:'4 files',severity:'info',at:new Date().toISOString()}]})
+    if(url.endsWith('/storage/health')) return Response.json({nodes:[node]})
+    if(url.includes('/storage/health?')) return Response.json(node)
+    if(url.includes('/storage/refresh?')) return Response.json({...node,snapshot:{at:new Date().toISOString(),volumes:[],pools:[{name:'Data',layout:'Mirror',status:'Healthy'}],disks:[],notes:[]}})
+    if(url.endsWith('/cluster-update/status') || url.endsWith('/datacenter-backup/status')) return Response.json(null)
+    return originalFetch(url)
+  })
+  await act(async()=>root.render(<StandaloneRoot/>))
+  expect(container.querySelector('.dt-personal-notices')?.textContent).toContain('备份完成')
+  await act(async()=>container.querySelector<HTMLButtonElement>('[data-testid="open-nodes-modal-btn"]')!.click())
+  await act(async()=>document.querySelector<HTMLButtonElement>('.dt-storage-toggle')!.click())
+  expect(requested.filter(u=>u.includes('/storage/refresh'))).toHaveLength(0)
+  await act(async()=>Array.from(document.querySelectorAll<HTMLButtonElement>('.dt-storage button')).find(b=>b.textContent==='刷新存储数据')!.click())
+  expect(requested.filter(u=>u.includes('/storage/refresh'))).toHaveLength(1)
+  expect(document.querySelector('.dt-storage')?.textContent).toContain('Healthy')
+})
+
 it('expands Personal Assistant into full-screen chat-app mode with self/bot bubbles and exits on button or ESC', async () => {
   await act(async () => root.render(<StandaloneRoot />))
   const assistantTab = container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!

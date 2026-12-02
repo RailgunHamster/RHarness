@@ -919,3 +919,9 @@ button.dt-network-badge { cursor: pointer; }
 .dt-network-badge[data-state="unverified"], .dt-network-warning { color: #80551d; background: #fff4dd; }
 .dt-network-warning, .dt-network-detail { padding: 8px 12px; border-radius: 8px; }
 .dt-network-detail { display: grid; gap: 4px; background: var(--dsw-alias-bg-module-platform); overflow-wrap: anywhere; }
+.dt-storage-toggle { display: flex; justify-content: space-between; align-items: center; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 650; padding: 4px 0; cursor: pointer; }
+.dt-storage select { max-width: 100%; padding: 5px 8px; border-radius: 6px; }
+.dt-storage-disk { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; overflow-wrap: anywhere; }
+.dt-event-level[data-level="critical"] { color: #a73124; }
+.dt-event-level[data-level="warning"] { color: #80551d; }
+.dt-event-level[data-level="recovery"] { color: #206541; }
