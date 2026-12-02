@@ -415,6 +415,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores, execution sessions and Teamwork |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/bridge-team.tsx` | Bridge chat, model settings and assignment audit history |
+| `src/client/team-project-picker.tsx` | Browse the current Teamwork node’s directories and select a committed Git working tree |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |
 | `src/client/ui-slots.tsx` | First-class UI slot plugin registry (`BUILTIN_UI_VIEW_SLOTS`) and the Claw Personal Assistant window with one-way verbatim engineering handoff cards |
 | `src/client/scheduled-reviews.tsx` | Schedule, pause and resume recurring or one-time reviews |

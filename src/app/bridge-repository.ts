@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -35,6 +36,47 @@ export async function bridgeRepository(path: string) {
   const root = await realpath(await git(path, ['rev-parse', '--show-toplevel']))
   const head = await git(root, ['rev-parse', '--verify', 'HEAD^{commit}'])
   return { root, head }
+}
+
+export interface ProjectDirectoryPage {
+  path: string | null
+  parent: string | null
+  folders: { name: string; path: string }[]
+  repository: string | null
+  hasGitMarker: boolean
+}
+
+function localDirectory(path: string) {
+  // A Windows drive-relative path, UNC share or device namespace is not a local drive selection.
+  return isAbsolute(path) && (process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(path))
+}
+
+export async function browseProjectDirectories(repoDir: string, requested: string | null, locations = false): Promise<ProjectDirectoryPage> {
+  const start = dirname(repoDir)
+  if (locations) {
+    const drives = process.platform === 'win32'
+      ? Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', letter => letter + ':\\') : ['/']
+    const paths = [...new Set([start, homedir(), ...drives])]
+    const folders = await Promise.all(paths.map(async path =>
+      localDirectory(path) && await stat(path).then(s => s.isDirectory(), () => false) ? { name: path, path } : null))
+    return { path: null, parent: null, folders: folders.filter(f => f !== null), repository: null, hasGitMarker: false }
+  }
+  const target = requested ?? start
+  if (!localDirectory(target)) throw new Error('请选择节点上的绝对目录路径 / Select a local absolute directory')
+  const path = await realpath(target)
+  if (!localDirectory(path)) throw new Error('该目录指向节点外的位置 / Directory resolves outside the node')
+  const entries = await readdir(path, { withFileTypes: true })
+  const folders = await Promise.all(entries.filter(e => e.name !== '.git' && (e.isDirectory() || e.isSymbolicLink())).map(async e => {
+    const child = join(path, e.name)
+    if (e.isSymbolicLink() && !await stat(child).then(s => s.isDirectory(), () => false)) return null
+    return { name: e.name, path: child }
+  }))
+  const hasGitMarker = entries.some(e => e.name === '.git')
+  const repo = hasGitMarker ? await bridgeRepository(path).catch(() => undefined) : undefined
+  const order = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+  return { path, parent: dirname(path) === path ? null : dirname(path),
+    folders: folders.filter(f => f !== null).sort((a, b) => order.compare(a.name, b.name)),
+    repository: repo && relative(path, repo.root) === '' ? repo.root : null, hasGitMarker }
 }
 
 /** Resolve an explicitly named nested checkout, never Git's implicit enclosing repository. */

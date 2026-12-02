@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -37,6 +37,35 @@ const selection = (model: string, reasoningEffort: string) => ({
   provider: 'deepseek-official',
   model,
   reasoningEffort,
+})
+
+it('browses only folders on the Teamwork node and selects committed repositories including linked worktrees', async () => {
+  const linked = join(temp, '工作树 #2 & 3%')
+  git(repo, 'worktree', 'add', '--detach', linked, 'HEAD')
+  const empty = join(temp, 'empty')
+  mkdirSync(empty)
+  git(empty, 'init', '-q')
+  writeFileSync(join(temp, 'notes.txt'), 'not a folder')
+  const server = await startStandaloneServer({ port: 0, stateDir: state, repoDir: repo, liveAgents: false })
+  try {
+    const endpoint = server.url + '/orchestrator/standalone/bridge/directories'
+    const headers = { 'x-orchestrator-request': '1' }
+    const browse = async (path: string) => (await fetch(endpoint + '?path=' + encodeURIComponent(path), { headers })).json()
+    expect((await fetch(endpoint)).status).toBe(403)
+    const start = await (await fetch(endpoint, { headers })).json()
+    expect(start.path).toBe(realpathSync(temp))
+    expect(start.folders.map((f: { name: string }) => f.name)).toEqual(expect.arrayContaining(['project', '工作树 #2 & 3%']))
+    expect(start.folders).not.toContainEqual(expect.objectContaining({ name: 'notes.txt' }))
+    const project = await browse(repo)
+    expect(project).toMatchObject({ path: realpathSync(repo), parent: start.path, repository: realpathSync(repo) })
+    expect(project.folders).not.toContainEqual(expect.objectContaining({ name: '.git' }))
+    expect((await browse(linked)).repository).toBe(realpathSync(linked))
+    expect(await browse(empty)).toMatchObject({ hasGitMarker: true, repository: null })
+    expect(await browse(state)).toMatchObject({ hasGitMarker: false, repository: null })
+    expect((await fetch(endpoint + '?path=relative', { headers })).ok).toBe(false)
+    const places = await (await fetch(endpoint + '?locations=1', { headers })).json()
+    expect(places.folders).toContainEqual(expect.objectContaining({ path: temp }))
+  } finally { await server.stop() }
 })
 async function start(driver: Driver) {
   team = new BridgeTeams(
