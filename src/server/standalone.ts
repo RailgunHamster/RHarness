@@ -7,11 +7,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { basename, extname, join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { BridgeTeams } from '../app/bridge-team.ts'
+import { browseProjectDirectories } from '../app/bridge-repository.ts'
 import { exchangeTeamHistory, receiveTeamHistory } from '../app/teamwork-sync.ts'
 import { requestTeamOwner, TeamOwnerControl, TeamOwnerUnavailable } from '../app/teamwork-control.ts'
 import { z } from 'zod'
@@ -3033,6 +3034,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         if (sub === 'conversations' || sub.startsWith('conversations/')) {
           await conversationHistory.serve(req, res, url, localOperator, runtime.store)
           return
+        }
+        if (sub === 'bridge/directories' && req.method === 'GET') {
+          const page = await browseProjectDirectories(repoDir, url.searchParams.get('path'), url.searchParams.get('locations') === '1')
+          sendJson(res, 200, { ...page, node: runtime.store.get(KV.deviceGroup.identity)?.deviceName ?? hostname() }); return
         }
         if (sub === 'bridge/replica' && req.method === 'POST') {
           const envelope = await readJsonBody(req, 32 * 1024 * 1024)

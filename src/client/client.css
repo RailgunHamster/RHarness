@@ -52,6 +52,21 @@
 .tw-compose label { gap: 7px; font-size: 13px; font-weight: 600; }
 .tw-compose :is(input,textarea) { font-weight: 400; }
 .tw-compose .dt-btn { justify-self: end; gap: 6px; }
+.tw-project-field { display: grid; min-width: 0; gap: 7px; }
+.tw-project-path { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.dt-modal.tw-picker { width: min(550px, 100%); }
+.tw-picker .dt-modal-body { display: grid; gap: 10px; }
+.tw-picker-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.tw-picker-nav small { margin-inline-start: auto; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.tw-picker-path { overflow-wrap: anywhere; font-weight: 600; }
+.tw-picker-path:empty { display: none; }
+.tw-picker-list { max-height: min(42vh, 340px); overflow: auto; border: 1px solid var(--dsw-alias-border-l3); border-radius: 10px; }
+.tw-picker-list > button { display: flex; gap: 9px; align-items: center; width: 100%; min-height: 42px; padding: 8px 12px; border: 0; background: transparent; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.tw-picker-list > button:hover, .tw-picker-list > button:focus-visible { background: var(--dsw-alias-interactive-bg-hover); }
+.tw-picker-list > button svg { flex: none; color: #41658c; }
+.tw-picker-list > button span { flex: 1; overflow-wrap: anywhere; }
+.tw-picker-list p { margin: 12px; color: var(--dsw-alias-label-secondary); }
+.tw-picker-error { overflow-wrap: anywhere; }
 .tw-sidebar { gap: 14px; }
 .tw-sidebar h3 { font-size: 15px; line-height: 22px; }
 .tw-section-head, .tw-records h3 { padding-bottom: 8px; }

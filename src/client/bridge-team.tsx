@@ -7,6 +7,7 @@ import { InlineLiveAgentBubble } from './ui-slots.tsx'
 import { ModelConfigModal, formatModelSummary } from './settings-kit.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { formatSmartTimestamp, standaloneFetch } from './standalone-api.ts'
+import { TeamProjectField } from './team-project-picker.tsx'
 
 type Summary = Pick<BridgeThread, 'id' | 'title' | 'branch' | 'paused'> & { origin?: TeamOrigin }
 type Index = { threads: Summary[]; models: BridgeModels }
@@ -960,18 +961,7 @@ export function BridgeTeamView({ lang }: { lang: 'zh' | 'en' }) {
               void send()
             }}
           >
-            {!id && (
-              <label>
-                {zh ? '项目 Git 根目录' : 'Project Git directory'}
-                <Input
-                  value={path}
-                  onChange={(e) => setPath(e.target.value)}
-                  spellCheck={false}
-                  disabled={sending}
-                  placeholder={zh ? '输入此节点上仓库的绝对路径' : 'Absolute repository path on this node'}
-                />
-              </label>
-            )}
+            {!id && <TeamProjectField path={path} onChange={setPath} zh={zh} disabled={sending} />}
             <label>
               {!id ? (zh ? '协作目标' : 'Project goal') : zh ? '给协调员的消息' : 'Message the coordinator'}
               <textarea

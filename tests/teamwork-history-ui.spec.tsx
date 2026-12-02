@@ -4,6 +4,56 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { BridgeTeamView, linkedTeamId } from '../src/client/bridge-team.tsx'
 
+it('browses node folders, keeps the draft on cancel and starts a conversation using the chosen Git root', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const parent = '/projects', path = '/projects/团队 #1', page = { node: 'Claw', parent: '/', hasGitMarker: false }
+  const model = { provider: 'test', model: 'test' }
+  const created = { id: '12121212-1234-4123-8123-123412341234', root: path, head: 'abc', branch: 'main', title: 'Review', active: [], jobs: [] }
+  const transport = vi.fn(async (input: string, request: RequestInit) => {
+    const url = new URL(input, 'http://localhost')
+    if (url.pathname.endsWith('/directories')) {
+      if (url.searchParams.get('path') === path) return Response.json({ ...page, path, parent, repository: path, hasGitMarker: true, folders: [] })
+      return Response.json({ ...page, path: parent, repository: null, folders: [{ name: '团队 #1', path }] })
+    }
+    if (request.method === 'POST') return Response.json(created)
+    if (url.pathname.endsWith('/bridge')) return Response.json({ threads: [], models: { bridge: model, worker: model, auditor: model } })
+    return Response.json({ thread: created, events: [] })
+  })
+  vi.stubGlobal('fetch', transport)
+  const el = document.createElement('div'), root = createRoot(el)
+  document.body.append(el)
+  const button = (name: string) => [...document.querySelectorAll('button')].find(b => b.textContent === name)!
+  const setInput = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  try {
+    await act(async () => root.render(<BridgeTeamView lang="zh" />))
+    const input = el.querySelector<HTMLInputElement>('.tw-project-path input')!
+    await act(async () => { setInput(input, parent); setInput(el.querySelector('textarea')!, 'Review') })
+    await act(async () => button('选择文件夹').click())
+    expect(document.querySelector('[role=dialog]')?.textContent).toContain('Claw')
+    expect(button('选择此仓库').disabled).toBe(true)
+    await act(async () => button('团队 #1').click())
+    await act(async () => button('取消').click())
+    expect(input.value).toBe(parent)
+    expect(el.querySelector('textarea')!.value).toBe('Review')
+    await act(async () => button('选择文件夹').click())
+    await act(async () => button('团队 #1').click())
+    await act(async () => button('选择此仓库').click())
+    expect(input.value).toBe(path)
+    expect(document.querySelector('[role=dialog]')).toBeNull()
+    expect(transport.mock.calls.some(([, req]) => req.method === 'POST')).toBe(false)
+    await act(async () => button('开始协作').click())
+    const send = transport.mock.calls.find(([, req]) => req.method === 'POST')
+    expect(JSON.parse(String(send?.[1].body))).toMatchObject({ path, text: 'Review' })
+  } finally {
+    await act(async () => root.unmount())
+    el.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
 it('sends and inspects roles in place, then preserves an unsent draft across offline recovery', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.useFakeTimers()
