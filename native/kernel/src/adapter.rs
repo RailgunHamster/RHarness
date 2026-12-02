@@ -21,7 +21,7 @@ pub fn run(path: &Path, id: &str) -> Result<(), String> {
     let mut output = std::io::stdout().lock();
     while !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
         let request = frame(&mut input)?;
-        let result = service.get::<BytesService>()?.call(&request)?;
+        let result = service.with::<BytesService, _>(|provider| provider.call(&request))?;
         if result.len() > LIMIT || result.contains(&b'\n') {
             return Err("Invalid plugin response frame".into());
         }

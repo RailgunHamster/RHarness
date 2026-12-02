@@ -1,11 +1,12 @@
 mod adapter;
 mod gateway;
 mod process_plugin;
+mod publication;
 mod worker;
 
 use process_plugin::ProcessPlugin;
-use rh_cordis::{Lease, Runtime, State, VersionReq};
-use rh_cordis_hot::{Policy, Updates};
+use publication::{publish, Endpoint};
+use rh_cordis::{Client, Runtime, State, VersionReq};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,15 +54,18 @@ struct Topology {
     generation: Option<String>,
     plugins: BTreeMap<String, Plugin>,
     runtime: Arc<Runtime>,
+    dispatch: Client,
     routes: BTreeMap<String, (String, String)>,
 }
-type WorkerLease = Lease<Arc<Worker>>;
 impl Topology {
-    fn worker(&self, id: &str) -> Result<WorkerLease, String> {
+    fn worker(&self, id: &str) -> Result<Arc<Worker>, String> {
         self.runtime
             .client()
             .bind(id, VersionReq::STAR)
-            .get::<Arc<Worker>>()
+            .with::<Arc<Worker>, _>(|worker| Ok(worker.clone()))
+    }
+    fn endpoint(&self, id: &str) -> Result<Endpoint, String> {
+        Ok(Endpoint::new(&self.dispatch, id, self.worker(id)?))
     }
     fn status(&self, error: &ErrorState) -> Value {
         let plugins:Vec<_> = self.runtime.diagnostics().into_iter().map(|diagnostic| {
@@ -69,11 +73,12 @@ impl Topology {
             let worker=self.worker(id).ok();
             let spec=&self.plugins[id];
             json!({"id":id,"revision":spec.revision,"routes":spec.routes,"state":diagnostic.state,
+                "switching":self.endpoint(id).and_then(|ep| ep.with(|_| Ok(()))).is_err(),
                 "manifest":diagnostic.manifest,"running":worker.as_ref().is_some_and(|w|w.running()),
                 "pid":worker.and_then(|w|w.pid())})
         }).collect();
         let failure = error.read().unwrap();
-        json!({"protocol":1,"core":{"name":"rh-cordis","version":"0.1.0"},"pid":std::process::id(),
+        json!({"protocol":1,"core":{"name":"rh-cordis","version":env!("RH_CORDIS_VERSION")},"pid":std::process::id(),
             "generation":self.generation,"plugins":plugins,"reloadError":failure.as_ref().map(|f| &f.message),
             "rejectedGeneration":failure.as_ref().and_then(|f| f.generation.as_ref())})
     }
@@ -136,7 +141,6 @@ fn assemble(
         ..Topology::default()
     };
     let mut runtime = Runtime::default();
-    let mut replacements = Vec::new();
     for p in profile.plugins {
         if p.id.is_empty() || p.revision.is_empty() || next.plugins.contains_key(&p.id) {
             return Err("Invalid or duplicate plugin declaration".into());
@@ -166,20 +170,13 @@ fn assemble(
         }
         // Cordis resolves required services, including providers registered later in this group.
         // A candidate runtime keeps a multi-plugin release invisible until every declaration has activated.
-        let old = previous.plugins.get(&p.id).and_then(|spec| {
-            let lease = previous.worker(&p.id).ok()?;
-            (lease.running() && spec.requires == p.requires).then(|| (spec, Arc::clone(&lease)))
-        });
-        let seed = match old {
-            Some((spec, worker)) => {
-                if spec != &p {
-                    replacements.push(Arc::new(ProcessPlugin::new(&p, base, state, None)));
-                }
-                ProcessPlugin::new(spec, base, state, Some(worker))
-            }
-            None => ProcessPlugin::new(&p, base, state, None),
-        };
-        runtime.mount(Arc::new(seed))?;
+        let reusable = previous
+            .plugins
+            .get(&p.id)
+            .filter(|old| *old == &p)
+            .and_then(|_| previous.worker(&p.id).ok())
+            .filter(|w| w.running());
+        runtime.mount(Arc::new(ProcessPlugin::new(&p, base, state, reusable)))?;
         next.plugins.insert(p.id.clone(), p);
     }
     if let Some(bad) = runtime
@@ -189,30 +186,11 @@ fn assemble(
     {
         return Err(format!("{}: {:?}", bad.manifest.id, bad.state));
     }
-    let mut updates = Updates::default();
-    for plugin in replacements {
-        updates.stage(&mut runtime, plugin, Policy::Live)?;
-    }
     next.runtime = Arc::new(runtime);
     Ok(next)
 }
 
-fn switch_topology(live: &Shared, next: Topology, retiring: &mut Vec<WorkerLease>) {
-    let mut active = live.write().unwrap();
-    for (id, spec) in &active.plugins {
-        if !spec.lifecycle {
-            continue;
-        }
-        if let Ok(old) = active.worker(id) {
-            if !next.worker(id).is_ok_and(|new| Arc::ptr_eq(&old, &new)) {
-                retiring.push(old);
-            }
-        }
-    }
-    *active = next;
-}
-
-fn drain_background(retiring: &mut Vec<WorkerLease>) {
+fn drain_background(retiring: &mut Vec<Arc<Worker>>) {
     retiring.retain(|worker| {
         worker.running()
             && worker
@@ -317,7 +295,7 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
         return send(req, 404, json!({"error":"Unknown route"}));
     };
     let catalog = id == "conversations.reader" && method == "conversations.read" && !post;
-    let Ok(worker) = top.worker(id) else {
+    let Ok(endpoint) = top.endpoint(id) else {
         return send(req, 503, json!({"error":"Plugin unavailable"}));
     };
     let method = method.clone();
@@ -352,7 +330,7 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
             Err(_) => return send(req, 400, json!({"error":"Invalid JSON"})),
         }
     }
-    match worker.request(&method, params) {
+    match endpoint.with(|worker| worker.request(&method, params)) {
         Ok((200, v)) if catalog && v["format"] == "markdown" => {
             respond_with_link(
                 req,
@@ -414,7 +392,10 @@ fn run() -> Result<(), String> {
             )
         }
     };
-    let topology = Arc::new(RwLock::new(initial));
+    let topology = Arc::new(RwLock::new(Topology::default()));
+    let mut dispatch = Runtime::default();
+    let mut retiring = Vec::new();
+    publish(&mut dispatch, &topology, initial, &mut retiring, || Ok(()))?;
     let error = Arc::new(RwLock::new(diagnostic));
     let socket = if ipc {
         None
@@ -440,7 +421,6 @@ fn run() -> Result<(), String> {
         let mut recovery_delay = Duration::from_secs(1);
         let mut next_recovery = Instant::now();
         let mut next_tick = Instant::now();
-        let mut retiring = Vec::new();
         while !reload_stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(500));
             drain_background(&mut retiring);
@@ -449,11 +429,11 @@ fn run() -> Result<(), String> {
                 if bytes != last {
                     last = bytes;
                     match assemble(&last, &base, &state, &previous).and_then(|next| {
-                        remember(&file, &backup, &last)?;
-                        Ok(next)
+                        publish(&mut dispatch, &t, next, &mut retiring, || {
+                            remember(&file, &backup, &last)
+                        })
                     }) {
-                        Ok(next) => {
-                            switch_topology(&t, next, &mut retiring);
+                        Ok(()) => {
                             next_tick = Instant::now();
                             *e.write().unwrap() = None;
                             active.clone_from(&last);
@@ -472,9 +452,10 @@ fn run() -> Result<(), String> {
                     .keys()
                     .any(|id| !previous.worker(id).is_ok_and(|w| w.running()))
             {
-                match assemble(&active, &base, &state, &previous) {
-                    Ok(next) => {
-                        switch_topology(&t, next, &mut retiring);
+                match assemble(&active, &base, &state, &previous)
+                    .and_then(|next| publish(&mut dispatch, &t, next, &mut retiring, || Ok(())))
+                {
+                    Ok(()) => {
                         next_tick = Instant::now();
                         if active == last {
                             *e.write().unwrap() = None;
@@ -494,8 +475,8 @@ fn run() -> Result<(), String> {
                 let active = t.read().unwrap().clone();
                 for p in active.plugins.values().filter(|p| p.lifecycle) {
                     if let Err(reason) = active
-                        .worker(&p.id)
-                        .and_then(|w| w.call("lifecycle.tick", json!({})))
+                        .endpoint(&p.id)
+                        .and_then(|ep| ep.with(|w| w.call("lifecycle.tick", json!({}))))
                     {
                         eprintln!("{}: background tick failed: {reason}", p.id);
                     }
@@ -503,7 +484,16 @@ fn run() -> Result<(), String> {
                 next_tick = Instant::now() + Duration::from_secs(3);
             }
         }
-        switch_topology(&t, Topology::default(), &mut retiring);
+        // Stop after the frontends have returned from their admitted requests.
+        if let Err(error) = publish(
+            &mut dispatch,
+            &t,
+            Topology::default(),
+            &mut retiring,
+            || Ok(()),
+        ) {
+            eprintln!("Could not retire the active profile: {error}");
+        }
         while !retiring.is_empty() {
             drain_background(&mut retiring);
             if !retiring.is_empty() {

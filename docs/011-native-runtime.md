@@ -1,6 +1,6 @@
 # 011 原生运行时
 
-RHarness 的目标是独立运行。插件核心直接依赖 [rh-cordis v0.1.0](https://github.com/RailgunHamster/rh-cordis/tree/v0.1.0)，Cargo.lock 锁定提交 `a574b9c2560917a7dfe55ea22da128978e9fcaa4`。上游负责服务注册、版本匹配、依赖解析、租约和热替换。RHarness 负责 HTTP 路由、子进程通信、整组发布与重启恢复。业务逐项迁入 C#，其他语言也可以提供插件。节点保管自己的数据库、配对身份和模型凭据。使用 RHarness 无须安装到 DeepSeek Harness 面板。
+RHarness 的目标是独立运行。插件核心直接依赖 [rh-cordis v0.1.1](https://github.com/RailgunHamster/rh-cordis/tree/v0.1.1)，Cargo.lock 锁定提交 `46c747fc7c64960e043c0be09e1186cb2db5ab39`。上游负责服务注册、版本匹配、依赖解析、按次调用和事务式热替换。RHarness 负责 HTTP 路由、子进程通信、整组发布与重启恢复。业务逐项迁入 C#，其他语言也可以提供插件。节点保管自己的数据库、配对身份和模型凭据。使用 RHarness 无须安装到 DeepSeek Harness 面板。
 
 在现有节点上安装或维护原会话服务，见 [009 独立部署指南](009-standalone-and-plugins.md)。
 
@@ -52,14 +52,16 @@ cd .artifacts/runtime-v1
 
 1. 将新插件及其依赖放入单独的版本目录。保留旧目录，以便正在使用它的进程和回退版本继续运行。
 2. 先写临时组合文件，再在同一文件系统内原子替换 `profile.json`。例如将 `assistant.events` 的 `program` 指向发布包的 `abi/rharness_event_reader.dll`，设定 `native: true` 并更改 `revision`。保留其 ID、路由和方法名。
-3. 宿主检查路由冲突及实际方法声明，调用上游 Runtime 装配服务并诊断缺失和循环依赖。热替换使用上游 Updates 和 Lease。所有候选插件准备成功后，一次切换整个路由表。已有请求持有旧实例直到返回，配置未变且健康的插件沿用原进程。
+3. 宿主检查路由冲突及实际方法声明，调用上游 Runtime 装配服务并诊断缺失和循环依赖。每次调用通过上游 Binding.with 进入当前提供者。候选组通过检查后，Updates 暂停变更服务的新调用，等待已受理的请求返回；这段时间新调用收到 HTTP 503。全部提供者就绪后宿主一次发布新路由。其他服务继续响应，切换失败时恢复原组。
 4. 网页「节点运行状态」和 `GET /orchestrator/standalone/native/status` 可查看版本、健康和装配错误。失败的候选保留诊断，现役组合继续服务。微核在组合文件旁保存 `.last-good`，重新启动时也能从有效版本恢复。组合文件所在目录须可写，回退版本的程序仍须存在。
 
-独立进程以标准输入输出交换单行 UTF-8 JSON，日志写标准错误。微核先发送 `{"method":"describe","params":{}}`，响应包含 `{"result":{"protocol":1,"id":"assistant.events","methods":["events.recent"]}}`。随后每个调用返回一个 `result` 或 `error`。C# 插件可直接引用 [PluginSdk](../native/sdk/PluginHost.cs)。其他语言可以实现同样的进程协议，或实现 [rh-cordis v0.1.0 的 C99 接口](https://github.com/RailgunHamster/rh-cordis/blob/v0.1.0/abi/include/cordis.h)。动态库导出 `cordis_plugin_v1`，同步调用期间通过上游 ABI 的回调传递结果。动态库在单独的加载进程中运行。
+独立进程以标准输入输出交换单行 UTF-8 JSON，日志写标准错误。微核先发送 `{"method":"describe","params":{}}`，响应包含 `{"result":{"protocol":1,"id":"assistant.events","methods":["events.recent"]}}`。随后每个调用返回一个 `result` 或 `error`。C# 插件可直接引用 [PluginSdk](../native/sdk/PluginHost.cs)。其他语言可以实现同样的进程协议，或实现 [rh-cordis v0.1.1 的 C99 接口](https://github.com/RailgunHamster/rh-cordis/blob/v0.1.1/abi/include/cordis.h)。从 v0.1.0 升级的原生动态库需要使用 v2 头文件重新编译，导出 `cordis_plugin_v2`，同步调用期间通过上游 ABI 的回调传递结果。动态库在单独的加载进程中运行。
 
 v1 用于短请求，每个插件的请求按序执行，等候接收和执行各限 12 秒，单帧限 2 MiB。进程失联后微核按退避间隔拉起上次有效版本。微核不重放结果不明的写操作。模型长任务由会话服务持有，普通消息提交后可刷新增量结果。工具流、取消与回执应在角色驱动迁移时保留完整语义。
 
 声明 `lifecycle: true` 的后台插件须提供 `lifecycle.tick` 和 `lifecycle.drain`。只有已发布的实例会接收 tick。旧实例退役后停止接单，等已接受的任务结束才退出。
+
+现有业务插件通过节点数据库交接持久状态。自定义进程插件若持有需要保留的内存状态，应自行保存并恢复；进程隔离边界不会复制其内存。
 
 ## 接口与验证
 
