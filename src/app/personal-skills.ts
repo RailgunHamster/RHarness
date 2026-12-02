@@ -627,6 +627,7 @@ export async function sendFeishuDirectMessage(
   text: string,
   receiveId?: string,
   receiveIdType: 'open_id' | 'chat_id' = 'open_id',
+  uuid?: string,
 ): Promise<{ ok: boolean; messageId?: string; error?: string }> {
   const cred = loadStandaloneFeishuCredentials()
   if (!cred) {
@@ -645,6 +646,7 @@ export async function sendFeishuDirectMessage(
         },
         body: JSON.stringify({
           receive_id: target,
+          ...(uuid && { uuid }),
           msg_type: 'post',
           content: JSON.stringify({
             zh_cn: {

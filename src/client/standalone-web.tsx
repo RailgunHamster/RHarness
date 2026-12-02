@@ -15,6 +15,7 @@ import { BridgeTeamView, linkedTeamId } from './bridge-team.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
+import { StoragePanel } from './storage-panel.tsx'
 import { NodeBadge, NodeConnectivityPanel, useNodeHealth } from './node-connectivity.tsx'
 import { readTextDraft, useGlobalInputDrafts, useTextDraft, writeTextDraft } from './panel-draft.ts'
 import { LiveWorkspace, SessionActivity, useLiveSession } from './standalone-activity.tsx'
@@ -532,6 +533,7 @@ function WorkerNodesModal({
   lang,
   nodes,
   health,
+  storageEnabled,
   observe,
   deviceGroup,
   onClose,
@@ -541,6 +543,7 @@ function WorkerNodesModal({
   lang: Lang
   nodes: WorkerNodeInfo[]
   health: ReturnType<typeof useNodeHealth>['health']
+  storageEnabled: boolean
   observe: ReturnType<typeof useNodeHealth>['observe']
   deviceGroup: DeviceGroupSummary | undefined
   onClose: () => void
@@ -799,6 +802,7 @@ function WorkerNodesModal({
       {feedback && <p className="dt-hint" role="status">{feedback}</p>}
 
       <NodeConnectivityPanel health={health} lang={lang} observe={observe} />
+      {storageEnabled && <StoragePanel lang={lang} />}
       {deviceGroup && <div className="dt-form dt-block">
         <div className="dt-live-head">
           <div>
@@ -3059,7 +3063,7 @@ export function StandaloneRoot() {
           onSwitchToMemoryTab={() => setViewMode('memory-library')}
           onOpenAssistantSession={() => setActiveSession('claw-assistant-main')}
         />
-          {plugins.some(p => p.id === 'dsh-personal-skills' && p.enabled) && <PersonalNotices lang={lang} />}
+          <PersonalNotices lang={lang} />
         </div>}
         {viewMode === 'clawfeed' && hasSnapshot && <ClawFeedNotificationsSlotView
           lang={lang}
@@ -3172,6 +3176,7 @@ export function StandaloneRoot() {
       }}
     />
     <WorkerNodesModal
+      storageEnabled={plugins.find(p => p.id === 'dsh-storage-health')?.enabled !== false}
       open={nodesModalOpen}
       health={nodeHealth}
       observe={observeNodeHealth}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { PersonalNotice } from '../app/personal-notices.ts'
+import type { AssistantEvent } from '../app/assistant-events.ts'
 import { Icon, Modal } from './controls.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
 
@@ -13,10 +14,14 @@ const labels = {
 export function PersonalNotices({ lang }: { lang: Lang }) {
   const zh = lang === 'zh'
   const title = zh ? '助理提示' : 'Assistant notices'
-  const [items, setItems] = useState<PersonalNotice[]>()
+  type Notice = PersonalNotice | (AssistantEvent & { originName?:string })
+  const label = (item: Notice) => item.kind === 'event' ? item.title : labels[item.kind][lang]
+  const [items, setItems] = useState<Notice[]>()
+  const [partial, setPartial] = useState(false)
+  const [more, setMore] = useState(false)
   const [failed, setFailed] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  const [selected, setSelected] = useState<PersonalNotice>()
+  const [selected, setSelected] = useState<Notice>()
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
@@ -26,8 +31,8 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
       if (pending || document.visibilityState === 'hidden') return
       pending = true
       try {
-        const feed = await standaloneFetch<{ items: PersonalNotice[] }>('personal-notices', 'GET', undefined, controller.signal)
-        if (!controller.signal.aborted) { setItems(feed.items); setFailed(false) }
+        const feed = await standaloneFetch<{ items: Notice[]; partial?: boolean }>('personal-notices', 'GET', undefined, controller.signal)
+        if (!controller.signal.aborted) { setItems(feed.items); setFailed(false); setPartial(!!feed.partial) }
       } catch {
         if (!controller.signal.aborted) setFailed(true)
       } finally {
@@ -35,12 +40,8 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
       }
     }
     void refresh()
-    const timer = window.setInterval(refresh, 60_000)
-    document.addEventListener('visibilitychange', refresh)
     return () => {
       controller.abort()
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', refresh)
     }
   }, [attempt])
 
@@ -50,6 +51,7 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
       <Icon name="inbox" />{title}<Icon name={expanded ? 'chevron-up' : 'chevron-down'} />
     </button>
     <div id="personal-notice-list" className="dt-notice-list" data-expanded={expanded}>
+      <button className="dt-textlink" type="button" onClick={() => setAttempt(n => n + 1)}>{zh ? '刷新提示' : 'Refresh notices'}</button>
       {failed && <div role="status" className="dt-hint">
         {zh ? '暂时无法更新提示。' : 'Notices could not be refreshed. '}
         <button type="button" className="dt-textlink" onClick={() => setAttempt(n => n + 1)}>{zh ? '重试' : 'Retry'}</button>
@@ -57,19 +59,22 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
       {!failed && !items?.length && <span className="dt-hint">{items
         ? (zh ? '近期暂无提示' : 'No recent notices')
         : (zh ? '正在读取…' : 'Loading…')}</span>}
-      {items?.map(item => {
-        const preview = item.text.split(/\r?\n| \| /).slice(1).find(line => line.trim())
+      {partial && <small className="dt-hint">{zh ? '飞书简报暂不可用' : 'Feishu briefs unavailable'}</small>}
+      {items?.slice(0, more ? 50 : 12).map(item => {
+        const preview = item.kind === 'event' ? item.text.split('\n')[0] : item.text.split(/\r?\n| \| /).slice(1).find(line => line.trim())
         return <button type="button" className="dt-notice-row" key={item.id} onClick={() => setSelected(item)}>
-          <strong>{labels[item.kind][lang]}</strong>
+          <strong>{item.kind === 'event' && <span className="dt-event-level" data-level={item.severity}>{({info:'ⓘ',warning:'⚠',critical:'!',recovery:'✓'})[item.severity]} </span>}{label(item)}</strong>
           {preview && <span className="dt-notice-preview">{preview}</span>}
           <time dateTime={item.at}>{formatSmartTimestamp(item.at, lang)}</time>
         </button>
       })}
+      {(items?.length ?? 0) > 12 && <button type="button" className="dt-textlink" onClick={() => setMore(!more)}>{more ? (zh ? '收起' : 'Show less') : (zh ? '更多提示' : 'More notices')}</button>}
     </div>
-    <Modal open={Boolean(selected)} title={selected ? labels[selected.kind][lang] : title}
+    <Modal open={Boolean(selected)} title={selected ? label(selected) : title}
       className="dt-notice-dialog" closeLabel={zh ? '关闭' : 'Close'} onClose={() => setSelected(undefined)}
-      description={selected && `${zh ? '飞书' : 'Feishu'} · ${formatSmartTimestamp(selected.at, lang)}`}>
+      description={selected && `${selected.kind === 'event' ? [selected.originName,selected.source,selected.severity].filter(Boolean).join(' · ') : zh ? '飞书' : 'Feishu'} · ${formatSmartTimestamp(selected.at, lang)}`}>
       <div className="dt-notice-text">{selected?.text}</div>
+      {selected?.kind === 'event' && selected.data !== undefined && <details><summary>{zh ? '事件数据' : 'Event data'}</summary><pre>{JSON.stringify(selected.data,null,2)}</pre></details>}
     </Modal>
   </aside>
 }
