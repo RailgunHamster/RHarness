@@ -51,6 +51,9 @@
  "typecheck": "tsc --noEmit",
  "test": "vitest run --test-timeout=15000",
  "check": "pnpm typecheck && pnpm test && pnpm build",
+ "native:check": "pnpm build && python scripts/native-runtime.py check",
+ "native:start": "python scripts/native-runtime.py serve",
+ "native:pack": "python scripts/native-runtime.py pack",
  "release": "pnpm check && node lib/standalone.js --publish-update",
  "start": "node lib/standalone.js --daemon",
  "stop": "node lib/standalone.js --stop"
