@@ -22,6 +22,16 @@
       </section>
       <aside><h2>助理提示</h2><div id="events"></div></aside>
     </div>
+    <details id="workspace"><summary>草稿与确认 <span id="pending-count"></span></summary>
+      <div id="workspace-items"></div><button id="new-draft" type="button">新建草稿</button>
+    </details>
+    <dialog id="workspace-detail" aria-labelledby="record-title">
+      <h2 id="record-title">草稿与确认</h2><form id="record-editor">
+        <label for="record-name">标题</label><input id="record-name" maxlength="200" required>
+        <label for="record-text">内容</label><textarea id="record-text" rows="9" maxlength="240000"></textarea>
+        <button id="save-record" type="submit">保存草稿</button>
+      </form><p id="record-status" role="status"></p><div id="record-actions"></div><button id="close-record" type="button">关闭</button>
+    </dialog>
     <details><summary>节点运行状态</summary><p id="profile"></p><div id="plugins"></div></details>
     <p id="notice" role="status"></p>
   </main>

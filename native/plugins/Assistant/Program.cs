@@ -25,6 +25,27 @@ static string Asset(string name)
 var state = Environment.GetEnvironmentVariable("RHARNESS_STATE_DIR")
     ?? throw new InvalidOperationException("Missing node state directory");
 var database = Path.Combine(state, "orchestrator.sqlite");
+if (args is ["--workspace"] or ["--workspace", "--session-port", _])
+{
+    using var session = args.Length == 3 ? SessionClient(args[2]) : null;
+    var records = new Workspace(Path.Combine(state, "workspace-records.sqlite"), session != null);
+    var methods = new Dictionary<string, Func<JsonElement, object>>
+    {
+        ["workspace.read"] = input => records.Read(input.GetProperty("query").GetString() ?? ""),
+        ["workspace.save"] = input => records.Save(input.GetProperty("body")),
+        ["workspace.decide"] = input =>
+        {
+            var body = input.GetProperty("body");
+            if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("approve", out var approve) ||
+                approve.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new InputError("A decision is required");
+            if (!approve.GetBoolean()) return records.Dismiss(body);
+            if (session == null) throw new InputError("The action requires the node's connector service", 409);
+            return Approve(database, session, body).GetAwaiter().GetResult();
+        }
+    };
+    PluginHost.Run("workspace.records", methods);
+    return;
+}
 var handlers = new Dictionary<string, Func<JsonElement, object>>
 {
     ["assistant.history"] = _ => History(database)
@@ -34,16 +55,9 @@ if (args.Length == 0)
     PluginHost.Run("assistant.chat", handlers);
     return;
 }
-if (args is not [var mode, var value] || mode is not ("--session-port" or "--notice-port") ||
-    !ushort.TryParse(value, out var port) || port == 0)
+if (args is not [var mode, var value] || mode is not ("--session-port" or "--notice-port"))
     throw new ArgumentException("Expected a local session service port");
-using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
-{
-    BaseAddress = new Uri($"http://127.0.0.1:{port}/orchestrator/standalone/"),
-    Timeout = TimeSpan.FromSeconds(8),
-    MaxResponseContentBufferSize = 1024 * 1024
-};
-http.DefaultRequestHeaders.Add("x-orchestrator-request", "1");
+using var http = SessionClient(value);
 if (mode == "--notice-port")
 {
     PluginHost.Run("assistant.notice-feed", new Dictionary<string, Func<JsonElement, object>>
@@ -54,6 +68,33 @@ if (mode == "--notice-port")
 }
 handlers["assistant.send"] = input => Send(database, http, input.GetProperty("body")).GetAwaiter().GetResult();
 PluginHost.Run("assistant.chat", handlers);
+
+static HttpClient SessionClient(string value)
+{
+    if (!ushort.TryParse(value, out var port) || port == 0) throw new ArgumentException("Invalid session port");
+    var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+    {
+        BaseAddress = new Uri($"http://127.0.0.1:{port}/orchestrator/standalone/"),
+        Timeout = TimeSpan.FromSeconds(8),
+        MaxResponseContentBufferSize = 1024 * 1024
+    };
+    client.DefaultRequestHeaders.Add("x-orchestrator-request", "1");
+    return client;
+}
+
+static async Task<object> Approve(string database, HttpClient http, JsonElement body)
+{
+    if (!body.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String || !Guid.TryParseExact(id.GetString(), "D", out _) ||
+        !body.TryGetProperty("revision", out var rev) || rev.ValueKind != JsonValueKind.Number || !rev.TryGetInt32(out var revision) || revision < 1)
+        throw new InputError("Expected an action ID and revision");
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+    await VerifyNode(database, http, deadline.Token);
+    using var response = await http.PostAsJsonAsync("workspace/decide", new { id = id.GetString(), revision, approve = true }, deadline.Token);
+    if ((int)response.StatusCode is 400 or 404 or 409)
+        throw new InputError("The action could not be approved; refresh its current revision", (int)response.StatusCode);
+    response.EnsureSuccessStatusCode();
+    return await response.Content.ReadFromJsonAsync<JsonElement>(deadline.Token);
+}
 
 static SqliteConnection Connect(string database)
 {

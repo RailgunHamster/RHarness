@@ -28,4 +28,8 @@ aside details { margin: 0; padding: .55rem 0; border: 0; border-top: 1px solid #
 aside details p { margin-top: .4rem; } .more-notices > summary { color: #12695e; font-size: .9rem; }
 .plugin { display: flex; justify-content: space-between; gap: 1rem; padding: .45rem 0; border-top: 1px solid #e4ebe8; overflow-wrap: anywhere; }
 #notice, #profile { margin-top: .6rem; } #profile { margin-bottom: .6rem; }
+#workspace-items, #record-actions { display:flex; flex-wrap:wrap; gap:.5rem; margin:.7rem 0; }
+#workspace-detail { width:min(38rem,92vw); max-height:85vh; overflow:auto; box-sizing:border-box; border-radius:1rem; border:1px solid #becdc8; background:#fff; color:inherit; }
+#workspace-detail::backdrop { background:rgb(25 48 43 / 32%); }
+#record-name { width:100%; box-sizing:border-box; display:block; font:inherit; padding:.5rem; margin-bottom:.75rem; }
 @media (max-width: 44rem) { main { margin-top: 1rem; } .columns { grid-template-columns: minmax(0,1fr); gap: .85rem; } .history { max-height: 48vh; } }

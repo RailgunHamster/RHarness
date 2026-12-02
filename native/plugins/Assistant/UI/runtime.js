@@ -25,6 +25,7 @@ function history(data) {
   const atEnd = view.scrollHeight - view.clientHeight - view.scrollTop < 12
   const cards = data.messages.map(message => {
     const item = node('article', '', message.bot ? 'message' : 'message mine')
+    item.dataset.messageId = message.id
     item.append(node('small', [message.bot ? '个人助理' : '我', date(message.at)].filter(Boolean).join(' · ')),
       node('p', (message.text || '（附件）') + (message.truncated ? '…' : '')))
     return item
@@ -63,7 +64,7 @@ async function loadNotices(topology) {
 }
 function status(data) {
   const labels = {'assistant.chat':'个人助理', 'assistant.events':'提示列表', 'assistant.event-ingress':'事件接收',
-    'models.profiles':'模型配置', 'operator.console':'网页', 'assistant.notice-feed':'飞书与节点提示'}
+    'models.profiles':'模型配置', 'operator.console':'网页', 'assistant.notice-feed':'飞书与节点提示','workspace.records':'草稿与确认'}
   const items = data.plugins.map(plugin => {
     const row = node('div', '', 'plugin')
     row.append(node('span', labels[plugin.id] || plugin.id),
@@ -85,6 +86,8 @@ async function refresh() {
     }]
   ]
   const results = await Promise.allSettled(sections.map(async ([, pending, show]) => show(await pending)))
+  try { workspace(await call('workspace?view=inbox&cards=1')) }
+  catch (error) { results.push({status:'rejected',reason:error}); sections.push(['草稿与确认']) }
   element('notice').textContent = results.flatMap((result, i) => result.status === 'rejected'
     ? [sections[i][0] + '加载异常 · ' + result.reason.message] : []).join(' / ')
   button.disabled = false
@@ -106,4 +109,57 @@ element('compose').addEventListener('submit', async event => {
     element('send-state').textContent = '请先刷新核对消息是否送达。' + error.message
   } finally { send.disabled = false }
 })
+const states = {draft:'草稿',review:'待确认',running:'执行中',done:'已完成',dismissed:'已取消',uncertain:'需核对结果'}
+let selectedRecord
+let canApprove = false
+function button(label,fn) {
+  const b=node('button',label); b.type='button'
+  b.onclick=async()=>{ b.disabled=true; try {await fn()} catch(error){element('record-status').textContent=error.message;element('notice').textContent=error.message} finally {b.disabled=false} }
+  return b
+}
+function workspace(data) {
+  canApprove = data.canApprove === true
+  const pending=data.items.filter(item=>item.state==='review')
+  element('pending-count').textContent=pending.length ? '（'+pending.length+' 项待确认）' : ''
+  if (pending.length && element('workspace').dataset.revealed !== '1') {
+    element('workspace').open=true; element('workspace').dataset.revealed='1'
+  }
+  const rows=data.items.map(item=>button((states[item.state] || item.state)+' · '+(item.subject||item.title),()=>openRecord(item.id)))
+  element('workspace-items').replaceChildren(...rows)
+  const bubbles=new Map([...element('history').querySelectorAll('[data-message-id]')].map(card=>[card.dataset.messageId,card]))
+  for(const item of [...pending,...(data.dismissed||[])]) {
+    const card=bubbles.get(item.origin?.messageId)
+    if(card && item.owner==='claw-assistant-main')card.append(button(states[item.state]+' · '+(item.subject||item.title),()=>openRecord(item.id)))
+  }
+}
+async function openRecord(id) {
+  const item=id ? await call('workspace?id='+encodeURIComponent(id)) : {title:'',text:'',kind:'document',revision:0,evidence:[]}
+  selectedRecord=item
+  const immutable=item.kind==='action'||Boolean(item.attachment)
+  element('record-name').value=item.title; element('record-name').readOnly=immutable
+  element('record-text').value=item.text; element('record-text').readOnly=immutable
+  element('save-record').hidden=immutable; element('record-status').textContent=states[item.state]||''
+  element('record-actions').replaceChildren()
+  if(item.state==='review') {
+    const decide=async approve=>{
+      await call('workspace/decide',{id:item.id,revision:item.revision,approve})
+      await openRecord(item.id);await refresh()
+    }
+    element('record-actions').append(button('取消事项',()=>decide(false)))
+    if (canApprove) element('record-actions').append(button('确认执行',()=>decide(true)))
+    else element('record-status').textContent += ' · 确认执行需要连接本机的会话服务。'
+  }
+  if(!element('workspace-detail').open) element('workspace-detail').showModal()
+}
+element('new-draft').onclick=()=>openRecord()
+element('close-record').onclick=()=>element('workspace-detail').close()
+element('record-editor').onsubmit=async event=>{
+  event.preventDefault()
+  const save=element('save-record'); save.disabled=true
+  try{
+    const saved=await call('workspace/save',{...(selectedRecord.id?{id:selectedRecord.id}:{}),base:selectedRecord.revision,
+      kind:selectedRecord.kind,title:element('record-name').value,text:element('record-text').value,evidence:selectedRecord.evidence})
+    await openRecord(saved.id);element('record-status').textContent='已保存 · v'+saved.revision; await refresh()
+  }catch(error){element('record-status').textContent=error.message}finally{save.disabled=false}
+}
 refresh()

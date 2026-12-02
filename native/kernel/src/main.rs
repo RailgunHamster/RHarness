@@ -26,6 +26,8 @@ struct Plugin {
     #[serde(default)]
     native: bool,
     routes: BTreeMap<String, String>,
+    #[serde(default, rename = "bodyLimits")]
+    body_limits: BTreeMap<String, usize>,
     #[serde(default)]
     requires: Vec<String>,
 }
@@ -83,6 +85,14 @@ fn assemble(
     for p in profile.plugins {
         if p.id.is_empty() || p.revision.is_empty() || todo.contains_key(&p.id) {
             return Err("Invalid or duplicate plugin declaration".into());
+        }
+        for (route, limit) in &p.body_limits {
+            if !route.starts_with("POST ")
+                || !p.routes.contains_key(route)
+                || !(1..=1_048_576).contains(limit)
+            {
+                return Err(format!("Invalid body limit for {route}"));
+            }
         }
         for (route, method) in &p.routes {
             let path = route.strip_prefix("POST ").unwrap_or(route);
@@ -230,19 +240,20 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
         return send(req, 404, json!({"error":"Unknown route"}));
     };
     let (worker, method) = (Arc::clone(&top.plugins[id].1), method.clone());
+    let limit = *top.plugins[id].0.body_limits.get(&route).unwrap_or(&32_768);
     let mut params = json!({"query":query});
     drop(top);
     if post {
         let mut bytes = Vec::new();
         if req
             .as_reader()
-            .take(32_769)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .is_err()
         {
             return send(req, 400, json!({"error":"Invalid body"}));
         }
-        if bytes.len() > 32_768 {
+        if bytes.len() > limit {
             return send(req, 413, json!({"error":"Body too large"}));
         }
         match serde_json::from_slice(&bytes) {
