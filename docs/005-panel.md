@@ -33,7 +33,9 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 
 ## Standalone workspace
 
-With the Personal Business Skills plugin enabled, **Claw notices** appears beside Personal Assistant. It shows up to 12 recent life briefs, daily to-do summaries, K-line progress reports and fit reports from the configured bot in the owner's Feishu DM. Open a row to read the original message. On narrow screens, expand the notice list above the conversation. The panel checks for updates every minute while visible. Nodes without local Feishu credentials read the filtered list from the private pack's `personalPaths.peerFallbackEndpoints`.
+The **Nodes** button shows how many configured nodes this panel can reach. While the page is visible it checks every 20 seconds. In **Nodes and connections**, run **Test connections** for a directional matrix. Each paired node measures HTTP round trips and a 256 KiB download from each reachable peer. Select a cell to inspect its samples, attempted addresses, and the target's model queue. An unreachable node cannot supply its own row. Those outgoing links stay untested. Transfer rates include request overhead and concurrent traffic.
+
+With the Personal Business Skills plugin enabled, **Assistant notices** (助理提示) appears beside Personal Assistant. It shows up to 12 recent life briefs, daily to-do summaries, K-line progress reports and fit reports from the configured bot in the owner's Feishu DM. Open a row to read the original message. On narrow screens, expand the notice list above the conversation. The panel checks for updates every minute while visible. Nodes without local Feishu credentials read the filtered list from the private pack's `personalPaths.peerFallbackEndpoints`.
 
 The standalone page puts **Local chat** first, directly on the page, followed by the management tabs and **Live execution**. Header links jump to each area. Conversation ID, sender and auto-accept settings are folded under **Conversation settings**; edit the ID and choose **Switch** (or press Enter) to change topics. **New topic** starts a separate conversation without carrying the previous topic's draft into it.
 

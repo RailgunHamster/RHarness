@@ -13,6 +13,7 @@ export interface SessionUpdate {
   sessionId: string; status: string; events: SessionEvent[]; next: number; liveTrace?: TraceStep[]
 }
 export interface WorkerNodeInfo {
+  deviceId?: string
   id: string
   name: string
   url: string

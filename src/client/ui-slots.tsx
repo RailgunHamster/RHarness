@@ -283,7 +283,7 @@ export function PendingDecisionsPanel({
       {questions.map(q => {
         const roleLabel =
           q.role === 'claw'
-            ? (lang === 'zh' ? '🤖 个人助理 (Claw) 征求意见' : '🤖 Personal Assistant (Claw)')
+            ? (lang === 'zh' ? '🤖 个人助理征求意见' : '🤖 Personal Assistant')
             : q.role === 'eval'
               ? (lang === 'zh' ? '⚖️ 工程主控 (Eval) 征求意见' : '⚖️ Engineering Eval')
               : (lang === 'zh' ? '🛠 工单执行器 (Worker) 待您拍板' : '🛠 Worker Attention')
@@ -1569,7 +1569,7 @@ export function PersonalAssistantSlotView(props: {
         <div className="dt-live-head dt-assistant-header">
           <div className="dt-msg-receipt-main">
             <h2>{lang === 'zh' ? '个人助理' : 'Personal Assistant'}</h2>
-            <span className="dt-chip-topic dt-mono">Claw</span>
+            <span className="dt-chip-topic dt-mono">{lang === 'zh' ? '助理' : 'Assistant'}</span>
             {activeAssistantModel && (
               <Tag tone="info">
                 {activeAssistantModel.provider} / {activeAssistantModel.model}

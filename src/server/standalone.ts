@@ -227,6 +227,7 @@ import { collectReportFiles } from '../app/report-files.ts'
 import { WorkspaceRecords, RevisionConflict, draftInput, transcriptDocument, workspaceTools } from '../app/workspace-records.ts'
 import { probeModel, type ProbeKind, type ProbeResult } from '../app/model-probe.ts'
 import { nativeModelQueue } from '../app/model-queue.ts'
+import { NodeConnectivity, diagnosticEndpoints } from '../app/node-connectivity.ts'
 import { setTimeout as waitForPoll } from 'node:timers/promises'
 import { createWorkerPoll, PullMailbox, pullConfig } from '../app/pull-worker.ts'
 import { publishStickerGallery, receiveStickerBatch } from '../app/sticker-sync.ts'
@@ -1049,6 +1050,22 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       try { return m.tailscaleIps?.includes(new URL(ep).hostname) } catch { return false }
     })), ...m.endpoints])].filter(ep => /^https?:\/\//i.test(ep))
   const workingTeamEndpoints = new Map<string, string>()
+  const connectivity = new NodeConnectivity(
+    () => runtime.store.get(KV.deviceGroup.identity) ?? getDeviceIdentity(),
+    () => {
+      const paired = teamMembers()
+      const slugs = new Set(paired.map(m => m.deviceName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-') || m.deviceId.slice(0, 8)))
+      const manual = (runtime.store.get(KV.nodes.registry) ?? []).filter(n => n.id !== 'local' && !slugs.has(n.id))
+      return [
+        ...paired.map(m => ({ id: m.deviceId, name: m.deviceName, key: m.publicKeyB64, endpoints: diagnosticEndpoints(teamEndpoints(m)) })),
+        ...manual.map(n => ({ id: 'manual:' + n.id, name: n.name, endpoints: diagnosticEndpoints([n.url, ...(n.endpoints ?? [])]) })),
+      ]
+    },
+    () => {
+      const pools = nativeModelQueue.snapshot()
+      return { queued: pools.reduce((sum, p) => sum + p.queued, 0), cooldownMs: Math.max(0, ...pools.map(p => p.cooldownMs)) }
+    },
+  )
   const teamControl = new TeamOwnerControl()
   const teamOrigins = () => teamMembers().map(m => ({ deviceId: m.deviceId, name: m.deviceName,
     url: workingTeamEndpoints.get(m.deviceId) ?? teamEndpoints(m)[0] }))
@@ -3007,6 +3024,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
       const isLanWorkerCall =
+        sub === 'network/peer' ||
         sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' || sub === 'bridge/control' ||
         sub === 'personal-skills/execute' ||
         sub === 'browser/status' ||
@@ -3031,6 +3049,17 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       try {
         await runtime.ready
 
+        if (sub === 'network/health' && req.method === 'GET') {
+          sendJson(res, 200, await connectivity.health()); return
+        }
+        if (sub === 'network/test' && req.method === 'POST') {
+          sendJson(res, 200, await connectivity.test()); return
+        }
+        if (sub === 'network/peer' && req.method === 'POST') {
+          const result = await connectivity.receive(await readJsonBody(req, 8192))
+          if (!result) { sendJson(res, 403, { error: 'Paired device signature required' }); return }
+          sendJson(res, 200, result); return
+        }
         if (sub === 'conversations' || sub.startsWith('conversations/')) {
           await conversationHistory.serve(req, res, url, localOperator, runtime.store)
           return
@@ -7109,6 +7138,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     stop: async () => {
       clearInterval(teamSyncTimer)
       teamSyncStop.abort()
+      connectivity.close()
       await Promise.allSettled(teamSyncJobs.values())
       await bridgeTeams?.close()
       pollStop.abort()
