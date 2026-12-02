@@ -33,6 +33,7 @@ export interface WebSearchHit {
   url: string
   snippet: string
   source: string
+  publishedAt?: string
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -100,9 +101,10 @@ export function extractReadableMarkdownFromHtml(html: string, sourceUrl = ''): {
 
 export async function runMultiSourceWebSearch(
   query: string,
-  options: { tavilyApiKey?: string; searxngUrl?: string; maxResults?: number } = {},
+  options: { tavilyApiKey?: string; searxngUrl?: string; maxResults?: number; signal?: AbortSignal; recentNews?: boolean } = {},
 ): Promise<{ engine: string; results: WebSearchHit[] }> {
   const maxResults = Math.max(1, Math.min(15, options.maxResults ?? 8))
+  const timeout = (ms: number) => options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms)
   const tavilyKey = options.tavilyApiKey || process.env.TAVILY_API_KEY
 
   // 1. Tavily AI-optimized search if API key is configured
@@ -116,11 +118,12 @@ export async function runMultiSourceWebSearch(
           query,
           max_results: maxResults,
           include_answer: false,
+          ...(options.recentNews ? { topic: 'general', time_range: 'week', include_published_date: true } : {}),
         }),
-        signal: AbortSignal.timeout(12_000),
+        signal: timeout(12_000),
       })
       if (res.ok) {
-        const data = (await res.json()) as { results?: { title?: string; url?: string; content?: string }[] }
+        const data = (await res.json()) as { results?: { title?: string; url?: string; content?: string; published_date?: string }[] }
         if (Array.isArray(data.results) && data.results.length > 0) {
           return {
             engine: 'tavily',
@@ -129,6 +132,7 @@ export async function runMultiSourceWebSearch(
               url: r.url ?? '',
               snippet: sanitizePromptInjectionInText((r.content ?? '').slice(0, 360)).sanitized,
               source: 'tavily',
+              ...(typeof r.published_date === 'string' ? { publishedAt: r.published_date } : {}),
             })),
           }
         }
@@ -142,10 +146,10 @@ export async function runMultiSourceWebSearch(
     try {
       const res = await fetch(
         `${searxUrl.replace(/\/+$/, '')}/search?q=${encodeURIComponent(query)}&format=json`,
-        { signal: AbortSignal.timeout(10_000) },
+        { signal: timeout(10_000) },
       )
       if (res.ok) {
-        const data = (await res.json()) as { results?: { title?: string; url?: string; content?: string }[] }
+        const data = (await res.json()) as { results?: { title?: string; url?: string; content?: string; publishedDate?: string }[] }
         if (Array.isArray(data.results) && data.results.length > 0) {
           return {
             engine: 'searxng',
@@ -154,6 +158,7 @@ export async function runMultiSourceWebSearch(
               url: r.url ?? '',
               snippet: sanitizePromptInjectionInText((r.content ?? '').slice(0, 360)).sanitized,
               source: 'searxng',
+              ...(typeof r.publishedDate === 'string' ? { publishedAt: r.publishedDate } : {}),
             })),
           }
         }
@@ -168,8 +173,9 @@ export async function runMultiSourceWebSearch(
       'user-agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
     },
-    signal: AbortSignal.timeout(12_000),
+    signal: timeout(12_000),
   })
+  if (options.recentNews && !res.ok) throw new Error('News search unavailable')
   const html = await res.text()
   const hits: WebSearchHit[] = []
   const blockRe =

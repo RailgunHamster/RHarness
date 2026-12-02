@@ -92,6 +92,7 @@ export const KV = {
   },
   /** First-class Memory plugin entries and Plugin Manager enabled/disabled state. */
   schedules: { reviews: record<import('./app/scheduled-reviews.ts').ScheduledReview[]>('panel-scheduled-reviews') },
+  discovery: { state: record<import('./app/proactive-discovery.ts').DiscoveryState>('proactive-discovery-state-v2') },
   browser: { paused: record<boolean>('browser-input-paused') },
   memory: {
     items: record<MemoryEntry[]>('memory-plugin-entries'),

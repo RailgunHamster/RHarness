@@ -17,7 +17,7 @@ export function bridgeProviderAllowed(provider: string, role: BridgeRole) {
 }
 
 export function scopedSession(id?: string) {
-  return id === 'claw-assistant-main' || !!id && ['btw-', 'team-bridge-', 'team-audit-', 'worker-team-'].some(prefix => id.startsWith(prefix))
+  return id === 'claw-assistant-main' || !!id && ['btw-', 'team-bridge-', 'team-audit-', 'worker-team-', 'worker-discovery-'].some(prefix => id.startsWith(prefix))
 }
 
 export interface ModelSelection {

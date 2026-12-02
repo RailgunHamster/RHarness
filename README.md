@@ -113,6 +113,39 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
 - [009 Standalone & Plugins](docs/009-standalone-and-plugins.md): standalone deployment, mobile PWA, built-in plugin suite, and external private packs
 
+## Proactive discovery
+
+在个人助理右侧打开「助理提示 → 主动发现资讯」。添加 Codex、Antigravity、DSH、Claude Code 或 Cursor 时可以使用默认路径，也可以选择该节点上的目录。选择「其他对话目录」读取通用 JSON/JSONL，选择「笔记目录」读取 Markdown 或文本。保存设置后即可手动查找，也可以启用每六小时执行。结果显示文章来源、推荐原因和每个来源的读取情况。勾选「在助理提示显示新资讯」后，新结果会出现在右栏。本机保存的选择优先于环境变量。
+
+Opt in on one standalone instance with RHARNESS_PROACTIVE_DISCOVERY=1. Every six hours, RHarness takes a bounded slice of recent human messages in the selected conversations (up to 20 messages overall within 30 days; Personal Assistant also respects its last context reset). The configured evaluation model proposes up to three public topics. RHarness searches using its existing web research providers, checks dated results and any cached headlines, and asks the model which, if any, provide a concrete reason to act. No topics are built in. The worker has no tools for taking actions.
+
+Enabling this sends selected excerpts to your evaluation model provider; use a local Ollama model if you do not want them to leave this machine. Common secret markers and private path/address lines are filtered, but that is not a privacy guarantee. Only derived public-topic queries are passed to the search provider. Configure Tavily or SearXNG if your search provider does not supply dates. Results without a usable date are skipped.
+
+The default is a local dry run. GET /orchestrator/standalone/discovery (local panel header x-orchestrator-request: 1) shows the retained candidates. The notification option (or RHARNESS_PROACTIVE_DISCOVERY_NOTIFY=1) puts new matches in the app inbox and the assistant notice sidebar. SQLite remembers seen events across restarts. Remove the discovery flag and restart to stop future runs.
+
+### Choose whole conversation platforms
+
+Optionally create discovery-sources.json in the standalone state directory (the directory passed via --state-dir). Missing configuration keeps Personal Assistant only. Enable each local provider once; existing and future threads are found automatically without supplying a thread ID.
+
+    {
+      "includePersonalAssistant": true,
+      "includeRharnessConversations": true,
+      "noteFolders": ["D:/path/to/curated-notes"],
+      "platforms": [
+        { "provider": "codex" },
+        { "provider": "antigravity" },
+        { "provider": "claude" },
+        { "provider": "cursor" },
+      { "provider": "dsh" }
+      ]
+    }
+
+- Codex checks local sessions/ and archived_sessions/ under CODEX_HOME (or ~/.codex). Claude Code checks project JSONL transcripts under CLAUDE_CONFIG_DIR (or ~/.claude). Antigravity checks the App, CLI, and IDE brain transcript directories. Cursor checks locally available agent-transcripts JSONL; transcripts must be enabled/present. Where Cursor has no message timestamp the latest human turn uses the file modification time. It does not read Cursor internal databases.
+- DSH sessions stored in RHarness are covered by includeRharnessConversations. Standalone DSH defaults to ~/.dsh/sessions and reads completed frames in session.v4.jsonl.zstd as well as JSON/JSONL exports. A custom root can point to a dedicated transcript directory for DSH or another tool. Known format values are messages, codex, claude, dsh and antigravity. Generic format messages accepts one JSONL row per message or a JSON array (optionally under messages), e.g. {"role":"user","at":"2026-12-01T12:30:00Z","text":"A user-authored message"}. Keep real timestamps.
+- Discovery considers recent conversations across each enabled platform, not the entire archive as a single prompt. Runs only sample the recent 30 days, up to four human prompts per recent local thread or conversation, and combine the latest 20 total for evaluation. Local inventories are bounded; status reports incomplete coverage and unavailable sources. Unchanged file reads are reused in memory during a process lifetime, not copied into SQLite. Cloud-only and inaccessible histories are not included.
+- noteFolders lets you add your curated summaries as background independently from raw chats. Discovery reads bounded excerpts from Markdown and text files, skips instructions, indexes, root README, hidden or bookkeeping directories, assets and snippets in code blocks, and selects up to eight recent-by-update summaries without requiring new chat. No automatic scan command or note write-back. As with chat, choose a local evaluation model if the selected excerpts must stay on the machine.
+- Individual session IDs and exact files can still be provided as optional sources for exceptional cases. Do not add the same history twice. Remove a platform to exclude it on future scans; saved news is retained. Configuration stays local; never commit it. Enabling a platform while using a cloud evaluation model can send bounded filtered chat excerpts to that model provider.
+
 ## Development
 
 `pnpm check` runs the typecheck, the tests and the build.

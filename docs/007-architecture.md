@@ -332,6 +332,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/sessions.ts` | Sessions |
 | `src/app/local-images.ts` | Projects local image references into DSH attachments and Codex native local-image input |
 | `src/app/local-drivers.ts` | Local model discovery and turn routing for DSH, Antigravity, Cursor and Ollama, with Codex support for existing sessions |
+| `src/app/dsh-log.ts` | Reads complete Zstandard frames in a DSH session log, with an optional decoded-size limit |
+| `src/app/discovery-sources.ts` | Local source settings, bounded transcript and note readers, coverage and cache |
+| `src/app/proactive-discovery.ts` | Extracts interests, checks recent articles, ranks supported results and deduplicates news |
 | `src/app/standalone-host.ts` | The standalone multi-provider agent host, session inspector and incremental execution-event cursor |
 | `src/app/worktree-merge.ts` | Inspects a Ticket's isolated Git worktree branch and merges its commits back into the main repository branch |
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
@@ -526,6 +529,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/rhtoolkit-ui.spec.tsx` | Cloud Toolkit UI first-frame video thumbnails, fullscreen portal video player controls and navigation, and 7z directory backup folder history selection |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 | `tests/assistant-boundaries.spec.ts` | Personal assistant driver and media restrictions, reviewed SiYuan writes and turn-scoped sticker delivery |
+| `tests/discovery-sources.spec.ts` | Native and exported conversation formats and curated note directories |
+| `tests/proactive-discovery.spec.ts` | Evidence, privacy filters, retry, and deduplication for news discovery |
+| `tests/proactive-discovery-server.spec.ts` | End-to-end discovery, local settings, consent, persistence and notices |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
 
