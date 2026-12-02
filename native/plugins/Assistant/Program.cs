@@ -41,10 +41,11 @@ if (args is ["--discovery"] or ["--discovery", "--session-port", _])
     PluginHost.Run("news.discovery", news.Methods());
     return;
 }
-if (args is ["--workspace"] or ["--workspace", "--session-port", _])
+if (args is ["--workspace"] or ["--workspace-gateway"] or ["--workspace", "--session-port", _])
 {
+    bool gateway = args is ["--workspace-gateway"];
     using var session = args.Length == 3 ? SessionClient(args[2]) : null;
-    var records = new Workspace(Path.Combine(state, "workspace-records.sqlite"), session != null);
+    var records = new Workspace(Path.Combine(state, "workspace-records.sqlite"), session != null || gateway);
     var methods = new Dictionary<string, Func<JsonElement, object>>
     {
         ["workspace.read"] = input => records.Read(input.GetProperty("query").GetString() ?? ""),
@@ -59,6 +60,11 @@ if (args is ["--workspace"] or ["--workspace", "--session-port", _])
             return Approve(database, session, body).GetAwaiter().GetResult();
         }
     };
+    if (gateway)
+    {
+        methods["workspace.begin"] = input => records.Claim(input.GetProperty("body"), true);
+        methods["workspace.finish"] = input => records.Finish(input.GetProperty("body"));
+    }
     PluginHost.Run("workspace.records", methods);
     return;
 }

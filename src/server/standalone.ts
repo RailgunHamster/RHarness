@@ -57,7 +57,7 @@ import {
   UPDATE_RESTART_EXIT_CODE,
   applyVerifiedReleaseToRepo,
   computeRestoredDataCenterState,
-  createClusterReleasePackage, precedesInstalledRelease,
+  createClusterReleasePackage, precedesInstalledRelease, gatewayCompatibility,
   createDataCenterBackupArchive,
   inspectLocalBuild,
   listDataCenterRollingSnapshots,
@@ -226,9 +226,9 @@ import {
   type WorkerNodeRecord,
 } from '../app/worker-nodes.ts'
 import { consumeDueReviews, reviewInput, saveReview } from '../app/scheduled-reviews.ts'
-import { ManagedPlugin, PluginError } from './native-plugin.ts'
+import { NativeRuntime, PluginError } from './native-plugin.ts'
 import { collectReportFiles } from '../app/report-files.ts'
-import { WorkspaceRecords, RevisionConflict, draftInput, transcriptDocument, workspaceTools } from '../app/workspace-records.ts'
+import { WorkspaceRecords, RevisionConflict, type WorkspaceRecord, transcriptDocument, workspaceTools } from '../app/workspace-records.ts'
 import { probeModel, type ProbeKind, type ProbeResult } from '../app/model-probe.ts'
 import { nativeModelQueue } from '../app/model-queue.ts'
 import { NodeConnectivity, diagnosticEndpoints } from '../app/node-connectivity.ts'
@@ -560,6 +560,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const browserLease = () => browserInput ??= new BrowserInputLease(runtime.store.get(KV.browser.paused) ?? false)
   let workspace: WorkspaceRecords | undefined
   const workspaceRecords = () => workspace ??= new WorkspaceRecords(join(stateDir, 'workspace-records.sqlite'))
+  if (existsSync(join(stateDir,'workspace-records.sqlite'))) workspaceRecords()
 
   // Seed default sources on first run: Panel + Feishu enabled by default, GitHub disabled until configured.
   const dbPath = join(stateDir, 'orchestrator.sqlite')
@@ -1438,7 +1439,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       return out
     },
   })
-  const conversationHistory = new ConversationHistory(stateDir)
+  const native = new NativeRuntime(stateDir,
+    options.discoveryEndpoints ? {
+      RHARNESS_OLLAMA_URL: options.discoveryEndpoints.ollama, SEARXNG_URL: options.discoveryEndpoints.searxng, TAVILY_API_KEY: '',
+    } : { RHARNESS_DISCOVERY_MODEL_DISABLED: liveAgents ? '0' : '1' })
+  const conversationHistory = new ConversationHistory(native)
   if (liveAgents) {
     void host.getCatalog().catch(() => {})
   }
@@ -2546,6 +2551,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   // ---- Cluster Auto-Update (Data-Center authoritative + drain-before-restart) & Data-Center Rolling Backups ----
   let currentBuild = inspectLocalBuild(repoDir)
+  const liveGateway = options.onUpdateRestart ? gatewayCompatibility(join(repoDir, 'lib')) : undefined
   const checkpointFile = join(stateDir, 'release-checkpoint.json')
   const readCheckpoint = (): ReleaseCheckpoint | undefined => existsSync(checkpointFile)
     ? JSON.parse(readFileSync(checkpointFile, 'utf8')) as ReleaseCheckpoint : undefined
@@ -2573,6 +2579,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   let stagedUpdate: {
     envelope: ClusterReleaseEnvelope
     status: 'waiting-idle' | 'applying'
+    pluginsOnly: boolean
     receivedAt: string
   } | undefined
   let updateDownloadInFlight = false
@@ -2595,40 +2602,47 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     return { busy: reasons.length > 0, reasons: [...new Set(reasons)] }
   }
 
-  const tryApplyStagedUpdate = (force = false): { applied: boolean; waiting?: boolean; reasons?: string[] } => {
-    if (!stagedUpdate || stagedUpdate.status === 'applying') return { applied: false }
-    if (!force) {
+  type UpdateResult = { applied: boolean; waiting?: boolean; reasons?: string[] }
+  let applying: Promise<UpdateResult> | undefined
+  let lastUpdateError: string | undefined
+  const tryApplyStagedUpdate = async (force = false): Promise<UpdateResult> => {
+    if (applying) return applying
+    const staged = stagedUpdate
+    if (!staged) return {applied:false}
+    if (!force && !staged.pluginsOnly) {
       const busyCheck = isNodeBusyForUpdate()
       if (busyCheck.busy) {
-        stagedUpdate.status = 'waiting-idle'
+        staged.status = 'waiting-idle'
         return { applied: false, waiting: true, reasons: busyCheck.reasons }
       }
     }
-    stagedUpdate.status = 'applying'
+    staged.status = 'applying'
     if (updateDrainTimer) {
       clearInterval(updateDrainTimer)
       updateDrainTimer = undefined
     }
-    try {
-      verifyIncomingRelease(stagedUpdate.envelope.manifest)
-      applyVerifiedReleaseToRepo(repoDir, stagedUpdate.envelope, stateDir)
+    applying = Promise.resolve().then(async () => {
+      verifyIncomingRelease(staged.envelope.manifest)
+      const restore = staged.pluginsOnly ? await native.refreshPlugins(staged.envelope) : undefined
+      try {
+        applyVerifiedReleaseToRepo(repoDir, staged.envelope, stateDir)
+      } catch (error) {
+        await restore?.()
+        throw error
+      }
       currentBuild = inspectLocalBuild(repoDir)
-      stagedUpdate = undefined
-      options.onUpdateRestart?.()
+      lastUpdateError = undefined
+      if (!staged.pluginsOnly) options.onUpdateRestart?.()
       return { applied: true }
-    } catch (err) {
-      stagedUpdate = undefined
-      throw err
-    }
+    }).catch(error => {
+      lastUpdateError = error instanceof Error ? error.message : 'Update failed'
+      throw error
+    }).finally(() => { applying = undefined; stagedUpdate = undefined })
+    return applying
   }
 
-  const stageVerifiedReleaseBuffer = (packageGz: Buffer, force = false): {
-    upToDate?: boolean
-    staged?: ClusterReleaseManifest
-    applied?: boolean
-    waiting?: boolean
-    reasons?: string[]
-  } => {
+  const stageVerifiedReleaseBuffer = async (packageGz: Buffer, force = false) => {
+    while (applying) await applying.catch(() => {})
     const envelope = unpackAndVerifyClusterRelease(packageGz)
     persistCheckpoint(envelope.manifest)
     if (envelope.manifest.buildId === currentBuild.buildId) {
@@ -2637,6 +2651,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     stagedUpdate = {
       envelope,
       status: 'waiting-idle',
+      pluginsOnly: !!liveGateway && liveGateway === gatewayCompatibility(join(repoDir,'lib'),envelope),
       receivedAt: new Date().toISOString(),
     }
     if (!updateDrainTimer) {
@@ -2645,11 +2660,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (updateDrainTimer) { clearInterval(updateDrainTimer); updateDrainTimer = undefined }
           return
         }
-        try { tryApplyStagedUpdate(false) } catch {}
+        void tryApplyStagedUpdate(false).catch(() => {})
       }, 2500)
       updateDrainTimer.unref?.()
     }
-    const res = tryApplyStagedUpdate(force)
+    const res = await tryApplyStagedUpdate(force)
     return { staged: envelope.manifest, ...res }
   }
 
@@ -2691,7 +2706,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const meta = (await metaRes.json()) as { manifest?: ClusterReleaseManifest }
           if (!meta.manifest || meta.manifest.buildId === currentBuild.buildId) return false
           if (stagedUpdate?.envelope.manifest.buildId === meta.manifest.buildId) {
-            tryApplyStagedUpdate(false)
+            await tryApplyStagedUpdate(false)
             return true
           }
           const pkgRes = await fetch(`${base}/orchestrator/standalone/cluster-update/package`, {
@@ -2700,7 +2715,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           })
           if (!pkgRes.ok) continue
           const pkgBuf = Buffer.from(await pkgRes.arrayBuffer())
-          stageVerifiedReleaseBuffer(pkgBuf, false)
+          await stageVerifiedReleaseBuffer(pkgBuf, false)
           return true
         } catch {}
       }
@@ -2792,14 +2807,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     if (next !== stored) { runtime.store.set(KV.schedules.reviews, next); void runtime.pump().catch(() => {}) }
     return next
   }
-  const discovery = new ManagedPlugin(stateDir, 'news.discovery', ['--discovery'],
-    options.discoveryEndpoints ? {
-      RHARNESS_OLLAMA_URL: options.discoveryEndpoints.ollama, SEARXNG_URL: options.discoveryEndpoints.searxng, TAVILY_API_KEY: '',
-    } : { RHARNESS_DISCOVERY_MODEL_DISABLED: liveAgents ? '0' : '1' })
   let discoveryTick: Promise<unknown> | undefined
   const runDiscoveryTick = () => {
     if (discoveryTick || (!existsSync(join(stateDir, 'discovery-sources.json')) && process.env.RHARNESS_PROACTIVE_DISCOVERY !== '1')) return
-    discoveryTick = discovery.request('lifecycle.tick').catch(error => console.warn('Discovery scheduler:', error.message))
+    discoveryTick = native.request('', 'gateway.status').catch(error => console.warn('Discovery scheduler:', error.message))
       .finally(() => { discoveryTick = undefined })
   }
   const scheduleTimer = setInterval(() => {
@@ -2821,7 +2832,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   host.ctx.on('agent/status' as never, (({ status }: { status: string }) => {
     if (status === 'idle' && stagedUpdate?.status === 'waiting-idle') {
-      setTimeout(() => { try { tryApplyStagedUpdate(false) } catch {} }, 400)
+      setTimeout(() => { void tryApplyStagedUpdate(false).catch(() => {}) }, 400)
     }
   }) as never)
 
@@ -3232,6 +3243,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           sendJson(res, 200, { need: merged.need, proof: signOperation(identity,op.key,'sticker-receipt',merged.need) })
           return
         }
+        if (sub === 'native/status' && req.method === 'GET') {
+          if (!localOperator) { sendJson(res,403,{error:'Local operator required'}); return }
+          sendJson(res,200,await native.request('', 'gateway.status'))
+          return
+        }
         if (sub === 'discovery' || sub.startsWith('discovery/')) {
           if (sub !== 'discovery' && !localOperator) { sendJson(res, 403, { error: 'Local operator required' }); return }
           const methods: Record<string, string> = {
@@ -3242,7 +3258,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const method = methods[req.method + ' ' + sub]
           if (!method) { sendJson(res, 404, { error: 'Unknown discovery endpoint' }); return }
           const body = req.method === 'POST' ? await readJsonBody(req, sub === 'discovery/config' ? 65536 : 4096) : {}
-          try { sendJson(res, method === 'discovery.run' ? 202 : 200, await discovery.request(method, { body })) }
+          try { sendJson(res, method === 'discovery.run' ? 202 : 200, await native.request('news.discovery', method, { body })) }
           catch (error) { sendJson(res, error instanceof PluginError ? error.status : 503,
             { error: error instanceof Error ? error.message : 'Native discovery unavailable' }) }
           return
@@ -3305,30 +3321,24 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           return
         }
         if (sub === 'workspace' && req.method === 'GET') {
-          const id = url.searchParams.get('id')
-          if (!id) {
-            const view = url.searchParams.get('view')
-            const records = workspaceRecords()
-            sendJson(res, 200, { items: view === 'pending' || view === 'inbox' ? records.approvalInbox(view === 'pending') : records.list(),
-              ...(url.searchParams.get('cards') === '1' && { dismissed: records.dismissedApprovals() }) })
-          } else {
-            const version = url.searchParams.get('revision')
-            const item = workspaceRecords().get(id, version ? Number(version) : undefined)
-            sendJson(res, item ? 200 : 404, item ?? { error: 'Unknown document revision' })
-          }
+          sendJson(res,200,await native.request('workspace.records','workspace.read',{query:url.search.slice(1)}))
           return
         }
         if (sub === 'workspace/save' && req.method === 'POST') {
-          const input = draftInput.parse(await readJsonBody(req, 1024 * 1024))
-          const owner = input.id ? workspaceRecords().get(input.id)?.owner : ASSISTANT_SESSION_ID
-          if (!owner) throw new Error('Unknown document')
-          sendJson(res, 200, workspaceRecords().save(input, owner))
+          const body = await readJsonBody(req,1024*1024)
+          sendJson(res,200,await native.request('workspace.records','workspace.save',{body}))
           return
         }
         if (sub === 'workspace/decide' && req.method === 'POST') {
           const body = await readJsonBody(req)
           if (typeof body.approve !== 'boolean') throw new Error('A decision is required')
-          const item = await workspaceRecords().decide(String(body.id), Number(body.revision), body.approve, async record => {
+          if (!body.approve) {
+            sendJson(res,200,await native.request('workspace.records','workspace.decide',{body}))
+            return
+          }
+          workspaceRecords()
+          const claim = await native.request('workspace.records','workspace.begin',{body}) as WorkspaceRecord
+          const perform = async (record: WorkspaceRecord) => {
             const args = JSON.parse(record.text) as Record<string, unknown>
             if (record.tool === 'storage_run_selftest' && record.target && isPluginEnabled('dsh-storage-health')) {
               const q = storageTestInput.parse(args)
@@ -3347,8 +3357,14 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             const result = await executePersonalSkillWithRemoteFallback(record.tool, args, getRegisteredNodes, record.target, proof)
             if (result && typeof result === 'object' && 'ok' in result && result.ok === false) throw new Error('Connector reported a failure. Check the destination.')
             return result
-          })
-          sendJson(res, 200, item)
+          }
+          let state: 'done' | 'uncertain' = 'done'
+          let result: string | undefined
+          try { result = JSON.stringify(await perform({...claim, revision:claim.revision-1}))?.slice(0,6000) }
+          catch (error) { state = 'uncertain'; result = String(error).slice(0,6000) }
+          sendJson(res,200,await native.request('workspace.records','workspace.finish',{
+            body:{id:claim.id,revision:claim.revision,state,result},
+          }))
           return
         }
         // Post a message from the Local Panel Source
@@ -5870,11 +5886,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         if (sub.startsWith('cluster-update/')) {
           if (req.method === 'GET' && sub === 'cluster-update/node-status') {
             sendJson(res, 200, {
+              ...(url.searchParams.get('includeRuntime') === '1' ? {native: await native.health()} : {}),
               buildId: currentBuild.buildId,
               shortCommit: currentBuild.shortCommit,
               subject: currentBuild.subject,
               isDataCenter: isLocalDataCenter(),
-              busy: isNodeBusyForUpdate(),
+              busy: isNodeBusyForUpdate(), lastUpdateError,
               capabilities: { node: process.versions.node, platform: process.platform, receiptProtocol: 1,
                 probes: Object.fromEntries([...recentProbes].map(([key,p]) => [key, { passed: p.passed, provider: p.provider, model: p.model, at: p.at }])) },
               stagedBuildId: stagedUpdate?.envelope.manifest.buildId ?? null,
@@ -5909,6 +5926,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           }
 
           if (req.method === 'GET' && sub === 'cluster-update/status') {
+            const includeRuntime = url.searchParams.get('includeRuntime') === '1'
             const dc = findDataCenterPeer()
             let dcLatest: ClusterReleaseManifest | null = readLatestReleaseOnDataCenter(stateDir)?.manifest ?? null
             if (!isLocalDataCenter() && dc) {
@@ -5932,7 +5950,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                 const eps = [...new Set([...(p.endpoints ?? []), p.url])].filter(Boolean)
                 for (const ep of eps) {
                   try {
-                    const r = await fetch(`${ep.replace(/\/+$/, '')}/orchestrator/standalone/cluster-update/node-status`, {
+                    const r = await fetch(`${ep.replace(/\/+$/, '')}/orchestrator/standalone/cluster-update/node-status${includeRuntime ? '?includeRuntime=1' : ''}`, {
                       headers: { 'x-orchestrator-request': '1' },
                       signal: AbortSignal.timeout(2500),
                     })
@@ -5954,10 +5972,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             )
             sendJson(res, 200, {
               localBuild: currentBuild,
+              ...(includeRuntime ? {native: await native.health()} : {}),
               isDataCenter: isLocalDataCenter(),
               dataCenterName: isLocalDataCenter() ? getDeviceIdentity().deviceName : (dc?.name ?? null),
               latestRelease: dcLatest,
-              busy: isNodeBusyForUpdate(),
+              busy: isNodeBusyForUpdate(), lastUpdateError,
               stagedUpdate: stagedUpdate
                 ? {
                     buildId: stagedUpdate.envelope.manifest.buildId,
@@ -5987,10 +6006,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             if (manifest.buildId === currentBuild.buildId) {
               selfOutcome = { upToDate: true }
             } else if (options.onUpdateRestart) {
-              setTimeout(() => { try { stageVerifiedReleaseBuffer(pkgBuf, false) } catch {} }, 1800)
+              setTimeout(() => { void stageVerifiedReleaseBuffer(pkgBuf, false).catch(() => {}) }, 1800)
               selfOutcome = { waiting: true }
             } else {
-              selfOutcome = stageVerifiedReleaseBuffer(pkgBuf, false)
+              selfOutcome = await stageVerifiedReleaseBuffer(pkgBuf, false)
             }
             sendJson(res, 200, { ok: true, manifest, notifiedPeers: notified, selfOutcome })
             return
@@ -6075,7 +6094,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             }
             // If this publisher node's running process was started from an older build than disk `lib/`, restart itself too when idle!
             if (built.manifest.buildId !== currentBuild.buildId) {
-              stageVerifiedReleaseBuffer(built.packageGz, false)
+              await stageVerifiedReleaseBuffer(built.packageGz, false)
             }
             sendJson(res, 200, {
               ok: true,
@@ -6090,7 +6109,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (req.method === 'POST' && sub === 'cluster-update/check') {
             const body = await readJsonBody(req, 64 * 1024).catch(() => ({} as Record<string, unknown>))
             if (body.forceApply === true && stagedUpdate) {
-              const out = tryApplyStagedUpdate(true)
+              const out = await tryApplyStagedUpdate(true)
               sendJson(res, 200, { ok: true, ...out, localBuild: currentBuild })
               return
             }
@@ -6100,7 +6119,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               pulled,
               localBuild: currentBuild,
               stagedBuildId: stagedUpdate?.envelope.manifest.buildId ?? null,
-              busy: isNodeBusyForUpdate(),
+              busy: isNodeBusyForUpdate(), lastUpdateError,
             })
             return
           }
@@ -6983,7 +7002,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
         sendJson(res, 404, { error: 'Unknown standalone endpoint' })
       } catch (err) {
-        sendJson(res, err instanceof RevisionConflict ? 409 : 400, { error: err instanceof Error ? err.message : String(err) })
+        sendJson(res, err instanceof PluginError ? err.status : err instanceof RevisionConflict ? 409 : 400, { error: err instanceof Error ? err.message : String(err) })
       }
       return
     }
@@ -7225,7 +7244,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     host,
     stop: async () => {
       clearInterval(scheduleTimer)
-      await Promise.all([discovery.stop(), conversationHistory.stop()])
+      await native.stop()
       clearInterval(teamSyncTimer)
       clearInterval(eventTimer)
       await storage.close()

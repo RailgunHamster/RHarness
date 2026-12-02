@@ -177,7 +177,9 @@ internal sealed class Workspace(string path, bool canApprove)
         }, version);
     }
 
-    public JsonObject Dismiss(JsonElement body)
+    public JsonObject Dismiss(JsonElement body) => Claim(body, false);
+
+    public JsonObject Claim(JsonElement body, bool approve)
     {
         var id = Field(body, "id");
         var revision = Version(body, "revision");
@@ -187,7 +189,23 @@ internal sealed class Workspace(string path, bool canApprove)
         if ((string?)item?["kind"] != "action") throw new InputError("Unknown action", 404);
         if ((int)item!["revision"]! != revision || (string?)item["state"] != "review")
             throw new InputError("Action was already reviewed", 409);
-        item["state"] = "dismissed";
+        item["state"] = approve ? "running" : "dismissed";
         return Append(db, tx, item, revision);
+    }
+
+    public JsonObject Finish(JsonElement body)
+    {
+        var id = Field(body,"id");
+        var revision = Version(body,"revision");
+        var outcome = Field(body,"state");
+        if (outcome is not ("done" or "uncertain")) throw new InputError("Invalid action outcome");
+        using var db = Open(true);
+        using var tx = db.BeginTransaction(deferred:false);
+        var item = Get(db,id,null,tx);
+        if (item == null || (string?)item["kind"] != "action" || (string?)item["state"] != "running" ||
+            (int?)item["revision"] != revision) throw new InputError("Action receipt has changed",409);
+        item["state"] = outcome;
+        if (body.Text("result") is string result) item["result"] = result[..Math.Min(6000,result.Length)];
+        return Append(db,tx,item,revision);
     }
 }

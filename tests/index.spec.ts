@@ -18,6 +18,7 @@ function context() {
   const configure = vi.fn(() => () => {})
   const describe = vi.fn(() => [])
   const ctx = {
+    reflect: { provide: vi.fn() },
     on: vi.fn((name: string, handler: () => void) => { handlers.set(name, handler) }),
     inject: vi.fn((_services: string[], callback: (child: unknown) => void) => { callback({ effect: (effect: () => unknown) => effect(), settings: { configure } }) }),
     effect: vi.fn(),
@@ -32,6 +33,7 @@ it('reads a limit DSH commits a new value of without a restart, and asks DSH to 
   const { ctx, handlers, configure } = context()
   const config = Config({ stateDir: '/srv/state', promptMaxChars: 5000 })
   await apply(ctx as never, config)
+  expect(ctx.reflect.provide).toHaveBeenCalledExactlyOnceWith('orchestrator', runtimes.at(-1))
   expect(configure).toHaveBeenCalledExactlyOnceWith({ auto: false }, ctx.fiber)
   const { machine } = runtimes.at(-1)!
   expect(machine.promptMaxChars.get()).toBe(5000)

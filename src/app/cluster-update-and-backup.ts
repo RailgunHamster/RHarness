@@ -125,6 +125,20 @@ export function computeLibDirectoryHash(libDir: string): { libHash: string; file
   return { libHash: h.digest('hex'), fileCount: files.length }
 }
 
+/** Hashes the running gateway, kernel and non-plugin assets. Matching signed releases can replace just the plugin graph. */
+export function gatewayCompatibility(libDir: string, candidate?: ClusterReleaseEnvelope): string | undefined {
+  const files = candidate ? candidate.libFiles.map(file => ({
+    path: file.relativePath, read: () => Buffer.from(file.dataB64, 'base64'),
+  })) : collectFilesRecursive(libDir).map(file => ({path:file.relativePath, read: () => readFileSync(file.fullPath)}))
+  if (!files.some(f => f.path === 'native/assistant/host-source.json')) return
+  const hash = createHash('sha256')
+  for (const file of files.sort((a,b) => a.path.localeCompare(b.path))) {
+    if (/^native\/assistant\/(?:drivers\/evaluate\.mjs|[\w-]+\/(?:profile\.json|RHarness\.Assistant(?:\.exe)?))$/.test(file.path)) continue
+    hash.update(file.path).update('\0').update(sha256Hex(file.read())).update('\n')
+  }
+  return hash.digest('hex')
+}
+
 /** Inspects `<repoDir>` (Git HEAD + `lib/` content hash) to produce this process's `buildId`. */
 export function inspectLocalBuild(repoDir: string): LocalBuildFacts {
   const libDir = join(repoDir, 'lib')
