@@ -3,7 +3,10 @@ using System.Text.Json;
 
 namespace RHarness.PluginSdk;
 
-public sealed class InputError(string message) : Exception(message);
+public sealed class InputError(string message, int status = 400) : Exception(message)
+{
+    public int Status { get; } = status;
+}
 
 public static class PluginHost
 {
@@ -27,7 +30,7 @@ public static class PluginHost
             }
             catch (InputError e)
             {
-                Console.WriteLine(JsonSerializer.Serialize(new { error = new { status = 400, message = e.Message } }));
+                Console.WriteLine(JsonSerializer.Serialize(new { error = new { status = e.Status, message = e.Message } }));
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {

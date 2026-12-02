@@ -58,7 +58,13 @@ def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_ap
                       "routes": {BASE + "personal-notices": "notices.read"}})
     console = {"id": "operator.console", "revision": "1", "program": str(chat_app), "args": ["--console"],
                "routes": {"/": "ui.home", "/runtime.css": "ui.style", "/runtime.js": "ui.script"}}
-    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console, *feeds]}), encoding="utf-8")
+    save = "POST " + BASE + "workspace/save"
+    workspace_args = ["--workspace"] + (["--session-port", str(session_port)] if session_port else [])
+    workspace = {"id": "workspace.records", "revision": "1", "program": str(chat_app), "args": workspace_args,
+                 "routes": {BASE + "workspace": "workspace.read", save: "workspace.save",
+                            "POST " + BASE + "workspace/decide": "workspace.decide"},
+                 "bodyLimits": {save: 1024 * 1024}}
+    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console, workspace, *feeds]}), encoding="utf-8")
     temp.replace(path)
 
 
@@ -210,6 +216,27 @@ def verify():
             def revision():
                 return next(p["revision"] for p in status()["plugins"] if p["id"] == "assistant.events")
             assert events() == {"items":[sample]}
+            draft = {"base":0,"kind":"document","title":"版本草稿","text":"记录" * 30000}
+            saved_draft = read(url, "workspace/save", body=draft)
+            doc_id = saved_draft["id"]
+            assert read(url, "workspace?id=" + doc_id)["text"] == draft["text"]
+            assert read(url, "workspace/save", body=dict(draft, id=doc_id, base=1, text="修改"))["revision"] == 2
+            try:
+                read(url, "workspace/save", body=dict(draft, id=doc_id, base=1))
+                raise AssertionError("Stale edit succeeded")
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+            assert read(url, "workspace?id=" + doc_id + "&revision=1")["text"] == draft["text"]
+            action = {"id":"8cfbea0d-e245-4efb-94ac-31c2ad2aede2","owner":"claw-assistant-main","revision":1,
+                      "title":"确认日历","kind":"action","tool":"calendar_add","text":json.dumps({"summary":"会议"}),
+                      "state":"review","at":"2026-12-02T12:00:00Z","evidence":[],"origin":{"messageId":"m1","conversation":"test"}}
+            with sqlite3.connect(state / "workspace-records.sqlite") as ledger:
+                ledger.execute("INSERT INTO revisions VALUES(?,?,?,?)",(action["id"],1,action["owner"],json.dumps(action)))
+            ledger.close()
+            assert read(url,"workspace?view=pending")["items"][0]["subject"] == "会议"
+            assert read(url,"workspace/decide",body={"id":action["id"],"revision":1,"approve":False})["state"] == "dismissed"
+            inbox = read(url,"workspace?view=pending&cards=1")
+            assert not inbox["items"] and inbox["dismissed"][0]["origin"]["messageId"] == "m1" and not inbox["canApprove"]
             profiles = read(url, "native/model-profiles")
             assert profiles["activeProfileId"] == "home" and profiles["selections"][0]["provider"] == "existing-account"
             assert "should-never-leave-node" not in json.dumps(profiles)
