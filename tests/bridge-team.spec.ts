@@ -8,6 +8,8 @@ import { BridgeTeams } from '../src/app/bridge-team.ts'
 import * as repositoryTools from '../src/app/bridge-repository.ts'
 import { FALLBACK_CATALOG, type StandaloneHostOptions } from '../src/app/standalone-host.ts'
 import { startStandaloneServer } from '../src/server/standalone.ts'
+import { createDeviceGroup, createGroupInvitation, createJoinRequest, ensureDeviceIdentity, redeemGroupInvitation } from '../src/app/device-group.ts'
+import { KV } from '../src/kv.ts'
 
 type Driver = NonNullable<StandaloneHostOptions['driver']>
 type Input = Parameters<Driver>[0]
@@ -48,6 +50,65 @@ async function start(driver: Driver) {
   await team.configure({ role: 'auditor', selection: selection('deepseek-v4-pro', 'high') })
   return team
 }
+
+it('routes a remote message and live worker progress through the viewing node while only the owner runs the assignment', async () => {
+  let release!: () => void
+  const untilReleased = new Promise<void>(resolve => { release = resolve })
+  const ownerDriver: Driver = async r => {
+    if (r.sessionId.startsWith('worker-')) {
+      await invoke(r, 'report_progress', { text: 'Reading README on owner' })
+      await untilReleased
+      return 'Inspected README'
+    }
+    if (r.tools.has('assign_workers') && JSON.parse(r.messages[0]!.content[0]!.text!).current === 'Inspect README') {
+      await invoke(r, 'assign_workers', { assignments: [{ title: 'Read README', acceptance: 'Inspect the tracked readme',
+        targetFiles: ['README.md'], verification: 'inspection' }] })
+    }
+    return 'Acknowledged'
+  }
+  const viewerDriver = vi.fn(async () => { throw new Error('Viewer ran a role') })
+  const owner = await startStandaloneServer({ port: 0, repoDir: repo, stateDir: state, host: '127.0.0.1', liveAgents: false, driver: ownerDriver })
+  const viewer = await startStandaloneServer({ port: 0, stateDir: join(temp, 'viewer'), host: '127.0.0.1', liveAgents: false, driver: viewerDriver })
+  const api = '/orchestrator/standalone/bridge'
+  const request = (url: string, method = 'GET', body?: unknown) => fetch(url, { method, headers: { 'x-orchestrator-request': '1', 'content-type': 'application/json' },
+    ...(body !== undefined && { body: JSON.stringify(body) }) })
+  const a = { ...ensureDeviceIdentity(undefined, owner.port), endpoints: [owner.url] }
+  const b = { ...ensureDeviceIdentity(undefined, viewer.port), endpoints: [viewer.url] }
+  const group = createDeviceGroup(a)
+  const packet = redeemGroupInvitation(a, group, createGroupInvitation(a, group, false).token, createJoinRequest(b))
+  try {
+    for (const [server, identity] of [[owner, a], [viewer, b]] as const) {
+      server.runtime.store.set(KV.deviceGroup.identity, identity)
+      server.runtime.store.set(KV.deviceGroup.packet, packet)
+    }
+    const id = randomUUID()
+    expect((await request(owner.url + api + '/models', 'PUT', { role: 'worker', selection: selection('deepseek-flash', 'low') })).status).toBe(200)
+    expect((await request(owner.url + api, 'POST', { id, path: repo, text: 'Initialize' })).status).toBe(201)
+    const remote = viewer.url + api + '/replicas/' + a.deviceId + '/' + id
+    expect((await (await request(remote)).json()).live).toBe(true)
+    const message = { id: randomUUID(), text: 'Inspect README' }
+    expect((await Promise.all([request(remote + '/messages', 'POST', message), request(remote + '/messages', 'POST', message)])).map(r => r.status)).toEqual([200, 200])
+    await vi.waitFor(async () => {
+      const detail = await (await request(remote)).json()
+      expect(detail.thread.active).toContainEqual(expect.objectContaining({ role: 'worker', progress: 'Reading README on owner' }))
+      expect(detail.events.filter((e: {text: string}) => e.text === message.text)).toHaveLength(1)
+      const job = detail.thread.jobs[0].id
+      const activity = await (await request(remote + '/activity?role=worker&job=' + job)).json()
+      expect(activity.events).toContainEqual(expect.objectContaining({ kind: 'progress', job, text: 'Reading README on owner' }))
+    }, { timeout: 7000 })
+    expect((await request(remote, 'PATCH', { title: 'From viewer' })).status).toBe(200)
+    expect((await (await request(owner.url + api + '/' + id)).json()).thread.title).toBe('From viewer')
+    expect((await request(remote + '/pause', 'POST', {})).status).toBe(200)
+    expect((await (await request(remote)).json()).thread.paused).toBe(true)
+    expect((await request(owner.url + api + '/control', 'POST', { request: { operation: { team: id, command: { kind: 'resume' } } } })).status).toBe(403)
+    expect((await (await request(viewer.url + api)).json()).threads).toHaveLength(0)
+    expect(viewerDriver).not.toHaveBeenCalled()
+  } finally {
+    release()
+    await viewer.stop()
+    await owner.stop()
+  }
+})
 it('dispatches two real checkouts, returns a rejected submission to its owner and publishes only the audited combined revision', async () => {
   const baseline = git(repo, 'rev-parse', 'HEAD')
   const workers = new Map<string, string[]>(),

@@ -54,7 +54,8 @@ export class WorkspaceRecords {
       CREATE TABLE IF NOT EXISTS attachments (sha TEXT PRIMARY KEY, content BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS filenames (owner TEXT, name TEXT, id TEXT, PRIMARY KEY (owner, name));
       CREATE INDEX IF NOT EXISTS by_owner ON revisions(owner,id,revision);
-      CREATE INDEX IF NOT EXISTS review_revisions ON revisions(id,revision) WHERE json_extract(data,'$.state')='review';`)
+      CREATE INDEX IF NOT EXISTS review_revisions ON revisions(id,revision) WHERE json_extract(data,'$.state')='review';
+      CREATE INDEX IF NOT EXISTS dismissed_revisions ON revisions(id,revision) WHERE json_extract(data,'$.state')='dismissed';`)
     const interrupted = this.db.prepare("SELECT id FROM revisions WHERE json_extract(data,'$.state')='running'").all()
     for (const { id } of interrupted) {
       const current = this.get(String(id))
@@ -79,6 +80,12 @@ export class WorkspaceRecords {
       AND NOT EXISTS (SELECT 1 FROM revisions newer WHERE newer.id=r.id AND newer.revision>r.revision)
       ORDER BY json_extract(r.data,'$.at') DESC, r.id`).all().map(summarizeRow)
     return pendingOnly ? pending : [...pending, ...this.list().filter(item => item.state !== 'review')]
+  }
+
+  dismissedApprovals(): RecordSummary[] {
+    return this.db.prepare(`SELECT r.data FROM revisions r WHERE json_extract(r.data,'$.state')='dismissed'
+      AND NOT EXISTS (SELECT 1 FROM revisions newer WHERE newer.id=r.id AND newer.revision>r.revision)
+      ORDER BY json_extract(r.data,'$.at') DESC, r.id`).all().map(summarizeRow)
   }
 
   private append(record: WorkspaceRecord, base: number) {

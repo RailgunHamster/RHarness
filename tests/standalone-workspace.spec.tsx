@@ -160,7 +160,7 @@ it('surfaces new approvals in the toolbar and fullscreen chat, previews the exac
   expect(container.querySelector('[data-fullscreen="true"] .dt-approval-trigger')).toBeNull()
 })
 
-it('opens the specific pending action from its chat turn and removes only that prompt after dismissal', async () => {
+it('keeps the cancelled action on its original message across reloads and removes it from the pending count', async () => {
   const baseFetch = globalThis.fetch
   const common = { title: 'todo_write', tool: 'todo_write', kind: 'action', state: 'review', owner: 'claw-assistant-main', revision: 1, evidence: [] }
   const current = { ...common, id: 'current', subject: '新待办', text: '{"summary":"新待办"}', origin: { conversation: 'assistant:main', messageId: 'request' } }
@@ -168,6 +168,7 @@ it('opens the specific pending action from its chat turn and removes only that p
   const panel = { ...common, id: 'worker', owner: 'worker-1', subject: '工程事项', origin: { conversation: 'panel:main', messageId: 'm1' } }
   const otherTopic = { ...panel, id: 'other', subject: '另一话题', origin: { conversation: 'panel:other', messageId: 'm1' } }
   let items = [current, legacy, panel, otherTopic]
+  const dismissed: typeof items = []
   const receipt = JSON.stringify({ state: 'review', id: legacy.id, revision: 1 })
   const history = [
     { id: 'reply', bot: true, sender: 'Claw', text: '请确认', at: '2026-11-27T12:14:26Z',
@@ -177,12 +178,13 @@ it('opens the specific pending action from its chat turn and removes only that p
     { id: 'request', sender: 'operator', text: '新请求', at: '2026-12-01T13:42:06Z' },
   ]
   const transport = vi.fn(async (path: string, req: RequestInit) => {
-    if (path.includes('/workspace?view=')) return Response.json({ items })
-    if (path.endsWith('/workspace?id=legacy')) return Response.json(legacy)
+    if (path.includes('/workspace?view=')) return Response.json({ items, dismissed })
+    if (path.endsWith('/workspace?id=legacy')) return Response.json(dismissed[0] ?? legacy)
     if (path.endsWith('/workspace/decide')) {
       expect(JSON.parse(String(req.body))).toEqual({ id: legacy.id, revision: 1, approve: false })
       items = items.filter(item => item.id !== legacy.id)
-      return Response.json({ ...legacy, state: 'dismissed', revision: 2 })
+      dismissed.push({ ...legacy, state: 'dismissed', revision: 2 })
+      return Response.json(dismissed[0])
     }
     if (path.endsWith('/assistant/messages')) return Response.json({ messages: history })
     const res = await baseFetch(path, req)
@@ -203,7 +205,15 @@ it('opens the specific pending action from its chat turn and removes only that p
   expect(document.querySelector('[role="dialog"] pre')?.textContent).toBe(legacy.text)
   expect(transport.mock.calls.some(([path]) => path.endsWith('/decide'))).toBe(false)
   await act(async () => [...document.querySelectorAll('button')].find(el => el.textContent === '取消操作')!.click())
-  expect(cards('reply')).toHaveLength(0)
+  expect(cards('reply')[0]?.textContent).toContain('已取消')
+  expect(container.querySelector('.dt-approval-trigger')?.textContent).toContain('3 待确认')
+  await act(async () => root.render(<StandaloneRoot key="reload" />))
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!.click())
+  expect(cards('reply')).toHaveLength(1)
+  expect(cards('reply')[0]?.textContent).toContain('已取消归还图书')
+  await act(async () => cards('reply')[0]!.click())
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('已取消')
+  expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain('确认执行此版本')
   expect(cards('request')).toHaveLength(1)
 })
 

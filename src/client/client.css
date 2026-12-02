@@ -796,6 +796,8 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-message-approvals { display: grid; gap: 6px; }
 .dt-message-approval { display: flex; align-items: center; gap: 10px; max-width: 100%; min-width: 0; padding: 9px 12px; border: 1px solid #d69c44; border-radius: 10px; background: #fff7e7; color: #663b08; cursor: pointer; font: inherit; text-align: start; }
 .dt-message-approval:hover { background: #ffecc7; }
+.dt-message-approval[data-state="dismissed"] { border-color: #cbd5df; background: #f4f6f8; color: #485465; }
+.dt-message-approval[data-state="dismissed"]:hover { background: #e8edf2; }
 .dt-message-approval > svg { flex: none; }
 .dt-message-approval > span { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .dt-message-approval small { font-size: 12px; }
