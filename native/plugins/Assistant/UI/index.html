@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RHarness · 个人助理</title>
+  <link rel="stylesheet" href="/runtime.css">
+  <script src="/runtime.js" defer></script>
+</head>
+<body>
+  <header><div class="brand"><span aria-hidden="true">R</span> RHarness</div><button type="button" id="refresh">刷新</button></header>
+  <main>
+    <div class="columns">
+      <section class="chat">
+        <h1>个人助理</h1>
+        <div class="history" id="history"></div>
+        <form id="compose" hidden>
+          <label for="draft">发消息</label>
+          <textarea id="draft" rows="3" maxlength="6000" placeholder="给个人助理写条消息"></textarea>
+          <div class="send-row"><span id="send-state" role="status"></span><button type="submit">发送</button></div>
+        </form>
+      </section>
+      <aside><h2>助理提示</h2><div id="events"></div></aside>
+    </div>
+    <details><summary>节点运行状态</summary><p id="profile"></p><div id="plugins"></div></details>
+    <p id="notice" role="status"></p>
+  </main>
+</body>
+</html>

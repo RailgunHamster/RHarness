@@ -1,0 +1,10 @@
+[workspace]
+members = ["kernel", "plugins/event-reader"]
+resolver = "2"
+
+[workspace.dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+libloading = "0.8"
+tiny_http = "0.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
