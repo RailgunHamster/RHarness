@@ -200,6 +200,18 @@ export function createClusterReleasePackage(repoDir: string, now = new Date(), s
   }
 }
 
+/** A candidate equal to the publish checkout is a forward release when the service still runs its predecessor. */
+export function precedesInstalledRelease(repoDir: string, candidate: string, running: string): boolean {
+  const options = {cwd:repoDir,stdio:['ignore','pipe','ignore'] as ['ignore','pipe','ignore']}
+  const bases = new Set([running])
+  try { bases.add(execFileSync('git',['rev-parse','HEAD'],options).toString().trim()) } catch {}
+  for (const base of bases) {
+    if (!/^[0-9a-f]{40,64}$/i.test(base) || base === candidate) continue
+    try { execFileSync('git',['merge-base','--is-ancestor',candidate,base],options); return true } catch {}
+  }
+  return false
+}
+
 function releaseSigningBytes(manifest: ClusterReleaseManifest): Buffer {
   const { signature: _signature, ...fields } = manifest
   return Buffer.from('RHarness release v1\n' + JSON.stringify(fields))

@@ -57,7 +57,7 @@ import {
   UPDATE_RESTART_EXIT_CODE,
   applyVerifiedReleaseToRepo,
   computeRestoredDataCenterState,
-  createClusterReleasePackage,
+  createClusterReleasePackage, precedesInstalledRelease,
   createDataCenterBackupArchive,
   inspectLocalBuild,
   listDataCenterRollingSnapshots,
@@ -2555,9 +2555,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       ...(process.env.RHARNESS_RELEASE_PUBLISHERS ?? '').split(',').map(key => key.trim()).filter(Boolean)]
     const checkpoint = verifyReleasePublisher(manifest, trusted, readCheckpoint())
     if (manifest.commit !== currentBuild.commit && manifest.rollbackOf !== currentBuild.buildId) {
-      let older = false
-      try { execFileSync('git', ['merge-base', '--is-ancestor', manifest.commit, 'HEAD'], { cwd: repoDir, stdio: 'ignore' }); older = true } catch {}
-      if (older) throw new Error('An older commit requires a signed rollback naming the current build')
+      if (precedesInstalledRelease(repoDir,manifest.commit,currentBuild.commit)) throw new Error('An older commit requires a signed rollback naming the current build')
     }
     return checkpoint
   }

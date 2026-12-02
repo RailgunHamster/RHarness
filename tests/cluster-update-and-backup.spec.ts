@@ -12,7 +12,7 @@ import {
 import {
   applyVerifiedReleaseToRepo,
   computeRestoredDataCenterState,
-  createClusterReleasePackage, verifyReleasePublisher,
+  createClusterReleasePackage, verifyReleasePublisher, precedesInstalledRelease,
   createDataCenterBackupArchive,
   inspectLocalBuild,
   listDataCenterRollingSnapshots,
@@ -38,6 +38,15 @@ function initTempGitRepo(dir: string, versionTag: string): void {
 
 describe('cluster auto-update, supervisor lock safety, and data-center backup/import-export', () => {
   let stickerDir = ''
+
+  it('allows the prepared checkout ahead of a running node while rejecting an older ancestor', () => {
+    initTempGitRepo(stickerDir,'previous')
+    const previous = inspectLocalBuild(stickerDir).commit
+    execFileSync('git',['commit','--allow-empty','-m','prepared release'],{cwd:stickerDir})
+    const next = inspectLocalBuild(stickerDir).commit
+    expect(precedesInstalledRelease(stickerDir,next,previous)).toBe(false)
+    expect(precedesInstalledRelease(stickerDir,previous,next)).toBe(true)
+  })
 
   beforeEach(() => {
     stickerDir = mkdtempSync(join(tmpdir(), 'rharness-bak-stk-'))
