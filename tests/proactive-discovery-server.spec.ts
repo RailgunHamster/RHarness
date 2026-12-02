@@ -72,6 +72,12 @@ it('configures sources on the local node, rejects stale settings and can run wit
     expect((await request('discovery/config',undefined,{'x-forwarded-for':'192.0.2.1'})).status).toBe(403)
     const now=new Date().toISOString()
     writeFileSync(join(stateDir,'turn.jsonl'),JSON.stringify({role:'user',at:now,text:'Fixture release notes'}))
+    const selected = {provider:'custom',format:'messages',root:stateDir}
+    const preview = await (await request('discovery/inspect',selected)).json()
+    expect(preview).toMatchObject({provider:'custom',messages:1,unavailable:0})
+    expect(JSON.stringify(preview)).not.toContain('Fixture')
+    expect((await request('discovery/inspect',selected,{'x-forwarded-for':'192.0.2.1'})).status).toBe(403)
+    expect(model).not.toHaveBeenCalled()
     const body={revision:initial.revision,sources:{...initial.sources,enabled:true,notify:false,
       platforms:[{provider:'custom',format:'messages',root:stateDir}],includePersonalAssistant:false}}
     expect((await request('discovery/config',body)).status).toBe(200)

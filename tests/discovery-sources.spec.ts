@@ -100,7 +100,10 @@ it('inventories enabled platforms, discovers new threads automatically, and remo
     writeFileSync(join(claude, uid + '.jsonl'), JSON.stringify({ timestamp: today, type: 'user', message: { role: 'user', content: 'Claude history' } }))
     writeFileSync(join(agy, 'transcript.jsonl'), JSON.stringify({ timestamp: today, role: 'user', text: 'Antigravity history' }))
     writeFileSync(join(cursor, uid + '.jsonl'), [
-      { role: 'user', text: 'Cursor history' }, { role: 'assistant', text: 'not the user' },
+      { role: 'user', message: { content: [{ type:'text', text:'<image_files>hidden attachment</image_files>' },
+        { type:'text', text:'<user_query>Cursor history</user_query>' }] } },
+      { role: 'assistant', text: 'not the user' },
+      { role: 'user', message:{content:[{type:'text',text:'<image_files>no operator input</image_files>'}]} },
     ].map(row => JSON.stringify(row)).join('\n'))
     const reader = new DiscoveryPlatformReader()
     const signal = new AbortController().signal

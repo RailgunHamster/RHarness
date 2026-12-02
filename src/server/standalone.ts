@@ -227,7 +227,7 @@ import {
 } from '../app/worker-nodes.ts'
 import { consumeDueReviews, reviewInput, saveReview } from '../app/scheduled-reviews.ts'
 import { discoveryRetryMs, discoverySummaryContext, recentDiscoveryHistory, scanProactiveDiscovery, type DiscoveryServices } from '../app/proactive-discovery.ts'
-import { DiscoveryPlatformReader, readDiscoverySources, readSelectedDiscoveryMessages, saveDiscoverySources } from '../app/discovery-sources.ts'
+import { DiscoveryPlatformReader, inspectDiscoverySource, readDiscoverySources, readSelectedDiscoveryMessages, saveDiscoverySources } from '../app/discovery-sources.ts'
 import { collectReportFiles } from '../app/report-files.ts'
 import { WorkspaceRecords, RevisionConflict, draftInput, transcriptDocument, workspaceTools } from '../app/workspace-records.ts'
 import { probeModel, type ProbeKind, type ProbeResult } from '../app/model-probe.ts'
@@ -2798,6 +2798,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   let discoveryNotify = discoveryEnabled && (initialDiscovery.notify ?? process.env.RHARNESS_PROACTIVE_DISCOVERY_NOTIFY === '1')
   let discoveryRun: AbortController | undefined
   let discoverySettingsBusy = false
+  let discoveryInspection: Promise<Awaited<ReturnType<typeof inspectDiscoverySource>>> | undefined
   const discoveryStop = new AbortController()
   const discoveryPlatforms = new DiscoveryPlatformReader()
   const discoveryNotes = new DiscoveryPlatformReader()
@@ -3329,8 +3330,17 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const saved = runtime.store.get(KV.discovery.state)
           sendJson(res, 200, { enabled: discoveryEnabled, notify: discoveryNotify, running: !!discoveryJob, candidates: [], ...saved }); return
         }
-        if (sub === 'discovery/config' || sub === 'discovery/run') {
+        if (sub === 'discovery/config' || sub === 'discovery/run' || sub === 'discovery/inspect') {
           if (!localOperator) { sendJson(res,403,{error:'Local operator required'}); return }
+          if (sub === 'discovery/inspect' && req.method === 'POST') {
+            const body = await readJsonBody(req, 4096)
+            if (discoveryInspection) { sendJson(res,409,{error:'Another source check is running'}); return }
+            discoveryInspection = inspectDiscoverySource(body, AbortSignal.any([discoveryStop.signal, AbortSignal.timeout(5500)]))
+            try { sendJson(res,200,await discoveryInspection) }
+            catch { sendJson(res,400,{error:'Invalid source type or local directory'}) }
+            finally { discoveryInspection = undefined }
+            return
+          }
           if (sub === 'discovery/run' && req.method === 'POST') {
             if (!discoveryEnabled || discoverySettingsBusy) { sendJson(res,409,{error:'Discovery is disabled or being configured'}); return }
             runDiscoveryTick(true)
@@ -7334,7 +7344,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     stop: async () => {
       clearInterval(scheduleTimer)
       discoveryStop.abort()
-      await discoveryJob
+      await Promise.allSettled([discoveryJob, discoveryInspection])
       clearInterval(teamSyncTimer)
       clearInterval(eventTimer)
       await storage.close()

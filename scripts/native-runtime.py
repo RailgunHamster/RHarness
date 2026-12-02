@@ -64,7 +64,15 @@ def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_ap
                  "routes": {BASE + "workspace": "workspace.read", save: "workspace.save",
                             "POST " + BASE + "workspace/decide": "workspace.decide"},
                  "bodyLimits": {save: 1024 * 1024}}
-    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console, workspace, *feeds]}), encoding="utf-8")
+    discovery = {"id": "news.discovery", "revision": "1", "program": str(chat_app),
+                 "args": ["--discovery"] + (["--session-port", str(session_port)] if session_port else []),
+                 "routes": {BASE + "discovery": "discovery.status", BASE + "discovery/config": "discovery.settings",
+                            "POST " + BASE + "discovery/config": "discovery.configure",
+                            "POST " + BASE + "discovery/inspect": "discovery.inspect",
+                            "POST " + BASE + "discovery/run": "discovery.run",
+                            BASE + "bridge/directories": "directories.browse"},
+                 "bodyLimits": {"POST " + BASE + "discovery/config": 64 * 1024}}
+    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console, workspace, discovery, *feeds]}), encoding="utf-8")
     temp.replace(path)
 
 
@@ -141,6 +149,23 @@ def verify_session():
             write_profile(profile, plugin(APP, "1"), session_port=session_port)
             with supervised([HOST, profile, state, "0", "--parent-stdin"], stdout=subprocess.PIPE, text=True) as kernel:
                 url = kernel.stdout.readline().strip()
+                initial = read(url, "discovery/config")
+                assert isinstance(initial["revision"], str)
+                sources = dict(initial["sources"], enabled=False, platforms=[{"provider": "dsh"}, {"provider": "codex"},
+                               {"provider": "antigravity"}], noteFolders=[str(state)])
+                read(url, "discovery/config", body={"revision": initial["revision"], "sources": sources})
+                same_node = read(f"http://127.0.0.1:{session_port}", "discovery/config")
+                assert same_node["sources"]["noteFolders"] == [str(state)] and len(same_node["sources"]["platforms"]) == 3
+                notes = state / "fixture-notes"
+                notes.mkdir()
+                (notes / "topic.md").write_text("A note about reusable local model tooling.", encoding="utf-8")
+                preview = read(url, "discovery/inspect", body={"provider":"curated-notes","format":"notes","root":str(notes)})
+                assert preview["files"] == preview["messages"] == 1 and "tooling" not in json.dumps(preview)
+                try:
+                    read(url, "discovery/config", body={"revision": initial["revision"], "sources": sources})
+                    raise AssertionError("Stale discovery configuration accepted")
+                except urllib.error.HTTPError as error:
+                    assert error.code == 409
                 path = "native/assistant/messages"
                 sent = read(url, path, body={"text": "集成测试"})
                 assert sent["message"]["text"] == "集成测试"
@@ -203,6 +228,10 @@ def verify():
         try:
             url = process.stdout.readline().strip()
             assert url.startswith("http://127.0.0.1:")
+            assert not read(url, "discovery")["processorAvailable"] and not read(url, "discovery/config")["processorAvailable"]
+            (state / "example-notes").mkdir()
+            from urllib.parse import quote
+            assert "example-notes" in [d["name"] for d in read(url, "bridge/directories?path=" + quote(str(state)))["folders"]]
             for path, mime, content in [("/", "text/html", "个人助理"), ("/runtime.js", "text/javascript", "textContent"),
                                         ("/runtime.css", "text/css", "color-scheme: light")]:
                 with urllib.request.urlopen(url + path, timeout=3) as asset:
