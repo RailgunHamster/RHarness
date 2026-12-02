@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react'
+import { createElement, useEffect, useState } from 'react'
+import '../../native/plugins/Assistant/UI/discovery.js'
+import discoveryStyle from '../../native/plugins/Assistant/UI/discovery.css?raw'
 import type { PersonalNotice } from '../app/personal-notices.ts'
 import type { AssistantEvent } from '../app/assistant-events.ts'
 import { Icon, Modal } from './controls.tsx'
@@ -47,6 +49,8 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
 
   return <aside className="dt-personal-notices" aria-label={title}>
     <h2><Icon name="inbox" />{title}</h2>
+    <style>{discoveryStyle}</style>
+    {createElement('rh-discovery', { lang: zh ? 'zh' : 'en' })}
     <button type="button" className="dt-notice-toggle" aria-expanded={expanded} aria-controls="personal-notice-list" onClick={() => setExpanded(!expanded)}>
       <Icon name="inbox" />{title}<Icon name={expanded ? 'chevron-up' : 'chevron-down'} />
     </button>

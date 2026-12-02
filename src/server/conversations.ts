@@ -459,6 +459,32 @@ export class ConversationHistory {
     return { conversation, messages }
   }
 
+  async discoveryRecentHumanMessages(store: Store, now: number, signal: AbortSignal) {
+    const since = now - 30 * 24 * 60 * 60_000
+    const listed = (await this.list(store, ['panel', 'session', 'teamwork']))
+      .filter(item => !item.unreadable && Date.parse(item.updatedAt ?? '') >= since)
+      .sort((a, b) => Date.parse(b.updatedAt!) - Date.parse(a.updatedAt!))
+    const messages: AssistantStoredMessage[] = []
+    let unavailable = 0
+    for (const item of listed.slice(0, 250)) {
+      if (signal.aborted) break
+      try { messages.push(...(await this.discoveryHumanMessages(item.id, store)).slice(-4)) }
+      catch { unavailable++ }
+    }
+    return { messages, unavailable, limited: listed.length > 250 }
+  }
+
+  /** Read only the one locally configured discovery thread; do not use HTTP or bypass its scopes. */
+  async discoveryHumanMessages(id: string, store: Store): Promise<AssistantStoredMessage[]> {
+    const selected = /^(session|panel|teamwork):(.+)$/.exec(id)
+    if (!selected) throw new Error('Unknown RHarness conversation source')
+    const result = await this.read(store, selected[1] as Source, selected[2]!, null, 120, true, '')
+    if (!result || typeof result === 'string') throw new Error('Selected RHarness conversation unavailable')
+    return result.messages.filter(m => m.role === 'user' && m.kind === 'message' && m.text.trim()).slice(0, 40).map(m => ({
+      id: m.id, sender: 'operator' as const, at: m.at, text: m.text,
+    })).reverse()
+  }
+
   async serve(req: IncomingMessage, res: ServerResponse, url: URL, local: boolean, store: Store) {
     const access = authorizedScopes(req, local)
     if (!access.length) return json(res, 401, { error: 'A read token for this node is required' })
