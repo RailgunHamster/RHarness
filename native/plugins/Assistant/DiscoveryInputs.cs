@@ -1,10 +1,10 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Microsoft.Data.Sqlite;
 
 internal sealed class DiscoveryInputs(string dir, NodeStore store)
 {
+    private readonly ConversationStore catalog = new(dir);
     internal List<SourceText> History { get; } = [];
     internal List<SourceText> Notes { get; } = [];
     internal List<SourceCounts> Coverage { get; } = [];
@@ -16,7 +16,11 @@ internal sealed class DiscoveryInputs(string dir, NodeStore store)
         if ((bool?)config["includePersonalAssistant"] != false)
         {
             DateTimeOffset.TryParse((string?)store.Get("claw-assistant-context-config")?["contextResetAt"], out var cutoff);
-            History.AddRange(Stored("claw-assistant-messages", true).Where(m => m.At >= cutoff));
+            var entries = ConversationProjection.Objects(store.Get("claw-assistant-messages"));
+            foreach (var row in entries)
+                if (row.S("sender") == "operator" && (bool?)row["bot"] != true && row.S("text") is { Length: > 0 } text &&
+                    DateTimeOffset.TryParse(row.S("at"), out var at) && at >= cutoff)
+                    History.Add(new(at, text));
         }
         foreach (var selected in config["sources"]!.AsArray().OfType<JsonObject>())
         {
@@ -80,127 +84,39 @@ internal sealed class DiscoveryInputs(string dir, NodeStore store)
         return files.OrderBy(f => f.Name, StringComparer.Ordinal).TakeLast(32).SelectMany(f => TranscriptSources.FileMessages(f, "codex", cancel)).ToList();
     }
 
-    private IEnumerable<SourceText> Stored(string key, bool assistant = false)
-    {
-        var records = store.Get(key) as JsonArray;
-        if (records == null && !assistant && key != "panel-messages:main") throw new FileNotFoundException();
-        foreach (var row in (records ?? []).OfType<JsonObject>())
-        {
-            var sender = (string?)row["sender"];
-            if ((bool?)row["bot"] == true || sender == "claw-assistant" || assistant && sender != "operator") continue;
-            if (DateTimeOffset.TryParse((string?)row["at"], out var at) && (string?)row["text"] is string text && text.Trim().Length > 0)
-                yield return new(at, text);
-        }
-    }
-
     private List<SourceText> Thread(string id, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         var parts = id.Split(':', 2);
-        if (parts.Length != 2) throw new InvalidDataException("Unknown conversation");
-        var key = parts[1];
-        if (parts[0] == "panel") return Stored("panel-messages:" + key).TakeLast(40).ToList();
-        if (parts[0] == "teamwork") return Team(key);
-        if (parts[0] != "session" || key is "claw-assistant-main" or "" || key.StartsWith("btw-")) throw new InvalidDataException("Unknown session");
-        var file = new FileInfo(Path.Combine(dir, "sessions", Uri.EscapeDataString(key) + ".json"));
-        if (file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length > 32 * 1024 * 1024) throw new IOException("Unreadable session");
-        using var stream = file.OpenRead();
-        using var doc = JsonDocument.Parse(stream);
-        if (doc.RootElement.Text("id") != key) throw new InvalidDataException("Mismatched session");
-        var rows = new List<SourceText>();
-        foreach (var e in doc.RootElement.GetProperty("events").EnumerateArray())
+        if (parts.Length != 2 || parts[0] is not ("session" or "panel" or "teamwork")) throw new InvalidDataException("Unknown conversation");
+        var result = catalog.Read(parts[0], parts[1], null, 120, true, "") ?? throw new FileNotFoundException();
+        var human = new List<SourceText>();
+        foreach (var row in result.Messages)
         {
-            cancel.ThrowIfCancellationRequested();
-            if (e.Text("type") != "user/message" || e.Field("data").Field("content") is not { ValueKind: JsonValueKind.Array } contents) continue;
-            var text = string.Join('\n', contents.EnumerateArray().Where(c => c.Text("type") == "text").Select(c => c.Text("text")));
-            if (text.Trim().Length > 0 && TranscriptSources.Timestamp(e.Field("at")) is { } at) rows.Add(new(at, text));
+            if (row.S("role") != "user" || row.S("kind") != "message" || row.S("text") is not { Length: > 0 } text) continue;
+            if (DateTimeOffset.TryParse(row.S("at"), out var at)) human.Add(new(at,text));
+            if (human.Count == 40) break;
         }
-        return rows.TakeLast(40).ToList();
-    }
-
-    private SqliteConnection Teams()
-    {
-        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(dir, "bridge-teams.sqlite"), Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 2 }.ToString());
-        db.Open();
-        return db;
-    }
-    private string[]? owners;
-    private string[] Owners() => owners ??= GroupMembers.Verify(store.Get("device-group-packet"))
-        .Select(m => (string)m["deviceId"]!).Where(id => id != (string?)store.Get("device-group-identity")?["deviceId"]).ToArray();
-    private static bool HasReplicas(SqliteConnection db)
-    {
-        using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='replica_teams'";
-        return cmd.ExecuteScalar() != null;
-    }
-    private List<SourceText> Team(string key)
-    {
-        using var db = Teams();
-        using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM teams WHERE id=$id";
-        cmd.Parameters.AddWithValue("$id", key);
-        if (cmd.ExecuteScalar() != null)
-            cmd.CommandText = "SELECT at,text FROM events WHERE team=$id AND kind='message' AND role='user' ORDER BY seq DESC LIMIT 40";
-        else
-        {
-            if (!HasReplicas(db)) throw new FileNotFoundException();
-            var scoped = Regex.Match(key, @"^([a-f0-9]{64}):(.+)$");
-            var allowed = Owners().Where(o => !scoped.Success || o == scoped.Groups[1].Value);
-            cmd.Parameters["$id"].Value = scoped.Success ? scoped.Groups[2].Value : key;
-            cmd.Parameters.AddWithValue("$allowed", JsonSerializer.Serialize(allowed));
-            cmd.CommandText = "SELECT owner FROM replica_teams WHERE id=$id AND owner IN (SELECT value FROM json_each($allowed)) ORDER BY owner LIMIT 1";
-            var owner = cmd.ExecuteScalar() as string ?? throw new FileNotFoundException();
-            cmd.Parameters.AddWithValue("$owner", owner);
-            cmd.CommandText = "SELECT at,text FROM replica_events WHERE team=$id AND owner=$owner AND kind='message' AND role='user' ORDER BY seq DESC LIMIT 40";
-        }
-        using var rows = cmd.ExecuteReader();
-        var items = new List<SourceText>();
-        while (rows.Read()) if (DateTimeOffset.TryParse(rows.GetString(0), out var at)) items.Add(new(at, rows.GetString(1)));
-        items.Reverse(); return items;
+        human.Reverse();
+        return human;
     }
 
     private void RecentThreads(CancellationToken cancel)
     {
-        var candidates = new List<(string Key, DateTimeOffset At)>();
         try
         {
-            foreach (var key in store.Read(r => r?.Keys("panel-messages:") ?? []))
+            var since = DateTimeOffset.UtcNow.AddDays(-30);
+            var items = catalog.List(["panel","session","teamwork"], cancel)
+                .Where(r => (bool?)r["unreadable"] != true && DateTimeOffset.TryParse(r.S("updatedAt"),out var at) && at >= since)
+                .OrderByDescending(r => r.S("updatedAt"),StringComparer.Ordinal).Take(251).ToList();
+            Limited |= items.Count > 250;
+            foreach (var item in items.Take(250))
             {
-                var rows = store.Get(key) as JsonArray;
-                if (rows?.LastOrDefault() is { } last && DateTimeOffset.TryParse((string?)last["at"], out var at))
-                    candidates.Add(("panel:" + key["panel-messages:".Length..], at));
-            }
-            var sessions = new DirectoryInfo(Path.Combine(dir, "sessions"));
-            if (sessions.Exists && !sessions.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                foreach (var file in sessions.EnumerateFiles("*.json"))
-                {
-                    cancel.ThrowIfCancellationRequested();
-                    var id = Uri.UnescapeDataString(Path.GetFileNameWithoutExtension(file.Name));
-                    if (id != "claw-assistant-main" && !id.StartsWith("btw-") && file.Name == Uri.EscapeDataString(id) + ".json") candidates.Add(("session:" + id, file.LastWriteTimeUtc));
-                }
-            if (File.Exists(Path.Combine(dir, "bridge-teams.sqlite")))
-            {
-                using var db = Teams();
-                using var cmd = db.CreateCommand();
-                cmd.CommandText = "SELECT team,max(at) FROM events GROUP BY team";
-                using (var rows = cmd.ExecuteReader()) while (rows.Read())
-                    if (DateTimeOffset.TryParse(rows.GetString(1), out var at)) candidates.Add(("teamwork:" + rows.GetString(0), at));
-                if (HasReplicas(db))
-                {
-                    cmd.Parameters.AddWithValue("$owners", JsonSerializer.Serialize(Owners()));
-                    cmd.CommandText = "SELECT owner,team,max(at) FROM replica_events WHERE owner IN (SELECT value FROM json_each($owners)) GROUP BY owner,team";
-                    using var rows = cmd.ExecuteReader();
-                    while (rows.Read()) if (DateTimeOffset.TryParse(rows.GetString(2), out var at)) candidates.Add(("teamwork:" + rows.GetString(0) + ":" + rows.GetString(1), at));
-                }
+                cancel.ThrowIfCancellationRequested();
+                try { History.AddRange(Thread(item.S("id")!, cancel).TakeLast(4)); }
+                catch (Exception e) when (Recoverable(e)) { Unavailable++; }
             }
         }
         catch (Exception e) when (Recoverable(e)) { Unavailable++; }
-        var recent = candidates.Where(c => c.At >= DateTimeOffset.UtcNow.AddDays(-30)).OrderByDescending(c => c.At).Take(251).ToList();
-        Limited |= recent.Count > 250;
-        foreach (var item in recent.Take(250))
-        {
-            cancel.ThrowIfCancellationRequested();
-            try { History.AddRange(Thread(item.Key, cancel).TakeLast(4)); }
-            catch (Exception e) when (Recoverable(e)) { Unavailable++; }
-        }
     }
 }

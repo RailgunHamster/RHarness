@@ -25,6 +25,16 @@ static string Asset(string name)
 var state = Environment.GetEnvironmentVariable("RHARNESS_STATE_DIR")
     ?? throw new InvalidOperationException("Missing node state directory");
 var database = Path.Combine(state, "orchestrator.sqlite");
+if (args is ["--conversations"])
+{
+    var catalog = new ConversationCatalog(state);
+    PluginHost.Run("conversations.reader", new Dictionary<string, Func<JsonElement, object>>
+    {
+        ["conversations.read"] = catalog.Serve,
+        ["lifecycle.drain"] = _ => new { idle = true }
+    });
+    return;
+}
 if (args is ["--discovery"] or ["--discovery", "--session-port", _])
 {
     var news = new Discovery(state);

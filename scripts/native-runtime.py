@@ -87,7 +87,9 @@ def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_ap
                             "POST " + BASE + "discovery/run": "discovery.run",
                             BASE + "bridge/directories": "directories.browse"},
                  "bodyLimits": {"POST " + BASE + "discovery/config": 64 * 1024}}
-    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console, workspace, discovery, *feeds]}), encoding="utf-8")
+    catalog = {"id": "conversations.reader", "revision": "1", "program": str(chat_app), "args": ["--conversations"],
+               "routes": {BASE + "conversations": "conversations.read", BASE + "conversations/*": "conversations.read"}}
+    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console, workspace, discovery, catalog, *feeds]}), encoding="utf-8")
     temp.replace(path)
 
 
@@ -343,6 +345,12 @@ def verify():
             url = process.stdout.readline().strip()
             assert url.startswith("http://127.0.0.1:")
             assert read(url, "discovery")["processorAvailable"] and read(url, "discovery/config")["processorAvailable"]
+            catalog = read(url, "conversations?scope=personal")["conversations"]
+            assert len(catalog) == 1 and catalog[0]["id"] == "assistant:main"
+            href = catalog[0]["href"]
+            with urllib.request.urlopen(urllib.request.Request(url + href + "?format=markdown",
+                    headers={"x-orchestrator-request":"1"})) as page:
+                assert page.headers.get_content_type() == "text/markdown" and "个人助理" in page.read().decode()
             (state / "example-notes").mkdir()
             from urllib.parse import quote
             assert "example-notes" in [d["name"] for d in read(url, "bridge/directories?path=" + quote(str(state)))["folders"]]
