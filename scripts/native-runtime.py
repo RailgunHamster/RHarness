@@ -49,12 +49,16 @@ def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_ap
     chat_route = BASE + "native/assistant/messages"
     chat = {"id": "assistant.chat", "revision": "1", "program": str(chat_app),
             "routes": {chat_route: "assistant.history"}}
+    feeds = []
     if session_port:
         chat["args"] = ["--session-port", str(session_port)]
         chat["routes"]["POST " + chat_route] = "assistant.send"
+        feeds.append({"id": "assistant.notice-feed", "revision": "1", "program": str(chat_app),
+                      "args": ["--notice-port", str(session_port)],
+                      "routes": {BASE + "personal-notices": "notices.read"}})
     console = {"id": "operator.console", "revision": "1", "program": str(chat_app), "args": ["--console"],
                "routes": {"/": "ui.home", "/runtime.css": "ui.style", "/runtime.js": "ui.script"}}
-    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console]}), encoding="utf-8")
+    temp.write_text(json.dumps({"version": 1, "plugins": [*plugins, ingress, models, chat, console, *feeds]}), encoding="utf-8")
     temp.replace(path)
 
 
@@ -134,6 +138,10 @@ def verify_session():
                 path = "native/assistant/messages"
                 sent = read(url, path, body={"text": "集成测试"})
                 assert sent["message"]["text"] == "集成测试"
+                feed_event = read(url, "assistant/events", body={"source":"fixture","key":"progress",
+                                  "title":"工单进度","text":"运行中"})
+                source_ids = {i["id"] for i in read(url, "personal-notices")["items"]}
+                assert feed_event["id"] in source_ids
                 until(lambda: (state / "turn-started").exists())
                 # Replace the actual chat plugin while the existing model call is still in flight.
                 manifest = json.loads(profile.read_text())
