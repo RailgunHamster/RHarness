@@ -102,7 +102,7 @@ impl Worker {
         };
         if let Some(e) = reply.get("error") {
             let status = match e["status"].as_u64() {
-                Some(n @ (400 | 404 | 409)) => n as u16,
+                Some(n @ (400 | 401 | 403 | 404 | 405 | 409 | 422 | 429)) => n as u16,
                 _ => 503,
             };
             return Ok((

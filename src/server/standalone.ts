@@ -1438,7 +1438,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       return out
     },
   })
-  const conversationHistory = new ConversationHistory(stateDir, host.residentSession, () => teamMembers().map(m => m.deviceId))
+  const conversationHistory = new ConversationHistory(stateDir)
   if (liveAgents) {
     void host.getCatalog().catch(() => {})
   }
@@ -3120,7 +3120,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           sendJson(res, 200, result); return
         }
         if (sub === 'conversations' || sub.startsWith('conversations/')) {
-          await conversationHistory.serve(req, res, url, localOperator, runtime.store)
+          await conversationHistory.serve(req, res, url, localOperator)
           return
         }
         if (sub === 'bridge/directories' && req.method === 'GET') {
@@ -7225,7 +7225,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     host,
     stop: async () => {
       clearInterval(scheduleTimer)
-      await discovery.stop()
+      await Promise.all([discovery.stop(), conversationHistory.stop()])
       clearInterval(teamSyncTimer)
       clearInterval(eventTimer)
       await storage.close()

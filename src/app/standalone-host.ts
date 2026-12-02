@@ -8,9 +8,9 @@
  */
 import { runAntigravityTurn } from './antigravity-driver.ts'
 import { Context } from '@deepseek-ai/cordis'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -178,7 +178,15 @@ export function createStandaloneHost(options: StandaloneHostOptions) {
   }
   const savePersisted = (record: StandaloneSessionRecord) => {
     persisted.set(record.id, record)
-    try { writeFileSync(sessionFile(record.id), JSON.stringify(record, null, 2)) } catch {}
+    const destination = sessionFile(record.id)
+    const temporary = destination + '.' + randomUUID() + '.tmp'
+    try {
+      writeFileSync(temporary, JSON.stringify(record, null, 2), { flag: 'wx', mode: 0o600 })
+      renameSync(temporary, destination)
+    } catch (error) {
+      try { rmSync(temporary, { force: true }) } catch {}
+      console.warn('Could not persist the current session snapshot:', (error as NodeJS.ErrnoException).code)
+    }
   }
 
   type ManagedAgent = {

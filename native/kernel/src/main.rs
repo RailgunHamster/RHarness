@@ -100,6 +100,7 @@ fn assemble(
             let path = route.strip_prefix("POST ").unwrap_or(route);
             if !(path.starts_with("/orchestrator/standalone/") || asset_type(route).is_some())
                 || route.contains('?')
+                || path.contains('*') && !(path.ends_with("/*") && path.matches('*').count() == 1)
                 || path == "/orchestrator/standalone/native/status"
                 || method.is_empty()
                 || next
@@ -197,13 +198,24 @@ fn asset_type(path: &str) -> Option<&'static str> {
     }
 }
 fn respond(req: Request, code: u16, mime: &str, body: String) {
-    let response = Response::from_string(body)
+    respond_with_link(req, code, mime, body, None);
+}
+fn respond_with_link(req: Request, code: u16, mime: &str, body: String, link: Option<&str>) {
+    let mut response = Response::from_string(body)
         .with_status_code(code)
         .with_header(Header::from_bytes("Content-Type", mime).unwrap())
         .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap())
         .with_header(Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap())
         .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    if let Some(next) = link.filter(|s| {
+        s.starts_with("/orchestrator/standalone/conversations/")
+            && !s.contains(['\r', '\n', '<', '>'])
+    }) {
+        if let Ok(header) = Header::from_bytes("Link", format!("<{next}>; rel=\"next\"")) {
+            response.add_header(header);
+        }
+    }
     let _ = req.respond(response);
 }
 fn send(req: Request, code: u16, data: Value) {
@@ -268,12 +280,33 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
     } else {
         path.to_owned()
     };
-    let Some((id, method)) = top.routes.get(&route) else {
+    let matched = top.routes.get_key_value(&route).or_else(|| {
+        route
+            .match_indices('/')
+            .rev()
+            .find_map(|(i, _)| top.routes.get_key_value(&format!("{}*", &route[..=i])))
+    });
+    let Some((pattern, (id, method))) = matched else {
         return send(req, 404, json!({"error":"Unknown route"}));
     };
+    let catalog = id == "conversations.reader" && method == "conversations.read" && !post;
     let (worker, method) = (Arc::clone(&top.plugins[id].1), method.clone());
-    let limit = *top.plugins[id].0.body_limits.get(&route).unwrap_or(&32_768);
-    let mut params = json!({"query":query});
+    let limit = *top.plugins[id]
+        .0
+        .body_limits
+        .get(pattern)
+        .unwrap_or(&32_768);
+    let mut params = json!({"query":query,"path":path});
+    if catalog {
+        params["local"] = json!(true);
+        if let Some(header) = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+        {
+            params["authorization"] = json!(header.value.as_str());
+        }
+    }
     drop(top);
     if post {
         let mut bytes = Vec::new();
@@ -294,6 +327,16 @@ fn serve(mut req: Request, topology: &Shared, err: &ErrorState, port: u16) {
         }
     }
     match worker.request(&method, params) {
+        Ok((200, v)) if catalog && v["format"] == "markdown" => {
+            respond_with_link(
+                req,
+                200,
+                "text/markdown; charset=utf-8",
+                v["body"].as_str().unwrap_or("").to_owned(),
+                v["next"].as_str(),
+            );
+        }
+        Ok((200, v)) if catalog => send(req, 200, v["body"].clone()),
         Ok((200, Value::String(content))) if asset.is_some() => {
             respond(req, 200, asset.unwrap(), content)
         }
