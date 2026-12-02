@@ -115,7 +115,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 
 ## Proactive discovery
 
-在个人助理右侧打开「助理提示 → 主动发现资讯」。添加 Codex、Antigravity、DSH、Claude Code 或 Cursor 时可以使用默认路径，也可以选择该节点上的目录。选择「其他对话目录」读取通用 JSON/JSONL，选择「笔记目录」读取 Markdown 或文本。保存设置后即可手动查找，也可以启用每六小时执行。结果显示文章来源、推荐原因和每个来源的读取情况。勾选「在助理提示显示新资讯」后，新结果会出现在右栏。本机保存的选择优先于环境变量。
+在个人助理右侧打开「助理提示 → 主动发现资讯」。Codex、Antigravity、DSH、Claude Code 和 Cursor 支持自动定位，也可分别选择本机目录。「其他对话目录」读取通用 JSON/JSONL，「笔记目录」读取 Markdown 或文本，每种都可添加多个目录。点击来源旁的「检查来源」即可在本机查看读到的文件数、记录数和读取限制，无需启用模型。启用查找并保存后，每六小时运行一次，也可以点「立即查找」。结果显示文章来源和推荐原因。勾选「在助理提示显示新资讯」后，新结果会出现在右栏。本机保存的选择优先于环境变量。
 
 Opt in on one standalone instance with RHARNESS_PROACTIVE_DISCOVERY=1. Every six hours, RHarness takes a bounded slice of recent human messages in the selected conversations (up to 20 messages overall within 30 days; Personal Assistant also respects its last context reset). The configured evaluation model proposes up to three public topics. RHarness searches using its existing web research providers, checks dated results and any cached headlines, and asks the model which, if any, provide a concrete reason to act. No topics are built in. The worker has no tools for taking actions.
 

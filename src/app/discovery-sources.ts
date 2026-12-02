@@ -12,10 +12,10 @@ const source = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('rharness'), id: handle.regex(/^(?:session|panel|teamwork):[A-Za-z0-9:._@ -]+$/) }),
   z.object({ kind: z.literal('codex'), id: handle.regex(new RegExp('^(?:codex://threads/)?' + uuid + '$', 'i')) }),
   z.object({ kind: z.literal('file'), provider: z.string().regex(/^[A-Za-z0-9_-]{1,32}$/), path: z.string().min(1).max(1024),
-    format: z.enum(['messages', 'codex', 'claude', 'dsh', 'antigravity']).default('messages') }),
+    format: z.enum(['messages', 'codex', 'claude', 'dsh', 'antigravity', 'cursor']).default('messages') }),
 ])
 const platformSchema = z.object({ provider: z.string().regex(/^[A-Za-z0-9_-]{1,32}$/), root: z.string().min(1).max(1024).optional(),
-  format: z.enum(['messages', 'codex', 'claude', 'dsh', 'antigravity', 'notes']).optional() })
+  format: z.enum(['messages', 'codex', 'claude', 'dsh', 'antigravity', 'cursor', 'notes']).optional() })
 const configSchema = z.object({ enabled: z.boolean().optional(), notify: z.boolean().optional(),
   includePersonalAssistant: z.boolean().default(true), includeRharnessConversations: z.boolean().default(false),
   noteFolders: z.array(z.string().min(1).max(1024)).max(12).default([]),
@@ -101,6 +101,15 @@ function message(row: Row, format: Extract<Selection, { kind: 'file' }>['format'
     else if (nested.role === 'user' && ['message', 'user_message'].includes(String(row.type))) body = nested.content
     else if (row.type === 'user_message') body = row.text ?? row.content
     when ??= nested.timestamp
+  } else if (format === 'cursor' && nested.content !== undefined) {
+    if (row.role !== 'user' || (nested.role !== undefined && nested.role !== 'user')) return
+    // Cursor stores editor-provided file context next to the operator's query.
+    const parts = arr(nested.content)
+    if (parts.some(p => obj(p).type === 'tool_result')) return
+    const queries = parts.filter(p => obj(p).type === 'text').map(p => obj(p).text)
+      .flatMap(value => typeof value === 'string' ? [...value.matchAll(/<user_query>([\s\S]*?)<\/user_query>/g)].map(m => m[1]) : [])
+    if (!queries.length) return
+    body = queries.join('\n')
   } else {
     if (row.role !== 'user') return
     body = row.text ?? row.content
@@ -124,11 +133,15 @@ async function fileMessages(path: string, format: Extract<Selection, { kind: 'fi
     return Array.isArray(parsed) ? parsed : arr(obj(parsed)[format === 'dsh' ? 'events' : 'messages'])
   })()
   const list = rows.slice(-6000).filter(row => row !== undefined)
-  const lastHuman = fallbackTime === undefined ? -1 : list.findLastIndex(value => obj(value).role === 'user')
-  return list.flatMap((row, index) => {
-    const value = message(obj(row), format, index, index === lastHuman ? fallbackTime : undefined)
-    return value ? [value] : []
-  }).slice(-40)
+  let modified = fallbackTime ?? (format === 'cursor' ? (await lstat(path)).mtimeMs : undefined)
+  const messages: AssistantStoredMessage[] = []
+  for (let index = list.length - 1; index >= 0 && messages.length < 40; index--) {
+    const value = message(obj(list[index]), format, index, modified)
+    if (!value) continue
+    messages.push(value)
+    modified = undefined
+  }
+  return messages.reverse()
 }
 
 async function codexFiles(id: string, home: string): Promise<string[]> {
@@ -166,7 +179,7 @@ export async function readSelectedDiscoveryMessages(
       for (const path of await codexFiles(item.id, home)) messages.push(...await fileMessages(path, 'codex'))
       return messages
     }
-    return fileMessages(item.path, item.format)
+    return fileMessages(item.path, item.provider.toLowerCase() === 'cursor' && item.format === 'messages' ? 'cursor' : item.format)
   }))
   return {
     messages: results.flatMap(result => result.status === 'fulfilled' ? result.value : []),
@@ -185,7 +198,7 @@ function localRoot(path: string): boolean {
 
 function platformPaths(platform: Platform, home: string): { roots: string[]; format: Format; matches: (file: string) => boolean } {
   const by = platform.provider.toLowerCase()
-  const format = platform.format ?? (by === 'codex' || by === 'claude' || by === 'antigravity' || by === 'dsh' ? by : 'messages')
+  const format = platform.format ?? (by === 'codex' || by === 'claude' || by === 'antigravity' || by === 'dsh' || by === 'cursor' ? by : 'messages')
   const transcript = (p: string) => /\.(?:json|jsonl)$/i.test(p) || format === 'dsh' && /\.jsonl\.zst(?:d)?$/i.test(p)
   if (platform.root) {
     // A custom root is a dedicated directory of transcripts for that provider.
@@ -312,4 +325,14 @@ export class DiscoveryPlatformReader {
     while (this.cache.size > 600) this.cache.delete(this.cache.keys().next().value!)
     return { messages, unavailable, limited, coverage }
   }
+}
+
+/** Check one unsaved folder locally and return counts only, without invoking the discovery model. */
+export async function inspectDiscoverySource(input: unknown, signal: AbortSignal) {
+  const platform = platformSchema.parse(input)
+  if (platform.root && !localRoot(platform.root)) throw new Error('Choose an absolute local directory')
+  const result = await new DiscoveryPlatformReader().read([platform], Date.now(), signal)
+  const counts = result.coverage[0]
+  return { provider: platform.provider, files: counts?.files ?? 0, messages: counts?.messages ?? 0,
+    unavailable: counts?.unavailable ?? 0, limited: result.limited || signal.aborted }
 }

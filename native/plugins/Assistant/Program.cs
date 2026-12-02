@@ -8,8 +8,8 @@ if (args is ["--console"])
     PluginHost.Run("operator.console", new Dictionary<string, Func<JsonElement, object>>
     {
         ["ui.home"] = _ => Asset("index.html"),
-        ["ui.style"] = _ => Asset("runtime.css"),
-        ["ui.script"] = _ => Asset("runtime.js")
+        ["ui.style"] = _ => Asset("runtime.css") + "\n" + Asset("discovery.css"),
+        ["ui.script"] = _ => Asset("discovery.js") + "\n" + Asset("runtime.js")
     });
     return;
 }
@@ -25,6 +25,14 @@ static string Asset(string name)
 var state = Environment.GetEnvironmentVariable("RHARNESS_STATE_DIR")
     ?? throw new InvalidOperationException("Missing node state directory");
 var database = Path.Combine(state, "orchestrator.sqlite");
+if (args is ["--discovery"] or ["--discovery", "--session-port", _])
+{
+    using var processor = args.Length == 3 ? SessionClient(args[2]) : null;
+    var news = new Discovery(state, processor,
+        token => VerifyNode(database, processor!, token));
+    PluginHost.Run("news.discovery", news.Methods());
+    return;
+}
 if (args is ["--workspace"] or ["--workspace", "--session-port", _])
 {
     using var session = args.Length == 3 ? SessionClient(args[2]) : null;

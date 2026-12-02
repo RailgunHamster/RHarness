@@ -64,7 +64,7 @@ async function loadNotices(topology) {
 }
 function status(data) {
   const labels = {'assistant.chat':'个人助理', 'assistant.events':'提示列表', 'assistant.event-ingress':'事件接收',
-    'models.profiles':'模型配置', 'operator.console':'网页', 'assistant.notice-feed':'飞书与节点提示','workspace.records':'草稿与确认'}
+    'models.profiles':'模型配置', 'operator.console':'网页', 'assistant.notice-feed':'飞书与节点提示','workspace.records':'草稿与确认','news.discovery':'主动发现资讯'}
   const items = data.plugins.map(plugin => {
     const row = node('div', '', 'plugin')
     row.append(node('span', labels[plugin.id] || plugin.id),

@@ -40,7 +40,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const loadResults = async () => {
         const data = await api('discovery')
         results.replaceChildren()
-        const state = data.running ? t('正在查找资讯','Searching') : data.enabled ? t('已启用','Enabled') : t('未启用','Disabled')
+        const state = data.processorAvailable === false ? t('已保存的查找结果','Saved search results') :
+          data.running ? t('正在查找资讯','Searching') : data.enabled ? t('已启用','Enabled') : t('未启用','Disabled')
         results.append(el('strong', state + (data.checkedAt ? ' · ' + new Date(data.checkedAt).toLocaleString() : '')))
         if (data.error) results.append(el('p',data.error))
         if (data.sourceCoverageLimited || data.unavailableSources) results.append(el('p',t('部分来源未能完整读取','Some sources could not be fully read')))
@@ -69,6 +70,14 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const snapshot = await api('discovery/config')
         const cfg = snapshot.sources
         settings.replaceChildren(el('h3',t('来源与设置','Sources and settings')))
+        if (snapshot.processorAvailable === false) {
+          if (cfg.includePersonalAssistant) settings.append(el('p',t('个人助理对话','Personal assistant')))
+          if (cfg.includeRharnessConversations) settings.append(el('p',t('RHarness 工程与工作组对话','RHarness engineering and Teamwork')))
+          for (const s of cfg.platforms || []) settings.append(el('p',[s.provider,s.root].filter(Boolean).join(' · ')))
+          for (const p of cfg.noteFolders || []) settings.append(el('p',p))
+          settings.append(el('p',t('连接本机的资讯服务后可更改来源和发起查找。','Connect the news service on this node to edit sources or run a search.')))
+          return
+        }
         const check = (label,checked) => {
           const box = el('input'); box.type = 'checkbox'; box.checked = checked
           const row = el('label'); row.append(box,document.createTextNode(label)); settings.append(row)
@@ -88,7 +97,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const presets = {codex:'Codex',antigravity:'Antigravity',dsh:'DSH',claude:'Claude Code',cursor:'Cursor',messages:t('其他对话目录','Other transcripts'),notes:t('笔记目录','Note folder')}
           const mode = note ? 'notes' : source.format || source.provider
           for (const [k,v] of Object.entries(presets)) { const o=el('option',v); o.value=k; select.append(o) }
-          select.value = mode in presets ? mode : 'messages'
+          select.value = Object.hasOwn(presets,mode) ? mode : 'messages'
           const root = el('input'); root.value = source.root || ''; root.type = 'text'
           root.setAttribute('aria-label',t('节点上的目录','Folder on this node'))
           root.placeholder = t('自动定位，或选择目录','Auto-detect or choose a folder')
@@ -102,16 +111,37 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
                 const query = path ? '?path='+encodeURIComponent(path) : '?locations=1'
                 const page = await api('bridge/directories'+query)
                 list.replaceChildren(el('p',page.path || t('位置','Locations')))
-                if (page.path) list.append(action(t('使用此目录','Use this folder'),()=>{root.value=page.path;picker.close()}),
+                if (page.path) list.append(action(t('使用此目录','Use this folder'),()=>{root.value=page.path;counts.textContent='';picker.close()}),
                   action(t('上一级','Up'),()=>visit(page.parent)))
                 for (const f of page.folders) list.append(action(f.name,()=>visit(f.path)))
               } catch (err) {error.textContent=err.message}
             }
             picker.showModal(); await visit(root.value || null)
           })
-          const entry = { source, select, root, row }
+          const descriptor = () => {
+            const path = root.value.trim(), mode = select.value
+            if ((mode === 'notes' || mode === 'messages') && !path) throw new Error(t('请选择本机目录。','Choose a local directory.'))
+            if (mode === 'notes') return {provider:'curated-notes',format:'notes',root:path}
+            const originalMode = source.format || source.provider
+            const keep = mode === originalMode || (mode === 'messages' && !Object.hasOwn(presets,originalMode))
+            return {provider:keep && source.provider ? source.provider : mode,
+              ...(keep && source.format ? {format:source.format} : {}), ...(path?{root:path}:{})}
+          }
+          const entry = { descriptor }
           selections.push(entry)
-          row.append(select,root,choose,action(t('移除','Remove'),()=>{selections.splice(selections.indexOf(entry),1);row.remove()}))
+          const counts = el('small')
+          counts.setAttribute('role','status')
+          const checkFolder = action(t('检查来源','Check source'),async()=>{
+            counts.textContent=t('正在本机读取…','Checking on this node…')
+            try {
+              const c=await api('discovery/inspect',descriptor())
+              counts.textContent=c.files+t(' 个文件，',' files, ')+c.messages+t(' 条记录',' records')+
+                (c.unavailable ? ' · '+c.unavailable+t(' 处无法读取',' unavailable') : '')+
+                (c.limited ? t(' · 仅检查了部分内容',' · partial check') : '')
+            } catch(err) { counts.textContent=err.message }
+          })
+          select.onchange=root.oninput=()=>{counts.textContent=''}
+          row.append(select,root,choose,checkFolder,action(t('移除','Remove'),()=>{selections.splice(selections.indexOf(entry),1);row.remove()}),counts)
           rows.append(row)
         }
         for (const source of cfg.platforms || []) add(source)
@@ -119,16 +149,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})),
           action(t('保存设置','Save settings'),async()=>{
             const platforms=[], noteFolders=[]
-            for (const {source,select,root} of selections) {
-              const path=root.value.trim(), mode=select.value
-              if ((mode==='notes'||mode==='messages') && !path) throw new Error(t('请选择本机目录。','Choose a local directory.'))
-              if (mode==='notes') noteFolders.push(path)
-              else {
-                const originalMode = source.format || source.provider
-                const keep = mode === originalMode || (mode === 'messages' && !(originalMode in {codex:1,antigravity:1,dsh:1,claude:1,cursor:1}))
-                platforms.push({provider:keep && source.provider ? source.provider : mode,
-                  ...(keep && source.format ? {format:source.format} : {}), ...(path?{root:path}:{})})
-              }
+            for (const {descriptor} of selections) {
+              const item = descriptor()
+              if (item.format === 'notes') noteFolders.push(item.root)
+              else platforms.push(item)
             }
             await api('discovery/config',{revision:snapshot.revision,sources:{...cfg,enabled:enabled.checked,notify:notify.checked,
               includePersonalAssistant:personal.checked,includeRharnessConversations:engineering.checked,platforms,noteFolders}})
