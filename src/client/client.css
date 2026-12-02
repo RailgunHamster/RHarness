@@ -902,3 +902,20 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
   .dt-tk-viewer-title { font-size: 12px; min-width: 100px; }
   .dt-tk-viewer-btn { min-height: 30px; padding: 4px 10px; font-size: 12px; }
 }
+
+.dt-network-panel { min-width: 0; }
+.dt-network-panel .dt-live-head { align-items: flex-start; }
+.dt-network-panel .dt-live-head > button { flex-shrink: 0; }
+.dt-network-panel p { margin: 0; }
+.dt-network-scroll { max-width: 100%; overflow-x: auto; }
+.dt-network-scroll table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.dt-network-scroll caption { text-align: start; color: var(--dsw-alias-label-secondary); padding: 6px 0; }
+.dt-network-scroll th, .dt-network-scroll td { text-align: start; white-space: nowrap; padding: 6px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.dt-network-badge { display: inline-block; border: 1px solid transparent; border-radius: 6px; padding: 2px 7px; font: inherit; line-height: 1.5; color: #334155; background: #edf1f5; }
+button.dt-network-badge { cursor: pointer; }
+.dt-network-badge[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 1px; }
+.dt-network-badge[data-state="online"] { background: #e2f4ea; color: #195534; }
+.dt-network-badge[data-state="unreachable"] { background: #fdeae8; color: #95382f; }
+.dt-network-badge[data-state="unverified"], .dt-network-warning { color: #80551d; background: #fff4dd; }
+.dt-network-warning, .dt-network-detail { padding: 8px 12px; border-radius: 8px; }
+.dt-network-detail { display: grid; gap: 4px; background: var(--dsw-alias-bg-module-platform); overflow-wrap: anywhere; }

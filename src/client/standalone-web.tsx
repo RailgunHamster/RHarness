@@ -15,6 +15,7 @@ import { BridgeTeamView, linkedTeamId } from './bridge-team.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
+import { NodeBadge, NodeConnectivityPanel, useNodeHealth } from './node-connectivity.tsx'
 import { readTextDraft, useGlobalInputDrafts, useTextDraft, writeTextDraft } from './panel-draft.ts'
 import { LiveWorkspace, SessionActivity, useLiveSession } from './standalone-activity.tsx'
 import { TicketActivity } from './ticket-activity.tsx'
@@ -496,7 +497,7 @@ function ModelProfilesModal({
 
         <RoleScheduleEditor
           idPrefix={`${currentGroup.id}-assistant`}
-          roleTitle={lang === 'zh' ? '角色 1：个人助理模型 (Claw Assistant)' : 'Role 1: Personal Assistant (Claw)'}
+          roleTitle={lang === 'zh' ? '角色 1：个人助理模型' : 'Role 1: Personal Assistant'}
           config={currentGroup.assistant ?? currentGroup.eval}
           personalAssistant
           catalog={catalog}
@@ -530,6 +531,8 @@ function WorkerNodesModal({
   open,
   lang,
   nodes,
+  health,
+  observe,
   deviceGroup,
   onClose,
   onNodesUpdated,
@@ -537,6 +540,8 @@ function WorkerNodesModal({
   open: boolean
   lang: Lang
   nodes: WorkerNodeInfo[]
+  health: ReturnType<typeof useNodeHealth>['health']
+  observe: ReturnType<typeof useNodeHealth>['observe']
   deviceGroup: DeviceGroupSummary | undefined
   onClose: () => void
   onNodesUpdated: (next: WorkerNodeInfo[]) => void
@@ -783,7 +788,7 @@ function WorkerNodesModal({
     className="dt-session-modal"
     open={open}
     onClose={onClose}
-    title={lang === 'zh' ? '设备组令牌配对与多重地址防掉线节点池' : 'Device Group Pairing & Multi-Address Resilient Nodes'}
+    title={lang === 'zh' ? '节点与连接' : 'Nodes and connections'}
     closeLabel={lang === 'zh' ? '关闭' : 'Close'}
     description={lang === 'zh'
       ? '结合 RHFiles 公钥签名设备组与 RHRemote 多路径寻址：每台节点同时保存「局域网 IP + 不变机器名 + Tailscale 固定域名 (机器名.xxx.ts.net) + Tailscale IP」，局域网 IP 变化时自动按序无缝回退。'
@@ -793,6 +798,7 @@ function WorkerNodesModal({
       {error && <p className="dt-error" role="status">{error}</p>}
       {feedback && <p className="dt-hint" role="status">{feedback}</p>}
 
+      <NodeConnectivityPanel health={health} lang={lang} observe={observe} />
       {deviceGroup && <div className="dt-form dt-block">
         <div className="dt-live-head">
           <div>
@@ -832,12 +838,10 @@ function WorkerNodesModal({
       </div>}
 
       <div className="dt-pipeline-list">
-        {nodes.map(node => <div key={node.id} className="dt-msg-receipt" data-active={node.status === 'online'}>
+        {nodes.map(node => <div key={node.id} className="dt-msg-receipt">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
             <div className="dt-msg-receipt-main">
-              <Tag tone={node.status === 'online' ? 'success' : 'neutral'}>
-                {node.status === 'online' ? (lang === 'zh' ? '在线' : 'Online') : (lang === 'zh' ? '离线' : 'Offline')}
-              </Tag>
+              <NodeBadge node={node} health={health} lang={lang} />
               <strong>{node.name}</strong>
               <span className="dt-mono dt-hint">({node.id})</span>
               {node.tags.map(tag => <span key={tag} className="dt-mono dt-msg-receipt-branch">{tag}</span>)}
@@ -2876,10 +2880,11 @@ export function StandaloneRoot() {
   const asstLabel = activeAsstModel ? `${activeAsstModel.model}${activeAsstModel.reasoningEffort ? ` (${activeAsstModel.reasoningEffort})` : ''}` : 'default'
   const evalLabel = roleModels?.eval ? `${roleModels.eval.model}${roleModels.eval.reasoningEffort ? ` (${roleModels.eval.reasoningEffort})` : ''}` : 'default'
   const workerLabel = roleModels?.executor ? `${roleModels.executor.model}${roleModels.executor.reasoningEffort ? ` (${roleModels.executor.reasoningEffort})` : ''}` : 'default'
-  const onlineNodeCount = workerNodes.filter(n => n.status === 'online').length || 1
   const profilesList = modelProfiles?.config?.profiles ?? []
   const isProfilesPluginEnabled = plugins.find(p => p.id === 'dsh-model-profiles')?.enabled !== false
   const isDeviceGroupPluginEnabled = plugins.find(p => p.id === 'dsh-device-group')?.enabled !== false
+  const { health: nodeHealth, failed: healthFailed, observe: observeNodeHealth } = useNodeHealth(isDeviceGroupPluginEnabled)
+  const onlineNodes = 1 + (nodeHealth?.row.links.filter(l => l.state === 'online').length ?? 0)
 
   return <WorkspaceApprovals.Provider value={approvals}><div className="dt-standalone-root" data-view-mode={viewMode}>
     <div className="dt-standalone-bar">
@@ -2920,8 +2925,8 @@ export function StandaloneRoot() {
               {lang === 'zh' ? `组${idx + 1}` : `P${idx + 1}`}
             </button>)}
           </div>}
-          <span className="dt-model-pill" title={modelProfiles?.matchedAssistantSlot ? `${modelProfiles.matchedAssistantSlot.label} (${modelProfiles.matchedAssistantSlot.startTime}-${modelProfiles.matchedAssistantSlot.endTime})` : (lang === 'zh' ? '个人助理模型 (Claw Assistant)' : 'Personal Assistant model')}>
-            <span className="dt-pill-dot" />Claw: <strong className="dt-mono">{asstLabel}</strong>
+          <span className="dt-model-pill" title={modelProfiles?.matchedAssistantSlot ? `${modelProfiles.matchedAssistantSlot.label} (${modelProfiles.matchedAssistantSlot.startTime}-${modelProfiles.matchedAssistantSlot.endTime})` : (lang === 'zh' ? '个人助理模型' : 'Personal Assistant model')}>
+            <span className="dt-pill-dot" />{lang === 'zh' ? '助理' : 'Assistant'}: <strong className="dt-mono">{asstLabel}</strong>
             {modelProfiles?.matchedAssistantSlot && <span className="dt-mono">({modelProfiles.matchedAssistantSlot.label})</span>}
           </span>
           <span className="dt-model-pill" title={modelProfiles?.matchedEvalSlot ? `${modelProfiles.matchedEvalSlot.label} (${modelProfiles.matchedEvalSlot.startTime}-${modelProfiles.matchedEvalSlot.endTime})` : (lang === 'zh' ? '主控评估模型 (Eval)' : 'Eval model')}>
@@ -2949,7 +2954,9 @@ export function StandaloneRoot() {
         </details>
           {approvalButton}
           {isDeviceGroupPluginEnabled && <Button variant="outline" size="sm" onClick={() => setNodesModalOpen(true)} data-testid="open-nodes-modal-btn">
-            {lang === 'zh' ? `节点 (${onlineNodeCount})` : `Nodes (${onlineNodeCount})`}
+            {lang === 'zh' ? '节点' : 'Nodes'} · {nodeHealth
+              ? `${onlineNodes}/${nodeHealth.nodes.length} ${lang === 'zh' ? '在线' : 'online'}`
+              : healthFailed ? (lang === 'zh' ? '状态未知' : 'Unknown') : (lang === 'zh' ? '检测中' : 'Checking')}
           </Button>}
           {frontendOutdated && serverBuild && (
             <Button
@@ -3166,6 +3173,8 @@ export function StandaloneRoot() {
     />
     <WorkerNodesModal
       open={nodesModalOpen}
+      health={nodeHealth}
+      observe={observeNodeHealth}
       lang={lang}
       nodes={workerNodes}
       deviceGroup={deviceGroup}

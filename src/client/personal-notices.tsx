@@ -12,7 +12,7 @@ const labels = {
 
 export function PersonalNotices({ lang }: { lang: Lang }) {
   const zh = lang === 'zh'
-  const title = zh ? 'Claw 提示' : 'Claw notices'
+  const title = zh ? '助理提示' : 'Assistant notices'
   const [items, setItems] = useState<PersonalNotice[]>()
   const [failed, setFailed] = useState(false)
   const [expanded, setExpanded] = useState(false)

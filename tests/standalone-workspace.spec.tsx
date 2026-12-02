@@ -375,6 +375,29 @@ it('formats non-today timestamps with Chinese year-month-day and opens/closes fu
   expect(mdModal.textContent).toContain('首批只读接入')
 })
 
+it('shows measured reachability in the toolbar and opens per-direction test results', async () => {
+  const originalFetch = fetch
+  const at = new Date().toISOString()
+  const health = { self: 'a', at, nodes: [{ id: 'a', name: 'Alpha' }, { id: 'b', name: 'Beta' }],
+    row: { source: 'a', links: [{ target: 'b', at, state: 'unreachable', samples: [], lost: 0, attempts: [{ url: 'http://beta', error: 'timeout', ms: 1500 }] }] } }
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/network/health')) return Response.json(health)
+    if (url.endsWith('/network/test')) return Response.json({ ...health, rows: [health.row], missing: [{ source: 'b', reason: 'unreachable' }] })
+    if (url.endsWith('/cluster-update/status') || url.endsWith('/datacenter-backup/status')) return Response.json(null)
+    return originalFetch(url)
+  })
+  await act(async () => root.render(<StandaloneRoot />))
+  const button = container.querySelector<HTMLButtonElement>('[data-testid="open-nodes-modal-btn"]')!
+  expect(button.textContent).toContain('1/2 在线')
+  await act(async () => button.click())
+  const panel = document.querySelector<HTMLElement>('section[aria-label="节点连接检测"]')!
+  expect(panel.textContent).toContain('Beta · 不可达')
+  await act(async () => panel.querySelector('button')!.click())
+  expect(panel.querySelector('table')?.textContent).toContain('未测')
+  await act(async () => panel.querySelector<HTMLButtonElement>('button[aria-label="Alpha → Beta"]')!.click())
+  expect(panel.textContent).toContain('http://beta · timeout')
+})
+
 it('opens a scheduled notice beside the assistant without adding it to either conversation', async () => {
   const originalFetch = fetch
   const text = '📋 今日待办汇总（08:30）\n\n核对行程'
@@ -385,7 +408,9 @@ it('opens a scheduled notice beside the assistant without adding it to either co
     return Response.json({ ...await response.json(), plugins: [{ id: 'dsh-personal-skills', enabled: true }] })
   })
   await act(async () => root.render(<StandaloneRoot />))
-  const rail = container.querySelector<HTMLElement>('aside[aria-label="Claw 提示"]')!
+  const rail = container.querySelector<HTMLElement>('aside[aria-label="助理提示"]')!
+  expect(rail.querySelector('h2')?.textContent).toBe('助理提示')
+  expect(rail.querySelector('.dt-notice-toggle')?.textContent).toBe('助理提示')
   expect(rail.textContent).toContain('今日待办')
   expect(container.querySelector('.dt-assistant-stream')?.textContent).not.toContain('核对行程')
   expect(container.querySelector('#local-chat')?.textContent).not.toContain('核对行程')
