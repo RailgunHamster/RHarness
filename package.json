@@ -47,9 +47,9 @@
     "manifestVersion": 1
   },
  "scripts": {
- "build": "tsdown",
+ "build": "tsdown && node scripts/build-managed.mjs --install",
  "typecheck": "tsc --noEmit",
- "test": "vitest run --test-timeout=15000",
+ "test": "node scripts/build-managed.mjs && vitest run --test-timeout=15000",
  "check": "pnpm typecheck && pnpm test && pnpm build",
  "native:check": "pnpm build && python scripts/native-runtime.py check",
  "native:start": "python scripts/native-runtime.py serve",

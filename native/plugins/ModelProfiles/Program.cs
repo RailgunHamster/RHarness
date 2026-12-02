@@ -8,7 +8,13 @@ var state = Environment.GetEnvironmentVariable("RHARNESS_STATE_DIR")
 var path = Path.Combine(state, "orchestrator.sqlite");
 PluginHost.Run("models.profiles", new Dictionary<string, Func<JsonElement, object>>
 {
-    ["models.configured"] = _ => ReadProfiles(path)
+    ["models.configured"] = _ => ReadProfiles(path),
+    ["models.active"] = _ =>
+    {
+        var at = DateTimeOffset.Now;
+        var store = new NodeStore(state);
+        return new[] { "assistant", "eval", "executor" }.ToDictionary(role => role, role => ModelSchedule.Active(store, role, at));
+    }
 });
 
 static object ReadProfiles(string path)

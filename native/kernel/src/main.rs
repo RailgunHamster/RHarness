@@ -25,6 +25,8 @@ struct Plugin {
     args: Vec<String>,
     #[serde(default)]
     native: bool,
+    #[serde(default)]
+    lifecycle: bool,
     routes: BTreeMap<String, String>,
     #[serde(default, rename = "bodyLimits")]
     body_limits: BTreeMap<String, usize>,
@@ -146,6 +148,11 @@ fn assemble(
                 if meta["protocol"] != 1
                     || meta["id"] != id
                     || p.routes.values().any(|m| !methods.contains(m.as_str()))
+                    || (p.lifecycle
+                        && !["lifecycle.tick", "lifecycle.drain"]
+                            .iter()
+                            .all(|m| methods.contains(m)))
+                    || p.routes.values().any(|m| m.starts_with("lifecycle."))
                 {
                     return Err(format!("{id}: incompatible plugin contract"));
                 }
@@ -155,6 +162,31 @@ fn assemble(
         next.plugins.insert(id, (p, worker));
     }
     Ok(next)
+}
+
+fn switch_topology(live: &Shared, next: Topology, retiring: &mut Vec<Arc<Worker>>) {
+    let mut active = live.write().unwrap();
+    for (id, (plugin, old)) in &active.plugins {
+        if plugin.lifecycle
+            && !next
+                .plugins
+                .get(id)
+                .is_some_and(|(_, new)| Arc::ptr_eq(old, new))
+        {
+            retiring.push(old.clone());
+        }
+    }
+    *active = next;
+}
+
+fn drain_background(retiring: &mut Vec<Arc<Worker>>) {
+    retiring.retain(|worker| {
+        worker.running()
+            && worker
+                .call("lifecycle.drain", json!({}))
+                .map(|reply| reply["idle"].as_bool() == Some(false))
+                .unwrap_or(false)
+    });
 }
 fn asset_type(path: &str) -> Option<&'static str> {
     match path {
@@ -324,8 +356,11 @@ fn run() -> Result<(), String> {
     let reload = thread::spawn(move || {
         let mut recovery_delay = Duration::from_secs(1);
         let mut next_recovery = Instant::now();
+        let mut next_tick = Instant::now();
+        let mut retiring = Vec::new();
         while !reload_stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(500));
+            drain_background(&mut retiring);
             let previous = t.read().unwrap().clone();
             if let Ok(bytes) = fs::read(&file) {
                 if bytes != last {
@@ -335,7 +370,8 @@ fn run() -> Result<(), String> {
                         Ok(next)
                     }) {
                         Ok(next) => {
-                            *t.write().unwrap() = next;
+                            switch_topology(&t, next, &mut retiring);
+                            next_tick = Instant::now();
                             *e.write().unwrap() = None;
                             active.clone_from(&last);
                             recovery_delay = Duration::from_secs(1);
@@ -350,7 +386,8 @@ fn run() -> Result<(), String> {
             {
                 match assemble(&active, &base, &state, &previous) {
                     Ok(next) => {
-                        *t.write().unwrap() = next;
+                        switch_topology(&t, next, &mut retiring);
+                        next_tick = Instant::now();
                         if active == last {
                             *e.write().unwrap() = None;
                         }
@@ -361,6 +398,23 @@ fn run() -> Result<(), String> {
                 recovery_delay = (2 * recovery_delay).min(Duration::from_secs(30));
             } else if Instant::now() >= next_recovery {
                 recovery_delay = Duration::from_secs(1);
+            }
+            if Instant::now() >= next_tick {
+                // Only a published graph may start background work.
+                let active = t.read().unwrap().clone();
+                for (p, worker) in active.plugins.values().filter(|(p, _)| p.lifecycle) {
+                    if let Err(reason) = worker.call("lifecycle.tick", json!({})) {
+                        eprintln!("{}: background tick failed: {reason}", p.id);
+                    }
+                }
+                next_tick = Instant::now() + Duration::from_secs(3);
+            }
+        }
+        switch_topology(&t, Topology::default(), &mut retiring);
+        while !retiring.is_empty() {
+            drain_background(&mut retiring);
+            if !retiring.is_empty() {
+                thread::sleep(Duration::from_millis(200));
             }
         }
     });
