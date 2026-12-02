@@ -38,7 +38,7 @@ it('backfills both paired nodes over one connection, resumes after restart, and 
     expect(r.status).toBe(200)
     return r.json()
   }
-  const alice = ensureDeviceIdentity(undefined, 4319), bob = ensureDeviceIdentity(undefined, sink.port)
+  const alice = { ...ensureDeviceIdentity(undefined, 4319), endpoints: ['http://127.0.0.1:1'] }, bob = ensureDeviceIdentity(undefined, sink.port)
   const group = createDeviceGroup(bob)
   const packet = redeemGroupInvitation(bob, group, createGroupInvitation(bob, group, false).token, createJoinRequest(alice))
   const target = verifyAndExtractGroupMembers(packet).find(m => m.deviceId === bob.deviceId)!
@@ -53,6 +53,7 @@ it('backfills both paired nodes over one connection, resumes after restart, and 
     await sync()
     expect((await read('bridge')).threads).toHaveLength(2)
     const first = await read(path)
+    expect(first.live).toBe(false)
     expect(first.thread).toMatchObject({ id: a.id, active: [] })
     expect(first.thread).not.toHaveProperty('pending')
     expect(first.events).toHaveLength(100)

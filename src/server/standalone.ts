@@ -13,6 +13,7 @@ import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { BridgeTeams } from '../app/bridge-team.ts'
 import { exchangeTeamHistory, receiveTeamHistory } from '../app/teamwork-sync.ts'
+import { requestTeamOwner, TeamOwnerControl, TeamOwnerUnavailable } from '../app/teamwork-control.ts'
 import { z } from 'zod'
 import { createStandaloneHost, type RegisteredToolSpec } from '../app/standalone-host.ts'
 import { queuedStickerId } from '../app/session-events.ts'
@@ -1047,6 +1048,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       try { return m.tailscaleIps?.includes(new URL(ep).hostname) } catch { return false }
     })), ...m.endpoints])].filter(ep => /^https?:\/\//i.test(ep))
   const workingTeamEndpoints = new Map<string, string>()
+  const teamControl = new TeamOwnerControl()
   const teamOrigins = () => teamMembers().map(m => ({ deviceId: m.deviceId, name: m.deviceName,
     url: workingTeamEndpoints.get(m.deviceId) ?? teamEndpoints(m)[0] }))
   const teamSyncStop = new AbortController()
@@ -3004,7 +3006,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
       const isLanWorkerCall =
-        sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' ||
+        sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' || sub === 'bridge/control' ||
         sub === 'personal-skills/execute' ||
         sub === 'browser/status' ||
         sub === 'clawfeed/ingest' ||
@@ -3038,17 +3040,46 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (!result) { sendJson(res, 403, { error: 'A paired Teamwork signature is required' }); return }
           sendJson(res, 200, result); return
         }
+        if (sub === 'bridge/control' && req.method === 'POST') {
+          const result = await teamControl.receive(getDeviceIdentity(), teamMembers(), teams, await readJsonBody(req, 132 * 1024))
+          if (!result) { sendJson(res, 403, { error: 'A paired Teamwork signature is required' }); return }
+          sendJson(res, 200, result); return
+        }
         if (sub === 'bridge' && req.method === 'GET') {
           const service = teams()
           sendJson(res, 200, { threads: [...service.list(), ...service.replica.list(teamOrigins())], models: service.models }); return
         }
-        const replicaRoute = /^bridge\/replicas\/([a-f\d]{64})\/([\da-f-]{36})$/.exec(sub)
-        if (replicaRoute && req.method === 'GET') {
-          const origin = teamOrigins().find(o => o.deviceId === replicaRoute[1])
+        const replicaRoute = /^bridge\/replicas\/([a-f\d]{64})\/([\da-f-]{36})(?:\/(activity|messages|pause|resume|jobs\/([\da-f-]{36})\/repository))?$/.exec(sub)
+        if (replicaRoute) {
+          const [, owner, id, action, job] = replicaRoute
+          const peer = teamMembers().find(m => m.deviceId === owner)
+          if (!peer || !id) { sendJson(res, 404, { error: '工作组节点不存在' }); return }
+          const endpoints = teamEndpoints(peer)
+          const working = workingTeamEndpoints.get(peer.deviceId)
+          if (working && endpoints.includes(working)) endpoints.unshift(working)
+          const origin = { deviceId: peer.deviceId, name: peer.deviceName }
           const after = z.coerce.number().int().nonnegative().parse(url.searchParams.get('after') ?? 0)
-          const copy = origin && teams().replica.read(origin.deviceId, replicaRoute[2]!, after)
-          if (!copy) { sendJson(res, 404, { error: '工作组对话不存在' }); return }
-          sendJson(res, 200, { ...copy, origin }); return
+          let command: Parameters<typeof requestTeamOwner>[4]
+          if (req.method === 'GET' && !action && !url.searchParams.has('log')) command = { kind: 'detail', after }
+          else if (req.method === 'GET' && action === 'activity') command = { kind: 'activity',
+            role: z.enum(['bridge','worker','auditor']).parse(url.searchParams.get('role')), job: url.searchParams.get('job') || undefined,
+            before: z.coerce.number().int().positive().optional().parse(url.searchParams.get('before') ?? undefined) }
+          else if (req.method === 'POST' && action === 'messages') command = { kind: 'message', ...bridgeInput.parse(await readJsonBody(req)) }
+          else if (req.method === 'POST' && (action === 'pause' || action === 'resume')) command = { kind: action }
+          else if (req.method === 'PATCH' && !action) command = { kind: 'rename', title: z.string().parse((await readJsonBody(req)).title) }
+          else if (req.method === 'PATCH' && job) command = { kind: 'repository', job, repository: z.string().parse((await readJsonBody(req)).repository) }
+          else { sendJson(res, 404, { error: 'Unknown Teamwork operation' }); return }
+          try {
+            const result = await requestTeamOwner(getDeviceIdentity(), peer, endpoints, id, command, teamSyncStop.signal,
+              endpoint => workingTeamEndpoints.set(peer.deviceId, endpoint))
+            sendJson(res, 200, command.kind === 'detail' ? { ...result as object, origin, live: true } : result)
+          } catch (e) {
+            if (!(e instanceof TeamOwnerUnavailable)) throw e
+            const copy = command.kind === 'detail' && teams().replica.read(peer.deviceId, id, after)
+            if (copy) sendJson(res, 200, { ...copy, origin, live: false })
+            else sendJson(res, 503, { error: e.message })
+          }
+          return
         }
         if (sub === 'bridge/models' && req.method === 'PUT') {
           sendJson(res, 200, await teams().configure(await readJsonBody(req))); return
@@ -3170,7 +3201,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (!id) {
             const view = url.searchParams.get('view')
             const records = workspaceRecords()
-            sendJson(res, 200, { items: view === 'pending' || view === 'inbox' ? records.approvalInbox(view === 'pending') : records.list() })
+            sendJson(res, 200, { items: view === 'pending' || view === 'inbox' ? records.approvalInbox(view === 'pending') : records.list(),
+              ...(url.searchParams.get('cards') === '1' && { dismissed: records.dismissedApprovals() }) })
           } else {
             const version = url.searchParams.get('revision')
             const item = workspaceRecords().get(id, version ? Number(version) : undefined)

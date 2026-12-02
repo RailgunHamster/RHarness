@@ -22,14 +22,15 @@ function archivePreview(record: WorkspaceRecord, zh: boolean) {
 }
 export function useWorkspaceInbox(open: boolean) {
   const [items, setItems] = useState<RecordSummary[]>([])
+  const [dismissed, setDismissed] = useState<RecordSummary[]>([])
   const [error, setError] = useState('')
   const request = useRef(0)
   const refresh = useCallback(async () => {
     const token = ++request.current
     try {
-      const result = await standaloneFetch<{ items: RecordSummary[] }>('workspace?view=' + (open ? 'inbox' : 'pending'))
+      const result = await standaloneFetch<{ items: RecordSummary[]; dismissed?: RecordSummary[] }>('workspace?view=' + (open ? 'inbox' : 'pending') + '&cards=1')
       if (!Array.isArray(result.items)) throw new Error('Invalid workspace response')
-      if (token === request.current) { setItems(result.items); setError('') }
+      if (token === request.current) { setItems(result.items); setDismissed(result.dismissed ?? []); setError('') }
     } catch (err) { if (token === request.current) setError(String(err)) }
   }, [open])
   useEffect(() => {
@@ -44,7 +45,7 @@ export function useWorkspaceInbox(open: boolean) {
     document.addEventListener('visibilitychange', onVisible)
     return () => { active = false; request.current++; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible) }
   }, [refresh])
-  return { items, error, refresh }
+  return { items, dismissed, error, refresh }
 }
 
 export function WorkspaceApprovalButton({ count, lang, onClick }: { count: number; lang: Lang; onClick: () => void }) {
@@ -56,20 +57,20 @@ export function WorkspaceApprovalButton({ count, lang, onClick }: { count: numbe
   </Button>
 }
 
-export const WorkspaceApprovals = createContext<{ pending: RecordSummary[]; open: (id: string) => void } | null>(null)
+export const WorkspaceApprovals = createContext<{ cards: RecordSummary[]; open: (id: string) => void } | null>(null)
 
 export function useMessageApprovals(conversation: string, replies?: AssistantMessageInfo[]) {
-  const pending = useContext(WorkspaceApprovals)?.pending
+  const cards = useContext(WorkspaceApprovals)?.cards
   return useMemo(() => {
     const grouped = new Map<string, RecordSummary[]>()
-    if (!pending?.length) return grouped
+    if (!cards?.length) return grouped
     const anchors = new Map<string, string>()
-    for (const item of pending) {
+    for (const item of cards) {
       if (item.origin?.conversation === conversation) anchors.set(item.id, item.origin.messageId)
     }
     // A completed turn carries the exact tool receipt, including for proposals created before origin was recorded.
     if (replies) {
-      const assistantItems = pending.filter(item => item.owner === 'claw-assistant-main')
+      const assistantItems = cards.filter(item => item.owner === 'claw-assistant-main')
       const receiptTools = new Map(assistantItems.map(item => [item.id, item.tool === 'meeting_followup' ? 'meeting_propose_followup' : item.tool]))
       const tools = new Set(receiptTools.values())
       for (const msg of replies) {
@@ -90,7 +91,7 @@ export function useMessageApprovals(conversation: string, replies?: AssistantMes
         }
       }
     }
-    for (const item of pending) {
+    for (const item of cards) {
       const anchor = anchors.get(item.id)
       if (!anchor) continue
       const group = grouped.get(anchor)
@@ -98,17 +99,17 @@ export function useMessageApprovals(conversation: string, replies?: AssistantMes
       else grouped.set(anchor, [item])
     }
     return grouped
-  }, [pending, conversation, replies])
+  }, [cards, conversation, replies])
 }
 
 export function MessageApprovals({ items, lang, beforeOpen }: { items: RecordSummary[] | undefined; lang: Lang; beforeOpen?: () => void }) {
   const inbox = useContext(WorkspaceApprovals)
   if (!inbox || !items?.length) return null
   return <div className="dt-message-approvals">{items.map(item => <button type="button" key={item.id} className="dt-message-approval"
-    aria-haspopup="dialog" onClick={() => { beforeOpen?.(); inbox.open(item.id) }}>
-    <Icon name="review" size={18} />
-    <span><small>{lang === 'zh' ? '待你确认' : 'Approval needed'}</small><strong>{item.subject ?? item.title}</strong></span>
-    <b>{lang === 'zh' ? '查看并确认' : 'Review'} <Icon name="chevron-right" size={14} /></b>
+    data-state={item.state} aria-haspopup="dialog" onClick={() => { beforeOpen?.(); inbox.open(item.id) }}>
+    <Icon name={item.state === 'dismissed' ? 'history' : 'review'} size={18} />
+    <span><small>{item.state === 'dismissed' ? (lang === 'zh' ? '已取消' : 'Cancelled') : (lang === 'zh' ? '待你确认' : 'Approval needed')}</small><strong>{item.subject ?? item.title}</strong></span>
+    <b>{item.state === 'dismissed' ? (lang === 'zh' ? '查看详情' : 'Details') : (lang === 'zh' ? '查看并确认' : 'Review')} <Icon name="chevron-right" size={14} /></b>
   </button>)}</div>
 }
 

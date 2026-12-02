@@ -450,9 +450,11 @@ export class BridgeTeams {
   }
   message(id: string, text: string, messageId: string) {
     const t = this.get(id)
+    let inserted = false
     this.db.exec('BEGIN')
     try {
-      if (this.db.prepare('INSERT OR IGNORE INTO inputs VALUES(?,?)').run(id, messageId).changes) {
+      inserted = !!this.db.prepare('INSERT OR IGNORE INTO inputs VALUES(?,?)').run(id, messageId).changes
+      if (inserted) {
         const seq = this.event(t, 'user', 'message', text)
         t.pending.push({ id: messageId, text, seq })
         this.save(t)
@@ -462,7 +464,7 @@ export class BridgeTeams {
       this.db.exec('ROLLBACK')
       throw e
     }
-    this.schedule(t, true)
+    if (inserted) this.schedule(t, true)
   }
   pause(id: string, reason = '已暂停', failedTurn?: TurnContext) {
     const t = this.get(id)

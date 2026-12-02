@@ -48,6 +48,8 @@ it('keeps pending approvals ahead of recent history and drops reviewed revisions
   await records.decide(old.id, 1, true, async () => 'ok')
   expect(records.approvalInbox(true)).toEqual([])
   expect(records.approvalInbox(false).filter(item => item.state === 'review')).toEqual([])
+  for (let n = 0; n < 151; n++) records.save(draftInput.parse({ base: 0, title: 'More ' + n, text: '' }), 'worker')
+  expect(records.dismissedApprovals()).toMatchObject([{ id: newer.id, state: 'dismissed', subject: '本周例会' }])
 })
 
 it('orders shared-endpoint turns, removes a cancelled waiter and allows another endpoint to proceed', async () => {

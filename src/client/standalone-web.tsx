@@ -2630,8 +2630,8 @@ export function StandaloneRoot() {
   const [mdReaderTarget, setMdReaderTarget] = useState<{ path: string; line?: number }>()
   const [workspaceSelection, setWorkspaceSelection] = useState<string | null>(null)
   const inbox = useWorkspaceInbox(workspaceSelection !== null)
-  const approvals = useMemo(() => ({ pending: inbox.items.filter(item => item.state === 'review'), open: setWorkspaceSelection }), [inbox.items])
-  const pendingApprovals = approvals.pending
+  const pendingApprovals = useMemo(() => inbox.items.filter(item => item.state === 'review'), [inbox.items])
+  const approvals = useMemo(() => ({ cards: [...pendingApprovals, ...inbox.dismissed], open: setWorkspaceSelection }), [pendingApprovals, inbox.dismissed])
   const approvalButton = <WorkspaceApprovalButton count={pendingApprovals.length} lang={lang}
     onClick={() => setWorkspaceSelection(pendingApprovals[0]?.id ?? '')} />
   const [scheduleOpen, setScheduleOpen] = useState(false)

@@ -341,6 +341,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/teamwork-preflight.ts` | Read-only workspace discovery, handoff lookup and assignment ownership checks against Git snapshots |
 | `src/app/teamwork-replica.ts` | Incremental Teamwork history feed, legacy backfill and per-owner SQLite read replicas |
 | `src/app/teamwork-sync.ts` | Signed, bidirectional history exchange between paired devices |
+| `src/app/teamwork-control.ts` | Authenticated live conversation, per-role activity and thread actions routed to the executing node |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |
@@ -503,7 +504,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
 | `tests/bridge-team.spec.ts` | Bridge dispatch, version-bound independent audits, rework, recovery and role selection |
 | `tests/teamwork-sync.spec.ts` | Paired history backfill, pagination, reconnect, authorization and execution isolation |
-| `tests/teamwork-history-ui.spec.tsx` | Remote conversation discovery, read-only display and navigation to the owner |
+| `tests/teamwork-history-ui.spec.tsx` | Remote conversation discovery, in-place interaction, live role inspection and offline state |
 | `tests/conversations.spec.ts` | External conversation discovery, scope enforcement, pagination, formats and historical records |
 | `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |
 | `tests/standalone-events.spec.ts` | Incremental event cursors, live provider text/tool collectors, full-body trace snapshots, privacy, deduplication and session-isolated DSH log fallback |
