@@ -6,10 +6,26 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>RHarness.Assistant</AssemblyName>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(RHarnessSingleFile)' == 'true'">
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>None</DebugType>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
+  <!-- The JSON-lines protocol serializes concrete plugin and SDK response types at runtime. -->
+  <ItemGroup Condition="'$(RHarnessSingleFile)' == 'true'">
+    <TrimmerRootAssembly Include="RHarness.Assistant;RHarness.PluginSdk;Microsoft.Data.Sqlite;ZstdSharp;System.Text.Json;System.Net.Http.Json" />
+  </ItemGroup>
   <ItemGroup>
+    <Compile Include="../Shared/*.cs" />
+    <EmbeddedResource Include="../../../src/app/calendar-dates.json" LogicalName="calendar-dates.json" />
     <EmbeddedResource Include="UI/*" LogicalName="UI.%(Filename)%(Extension)" />
     <ProjectReference Include="../../sdk/RHarness.PluginSdk.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.9" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
   </ItemGroup>
 </Project>

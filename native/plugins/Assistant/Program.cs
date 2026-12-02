@@ -27,9 +27,7 @@ var state = Environment.GetEnvironmentVariable("RHARNESS_STATE_DIR")
 var database = Path.Combine(state, "orchestrator.sqlite");
 if (args is ["--discovery"] or ["--discovery", "--session-port", _])
 {
-    using var processor = args.Length == 3 ? SessionClient(args[2]) : null;
-    var news = new Discovery(state, processor,
-        token => VerifyNode(database, processor!, token));
+    var news = new Discovery(state);
     PluginHost.Run("news.discovery", news.Methods());
     return;
 }

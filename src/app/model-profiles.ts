@@ -2,6 +2,7 @@
  * Model Configuration Profiles (Preset 1, 2, 3) with Per-Role (`assistant`, `eval`, `executor`)
  * Multi-Window (N-Segment) Time-of-Day Scheduling and Workday / Holiday Distinction.
  */
+import calendarDates from './calendar-dates.json' with { type: 'json' }
 import type { RoleModelsSummary } from '../client/standalone-api.ts'
 
 export function isConfigurableProvider(provider: string, personalAssistant = false): boolean {
@@ -90,31 +91,8 @@ export interface CalendarDayStatus {
 }
 
 /** Built-in statutory holidays (China 2025-2026) in `YYYY-MM-DD`. */
-const CN_STATUTORY_HOLIDAYS = new Set<string>([
-  // 2025
-  '2025-01-01',
-  '2025-01-28', '2025-01-29', '2025-01-30', '2025-01-31', '2025-02-01', '2025-02-02', '2025-02-03', '2025-02-04',
-  '2025-04-04', '2025-04-05', '2025-04-06',
-  '2025-05-01', '2025-05-02', '2025-05-03', '2025-05-04', '2025-05-05',
-  '2025-05-31', '2025-06-01', '2025-06-02',
-  '2025-10-01', '2025-10-02', '2025-10-03', '2025-10-04', '2025-10-05', '2025-10-06', '2025-10-07', '2025-10-08',
-  // 2026
-  '2026-01-01', '2026-01-02', '2026-01-03',
-  '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-21', '2026-02-22', '2026-02-23',
-  '2026-04-04', '2026-04-05', '2026-04-06',
-  '2026-05-01', '2026-05-02', '2026-05-03', '2026-05-04', '2026-05-05',
-  '2026-06-19', '2026-06-20', '2026-06-21',
-  '2026-09-25', '2026-09-26', '2026-09-27',
-  '2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04', '2026-10-05', '2026-10-06', '2026-10-07',
-])
-
-/** Built-in statutory make-up workdays on weekends (China 2025-2026) in `YYYY-MM-DD`. */
-const CN_MAKEUP_WORKDAYS = new Set<string>([
-  // 2025
-  '2025-01-26', '2025-02-08', '2025-04-27', '2025-09-28', '2025-10-11',
-  // 2026
-  '2026-01-04', '2026-02-14', '2026-02-28', '2026-04-26', '2026-05-09', '2026-09-20', '2026-10-10',
-])
+const CN_STATUTORY_HOLIDAYS = new Set(calendarDates.holidays)
+const CN_MAKEUP_WORKDAYS = new Set(calendarDates.workdays)
 
 const WEEKDAY_NAMES_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 const WEEKDAY_NAMES_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']

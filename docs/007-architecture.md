@@ -360,6 +360,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/device-group.ts` | Decentralized ECDSA P-256 device group identity, multi-address discovery (LAN IP + hostname + Tailscale MagicDNS + Tailscale IP) and one-use invitation URI pairing |
 | `src/app/cluster-update-and-backup.ts` | Data-Center-authoritative cluster auto-update (`git bundle` + `lib/` SHA-256 envelope, dirty-tree protection, drain-before-restart exit code `75`) and Data-Center portable backup, 14-slot rolling snapshots and `merge`/`replace` restore (including sticker binaries) |
 | `src/app/model-profiles.ts` | Named model configuration presets (Profile 1, 2, 3) with per-role N-segment time-of-day scheduling |
+| `src/app/calendar-dates.json` | Shared holiday and adjusted workday dates for the Node and C# role selectors |
 | `src/app/memory-plugin.ts` | First-class Cordis/DSH plugin host and native SQLite Long-Term Memory plugin (`memory_save`, `memory_search`, `memory_list`, `memory_delete` and pinned prompt injection) |
 | `src/app/claw-assistant.ts` | Claw Personal Assistant plugin (`@rharness/plugin-claw-assistant`) and one-way verbatim handoff bridge to the Engineering Eval engine with independent refusal right |
 | `src/app/assistant-persona-and-ambient.ts` | Personal-Assistant-only Persona/Sticker/Learning/Ambient plugin (`@rharness/plugin-assistant-persona-ambient`): persona presets & prompt, kaomoji bank, `~/.rharness/stickers` gallery, auto-applied persona learnings, lunar/solar-term rhythm, Open-Meteo home-city weather and RSS news briefs, plus Assistant-only management tools |
@@ -420,6 +421,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores, execution sessions and Teamwork |
+| `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/bridge-team.tsx` | Bridge chat, model settings and assignment audit history |
 | `src/client/team-project-picker.tsx` | Browse the current Teamwork node’s directories and select a committed Git working tree |

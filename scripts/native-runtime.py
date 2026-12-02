@@ -3,6 +3,8 @@ import argparse
 import concurrent.futures
 from contextlib import contextmanager
 import hashlib
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import urllib.error
 import urllib.request
 
@@ -29,10 +32,22 @@ BASE = "/orchestrator/standalone/"
 
 
 def build():
+    build_drivers()
     subprocess.run(["cargo", "build", "--workspace", "--locked"], cwd=NATIVE, check=True)
     for name in ["EventReader", "ModelProfiles", "Assistant"]:
         subprocess.run(["dotnet", "build", f"plugins/{name}/{name}.csproj", "-c", "Release", "--nologo"],
                        cwd=NATIVE, check=True)
+    install_drivers(ASSISTANT.parent)
+
+
+def build_drivers():
+    subprocess.run(["pnpm.cmd" if WINDOWS else "pnpm", "exec", "tsdown", "--config", "native/drivers/tsdown.config.ts"],
+                   cwd=ROOT, check=True)
+
+
+def install_drivers(destination):
+    (destination / "drivers").mkdir(exist_ok=True)
+    shutil.copy2(ROOT / ".artifacts/native-drivers/evaluate.mjs", destination / "drivers/evaluate.mjs")
 
 
 def plugin(program, revision, native=False, args=()):
@@ -43,7 +58,7 @@ def plugin(program, revision, native=False, args=()):
 def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_app=APP, chat_app=ASSISTANT):
     temp = path.with_suffix(".tmp")
     models = {"id": "models.profiles", "revision": "1", "program": str(models_app), "routes": {
-        BASE + "native/model-profiles": "models.configured"}}
+        BASE + "native/model-profiles": "models.configured", BASE + "native/model-profiles/active": "models.active"}}
     ingress = {"id": "assistant.event-ingress", "revision": "1", "program": str(event_app),
                "args": ["--publish"], "routes": {"POST " + BASE + "assistant/events": "events.publish"}}
     chat_route = BASE + "native/assistant/messages"
@@ -64,8 +79,8 @@ def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_ap
                  "routes": {BASE + "workspace": "workspace.read", save: "workspace.save",
                             "POST " + BASE + "workspace/decide": "workspace.decide"},
                  "bodyLimits": {save: 1024 * 1024}}
-    discovery = {"id": "news.discovery", "revision": "1", "program": str(chat_app),
-                 "args": ["--discovery"] + (["--session-port", str(session_port)] if session_port else []),
+    discovery = {"id": "news.discovery", "revision": "2", "program": str(chat_app),
+                 "args": ["--discovery"], "lifecycle": True,
                  "routes": {BASE + "discovery": "discovery.status", BASE + "discovery/config": "discovery.settings",
                             "POST " + BASE + "discovery/config": "discovery.configure",
                             "POST " + BASE + "discovery/inspect": "discovery.inspect",
@@ -81,6 +96,7 @@ def pack(destination, session_port):
     if destination.exists():
         raise FileExistsError(f"Choose a new release directory: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    build_drivers()
     subprocess.run(["cargo", "build", "--release", "--workspace", "--locked"], cwd=NATIVE, check=True)
     release = NATIVE / "target/release"
     with tempfile.TemporaryDirectory(prefix="rh-package-", dir=destination.parent) as staging:
@@ -92,6 +108,7 @@ def pack(destination, session_port):
                             "--use-current-runtime", "--self-contained", "false", "--artifacts-path",
                             Path(staging) / "build", "-o", root / name],
                            cwd=NATIVE, check=True)
+        install_drivers(root / "Assistant")
         (root / "abi").mkdir()
         shutil.copy2(release / DLL.name, root / "abi" / DLL.name)
         event_app = Path("EventReader") / APP.name
@@ -204,6 +221,103 @@ def verify_session():
         print("PASS: a normal assistant turn retained its driver, message ID and reply across a C# reload; mismatched nodes refused dispatch.")
 
 
+def verify_discovery():
+    entered = threading.Event()
+    release = threading.Event()
+    conversations, queries = [], []
+    today = datetime.now(timezone.utc).isoformat()
+
+    class Driver(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, payload):
+            raw = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            assert self.path == "/api/chat"
+            if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                chunks = []
+                while (size := int(self.rfile.readline().split(b";")[0].strip(), 16)):
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline()
+                self.rfile.readline()
+                raw = b"".join(chunks)
+            else:
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(raw)
+            assert request["model"] == "fixture" and not request.get("tools")
+            supplied = json.loads(request["messages"][-1]["content"])
+            conversations.append(supplied)
+            if "history" in supplied:
+                entered.set()
+                assert release.wait(14)
+                result = {"topics": [{"query": "Fixture update", "why": "Recent tooling change"}]}
+            else:
+                result = {"picks": [{"index": 0, "event": "fixture-update", "evidence": "supports offline projects",
+                                     "reason": "Matches the current project", "nextStep": "Try the release"}]}
+            self.reply({"message": {"content": json.dumps(result)}})
+
+        def do_GET(self):
+            queries.append(self.path)
+            self.reply({"results": [{"title": "Fixture supports offline projects", "content": "Fixture supports offline projects",
+                                     "url": "https://fixture.example/update", "publishedDate": today}]})
+
+    with tempfile.TemporaryDirectory(prefix="rh-independent-discovery-") as folder, ThreadingHTTPServer(("127.0.0.1", 0), Driver) as fixture:
+        threading.Thread(target=fixture.serve_forever, daemon=True).start()
+        state = Path(folder)
+        profile = state / "profile.json"
+        sources = state / "transcripts"
+        sources.mkdir()
+        record = {"role": "user", "at": today, "text": "Follow offline Fixture releases.\npassword: not-for-the-model"}
+        (sources / "chat.jsonl").write_text(json.dumps(record), encoding="utf-8")
+        with sqlite3.connect(state / "orchestrator.sqlite") as db:
+            db.execute("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            model = {"eval": {"defaultModel": {"provider": "ollama-local", "model": "fixture"}}, "id": "test"}
+            db.execute("INSERT INTO kv VALUES(?,?)", ("model-profiles-config", json.dumps({"activeProfileId":"test","profiles":[model]})))
+        db.close()
+        endpoint = "http://127.0.0.1:" + str(fixture.server_port)
+        env = dict(os.environ, RHARNESS_OLLAMA_URL=endpoint, SEARXNG_URL=endpoint, TAVILY_API_KEY="",
+                   RHARNESS_PROACTIVE_DISCOVERY="0")
+        write_profile(profile, plugin(APP, "1"))
+        try:
+            with supervised([HOST, profile, state, "0", "--parent-stdin"], env=env, stdout=subprocess.PIPE, text=True) as kernel:
+                url = kernel.stdout.readline().strip()
+                initial = read(url, "discovery/config")
+                selected = dict(initial["sources"], enabled=True, notify=True, includePersonalAssistant=False,
+                                platforms=[{"provider":"custom", "format":"messages", "root":str(sources)}])
+                read(url, "discovery/config", body={"revision":initial["revision"], "sources":selected})
+                read(url, "discovery/run", body={})
+                assert entered.wait(8), read(url, "discovery")
+                manifest = json.loads(profile.read_text())
+                target = next(p for p in manifest["plugins"] if p["id"] == "news.discovery")
+                target["revision"] = "3"
+                temp = profile.with_suffix(".next")
+                temp.write_text(json.dumps(manifest))
+                temp.replace(profile)
+                until(lambda: any(p["id"] == "news.discovery" and p["revision"] == "3"
+                                  for p in read(url, "native/status")["plugins"]))
+                assert read(url, "discovery/run", body={})["running"]
+                release.set()
+                until(lambda: not read(url, "discovery")["running"])
+                result = read(url, "discovery")
+                assert len(result["candidates"]) == 1, result
+                assert len(queries) == 1 and len(conversations) == 2
+                assert conversations[0] == {"history":["Follow offline Fixture releases."]}
+                with sqlite3.connect(state / "orchestrator.sqlite") as db:
+                    assert len(json.loads(db.execute("SELECT value FROM kv WHERE key='clawfeed-plugin-notifications'").fetchone()[0])) == 1
+                db.close()
+        finally:
+            release.set()
+            fixture.shutdown()
+    print("PASS: C# completed a discovery scan through local model and search drivers across a live replacement, exactly once.")
+
+
 def verify():
     with tempfile.TemporaryDirectory(prefix="rh-native-") as folder:
         state = Path(folder)
@@ -228,7 +342,7 @@ def verify():
         try:
             url = process.stdout.readline().strip()
             assert url.startswith("http://127.0.0.1:")
-            assert not read(url, "discovery")["processorAvailable"] and not read(url, "discovery/config")["processorAvailable"]
+            assert read(url, "discovery")["processorAvailable"] and read(url, "discovery/config")["processorAvailable"]
             (state / "example-notes").mkdir()
             from urllib.parse import quote
             assert "example-notes" in [d["name"] for d in read(url, "bridge/directories?path=" + quote(str(state)))["folders"]]
@@ -268,6 +382,7 @@ def verify():
             assert not inbox["items"] and inbox["dismissed"][0]["origin"]["messageId"] == "m1" and not inbox["canApprove"]
             profiles = read(url, "native/model-profiles")
             assert profiles["activeProfileId"] == "home" and profiles["selections"][0]["provider"] == "existing-account"
+            assert read(url, "native/model-profiles/active")["assistant"]["model"] == "existing-model"
             assert "should-never-leave-node" not in json.dumps(profiles)
             try:
                 read(url, "assistant/events", {})
@@ -358,6 +473,7 @@ def main():
     build()
     if args.action == "check":
         verify()
+        verify_discovery()
         verify_session()
     elif args.action == "serve":
         if not args.state_dir or not args.state_dir.is_dir():
