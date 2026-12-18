@@ -30,6 +30,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statfsSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -50,8 +51,15 @@ import {
   type StickerRecord,
 } from './assistant-persona-and-ambient.ts'
 import type { AssistantContextConfig, AssistantStoredMessage } from './claw-assistant.ts'
+import {
+  DEFAULT_RHARNESS_CONFIG,
+  type DataCenterBackupAutoSchema,
+  type DataCenterBackupIncludeConfig,
+  type DataCenterBackupRetentionConfig,
+} from './layered-config.ts'
 import type { MemoryEntry, PluginRegistryState } from './memory-plugin.ts'
 import type { ModelProfilesConfig } from './model-profiles.ts'
+import type { z } from 'zod'
 
 /** Dedicated worker exit code instructing the singleton supervisor (or systemd) to respawn immediately after an update. */
 export const UPDATE_RESTART_EXIT_CODE = 75
@@ -282,7 +290,7 @@ export function getDataCenterReleasePaths(stateDir: string): { dir: string; mani
   }
 }
 
-export function saveReleaseOnDataCenter(stateDir: string, packageGz: Buffer): ClusterReleaseManifest {
+export function saveReleaseOnDataCenter(stateDir: string, packageGz: Buffer, keepPrevious = 1): ClusterReleaseManifest {
   const verified = unpackAndVerifyClusterRelease(packageGz)
   const paths = getDataCenterReleasePaths(stateDir)
   mkdirSync(paths.dir, { recursive: true })
@@ -294,10 +302,11 @@ export function saveReleaseOnDataCenter(stateDir: string, packageGz: Buffer): Cl
   renameSync(tmpPkg, packagePath)
   writeFileSync(tmpManifest, JSON.stringify({ manifest: verified.manifest, digest }), 'utf8')
   renameSync(tmpManifest, paths.manifestPath)
-  // The manifest pointer is committed before retiring obsolete packages. Keep one fallback for an in-flight reader.
+  // The manifest pointer is committed before retiring obsolete packages. Keep `keepPrevious` fallback(s) for in-flight readers.
+  const keepCount = Math.max(0, Math.floor(keepPrevious))
   const old = readdirSync(paths.dir).filter(name => /^[a-f0-9]{64}\.pkg\.gz$/.test(name) && name !== digest + '.pkg.gz')
     .sort((a,b) => statSync(join(paths.dir,b)).mtimeMs - statSync(join(paths.dir,a)).mtimeMs)
-  for (const name of old.slice(1)) {
+  for (const name of old.slice(keepCount)) {
     try { rmSync(join(paths.dir,name)) } catch { /* An existing reader may still hold the file on Windows. */ }
   }
   return verified.manifest
@@ -444,11 +453,31 @@ export interface DataCenterSnapshotMeta {
   reason: DataCenterBackupPayload['reason']
   sizeBytes: number
   sha256: string
+  payloadSha256?: string
   summary: DataCenterBackupSummary
 }
 
-export function getDataCenterBackupDir(stateDir: string): string {
+export function getDataCenterBackupDir(stateDir: string, customDir?: string | null): string {
+  const trimmed = customDir?.trim()
+  if (trimmed) return resolve(trimmed)
   return join(resolve(stateDir), 'datacenter-backups')
+}
+
+export function getFreeDiskSpaceMb(targetDir: string): number | null {
+  try {
+    let probe = resolve(targetDir)
+    while (!existsSync(probe)) {
+      const parent = dirname(probe)
+      if (parent === probe) break
+      probe = parent
+    }
+    const st = statfsSync(probe)
+    const availBytes = Number(st.bavail) * Number(st.bsize)
+    if (!Number.isFinite(availBytes) || availBytes < 0) return null
+    return Math.round((availBytes / (1024 * 1024)) * 10) / 10
+  } catch {
+    return null
+  }
 }
 
 /** Builds a gzipped `.rhbak.gz` portable backup archive from the live Data Center stores + sticker files. */
@@ -470,28 +499,61 @@ export function createDataCenterBackupArchive(input: {
   selfImprovingLearnings?: unknown[]
   workspace?: WorkspaceArchive
   stickers: StickerRecord[]
+  include?: Partial<DataCenterBackupIncludeConfig>
+  compressionLevel?: number
   now?: Date
-}): { payload: DataCenterBackupPayload; archiveGz: Buffer; sha256: string } {
+}): { payload: DataCenterBackupPayload; archiveGz: Buffer; sha256: string; payloadSha256: string } {
   const now = input.now ?? new Date()
+  const inc: DataCenterBackupIncludeConfig = {
+    ...DEFAULT_RHARNESS_CONFIG.backup.datacenter.include,
+    ...(input.include ?? {}),
+  }
+  const keptStickers = inc.stickers ? input.stickers : []
   const stickerFiles: { fileName: string; dataB64: string }[] = []
-  const seenFiles = new Set<string>()
-  for (const s of input.stickers) {
-    if (!s.fileName || seenFiles.has(s.fileName)) continue
-    const bytes = readStickerFile(s)
-    if (bytes) {
-      seenFiles.add(s.fileName)
-      stickerFiles.push({ fileName: s.fileName, dataB64: bytes.toString('base64') })
+  if (inc.stickers && inc.stickerFiles) {
+    const seenFiles = new Set<string>()
+    for (const s of keptStickers) {
+      if (!s.fileName || seenFiles.has(s.fileName)) continue
+      const bytes = readStickerFile(s)
+      if (bytes) {
+        seenFiles.add(s.fileName)
+        stickerFiles.push({ fileName: s.fileName, dataB64: bytes.toString('base64') })
+      }
     }
   }
+  const keptPersonaLearnings = inc.personaLearnings ? input.personaLearnings : []
+  const keptAmbient = inc.ambient
+    ? input.ambientConfig
+    : normalizeAssistantAmbientConfig({ ...input.ambientConfig, residentAddresses: [] })
+  const keptMemories = inc.memories ? input.memories : []
+  const keptMessages = inc.assistantMessages ? input.assistantMessages : []
   const summary: DataCenterBackupSummary = {
-    residentAddressCount: input.ambientConfig.residentAddresses.length,
-    memoryCount: input.memories.length,
-    assistantMessageCount: input.assistantMessages.length,
-    personaLearningCount: input.personaLearnings.length,
-    stickerCount: input.stickers.length,
+    residentAddressCount: keptAmbient.residentAddresses.length,
+    memoryCount: keptMemories.length,
+    assistantMessageCount: keptMessages.length,
+    personaLearningCount: keptPersonaLearnings.length,
+    stickerCount: keptStickers.length,
     stickerFileCount: stickerFiles.length,
     includesSecrets: input.includesSecrets,
   }
+  const data: DataCenterBackupPayload['data'] = {
+    personaConfig: inc.persona ? input.personaConfig : normalizeAssistantPersonaConfig({}),
+    personaLearnings: keptPersonaLearnings,
+    ambientConfig: keptAmbient,
+    ...(input.includesSecrets && input.amapApiKey ? { amapApiKey: input.amapApiKey } : {}),
+    memories: keptMemories,
+    ...(inc.workspace && input.workspace ? { workspace: input.workspace } : {}),
+    assistantMessages: keptMessages,
+    ...(inc.assistantContextConfig && input.assistantContextConfig ? { assistantContextConfig: input.assistantContextConfig } : {}),
+    ...(inc.modelProfiles && input.modelProfiles ? { modelProfiles: input.modelProfiles } : {}),
+    ...(inc.pluginState && input.pluginState ? { pluginState: input.pluginState } : {}),
+    ...(inc.clawfeedItems && input.clawfeedItems ? { clawfeedItems: input.clawfeedItems } : {}),
+    ...(inc.losslessDag && input.losslessDag !== undefined ? { losslessDag: input.losslessDag } : {}),
+    ...(inc.selfImprovingLearnings && input.selfImprovingLearnings ? { selfImprovingLearnings: input.selfImprovingLearnings } : {}),
+    stickers: keptStickers,
+    stickerFiles,
+  }
+  const payloadSha256 = sha256Hex(JSON.stringify(data))
   const payload: DataCenterBackupPayload = {
     version: 1,
     createdAt: now.toISOString(),
@@ -499,26 +561,11 @@ export function createDataCenterBackupArchive(input: {
     sourceDeviceName: input.sourceDeviceName,
     includesSecrets: input.includesSecrets,
     summary,
-    data: {
-      personaConfig: input.personaConfig,
-      personaLearnings: input.personaLearnings,
-      ambientConfig: input.ambientConfig,
-      ...(input.includesSecrets && input.amapApiKey ? { amapApiKey: input.amapApiKey } : {}),
-      memories: input.memories,
-      ...(input.workspace ? { workspace: input.workspace } : {}),
-      assistantMessages: input.assistantMessages,
-      ...(input.assistantContextConfig ? { assistantContextConfig: input.assistantContextConfig } : {}),
-      ...(input.modelProfiles ? { modelProfiles: input.modelProfiles } : {}),
-      ...(input.pluginState ? { pluginState: input.pluginState } : {}),
-      ...(input.clawfeedItems ? { clawfeedItems: input.clawfeedItems } : {}),
-      ...(input.losslessDag !== undefined ? { losslessDag: input.losslessDag } : {}),
-      ...(input.selfImprovingLearnings ? { selfImprovingLearnings: input.selfImprovingLearnings } : {}),
-      stickers: input.stickers,
-      stickerFiles,
-    },
+    data,
   }
-  const archiveGz = gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'))
-  return { payload, archiveGz, sha256: sha256Hex(archiveGz) }
+  const level = Math.max(0, Math.min(9, Math.round(input.compressionLevel ?? 6)))
+  const archiveGz = gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'), { level })
+  return { payload, archiveGz, sha256: sha256Hex(archiveGz), payloadSha256 }
 }
 
 /** Parses and validates a `.rhbak.gz` (or plain JSON) backup archive buffer. */
@@ -532,17 +579,268 @@ export function parseDataCenterBackupArchive(raw: Buffer): DataCenterBackupPaylo
   return parsed
 }
 
-/** Writes a rolling snapshot into `<stateDir>/datacenter-backups/` and prunes snapshots beyond `MAX_ROLLING_BACKUPS`. */
+export interface BackupPruneCandidate {
+  snapshot: DataCenterSnapshotMeta
+  rule: string
+}
+
+export interface BackupPrunePlan {
+  keep: DataCenterSnapshotMeta[]
+  remove: BackupPruneCandidate[]
+  protectedFiles: string[]
+  totalBytesBefore: number
+  totalBytesAfter: number
+  freeDiskMb: number | null
+}
+
+function isoWeekKey(d: Date): string {
+  const tmp = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()))
+  const day = tmp.getUTCDay() || 7
+  tmp.setUTCDate(tmp.getUTCDate() + 4 - day)
+  const yearStart = new Date(Date.UTC(tmp.getUTCFullYear(), 0, 1))
+  const weekNo = Math.ceil((((tmp.getTime() - yearStart.getTime()) / 86_400_000) + 1) / 7)
+  return `${tmp.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`
+}
+
+function reasonRuleFor(reason: DataCenterBackupPayload['reason'], retention: DataCenterBackupRetentionConfig) {
+  if (reason === 'manual-snapshot') return retention.byReason.manualSnapshot
+  if (reason === 'pre-import') return retention.byReason.preImport
+  return retention.byReason.autoDaily
+}
+
+/** Computes a deterministic, non-destructive retention pruning plan without touching disk. */
+export function planDataCenterBackupPruning(
+  snapshots: readonly DataCenterSnapshotMeta[],
+  retention: DataCenterBackupRetentionConfig,
+  options?: { now?: Date; freeDiskMb?: number | null },
+): BackupPrunePlan {
+  const nowMs = (options?.now ?? new Date()).getTime()
+  const sorted = [...snapshots].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+  const totalBytesBefore = sorted.reduce((acc, s) => acc + s.sizeBytes, 0)
+  const floorCount = Math.max(0, retention.keepAtLeast)
+  const floorSet = new Set(sorted.slice(0, floorCount).map(s => s.fileName))
+  const protectedSet = new Set<string>()
+  const removed = new Map<string, string>()
+
+  // 1. Per-reason rules (`byReason.*`): maxCount, maxAgeDays, and protected flag
+  const perReasonCounts = new Map<string, number>()
+  for (const snap of sorted) {
+    const rule = reasonRuleFor(snap.reason, retention)
+    if (rule.protected) protectedSet.add(snap.fileName)
+    const count = (perReasonCounts.get(snap.reason) ?? 0) + 1
+    perReasonCounts.set(snap.reason, count)
+    if (floorSet.has(snap.fileName)) continue
+
+    if (rule.maxCount !== null && count > rule.maxCount) {
+      removed.set(snap.fileName, `byReason.${snap.reason}.maxCount(${rule.maxCount})`)
+      continue
+    }
+    if (rule.maxAgeDays !== null) {
+      const createdMs = Date.parse(snap.createdAt)
+      if (Number.isFinite(createdMs) && nowMs - createdMs > rule.maxAgeDays * 86_400_000) {
+        removed.set(snap.fileName, `byReason.${snap.reason}.maxAgeDays(${rule.maxAgeDays})`)
+      }
+    }
+  }
+
+  // 2. Optional GFS (Grandfather-Father-Son) tiered retention for unprotected snapshots
+  if (retention.gfs.enabled) {
+    const gfsKept = new Set<string>()
+    const hourBuckets = new Set<string>()
+    const dayBuckets = new Set<string>()
+    const weekBuckets = new Set<string>()
+    const monthBuckets = new Set<string>()
+
+    for (const snap of sorted) {
+      if (removed.has(snap.fileName) || protectedSet.has(snap.fileName)) continue
+      const d = new Date(snap.createdAt)
+      if (Number.isNaN(d.getTime())) continue
+      const hKey = d.toISOString().slice(0, 13)
+      const dKey = d.toISOString().slice(0, 10)
+      const wKey = isoWeekKey(d)
+      const mKey = d.toISOString().slice(0, 7)
+
+      let selected = false
+      if (retention.gfs.keepHourly > 0 && !hourBuckets.has(hKey) && hourBuckets.size < retention.gfs.keepHourly) {
+        hourBuckets.add(hKey)
+        selected = true
+      }
+      if (retention.gfs.keepDaily > 0 && !dayBuckets.has(dKey) && dayBuckets.size < retention.gfs.keepDaily) {
+        dayBuckets.add(dKey)
+        selected = true
+      }
+      if (retention.gfs.keepWeekly > 0 && !weekBuckets.has(wKey) && weekBuckets.size < retention.gfs.keepWeekly) {
+        weekBuckets.add(wKey)
+        selected = true
+      }
+      if (retention.gfs.keepMonthly > 0 && !monthBuckets.has(mKey) && monthBuckets.size < retention.gfs.keepMonthly) {
+        monthBuckets.add(mKey)
+        selected = true
+      }
+      if (selected || floorSet.has(snap.fileName)) gfsKept.add(snap.fileName)
+    }
+
+    for (const snap of sorted) {
+      if (removed.has(snap.fileName) || protectedSet.has(snap.fileName) || floorSet.has(snap.fileName)) continue
+      if (!gfsKept.has(snap.fileName)) {
+        removed.set(snap.fileName, 'gfs-unbucketed')
+      }
+    }
+  }
+
+  // 3. Global maxAgeDays for unprotected snapshots
+  if (retention.maxAgeDays !== null) {
+    const maxAgeMs = retention.maxAgeDays * 86_400_000
+    for (const snap of sorted) {
+      if (removed.has(snap.fileName) || protectedSet.has(snap.fileName) || floorSet.has(snap.fileName)) continue
+      const createdMs = Date.parse(snap.createdAt)
+      if (Number.isFinite(createdMs) && nowMs - createdMs > maxAgeMs) {
+        removed.set(snap.fileName, `retention.maxAgeDays(${retention.maxAgeDays})`)
+      }
+    }
+  }
+
+  // 4. Global maxTotalCount (counts unprotected snapshots so protected manual snapshots never starve auto-daily)
+  if (retention.maxTotalCount !== null) {
+    let unprotectedKept = 0
+    for (const snap of sorted) {
+      if (removed.has(snap.fileName) || protectedSet.has(snap.fileName)) continue
+      unprotectedKept++
+      if (unprotectedKept > retention.maxTotalCount && !floorSet.has(snap.fileName)) {
+        removed.set(snap.fileName, `retention.maxTotalCount(${retention.maxTotalCount})`)
+      }
+    }
+  }
+
+  // 5. Global maxTotalMb (evict oldest removable snapshots until total footprint <= budget)
+  if (retention.maxTotalMb !== null) {
+    const budgetBytes = retention.maxTotalMb * 1024 * 1024
+    let currentBytes = sorted.filter(s => !removed.has(s.fileName)).reduce((acc, s) => acc + s.sizeBytes, 0)
+    for (let i = sorted.length - 1; i >= 0 && currentBytes > budgetBytes; i--) {
+      const snap = sorted[i]!
+      if (removed.has(snap.fileName) || protectedSet.has(snap.fileName) || floorSet.has(snap.fileName)) continue
+      removed.set(snap.fileName, `retention.maxTotalMb(${retention.maxTotalMb})`)
+      currentBytes -= snap.sizeBytes
+    }
+  }
+
+  // 6. Global minFreeDiskMb (if disk free space is below threshold, evict oldest removable snapshots to reclaim space)
+  const freeDiskMb = options?.freeDiskMb ?? null
+  if (retention.minFreeDiskMb !== null && freeDiskMb !== null && freeDiskMb < retention.minFreeDiskMb) {
+    let neededBytes = (retention.minFreeDiskMb - freeDiskMb) * 1024 * 1024
+    for (let i = sorted.length - 1; i >= 0 && neededBytes > 0; i--) {
+      const snap = sorted[i]!
+      if (removed.has(snap.fileName) || protectedSet.has(snap.fileName) || floorSet.has(snap.fileName)) continue
+      removed.set(snap.fileName, `retention.minFreeDiskMb(${retention.minFreeDiskMb})`)
+      neededBytes -= snap.sizeBytes
+    }
+  }
+
+  const keep = sorted.filter(s => !removed.has(s.fileName))
+  const removeList: BackupPruneCandidate[] = sorted
+    .filter(s => removed.has(s.fileName))
+    .map(snapshot => ({ snapshot, rule: removed.get(snapshot.fileName)! }))
+  const totalBytesAfter = keep.reduce((acc, s) => acc + s.sizeBytes, 0)
+
+  return {
+    keep,
+    remove: removeList,
+    protectedFiles: [...protectedSet],
+    totalBytesBefore,
+    totalBytesAfter,
+    freeDiskMb,
+  }
+}
+
+/** Evaluates whether an automatic backup is due under `auto` schedule config (interval + optional dailyAt HH:MM). */
+export function shouldRunAutoDailyBackup(
+  snapshots: readonly DataCenterSnapshotMeta[],
+  auto: z.infer<typeof DataCenterBackupAutoSchema>,
+  now = new Date(),
+): { due: boolean; reason: string } {
+  if (!auto.enabled) return { due: false, reason: 'auto-disabled' }
+  const latestAuto = snapshots.find(s => s.reason === 'auto-daily' || s.reason === 'manual-snapshot')
+  if (!latestAuto) return { due: true, reason: 'no-previous-snapshot' }
+  const latestMs = Date.parse(latestAuto.createdAt)
+  if (!Number.isFinite(latestMs)) return { due: true, reason: 'invalid-last-timestamp' }
+
+  if (auto.dailyAt) {
+    const [hh, mm] = auto.dailyAt.split(':').map(Number)
+    const todayTarget = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0)
+    const targetMs = now.getTime() >= todayTarget.getTime()
+      ? todayTarget.getTime()
+      : todayTarget.getTime() - 86_400_000
+    if (latestMs < targetMs) {
+      return { due: true, reason: `dailyAt(${auto.dailyAt})` }
+    }
+    return { due: false, reason: `already-backed-up-after-${auto.dailyAt}` }
+  }
+
+  if (now.getTime() - latestMs >= auto.intervalMs) {
+    return { due: true, reason: `intervalMs(${auto.intervalMs})` }
+  }
+  return { due: false, reason: 'within-interval' }
+}
+
+function legacyNumberToRetention(maxKeep: number): DataCenterBackupRetentionConfig {
+  return {
+    maxTotalCount: Math.max(1, Math.floor(maxKeep)),
+    maxAgeDays: null,
+    maxTotalMb: null,
+    minFreeDiskMb: null,
+    keepAtLeast: 0,
+    byReason: {
+      autoDaily: { maxCount: null, maxAgeDays: null, protected: false },
+      manualSnapshot: { maxCount: null, maxAgeDays: null, protected: false },
+      preImport: { maxCount: null, maxAgeDays: null, protected: false },
+    },
+    gfs: {
+      enabled: false,
+      keepHourly: 24,
+      keepDaily: 14,
+      keepWeekly: 8,
+      keepMonthly: 12,
+    },
+  }
+}
+
+/** Runs retention pruning against the backup directory (supports `dryRun: true` to preview deletions safely). */
+export function pruneDataCenterRollingSnapshots(
+  stateDir: string,
+  retention: DataCenterBackupRetentionConfig | number = DEFAULT_RHARNESS_CONFIG.backup.datacenter.retention,
+  options?: { backupDir?: string | null; dryRun?: boolean; now?: Date },
+): BackupPrunePlan {
+  const dir = getDataCenterBackupDir(stateDir, options?.backupDir)
+  const policy = typeof retention === 'number' ? legacyNumberToRetention(retention) : retention
+  const snapshots = listDataCenterRollingSnapshots(stateDir, options?.backupDir)
+  const freeDiskMb = policy.minFreeDiskMb !== null ? getFreeDiskSpaceMb(dir) : null
+  const plan = planDataCenterBackupPruning(snapshots, policy, {
+    ...(options?.now ? { now: options.now } : {}),
+    freeDiskMb,
+  })
+  if (!options?.dryRun) {
+    for (const item of plan.remove) {
+      const prefix = item.snapshot.fileName.replace(/\.rhbak\.gz$/, '')
+      try { rmSync(join(dir, item.snapshot.fileName), { force: true }) } catch {}
+      try { rmSync(join(dir, `${prefix}.meta.json`), { force: true }) } catch {}
+    }
+  }
+  return plan
+}
+
+/** Writes a rolling snapshot into the configured backup dir and applies retention pruning. */
 export function writeDataCenterRollingSnapshot(
   stateDir: string,
   archiveGz: Buffer,
   payload: DataCenterBackupPayload,
-  maxKeep = MAX_ROLLING_BACKUPS,
+  maxKeepOrRetention: number | DataCenterBackupRetentionConfig = MAX_ROLLING_BACKUPS,
+  options?: { backupDir?: string | null; filePrefix?: string; payloadSha256?: string; now?: Date },
 ): DataCenterSnapshotMeta {
-  const dir = getDataCenterBackupDir(stateDir)
+  const dir = getDataCenterBackupDir(stateDir, options?.backupDir)
   mkdirSync(dir, { recursive: true })
   const safeTs = payload.createdAt.replace(/[:.]/g, '-')
-  const baseName = `rharness-${payload.reason}-${safeTs}`
+  const prefix = (options?.filePrefix || 'rharness').replace(/[^a-zA-Z0-9._-]/g, '-')
+  const baseName = `${prefix}-${payload.reason}-${safeTs}`
   const gzName = `${baseName}.rhbak.gz`
   const metaName = `${baseName}.meta.json`
   const sha256 = sha256Hex(archiveGz)
@@ -552,23 +850,22 @@ export function writeDataCenterRollingSnapshot(
     reason: payload.reason,
     sizeBytes: archiveGz.length,
     sha256,
+    ...(options?.payloadSha256 ? { payloadSha256: options.payloadSha256 } : {}),
     summary: payload.summary,
   }
   writeFileSync(join(dir, gzName), archiveGz)
   writeFileSync(join(dir, metaName), JSON.stringify(meta, null, 2), 'utf8')
 
-  // Prune oldest snapshots beyond `maxKeep`
-  const all = listDataCenterRollingSnapshots(stateDir)
-  for (const old of all.slice(maxKeep)) {
-    const prefix = old.fileName.replace(/\.rhbak\.gz$/, '')
-    try { rmSync(join(dir, old.fileName), { force: true }) } catch {}
-    try { rmSync(join(dir, `${prefix}.meta.json`), { force: true }) } catch {}
-  }
+  pruneDataCenterRollingSnapshots(stateDir, maxKeepOrRetention, {
+    backupDir: options?.backupDir,
+    dryRun: false,
+    ...(options?.now ? { now: options.now } : {}),
+  })
   return meta
 }
 
-export function listDataCenterRollingSnapshots(stateDir: string): DataCenterSnapshotMeta[] {
-  const dir = getDataCenterBackupDir(stateDir)
+export function listDataCenterRollingSnapshots(stateDir: string, customDir?: string | null): DataCenterSnapshotMeta[] {
+  const dir = getDataCenterBackupDir(stateDir, customDir)
   if (!existsSync(dir)) return []
   const out: DataCenterSnapshotMeta[] = []
   for (const name of readdirSync(dir)) {
@@ -583,12 +880,12 @@ export function listDataCenterRollingSnapshots(stateDir: string): DataCenterSnap
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
 }
 
-export function readDataCenterRollingSnapshotBytes(stateDir: string, fileName: string): Buffer | undefined {
+export function readDataCenterRollingSnapshotBytes(stateDir: string, fileName: string, customDir?: string | null): Buffer | undefined {
   const clean = fileName.trim()
   if (!clean || clean.includes('..') || clean.includes('/') || clean.includes('\\') || !clean.endsWith('.rhbak.gz')) {
     return undefined
   }
-  const full = join(getDataCenterBackupDir(stateDir), clean)
+  const full = join(getDataCenterBackupDir(stateDir, customDir), clean)
   return existsSync(full) ? readFileSync(full) : undefined
 }
 

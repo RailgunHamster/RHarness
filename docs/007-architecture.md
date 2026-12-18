@@ -358,7 +358,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/storage-service.ts` | Owner-signed storage requests, cached replicas, self-test receipts and severity-based Feishu delivery |
 | `src/app/assistant-events.ts` | Durable generic events, disk history and incident transitions in SQLite |
 | `src/app/device-group.ts` | Decentralized ECDSA P-256 device group identity, multi-address discovery (LAN IP + hostname + Tailscale MagicDNS + Tailscale IP) and one-use invitation URI pairing |
-| `src/app/cluster-update-and-backup.ts` | Data-Center-authoritative cluster auto-update (`git bundle` + `lib/` SHA-256 envelope, dirty-tree protection, drain-before-restart exit code `75`) and Data-Center portable backup, 14-slot rolling snapshots and `merge`/`replace` restore (including sticker binaries) |
+| `src/app/cluster-update-and-backup.ts` | Data-Center-authoritative cluster auto-update (`git bundle` + `lib/` SHA-256 envelope, dirty-tree protection, drain-before-restart exit code `75`) and Data-Center portable backup, configurable retention/GFS pruning, `dailyAt`/interval scheduling and `merge`/`replace` restore (including sticker binaries) |
+| `src/app/layered-config.ts` | General-purpose 6-layer configuration engine (`default < global < cluster < local < env < runtime`) with Zod validation, full override-chain provenance (`trace`), manual JSON edit detection, hot reload and append-only audit history |
+| `src/cli.ts` | Standalone `rharness` CLI entrypoint for inspecting/mutating layered config (`config get/trace/diff/scopes/history/set/unset/reset/reload`) and backup operations (`backup status/now/prune --dry-run`) in live or offline mode |
 | `src/app/model-profiles.ts` | Named model configuration presets (Profile 1, 2, 3) with per-role N-segment time-of-day scheduling |
 | `src/app/calendar-dates.json` | Shared holiday and adjusted workday dates for the Node and C# role selectors |
 | `src/app/memory-plugin.ts` | First-class Cordis/DSH plugin host and native SQLite Long-Term Memory plugin (`memory_save`, `memory_search`, `memory_list`, `memory_delete` and pinned prompt injection) |
@@ -432,6 +434,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/personal-notices.tsx` | Compact notice list beside the assistant, mobile disclosure and full message reader |
 | `src/client/node-connectivity.tsx` | Visible-page heartbeat, node badges and an interactive directed connection matrix |
 | `src/client/storage-panel.tsx` | Manual storage refresh, historical readings and self-test progress |
+| `src/client/backup-config-panel.tsx` | Interactive layered backup configuration editor, target scope selector, override-chain (`trace`) inspector and audit history drawer |
 | `src/client/standalone-api.ts` | Standalone HTTP transport and Session event types |
 | `src/client/standalone-activity.tsx` | Cursor-based Session polling and public assistant/tool activity in the main workspace and console |
 | `src/client/ticket-activity.tsx` | Embedded live Session activity panel on the Ticket detail page |
@@ -528,6 +531,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sticker-sync.spec.ts` | Paired sticker replication, integrity checks, missing-file repair and protection against resurrection after deletion |
 | `tests/worker-nodes.spec.ts` | Distributed LAN worker node selection, remote ticket turn execution and P2P Git fast-forward merge |
 | `tests/cluster-update-and-backup.spec.ts` | Live-PID lock safety, cryptographic cluster release packaging/verification, dirty-tree protection, two-node Data-Center auto-update distribution and portable backup/snapshot/restore with sticker binaries |
+| `tests/layered-config-and-backup.spec.ts` | 6-layer config precedence, override-chain provenance and hand-edit detection, GFS/size/age/protected backup retention, configurable trash retention, live HTTP config APIs and `rharness` CLI end-to-end tests |
+| `tests/backup-config-panel.spec.tsx` | Frontend layered backup config editor, active scope badges, override-chain expansion and `config/set` / `config/unset` interactions |
 | `tests/private-pack.spec.ts` | Clean-room public deployment isolation (zero private IPs, domains, paths, seed memories or private plugins when `RHARNESS_PRIVATE_PACK_DIR=none`) and dynamic out-of-tree private pack loading |
 | `tests/rhtoolkit-ui.spec.tsx` | Cloud Toolkit UI first-frame video thumbnails, fullscreen portal video player controls and navigation, and 7z directory backup folder history selection |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |

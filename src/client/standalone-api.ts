@@ -489,12 +489,115 @@ export interface DataCenterSnapshotInfo {
     includesSecrets: boolean
   }
 }
+export type ConfigScopeName = 'default' | 'global' | 'cluster' | 'local' | 'env' | 'runtime'
+export type WritableConfigScopeName = 'global' | 'cluster' | 'local' | 'runtime'
+export interface ConfigLayerEntryInfo {
+  scope: ConfigScopeName
+  present: boolean
+  value?: unknown
+  active: boolean
+  shadowedBy?: ConfigScopeName
+  location: string
+  updatedAt?: string
+  updatedBy?: string
+  via?: string
+  note?: string
+  manuallyEdited?: boolean
+}
+export interface ConfigFieldTraceInfo {
+  path: string
+  effectiveValue: unknown
+  effectiveScope: ConfigScopeName
+  defaultValue: unknown
+  isOverridden: boolean
+  valueType: 'boolean' | 'number' | 'number|null' | 'string' | 'string|null'
+  unit?: 'ms' | 'mb' | 'days' | 'hours' | 'count' | 'level' | 'hhmm'
+  description: string
+  descriptionZh: string
+  envVar: string
+  envAliases: string[]
+  layers: ConfigLayerEntryInfo[]
+}
+export interface ConfigScopeSummaryInfo {
+  scope: ConfigScopeName
+  writable: boolean
+  exists: boolean
+  location: string
+  fieldCount: number
+  updatedAt?: string
+  warnings?: string[]
+}
+export interface ConfigAuditEntryInfo {
+  at: string
+  scope: WritableConfigScopeName
+  action: 'set' | 'unset' | 'patch' | 'reset'
+  path: string
+  oldValue?: unknown
+  newValue?: unknown
+  updatedBy: string
+  via: string
+  note?: string
+}
 export interface DataCenterBackupStatusInfo {
   isDataCenter: boolean
   dataCenterName: string | null
   proxiedFromDataCenter?: boolean
   currentSummary: DataCenterSnapshotInfo['summary']
   snapshots: DataCenterSnapshotInfo[]
+  backupDir?: string
+  totalSnapshotBytes?: number
+  freeDiskMb?: number | null
+  backupConfig?: {
+    datacenter: {
+      enabled: boolean
+      dir: string | null
+      filePrefix: string
+      compressionLevel: number
+      includeSecrets: boolean
+      preImportSnapshot: boolean
+      auto: {
+        enabled: boolean
+        intervalMs: number
+        dailyAt: string | null
+        checkIntervalMs: number
+        startupDelayMs: number
+        skipIfUnchanged: boolean
+      }
+      include: Record<string, boolean>
+      retention: {
+        maxTotalCount: number | null
+        maxAgeDays: number | null
+        maxTotalMb: number | null
+        minFreeDiskMb: number | null
+        keepAtLeast: number
+        byReason: {
+          autoDaily: { maxCount: number | null; maxAgeDays: number | null; protected: boolean }
+          manualSnapshot: { maxCount: number | null; maxAgeDays: number | null; protected: boolean }
+          preImport: { maxCount: number | null; maxAgeDays: number | null; protected: boolean }
+        }
+        gfs: {
+          enabled: boolean
+          keepHourly: number
+          keepDaily: number
+          keepWeekly: number
+          keepMonthly: number
+        }
+      }
+      ui: { listLimit: number }
+    }
+    memoryTrash: { retentionDays: number; maxCount: number | null }
+    assistantChatTrash: { retentionDays: number; maxCount: number | null }
+    stickerTrash: { retentionHours: number }
+    storageSnapshots: { maxPerNode: number }
+    clusterReleases: { keepPrevious: number }
+  }
+  prunePreview?: {
+    removeCount: number
+    reclaimBytes: number
+    protectedCount: number
+  }
+  configTraces?: ConfigFieldTraceInfo[]
+  configScopes?: ConfigScopeSummaryInfo[]
 }
 export interface SessionsPayload {
   sessions: SessionSummary[]
