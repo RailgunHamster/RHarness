@@ -53,18 +53,21 @@ import {
   type PersistenceChangeRecord,
 } from '../app/claw-assistant.ts'
 import {
-  AUTO_BACKUP_INTERVAL_MS,
   UPDATE_RESTART_EXIT_CODE,
   applyVerifiedReleaseToRepo,
   computeRestoredDataCenterState,
   createClusterReleasePackage, precedesInstalledRelease, gatewayCompatibility,
   createDataCenterBackupArchive,
+  getDataCenterBackupDir,
+  getFreeDiskSpaceMb,
   inspectLocalBuild,
   listDataCenterRollingSnapshots,
   parseDataCenterBackupArchive,
+  pruneDataCenterRollingSnapshots,
   readDataCenterRollingSnapshotBytes,
   readLatestReleaseOnDataCenter,
   saveReleaseOnDataCenter,
+  shouldRunAutoDailyBackup,
   unpackAndVerifyClusterRelease,
   writeDataCenterRollingSnapshot,
   verifyReleasePublisher, type ReleaseCheckpoint,
@@ -72,6 +75,14 @@ import {
   type ClusterReleaseManifest,
   type DataCenterBackupPayload,
 } from '../app/cluster-update-and-backup.ts'
+import {
+  LayeredConfigManager,
+  WRITABLE_CONFIG_SCOPES,
+  setAtPath,
+  type ConfigChangeVia,
+  type ConfigLayerDocument,
+  type WritableConfigScope,
+} from '../app/layered-config.ts'
 import {
   broadcastGroupPacketToPeers,
   buildNodeCandidateEndpoints,
@@ -257,6 +268,11 @@ export interface StandaloneServerOptions {
   onUpdateRestart?: () => void
   /** Optional custom local driver for testing or custom worker runtimes. */
   driver?: Parameters<typeof createStandaloneHost>[0]['driver']
+  /** Optional layered config path overrides and initial runtime overrides (CLI `--set` or tests). */
+  globalConfigPath?: string
+  localConfigPath?: string
+  runtimeConfigOverrides?: Record<string, unknown>
+  watchConfigFiles?: boolean
 }
 
 function discoverTailscaleTlsFiles(stateDir: string): { certFile: string; keyFile: string; domain: string } | undefined {
@@ -619,6 +635,27 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   let runtime: Runtime
   let actualPort = port
   let actualHttpsPort: number | undefined
+  const layeredConfig = new LayeredConfigManager({
+    stateDir,
+    ...(options.globalConfigPath ? { globalConfigPath: options.globalConfigPath } : {}),
+    ...(options.localConfigPath ? { localConfigPath: options.localConfigPath } : {}),
+    ...(options.runtimeConfigOverrides ? { initialRuntimeOverrides: options.runtimeConfigOverrides } : {}),
+    watchFiles: options.watchConfigFiles ?? liveAgents,
+    cluster: {
+      locationLabel: 'datacenter-kv',
+      read: () => {
+        try { return runtime ? runtime.store.get(KV.config.cluster) : undefined } catch { return undefined }
+      },
+      write: (doc: ConfigLayerDocument) => {
+        if (!runtime) throw new Error('Runtime store not ready')
+        runtime.store.set(KV.config.cluster, doc)
+      },
+    },
+  })
+  const getBackupCfg = () => layeredConfig.getConfig().backup
+  const getDcBackupCfg = () => getBackupCfg().datacenter
+  const getMemoryTrashOpts = () => getBackupCfg().memoryTrash
+  const getChatTrashOpts = () => getBackupCfg().assistantChatTrash
   const getDisabledPlugins = (): string[] => {
     if (!runtime) return []
     return runtime.store.get(KV.plugins.state)?.disabledPlugins ?? []
@@ -725,10 +762,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     })
     queueStickerSync()
   }
-  // Reading stickers lazily purges trash entries past the 1-day retention (files deleted, change persisted).
+  // Reading stickers lazily purges trash entries past the configured retention window (files deleted, change persisted).
   const getStickerRecords = (): StickerRecord[] => {
     const all = runtime ? (runtime.store.get(KV.persona.stickers) ?? []) : []
-    const { list, purged } = purgeExpiredStickerTrash(all)
+    const { list, purged } = purgeExpiredStickerTrash(all, new Date(), getBackupCfg().stickerTrash.retentionHours)
     if (purged.length) setStickerRecords(list)
     return list
   }
@@ -977,6 +1014,23 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         runtime.store.set(KV.ambient.amap, { apiKey: remote.amapApiKey.trim() })
       }
       setPersonaSyncMeta({ lastDataCenterSyncAt: new Date().toISOString() })
+      // Also pull cluster-wide layered config overrides from the Data Center
+      for (const ep of endpoints) {
+        try {
+          const cfgRes = await fetch(`${ep.replace(/\/+$/, '')}/orchestrator/standalone/config/cluster-doc`, {
+            headers: { 'x-orchestrator-request': '1' },
+            signal: AbortSignal.timeout(4000),
+          })
+          if (cfgRes.ok) {
+            const cfgData = (await cfgRes.json()) as { doc?: ConfigLayerDocument | null }
+            if (cfgData.doc && typeof cfgData.doc === 'object') {
+              runtime.store.set(KV.config.cluster, cfgData.doc)
+              layeredConfig.reload(true)
+            }
+            break
+          }
+        } catch {}
+      }
       void refreshAmbientCachesInBackground()
     } catch { /* store may already be closed during shutdown/tests */ }
   }
@@ -1058,7 +1112,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     })), ...m.endpoints])].filter(ep => /^https?:\/\//i.test(ep))
   const workingTeamEndpoints = new Map<string, string>()
   let eventStore: AssistantEvents | undefined
-  const events = () => eventStore ??= new AssistantEvents(join(stateDir, 'assistant-events.sqlite'))
+  const events = () => eventStore ??= new AssistantEvents(join(stateDir, 'assistant-events.sqlite'), {
+    maxSnapshotsPerNode: () => getBackupCfg().storageSnapshots.maxPerNode,
+  })
   const storageIdentity = () => runtime.store.get(KV.deviceGroup.identity) ?? getDeviceIdentity()
   const storage = new StorageService({ db: events, identity: storageIdentity, enabled: () => isPluginEnabled('dsh-storage-health'),
     peers: () => teamMembers().map(m => ({ id:m.deviceId, name:m.deviceName, key:m.publicKeyB64, endpoints:teamEndpoints(m) })),
@@ -2350,7 +2406,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       writeSessionMemories,
       role,
       readChatArchive,
-      removed => { archiveMemoriesToBackupDir(stateDir, removed, 'single-delete') },
+      removed => { archiveMemoriesToBackupDir(stateDir, removed, 'single-delete', new Date(), getMemoryTrashOpts()) },
       async query => {
         if (!isPluginEnabled('dsh-personal-skills')) return undefined
         const out = (await executePersonalSkillWithRemoteFallback(
@@ -2363,7 +2419,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         }
         return undefined
       },
-      removed => { archiveMemoriesToBackupDir(stateDir, removed, 'edit-replace') },
+      removed => { archiveMemoriesToBackupDir(stateDir, removed, 'edit-replace', new Date(), getMemoryTrashOpts()) },
       { audience: memoryAudience(), session: agent.id },
     )
     for (const t of memTools) {
@@ -2572,7 +2628,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const storeVerifiedRelease = (buffer: Buffer) => {
     const { manifest } = unpackAndVerifyClusterRelease(buffer)
     verifyIncomingRelease(manifest)
-    const stored = saveReleaseOnDataCenter(stateDir, buffer)
+    const stored = saveReleaseOnDataCenter(stateDir, buffer, getBackupCfg().clusterReleases.keepPrevious)
     persistCheckpoint(stored)
     return stored
   }
@@ -2736,13 +2792,15 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     }
   }
 
-  const buildLiveBackupArchive = (reason: DataCenterBackupPayload['reason'], includesSecrets = true) => {
+  const buildLiveBackupArchive = (reason: DataCenterBackupPayload['reason'], includesSecrets?: boolean) => {
+    const dcCfg = getDcBackupCfg()
+    const effectiveSecrets = includesSecrets ?? dcCfg.includeSecrets
     const identity = getDeviceIdentity()
     const storedAmap = runtime?.store.get(KV.ambient.amap)?.apiKey?.trim()
     return createDataCenterBackupArchive({
       reason,
       sourceDeviceName: identity.deviceName || identity.hostname,
-      includesSecrets,
+      includesSecrets: effectiveSecrets,
       personaConfig: getPersonaConfig(),
       personaLearnings: getPersonaLearnings(),
       ambientConfig: getAmbientConfig(),
@@ -2757,13 +2815,23 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       ...(runtime?.store.get(KV.lossless.dag) ? { losslessDag: runtime.store.get(KV.lossless.dag) } : {}),
       ...(runtime?.store.get(KV.learnings.items) ? { selfImprovingLearnings: runtime.store.get(KV.learnings.items)! } : {}),
       stickers: getStickerRecords(),
+      include: dcCfg.include,
+      compressionLevel: dcCfg.compressionLevel,
     })
   }
 
   const restoreBackupPayloadLocally = (payload: DataCenterBackupPayload, mode: 'merge' | 'replace') => {
-    // Mandatory safety net: snapshot current live state BEFORE applying any import/restore!
-    const preSnap = buildLiveBackupArchive('pre-import', true)
-    const safetySnapshot = writeDataCenterRollingSnapshot(stateDir, preSnap.archiveGz, preSnap.payload)
+    const dcCfg = getDcBackupCfg()
+    // Safety net: snapshot current live state BEFORE applying any import/restore (configurable via `backup.datacenter.preImportSnapshot`).
+    let safetySnapshot: ReturnType<typeof writeDataCenterRollingSnapshot> | undefined
+    if (dcCfg.preImportSnapshot) {
+      const preSnap = buildLiveBackupArchive('pre-import', dcCfg.includeSecrets)
+      safetySnapshot = writeDataCenterRollingSnapshot(stateDir, preSnap.archiveGz, preSnap.payload, dcCfg.retention, {
+        backupDir: dcCfg.dir,
+        filePrefix: dcCfg.filePrefix,
+        payloadSha256: preSnap.payloadSha256,
+      })
+    }
     const currentAmap = runtime?.store.get(KV.ambient.amap)?.apiKey?.trim()
     const restored = computeRestoredDataCenterState(
       {
@@ -2822,13 +2890,41 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const maybeRunAutoDailyDataCenterBackup = () => {
     try {
       if (!runtime || !liveAgents || !isLocalDataCenter()) return
-      const existing = listDataCenterRollingSnapshots(stateDir)
-      const latestAuto = existing.find(s => s.reason === 'auto-daily' || s.reason === 'manual-snapshot')
-      if (latestAuto && Date.now() - Date.parse(latestAuto.createdAt) < AUTO_BACKUP_INTERVAL_MS) return
-      const built = buildLiveBackupArchive('auto-daily', true)
-      writeDataCenterRollingSnapshot(stateDir, built.archiveGz, built.payload)
+      const dcCfg = getDcBackupCfg()
+      if (!dcCfg.enabled || !dcCfg.auto.enabled) return
+      const existing = listDataCenterRollingSnapshots(stateDir, dcCfg.dir)
+      const due = shouldRunAutoDailyBackup(existing, dcCfg.auto, new Date())
+      if (!due.due) return
+      const built = buildLiveBackupArchive('auto-daily', dcCfg.includeSecrets)
+      if (dcCfg.auto.skipIfUnchanged && existing[0]?.payloadSha256 && existing[0].payloadSha256 === built.payloadSha256) {
+        return
+      }
+      writeDataCenterRollingSnapshot(stateDir, built.archiveGz, built.payload, dcCfg.retention, {
+        backupDir: dcCfg.dir,
+        filePrefix: dcCfg.filePrefix,
+        payloadSha256: built.payloadSha256,
+      })
     } catch { /* store may already be closed during shutdown */ }
   }
+
+  let backupCheckTimer: ReturnType<typeof setInterval> | undefined
+  let backupStartupTimer: ReturnType<typeof setTimeout> | undefined
+  let activeBackupCheckIntervalMs = 0
+  const rescheduleAutoBackupTimer = () => {
+    const dcCfg = getDcBackupCfg()
+    const targetMs = Math.max(10_000, dcCfg.auto.checkIntervalMs)
+    if (backupCheckTimer && activeBackupCheckIntervalMs === targetMs) return
+    if (backupCheckTimer) clearInterval(backupCheckTimer)
+    activeBackupCheckIntervalMs = targetMs
+    backupCheckTimer = setInterval(() => { maybeRunAutoDailyDataCenterBackup() }, targetMs)
+    backupCheckTimer.unref?.()
+  }
+  layeredConfig.onChange((next, prev) => {
+    rescheduleAutoBackupTimer()
+    if (!prev || next.backup.datacenter.auto.enabled !== prev.backup.datacenter.auto.enabled || next.backup.datacenter.auto.intervalMs !== prev.backup.datacenter.auto.intervalMs || next.backup.datacenter.auto.dailyAt !== prev.backup.datacenter.auto.dailyAt) {
+      maybeRunAutoDailyDataCenterBackup()
+    }
+  })
 
   host.ctx.on('agent/status' as never, (({ status }: { status: string }) => {
     if (status === 'idle' && stagedUpdate?.status === 'waiting-idle') {
@@ -2843,12 +2939,13 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     void pullPersonaStateFromDataCenter()
     if (liveAgents) void reconcileClusterUpdateFromDataCenter()
   }, 6000)
-  setTimeout(() => { maybeRunAutoDailyDataCenterBackup() }, 12_000)
+  backupStartupTimer = setTimeout(() => { maybeRunAutoDailyDataCenterBackup() }, Math.max(0, getDcBackupCfg().auto.startupDelayMs))
+  backupStartupTimer.unref?.()
+  rescheduleAutoBackupTimer()
   const ambientRefreshTimer = setInterval(() => {
     void refreshAmbientCachesInBackground()
     void pullPersonaStateFromDataCenter()
     if (liveAgents) void reconcileClusterUpdateFromDataCenter()
-    maybeRunAutoDailyDataCenterBackup()
   }, 15 * 60 * 1000)
   ambientRefreshTimer.unref?.()
   if (liveAgents) queueStickerSync()
@@ -3094,6 +3191,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         sub.startsWith('device-group') ||
         sub.startsWith('cluster-update/') ||
         sub.startsWith('datacenter-backup/') ||
+        sub === 'config' ||
+        sub.startsWith('config/') ||
         sub.startsWith('markdown/') ||
         sub === 'model-profiles' ||
         (sub.startsWith('sessions/') && sub.endsWith('/tool'))
@@ -3532,12 +3631,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             },
             nodes: nodesList,
             memories: memoriesList,
-            memoryBackups: listAndPurgeMemoryBackups(stateDir),
+            memoryBackups: listAndPurgeMemoryBackups(stateDir, new Date(), getMemoryTrashOpts()),
             plugins: pluginsList,
             assistantMessages,
             assistantLiveRun: summarizeSessionLiveRun(ASSISTANT_SESSION_ID) ?? null,
             assistantAmbient: getAmbientSnapshot(),
-            assistantChatBackups: listAndPurgeAssistantChatBackups(stateDir),
+            assistantChatBackups: listAndPurgeAssistantChatBackups(stateDir, new Date(), getChatTrashOpts()),
             assistantContextConfig: getAssistantContextConfig(),
             clawfeedItems: runtime.store.get(KV.clawfeed.items) ?? [],
             progressCards: progressCardsMap,
@@ -3771,7 +3870,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           sendJson(res, 200, {
             messages: refreshed,
             liveRun: summarizeSessionLiveRun(ASSISTANT_SESSION_ID) ?? null,
-            chatBackups: listAndPurgeAssistantChatBackups(stateDir),
+            chatBackups: listAndPurgeAssistantChatBackups(stateDir, new Date(), getChatTrashOpts()),
             contextConfig: getAssistantContextConfig(),
           })
           return
@@ -3814,7 +3913,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             recentMessagesLimit: currentCtx.recentMessagesLimit,
           }
           const existing = runtime.store.get(KV.assistant.messages) ?? []
-          const backup = archiveAssistantMessagesToBackupDir(stateDir, existing, 'clear-all')
+          const backup = archiveAssistantMessagesToBackupDir(stateDir, existing, 'clear-all', new Date(), getChatTrashOpts())
           runtime.store.set(KV.assistant.messages, [])
           runtime.store.set(KV.assistant.contextConfig, nextCtx)
           await host.clearSession(ASSISTANT_SESSION_ID)
@@ -3823,7 +3922,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             cleared: true,
             backup,
             messages: [],
-            chatBackups: listAndPurgeAssistantChatBackups(stateDir),
+            chatBackups: listAndPurgeAssistantChatBackups(stateDir, new Date(), getChatTrashOpts()),
             contextConfig: nextCtx,
           })
           return
@@ -3906,7 +4005,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               }
             }
           }
-          archiveAssistantMessagesToBackupDir(stateDir, discarded, 'single-delete')
+          archiveAssistantMessagesToBackupDir(stateDir, discarded, 'single-delete', new Date(), getChatTrashOpts())
           const kept = (runtime.store.get(KV.assistant.messages) ?? []).slice(0, latestUserIdx)
           if (kept.length === 0) {
             await host.clearSession(ASSISTANT_SESSION_ID)
@@ -3992,7 +4091,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             removedIds: discarded.map(m => m.id),
             message: { ...userMsg, content: wireContent },
             messages: refreshed,
-            chatBackups: listAndPurgeAssistantChatBackups(stateDir),
+            chatBackups: listAndPurgeAssistantChatBackups(stateDir, new Date(), getChatTrashOpts()),
           })
           return
         }
@@ -4002,7 +4101,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const existing = runtime.store.get(KV.assistant.messages) ?? []
           const target = existing.find(m => m.id === msgId)
           if (target) {
-            archiveAssistantMessagesToBackupDir(stateDir, [target], 'single-delete')
+            archiveAssistantMessagesToBackupDir(stateDir, [target], 'single-delete', new Date(), getChatTrashOpts())
           }
           const nextList = existing.filter(m => m.id !== msgId)
           runtime.store.set(KV.assistant.messages, nextList)
@@ -4034,7 +4133,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           sendJson(res, 200, {
             deleted: Boolean(target),
             messages: refreshed,
-            chatBackups: listAndPurgeAssistantChatBackups(stateDir),
+            chatBackups: listAndPurgeAssistantChatBackups(stateDir, new Date(), getChatTrashOpts()),
           })
           return
         }
@@ -4238,7 +4337,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             presets: PERSONA_PRESETS,
             learnings: getPersonaLearnings(),
             stickers: activeStickers(getStickerRecords()).map(s => ({ ...s, feishuImageKey: undefined })),
-            stickerTrash: trashedStickers(getStickerRecords()).map(s => ({ ...s, feishuImageKey: undefined, purgeAt: stickerTrashPurgeAt(s) })),
+            stickerTrash: trashedStickers(getStickerRecords()).map(s => ({ ...s, feishuImageKey: undefined, purgeAt: stickerTrashPurgeAt(s, getBackupCfg().stickerTrash.retentionHours) })),
             ...(stickerSyncError ? { stickerSyncError } : {}),
             amapConfigured: Boolean(getAmapApiKey()),
             ambientConfig: getAmbientConfig(),
@@ -4379,7 +4478,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               // Soft-delete into the 1-day trash (restorable); permanent removal only via /permanent or after 24h.
               const trashed = trashStickerRecord(all, id)
               setStickerRecords(trashed.list)
-              sendJson(res, 200, { deleted: true, trashed: true, purgeAt: trashed.entry ? stickerTrashPurgeAt(trashed.entry) : undefined, stickers: activeStickers(trashed.list), stickerTrash: trashedStickers(trashed.list) })
+              sendJson(res, 200, { deleted: true, trashed: true, purgeAt: trashed.entry ? stickerTrashPurgeAt(trashed.entry, getBackupCfg().stickerTrash.retentionHours) : undefined, stickers: activeStickers(trashed.list), stickerTrash: trashedStickers(trashed.list) })
               return
             }
             const body = await readJsonBody(req, 64 * 1024)
@@ -4504,7 +4603,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const pinned = url.searchParams.get('pinned') === 'true'
           sendJson(res, 200, {
             memories: searchMemories(getMemoryEntries(), q, category, pinned),
-            memoryBackups: listAndPurgeMemoryBackups(stateDir),
+            memoryBackups: listAndPurgeMemoryBackups(stateDir, new Date(), getMemoryTrashOpts()),
             upcomingMilestones: getUpcomingMilestones(getMemoryEntries(), { withinDays: 60 }),
           })
           return
@@ -4578,7 +4677,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const result = consolidateMemories(
             getMemoryEntries(),
             allMsgs,
-            removed => { archiveMemoriesToBackupDir(stateDir, removed, 'single-delete') },
+            removed => { archiveMemoriesToBackupDir(stateDir, removed, 'single-delete', new Date(), getMemoryTrashOpts()) },
           )
           setMemoryEntries(result.list)
           sendJson(res, 200, {
@@ -4588,7 +4687,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             purgedNoiseCount: result.purgedNoiseCount,
             extractedEntries: result.extractedEntries,
             memories: result.list,
-            memoryBackups: listAndPurgeMemoryBackups(stateDir),
+            memoryBackups: listAndPurgeMemoryBackups(stateDir, new Date(), getMemoryTrashOpts()),
           })
           return
         }
@@ -4772,7 +4871,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             memory: entry,
             ...(entry.milestone ? { countdown: evaluateMilestoneCountdown(entry) } : {}),
             memories: list,
-            memoryBackups: listAndPurgeMemoryBackups(stateDir),
+            memoryBackups: listAndPurgeMemoryBackups(stateDir, new Date(), getMemoryTrashOpts()),
           })
           return
         }
@@ -4784,13 +4883,13 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             return
           }
           const current = getMemoryEntries()
-          const backup = archiveMemoriesToBackupDir(stateDir, current, 'clear-all')
+          const backup = archiveMemoriesToBackupDir(stateDir, current, 'clear-all', new Date(), getMemoryTrashOpts())
           setMemoryEntries([], 'replace')
           sendJson(res, 200, {
             cleared: true,
             backup,
             memories: [],
-            memoryBackups: listAndPurgeMemoryBackups(stateDir),
+            memoryBackups: listAndPurgeMemoryBackups(stateDir, new Date(), getMemoryTrashOpts()),
           })
           return
         }
@@ -4851,21 +4950,21 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
             ...(milestone !== undefined ? { milestone } : {}),
           })
-          const backup = archiveMemoriesToBackupDir(stateDir, [replaced], 'edit-replace')
+          const backup = archiveMemoriesToBackupDir(stateDir, [replaced], 'edit-replace', new Date(), getMemoryTrashOpts())
           setMemoryEntries(list, 'replace')
           sendJson(res, 200, {
             memory: entry,
             replacedId: replaced.id,
             ...(backup ? { backup } : {}),
             memories: list,
-            memoryBackups: listAndPurgeMemoryBackups(stateDir),
+            memoryBackups: listAndPurgeMemoryBackups(stateDir, new Date(), getMemoryTrashOpts()),
           })
           return
         }
 
         if (req.method === 'DELETE' && sub.startsWith('memories/backups/')) {
           sendJson(res, 403, {
-            error: '30天反悔保护期内禁止手动彻底删除记忆备份文件（系统将在满30天后自动清理，期间可随时恢复）',
+            error: '反悔保护期内禁止手动彻底删除记忆备份文件（系统将在保留期满后自动清理，期间可随时恢复）',
           })
           return
         }
@@ -4875,13 +4974,13 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const current = getMemoryEntries()
           const removed = current.filter(m => m.id === memId)
           if (removed.length > 0) {
-            archiveMemoriesToBackupDir(stateDir, removed, 'single-delete')
+            archiveMemoriesToBackupDir(stateDir, removed, 'single-delete', new Date(), getMemoryTrashOpts())
           }
           const next = current.filter(m => m.id !== memId)
           setMemoryEntries(next, 'replace')
           sendJson(res, 200, {
             memories: next,
-            memoryBackups: listAndPurgeMemoryBackups(stateDir),
+            memoryBackups: listAndPurgeMemoryBackups(stateDir, new Date(), getMemoryTrashOpts()),
           })
           return
         }
@@ -5610,7 +5709,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             const resCons = consolidateMemories(
               getMemoryEntries(),
               allMsgs,
-              removed => { archiveMemoriesToBackupDir(stateDir, removed, 'single-delete') },
+              removed => { archiveMemoriesToBackupDir(stateDir, removed, 'single-delete', new Date(), getMemoryTrashOpts()) },
             )
             setMemoryEntries(resCons.list)
             sendJson(res, 200, {
@@ -6125,6 +6224,213 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           }
         }
 
+        if (sub === 'config' || sub.startsWith('config/')) {
+          const forwardClusterConfigToDataCenter = async <T>(path: string, method: 'GET' | 'POST', payload?: unknown): Promise<T | undefined> => {
+            if (isLocalDataCenter()) return undefined
+            const dc = findDataCenterPeer()
+            if (!dc) return undefined
+            const eps = [...new Set([...(dc.endpoints ?? []), dc.url])].filter(Boolean)
+            for (const ep of eps) {
+              try {
+                const r = await fetch(`${ep.replace(/\/+$/, '')}/orchestrator/standalone/${path}`, {
+                  method,
+                  headers: {
+                    'x-orchestrator-request': '1',
+                    ...(payload !== undefined ? { 'content-type': 'application/json' } : {}),
+                  },
+                  ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+                  signal: AbortSignal.timeout(15_000),
+                })
+                if (r.ok) return (await r.json()) as T
+              } catch {}
+            }
+            return undefined
+          }
+
+          if (req.method === 'GET' && sub === 'config/cluster-doc') {
+            sendJson(res, 200, {
+              isDataCenter: isLocalDataCenter(),
+              doc: runtime.store.get(KV.config.cluster) ?? null,
+            })
+            return
+          }
+
+          if (req.method === 'GET' && sub === 'config') {
+            const dotPath = url.searchParams.get('path')?.trim() ?? ''
+            try {
+              const value = layeredConfig.get(dotPath)
+              sendJson(res, 200, {
+                mode: 'live',
+                path: dotPath || null,
+                value,
+                config: layeredConfig.getConfig(),
+                scopes: layeredConfig.scopes(),
+              })
+            } catch (err) {
+              sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+            }
+            return
+          }
+
+          if (req.method === 'GET' && sub === 'config/trace') {
+            const dotPath = url.searchParams.get('path')?.trim() ?? ''
+            const onlyOverridden = url.searchParams.get('onlyOverridden') === '1'
+            try {
+              const traces = onlyOverridden ? layeredConfig.diff(dotPath) : layeredConfig.trace(dotPath)
+              sendJson(res, 200, {
+                mode: 'live',
+                path: dotPath || null,
+                onlyOverridden,
+                traces,
+                scopes: layeredConfig.scopes(),
+              })
+            } catch (err) {
+              sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+            }
+            return
+          }
+
+          if (req.method === 'GET' && sub === 'config/scopes') {
+            sendJson(res, 200, { mode: 'live', scopes: layeredConfig.scopes() })
+            return
+          }
+
+          if (req.method === 'GET' && sub === 'config/history') {
+            const dotPath = url.searchParams.get('path')?.trim() || undefined
+            const scopeParam = url.searchParams.get('scope')?.trim() as WritableConfigScope | undefined
+            const limitParam = Number(url.searchParams.get('limit') ?? '50')
+            const scope = scopeParam && (WRITABLE_CONFIG_SCOPES as readonly string[]).includes(scopeParam) ? scopeParam : undefined
+            sendJson(res, 200, {
+              mode: 'live',
+              entries: layeredConfig.history({
+                ...(dotPath ? { path: dotPath } : {}),
+                ...(scope ? { scope } : {}),
+                limit: Number.isFinite(limitParam) ? limitParam : 50,
+              }),
+            })
+            return
+          }
+
+          if (req.method === 'POST' && sub === 'config/reload') {
+            const config = layeredConfig.reload(true)
+            sendJson(res, 200, { ok: true, config, scopes: layeredConfig.scopes() })
+            return
+          }
+
+          if (req.method === 'POST' && sub === 'config/set') {
+            const body = await readJsonBody(req, 512 * 1024)
+            const dotPath = typeof body.path === 'string' ? body.path.trim() : ''
+            const scopeRaw = typeof body.scope === 'string' ? body.scope.trim() : 'local'
+            if (!(WRITABLE_CONFIG_SCOPES as readonly string[]).includes(scopeRaw)) {
+              sendJson(res, 400, { error: `Invalid writable scope: ${scopeRaw}. Allowed: ${WRITABLE_CONFIG_SCOPES.join(', ')}` })
+              return
+            }
+            const scope = scopeRaw as WritableConfigScope
+            const via = (typeof body.via === 'string' ? body.via.trim() : 'api') as ConfigChangeVia
+            const updatedBy = typeof body.updatedBy === 'string' ? body.updatedBy.trim() : undefined
+            const note = typeof body.note === 'string' ? body.note.trim() : undefined
+
+            if (scope === 'cluster' && !isLocalDataCenter() && url.searchParams.get('localOnly') !== '1') {
+              const proxied = await forwardClusterConfigToDataCenter<Record<string, unknown>>('config/set?localOnly=1', 'POST', body)
+              if (proxied) {
+                if (proxied.clusterDoc && typeof proxied.clusterDoc === 'object') {
+                  runtime.store.set(KV.config.cluster, proxied.clusterDoc as ConfigLayerDocument)
+                  layeredConfig.reload(true)
+                }
+                sendJson(res, 200, { ...proxied, proxiedToDataCenter: true, traces: layeredConfig.trace(dotPath) })
+                return
+              }
+            }
+            try {
+              const result = layeredConfig.set(dotPath, body.value, scope, {
+                ...(updatedBy ? { updatedBy } : {}),
+                via,
+                ...(note ? { note } : {}),
+              })
+              sendJson(res, 200, {
+                ok: true,
+                ...result,
+                ...(scope === 'cluster' ? { clusterDoc: runtime.store.get(KV.config.cluster) ?? null } : {}),
+                scopes: layeredConfig.scopes(),
+              })
+            } catch (err) {
+              sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+            }
+            return
+          }
+
+          if (req.method === 'POST' && sub === 'config/unset') {
+            const body = await readJsonBody(req, 128 * 1024)
+            const dotPath = typeof body.path === 'string' ? body.path.trim() : ''
+            const scopeRaw = typeof body.scope === 'string' ? body.scope.trim() : 'local'
+            if (!(WRITABLE_CONFIG_SCOPES as readonly string[]).includes(scopeRaw)) {
+              sendJson(res, 400, { error: `Invalid writable scope: ${scopeRaw}. Allowed: ${WRITABLE_CONFIG_SCOPES.join(', ')}` })
+              return
+            }
+            const scope = scopeRaw as WritableConfigScope
+            const via = (typeof body.via === 'string' ? body.via.trim() : 'api') as ConfigChangeVia
+            const updatedBy = typeof body.updatedBy === 'string' ? body.updatedBy.trim() : undefined
+            const note = typeof body.note === 'string' ? body.note.trim() : undefined
+
+            if (scope === 'cluster' && !isLocalDataCenter() && url.searchParams.get('localOnly') !== '1') {
+              const proxied = await forwardClusterConfigToDataCenter<Record<string, unknown>>('config/unset?localOnly=1', 'POST', body)
+              if (proxied) {
+                if (proxied.clusterDoc && typeof proxied.clusterDoc === 'object') {
+                  runtime.store.set(KV.config.cluster, proxied.clusterDoc as ConfigLayerDocument)
+                  layeredConfig.reload(true)
+                }
+                sendJson(res, 200, { ...proxied, proxiedToDataCenter: true, traces: layeredConfig.trace(dotPath) })
+                return
+              }
+            }
+            try {
+              const result = layeredConfig.unset(dotPath, scope, {
+                ...(updatedBy ? { updatedBy } : {}),
+                via,
+                ...(note ? { note } : {}),
+              })
+              sendJson(res, 200, {
+                ok: true,
+                ...result,
+                ...(scope === 'cluster' ? { clusterDoc: runtime.store.get(KV.config.cluster) ?? null } : {}),
+                scopes: layeredConfig.scopes(),
+              })
+            } catch (err) {
+              sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+            }
+            return
+          }
+
+          if (req.method === 'POST' && sub === 'config/reset') {
+            const body = await readJsonBody(req, 64 * 1024)
+            const scopeRaw = typeof body.scope === 'string' ? body.scope.trim() : 'local'
+            if (!(WRITABLE_CONFIG_SCOPES as readonly string[]).includes(scopeRaw)) {
+              sendJson(res, 400, { error: `Invalid writable scope: ${scopeRaw}` })
+              return
+            }
+            const scope = scopeRaw as WritableConfigScope
+            const via = (typeof body.via === 'string' ? body.via.trim() : 'api') as ConfigChangeVia
+            const updatedBy = typeof body.updatedBy === 'string' ? body.updatedBy.trim() : undefined
+            const note = typeof body.note === 'string' ? body.note.trim() : undefined
+            if (scope === 'cluster' && !isLocalDataCenter() && url.searchParams.get('localOnly') !== '1') {
+              const proxied = await forwardClusterConfigToDataCenter<Record<string, unknown>>('config/reset?localOnly=1', 'POST', body)
+              if (proxied) {
+                runtime.store.set(KV.config.cluster, { $schema: 'rharness-config-v1', values: {}, meta: {} })
+                layeredConfig.reload(true)
+                sendJson(res, 200, { ...proxied, proxiedToDataCenter: true })
+                return
+              }
+            }
+            const result = layeredConfig.resetScope(scope, {
+              ...(updatedBy ? { updatedBy } : {}),
+              via,
+              ...(note ? { note } : {}),
+            })
+            sendJson(res, 200, { ok: true, ...result, scopes: layeredConfig.scopes() })
+            return
+          }
+        }
+
         if (sub.startsWith('datacenter-backup/')) {
           const forwardJsonToDataCenter = async <T>(path: string, method: 'GET' | 'POST', payload?: unknown): Promise<T | undefined> => {
             if (isLocalDataCenter()) return undefined
@@ -6156,32 +6462,86 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                 return
               }
             }
-            const preview = buildLiveBackupArchive('manual-export', true)
+            const backupCfg = getBackupCfg()
+            const dcCfg = backupCfg.datacenter
+            const backupDir = getDataCenterBackupDir(stateDir, dcCfg.dir)
+            const snapshots = listDataCenterRollingSnapshots(stateDir, dcCfg.dir)
+            const totalSnapshotBytes = snapshots.reduce((acc, s) => acc + s.sizeBytes, 0)
+            const freeDiskMb = getFreeDiskSpaceMb(backupDir)
+            const prunePreview = pruneDataCenterRollingSnapshots(stateDir, dcCfg.retention, {
+              backupDir: dcCfg.dir,
+              dryRun: true,
+            })
+            const preview = buildLiveBackupArchive('manual-export', dcCfg.includeSecrets)
             sendJson(res, 200, {
               isDataCenter: isLocalDataCenter(),
               dataCenterName: isLocalDataCenter() ? getDeviceIdentity().deviceName : (findDataCenterPeer()?.name ?? null),
               currentSummary: preview.payload.summary,
-              snapshots: listDataCenterRollingSnapshots(stateDir),
+              snapshots,
+              backupDir,
+              totalSnapshotBytes,
+              freeDiskMb,
+              backupConfig: backupCfg,
+              prunePreview: {
+                removeCount: prunePreview.remove.length,
+                reclaimBytes: prunePreview.totalBytesBefore - prunePreview.totalBytesAfter,
+                protectedCount: prunePreview.protectedFiles.length,
+              },
+              configTraces: layeredConfig.trace('backup'),
+              configScopes: layeredConfig.scopes(),
             })
             return
           }
 
           if (req.method === 'POST' && sub === 'datacenter-backup/snapshot') {
+            const body = await readJsonBody(req, 64 * 1024).catch(() => ({} as Record<string, unknown>))
             if (!isLocalDataCenter() && url.searchParams.get('localOnly') !== '1') {
-              const proxied = await forwardJsonToDataCenter<Record<string, unknown>>('datacenter-backup/snapshot?localOnly=1', 'POST', {})
+              const proxied = await forwardJsonToDataCenter<Record<string, unknown>>('datacenter-backup/snapshot?localOnly=1', 'POST', body)
               if (proxied) {
                 sendJson(res, 200, proxied)
                 return
               }
             }
-            const built = buildLiveBackupArchive('manual-snapshot', true)
-            const snapshot = writeDataCenterRollingSnapshot(stateDir, built.archiveGz, built.payload)
-            sendJson(res, 200, { ok: true, snapshot, snapshots: listDataCenterRollingSnapshots(stateDir) })
+            const dcCfg = getDcBackupCfg()
+            const includeSecrets = typeof body.includeSecrets === 'boolean' ? body.includeSecrets : dcCfg.includeSecrets
+            const built = buildLiveBackupArchive('manual-snapshot', includeSecrets)
+            const snapshot = writeDataCenterRollingSnapshot(stateDir, built.archiveGz, built.payload, dcCfg.retention, {
+              backupDir: dcCfg.dir,
+              filePrefix: dcCfg.filePrefix,
+              payloadSha256: built.payloadSha256,
+            })
+            sendJson(res, 200, { ok: true, snapshot, snapshots: listDataCenterRollingSnapshots(stateDir, dcCfg.dir) })
+            return
+          }
+
+          if (req.method === 'POST' && sub === 'datacenter-backup/prune') {
+            const body = await readJsonBody(req, 64 * 1024).catch(() => ({} as Record<string, unknown>))
+            const dryRun = body.dryRun === true
+            if (!isLocalDataCenter() && url.searchParams.get('localOnly') !== '1') {
+              const proxied = await forwardJsonToDataCenter<Record<string, unknown>>('datacenter-backup/prune?localOnly=1', 'POST', { dryRun })
+              if (proxied) {
+                sendJson(res, 200, proxied)
+                return
+              }
+            }
+            const dcCfg = getDcBackupCfg()
+            const plan = pruneDataCenterRollingSnapshots(stateDir, dcCfg.retention, {
+              backupDir: dcCfg.dir,
+              dryRun,
+            })
+            sendJson(res, 200, {
+              ok: true,
+              dryRun,
+              plan,
+              snapshots: listDataCenterRollingSnapshots(stateDir, dcCfg.dir),
+            })
             return
           }
 
           if (req.method === 'GET' && sub === 'datacenter-backup/export') {
-            const includeSecrets = url.searchParams.get('secrets') !== '0'
+            const dcCfg = getDcBackupCfg()
+            const secretsParam = url.searchParams.get('secrets')
+            const includeSecrets = secretsParam === null ? dcCfg.includeSecrets : secretsParam !== '0'
             const snapshotFile = url.searchParams.get('snapshot')?.trim()
             if (!isLocalDataCenter() && url.searchParams.get('localOnly') !== '1') {
               const dc = findDataCenterPeer()
@@ -6196,7 +6556,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                     })
                     if (r.ok) {
                       const buf = Buffer.from(await r.arrayBuffer())
-                      const disp = r.headers.get('content-disposition') ?? `attachment; filename="rharness-backup-${new Date().toISOString().slice(0, 10)}.rhbak.gz"`
+                      const disp = r.headers.get('content-disposition') ?? `attachment; filename="${dcCfg.filePrefix}-backup-${new Date().toISOString().slice(0, 10)}.rhbak.gz"`
                       res.writeHead(200, {
                         'content-type': 'application/gzip',
                         'content-length': String(buf.length),
@@ -6212,7 +6572,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             let bytes: Buffer
             let downloadName: string
             if (snapshotFile) {
-              const snap = readDataCenterRollingSnapshotBytes(stateDir, snapshotFile)
+              const snap = readDataCenterRollingSnapshotBytes(stateDir, snapshotFile, dcCfg.dir)
               if (!snap) {
                 sendJson(res, 404, { error: '找不到指定的备份快照文件' })
                 return
@@ -6222,7 +6582,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             } else {
               const built = buildLiveBackupArchive('manual-export', includeSecrets)
               bytes = built.archiveGz
-              downloadName = `rharness-backup-${built.payload.createdAt.slice(0, 10)}.rhbak.gz`
+              downloadName = `${dcCfg.filePrefix}-backup-${built.payload.createdAt.slice(0, 10)}.rhbak.gz`
             }
             res.writeHead(200, {
               'content-type': 'application/gzip',
@@ -6245,9 +6605,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                 return
               }
             }
+            const dcCfg = getDcBackupCfg()
             let rawArchive: Buffer
             if (typeof body.snapshotFileName === 'string' && body.snapshotFileName.trim()) {
-              const snap = readDataCenterRollingSnapshotBytes(stateDir, body.snapshotFileName.trim())
+              const snap = readDataCenterRollingSnapshotBytes(stateDir, body.snapshotFileName.trim(), dcCfg.dir)
               if (!snap) {
                 sendJson(res, 404, { error: '找不到指定的历史快照文件' })
                 return
@@ -6265,7 +6626,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               ok: true,
               mode,
               ...restored,
-              snapshots: listDataCenterRollingSnapshots(stateDir),
+              snapshots: listDataCenterRollingSnapshots(stateDir, dcCfg.dir),
             })
             return
           }
@@ -7241,9 +7602,13 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     ...(httpsUrl ? { httpsUrl } : {}),
     stateDir,
     get runtime() { return runtime },
+    config: layeredConfig,
     host,
     stop: async () => {
       clearInterval(scheduleTimer)
+      clearInterval(backupCheckTimer)
+      clearTimeout(backupStartupTimer)
+      layeredConfig.close()
       await native.stop()
       clearInterval(teamSyncTimer)
       clearInterval(eventTimer)
@@ -7288,9 +7653,20 @@ if (isMain) {
       supervisor: { type: 'boolean' },
       stop: { type: 'boolean' },
       'publish-update': { type: 'boolean' },
+      set: { type: 'string', multiple: true },
     },
     strict: false,
   })
+  const runtimeConfigOverrides: Record<string, unknown> = {}
+  const setArgs = Array.isArray(values.set) ? values.set : typeof values.set === 'string' ? [values.set] : []
+  for (const item of setArgs) {
+    if (typeof item !== 'string') continue
+    const eq = item.indexOf('=')
+    if (eq <= 0) continue
+    const p = item.slice(0, eq).trim()
+    const v = item.slice(eq + 1)
+    if (p) Object.assign(runtimeConfigOverrides, setAtPath(runtimeConfigOverrides, p, v))
+  }
   const host = typeof values.host === 'string' ? values.host : (process.env.DSH_SUPERAGENT_HOST ?? '0.0.0.0')
   const port = typeof values.port === 'string' ? Number(values.port) : 4318
   const stateDir = resolve(typeof values['state-dir'] === 'string' ? values['state-dir'] : '.rharness-dev/superagent')
@@ -7489,6 +7865,7 @@ if (isMain) {
       host,
       port,
       stateDir,
+      ...(Object.keys(runtimeConfigOverrides).length > 0 ? { runtimeConfigOverrides } : {}),
       onUpdateRestart: () => {
         if (updateExiting) return
         updateExiting = true

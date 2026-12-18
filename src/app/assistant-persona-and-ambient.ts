@@ -248,14 +248,20 @@ export function activeStickers(records: readonly StickerRecord[]): StickerRecord
 export function trashedStickers(records: readonly StickerRecord[]): StickerRecord[] {
   return records.filter(r => Boolean(r.deletedAt))
 }
-export function stickerTrashPurgeAt(record: StickerRecord): string | undefined {
+export function stickerTrashPurgeAt(record: StickerRecord, retentionHours?: number): string | undefined {
   if (!record.deletedAt) return undefined
   const t = Date.parse(record.deletedAt)
-  return Number.isFinite(t) ? new Date(t + STICKER_TRASH_RETENTION_MS).toISOString() : undefined
+  const retentionMs = retentionHours !== undefined ? Math.max(0, retentionHours) * 3_600_000 : STICKER_TRASH_RETENTION_MS
+  return Number.isFinite(t) ? new Date(t + retentionMs).toISOString() : undefined
 }
-/** Removes trash entries older than the 1-day retention (deleting their files). Returns the kept list + purged records. */
-export function purgeExpiredStickerTrash(records: readonly StickerRecord[], now = new Date()): { list: StickerRecord[]; purged: StickerRecord[] } {
-  const cutoff = now.getTime() - STICKER_TRASH_RETENTION_MS
+/** Removes trash entries older than the configured retention window (default 24h, deleting their files). Returns the kept list + purged records. */
+export function purgeExpiredStickerTrash(
+  records: readonly StickerRecord[],
+  now = new Date(),
+  retentionHours?: number,
+): { list: StickerRecord[]; purged: StickerRecord[] } {
+  const retentionMs = retentionHours !== undefined ? Math.max(0, retentionHours) * 3_600_000 : STICKER_TRASH_RETENTION_MS
+  const cutoff = now.getTime() - retentionMs
   const purged: StickerRecord[] = []
   const list: StickerRecord[] = []
   for (const r of records) {

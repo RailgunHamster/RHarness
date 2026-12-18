@@ -16,6 +16,7 @@ import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
 import { StoragePanel } from './storage-panel.tsx'
+import { LayeredBackupConfigPanel } from './backup-config-panel.tsx'
 import { NodeBadge, NodeConnectivityPanel, useNodeHealth } from './node-connectivity.tsx'
 import { readTextDraft, useGlobalInputDrafts, useTextDraft, writeTextDraft } from './panel-draft.ts'
 import { LiveWorkspace, SessionActivity, useLiveSession } from './standalone-activity.tsx'
@@ -663,6 +664,39 @@ function WorkerNodesModal({
     }
   }
 
+  const runBackupPrune = async (dryRun: boolean) => {
+    if (busy) return
+    setBusy(true); setError(''); setFeedback('')
+    try {
+      const res = await standaloneFetch<{
+        ok: boolean
+        dryRun: boolean
+        plan: {
+          keep: unknown[]
+          remove: { snapshot: { fileName: string }; rule: string }[]
+          protectedFiles: string[]
+          totalBytesBefore: number
+          totalBytesAfter: number
+        }
+      }>('datacenter-backup/prune', 'POST', { dryRun })
+      const reclaimKb = Math.max(0, Math.round((res.plan.totalBytesBefore - res.plan.totalBytesAfter) / 1024))
+      if (dryRun) {
+        setFeedback(
+          res.plan.remove.length === 0
+            ? `🧹 清理预览：当前全部 ${res.plan.keep.length} 份快照均符合保留策略（保护 ${res.plan.protectedFiles.length} 份），无需删除。`
+            : `🧹 清理预览（未删除）：按当前策略将淘汰 ${res.plan.remove.length} 份（可释放 ${reclaimKb} KB），保留 ${res.plan.keep.length} 份（含保护 ${res.plan.protectedFiles.length} 份）。`,
+        )
+      } else {
+        setFeedback(`🧹 已按当前保留策略清理 ${res.plan.remove.length} 份旧快照（释放 ${reclaimKb} KB），当前留存 ${res.plan.keep.length} 份。`)
+      }
+      await refreshClusterAndBackup()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const downloadBackupArchive = (snapshotFile?: string) => {
     const qs = new URLSearchParams({
       secrets: exportWithSecrets ? '1' : '0',
@@ -954,7 +988,23 @@ function WorkerNodesModal({
             </h3>
             <span className="dt-hint">
               {backupStatus
-                ? `当前权威库统计：常驻地址 ${backupStatus.currentSummary.residentAddressCount} 条 · 记忆 ${backupStatus.currentSummary.memoryCount} 条 · 助理对话 ${backupStatus.currentSummary.assistantMessageCount} 条 · 相处默契 ${backupStatus.currentSummary.personaLearningCount} 条 · 表情包 ${backupStatus.currentSummary.stickerCount} 张（原图 ${backupStatus.currentSummary.stickerFileCount} 份）。数据中心每 24 小时自动滚动留存最近 14 份快照，任何导入前自动先拍一份后悔快照。`
+                ? (() => {
+                    const dcCfg = backupStatus.backupConfig?.datacenter
+                    const autoText = !dcCfg || !dcCfg.enabled || !dcCfg.auto.enabled
+                      ? '自动备份已关闭'
+                      : dcCfg.auto.dailyAt
+                        ? `每日 ${dcCfg.auto.dailyAt} 自动备份`
+                        : `每 ${Math.round((dcCfg.auto.intervalMs / 3_600_000) * 10) / 10} 小时自动备份`
+                    const retParts: string[] = []
+                    if (dcCfg?.retention.maxTotalCount !== null && dcCfg?.retention.maxTotalCount !== undefined) retParts.push(`上限 ${dcCfg.retention.maxTotalCount} 份`)
+                    if (dcCfg?.retention.maxAgeDays) retParts.push(`最多 ${dcCfg.retention.maxAgeDays} 天`)
+                    if (dcCfg?.retention.maxTotalMb) retParts.push(`空间 ≤ ${dcCfg.retention.maxTotalMb} MB`)
+                    if (dcCfg?.retention.gfs.enabled) retParts.push('GFS 分级')
+                    if (dcCfg?.retention.byReason.manualSnapshot.protected) retParts.push('手动快照受保护')
+                    const usedMb = ((backupStatus.totalSnapshotBytes ?? 0) / (1024 * 1024)).toFixed(2)
+                    const freeText = backupStatus.freeDiskMb !== null && backupStatus.freeDiskMb !== undefined ? ` · 磁盘剩余 ${Math.round(backupStatus.freeDiskMb)} MB` : ''
+                    return `当前权威库：地址 ${backupStatus.currentSummary.residentAddressCount} · 记忆 ${backupStatus.currentSummary.memoryCount} · 对话 ${backupStatus.currentSummary.assistantMessageCount} · 默契 ${backupStatus.currentSummary.personaLearningCount} · 表情 ${backupStatus.currentSummary.stickerCount}（原图 ${backupStatus.currentSummary.stickerFileCount}）。策略：${autoText}（${retParts.join(' / ') || '不限'}） · 现有 ${backupStatus.snapshots.length} 份共 ${usedMb} MB${freeText}。`
+                  })()
                 : (lang === 'zh' ? '正在读取数据中心备份状态…' : 'Loading backup status…')}
             </span>
           </div>
@@ -974,6 +1024,14 @@ function WorkerNodesModal({
             <Button size="sm" variant="outline" disabled={busy} onClick={() => { void triggerManualSnapshot() }} data-testid="backup-manual-snapshot-btn">
               {lang === 'zh' ? '📸 立即拍快照' : '📸 Snapshot now'}
             </Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => { void runBackupPrune(true) }} data-testid="backup-prune-preview-btn">
+              {lang === 'zh' ? '🧹 预览清理' : '🧹 Prune preview'}
+            </Button>
+            {(backupStatus?.prunePreview?.removeCount ?? 0) > 0 && (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => { void runBackupPrune(false) }} data-testid="backup-prune-exec-btn">
+                {lang === 'zh' ? `立即清理 (${backupStatus!.prunePreview!.removeCount})` : `Prune (${backupStatus!.prunePreview!.removeCount})`}
+              </Button>
+            )}
           </div>
         </div>
 
@@ -1004,9 +1062,22 @@ function WorkerNodesModal({
           </Button>
         </div>
 
+        {(backupStatus?.configTraces?.length ?? 0) > 0 && (
+          <LayeredBackupConfigPanel
+            lang={lang}
+            traces={backupStatus!.configTraces!}
+            scopes={backupStatus!.configScopes ?? []}
+            disabled={busy}
+            onMutated={async msg => {
+              setFeedback(msg)
+              await refreshClusterAndBackup()
+            }}
+          />
+        )}
+
         {(backupStatus?.snapshots.length ?? 0) > 0 && (
           <div className="dt-pipeline-list" data-testid="backup-snapshots-list">
-            {backupStatus!.snapshots.slice(0, 8).map(snap => (
+            {backupStatus!.snapshots.slice(0, backupStatus?.backupConfig?.datacenter.ui.listLimit ?? 20).map(snap => (
               <div key={snap.fileName} className="dt-msg-receipt">
                 <div className="dt-msg-receipt-main">
                   <Tag tone={snap.reason === 'pre-import' ? 'warning' : snap.reason === 'auto-daily' ? 'info' : 'success'}>

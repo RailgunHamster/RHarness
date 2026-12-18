@@ -542,21 +542,28 @@ export function getMemoryBackupDir(stateDir: string): string {
   return join(stateDir, 'memory-backups')
 }
 
+export interface TrashBackupRetentionOptions {
+  retentionDays?: number
+  maxCount?: number | null
+}
+
 /**
- * Moves deleted/cleared memories into `<stateDir>/memory-backups/<id>.json` with a strict 30-day retention timestamp.
- * Within 30 days, backups cannot be manually deleted and can be restored at any time; after 30 days they are auto-purged.
+ * Moves deleted/cleared memories into `<stateDir>/memory-backups/<id>.json` with a configurable retention window (default 30 days).
+ * Within the window, backups cannot be manually deleted and can be restored at any time; after expiry they are auto-purged.
  */
 export function archiveMemoriesToBackupDir(
   stateDir: string,
   entriesToArchive: readonly MemoryEntry[],
   reason: 'clear-all' | 'single-delete' | 'edit-replace',
   now = new Date(),
+  options?: TrashBackupRetentionOptions,
 ): MemoryBackupRecord | undefined {
   if (!entriesToArchive.length) return undefined
   const dir = getMemoryBackupDir(stateDir)
   mkdirSync(dir, { recursive: true })
+  const retentionMs = Math.max(0, options?.retentionDays ?? MEMORY_BACKUP_RETENTION_DAYS) * 24 * 60 * 60 * 1000
   const deletedAt = now.toISOString()
-  const expiresAt = new Date(now.getTime() + MEMORY_BACKUP_RETENTION_MS).toISOString()
+  const expiresAt = new Date(now.getTime() + retentionMs).toISOString()
   const id = `mem-bak-${now.getTime()}-${Math.random().toString(36).slice(2, 7)}`
   const filePath = join(dir, `${id}.json`)
   const record: MemoryBackupRecord = {
@@ -569,33 +576,55 @@ export function archiveMemoriesToBackupDir(
     entries: [...entriesToArchive],
   }
   writeFileSync(filePath, JSON.stringify(record, null, 2), 'utf8')
+  if (options?.maxCount !== undefined && options.maxCount !== null) {
+    listAndPurgeMemoryBackups(stateDir, now, options)
+  }
   return record
 }
 
 /**
- * Scans `<stateDir>/memory-backups`, automatically deletes any backup older than 30 days (`expiresAt <= now`),
- * and returns all active (within 30-day regret window) backups sorted newest first.
+ * Scans `<stateDir>/memory-backups`, automatically deletes any backup past the configured retention window
+ * (and optional `maxCount` cap), and returns all active backups sorted newest first.
  */
-export function listAndPurgeMemoryBackups(stateDir: string, now = new Date()): MemoryBackupRecord[] {
+export function listAndPurgeMemoryBackups(
+  stateDir: string,
+  now = new Date(),
+  options?: TrashBackupRetentionOptions,
+): MemoryBackupRecord[] {
   const dir = getMemoryBackupDir(stateDir)
   if (!existsSync(dir)) return []
   const nowMs = now.getTime()
+  const overrideRetentionMs = options?.retentionDays !== undefined
+    ? Math.max(0, options.retentionDays) * 24 * 60 * 60 * 1000
+    : undefined
   const active: MemoryBackupRecord[] = []
   for (const name of readdirSync(dir)) {
     if (!name.endsWith('.json')) continue
     const fullPath = join(dir, name)
     try {
       const parsed = JSON.parse(readFileSync(fullPath, 'utf8')) as MemoryBackupRecord
-      const expMs = Date.parse(parsed.expiresAt)
+      const delMs = Date.parse(parsed.deletedAt)
+      const expMs = overrideRetentionMs !== undefined && Number.isFinite(delMs)
+        ? delMs + overrideRetentionMs
+        : Date.parse(parsed.expiresAt)
       if (Number.isFinite(expMs) && expMs <= nowMs) {
-        // 30-day retention expired: auto-delete from backup directory
         try { rmSync(fullPath, { force: true }) } catch {}
         continue
       }
-      active.push({ ...parsed, filePath: fullPath })
+      const effectiveExpiresAt = overrideRetentionMs !== undefined && Number.isFinite(delMs)
+        ? new Date(delMs + overrideRetentionMs).toISOString()
+        : parsed.expiresAt
+      active.push({ ...parsed, expiresAt: effectiveExpiresAt, filePath: fullPath })
     } catch { /* ignore unreadable file */ }
   }
-  return active.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
+  active.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
+  if (options?.maxCount !== undefined && options.maxCount !== null && active.length > options.maxCount) {
+    const excess = active.splice(Math.max(0, options.maxCount))
+    for (const old of excess) {
+      try { rmSync(old.filePath, { force: true }) } catch {}
+    }
+  }
+  return active
 }
 
 /**

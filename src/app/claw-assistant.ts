@@ -297,20 +297,23 @@ export function getAssistantChatBackupDir(stateDir: string): string {
 
 /**
  * Moves deleted/cleared Personal Assistant chat messages into `<stateDir>/assistant-chat-backups/<id>.json`
- * with a strict 30-day retention lock. Within 30 days, backups cannot be manually deleted and can be restored anytime;
- * after 30 days they are auto-purged.
+ * with a configurable retention window (default 30 days). After expiry they are auto-purged.
  */
 export function archiveAssistantMessagesToBackupDir(
   stateDir: string,
   messagesToArchive: readonly AssistantStoredMessage[],
   reason: 'clear-all' | 'single-delete',
   now = new Date(),
+  options?: { retentionDays?: number; maxCount?: number | null },
 ): AssistantChatBackupRecord | undefined {
   if (!messagesToArchive.length) return undefined
   const dir = getAssistantChatBackupDir(stateDir)
   mkdirSync(dir, { recursive: true })
+  const retentionMs = options?.retentionDays !== undefined
+    ? Math.max(0, options.retentionDays) * 24 * 60 * 60 * 1000
+    : MEMORY_BACKUP_RETENTION_MS
   const deletedAt = now.toISOString()
-  const expiresAt = new Date(now.getTime() + MEMORY_BACKUP_RETENTION_MS).toISOString()
+  const expiresAt = new Date(now.getTime() + retentionMs).toISOString()
   const id = `chat-bak-${now.getTime()}-${Math.random().toString(36).slice(2, 7)}`
   const filePath = join(dir, `${id}.json`)
   const record: AssistantChatBackupRecord = {
@@ -323,32 +326,55 @@ export function archiveAssistantMessagesToBackupDir(
     messages: [...messagesToArchive],
   }
   writeFileSync(filePath, JSON.stringify(record, null, 2), 'utf8')
+  if (options?.maxCount !== undefined && options.maxCount !== null) {
+    listAndPurgeAssistantChatBackups(stateDir, now, options)
+  }
   return record
 }
 
 /**
- * Scans `<stateDir>/assistant-chat-backups`, automatically deletes any backup older than 30 days (`expiresAt <= now`),
- * and returns all active (within 30-day regret window) chat backups sorted newest first.
+ * Scans `<stateDir>/assistant-chat-backups`, automatically deletes any backup past the configured retention window
+ * (and optional `maxCount` cap), and returns all active backups sorted newest first.
  */
-export function listAndPurgeAssistantChatBackups(stateDir: string, now = new Date()): AssistantChatBackupRecord[] {
+export function listAndPurgeAssistantChatBackups(
+  stateDir: string,
+  now = new Date(),
+  options?: { retentionDays?: number; maxCount?: number | null },
+): AssistantChatBackupRecord[] {
   const dir = getAssistantChatBackupDir(stateDir)
   if (!existsSync(dir)) return []
   const nowMs = now.getTime()
+  const overrideRetentionMs = options?.retentionDays !== undefined
+    ? Math.max(0, options.retentionDays) * 24 * 60 * 60 * 1000
+    : undefined
   const active: AssistantChatBackupRecord[] = []
   for (const name of readdirSync(dir)) {
     if (!name.endsWith('.json')) continue
     const fullPath = join(dir, name)
     try {
       const parsed = JSON.parse(readFileSync(fullPath, 'utf8')) as AssistantChatBackupRecord
-      const expMs = Date.parse(parsed.expiresAt)
+      const delMs = Date.parse(parsed.deletedAt)
+      const expMs = overrideRetentionMs !== undefined && Number.isFinite(delMs)
+        ? delMs + overrideRetentionMs
+        : Date.parse(parsed.expiresAt)
       if (Number.isFinite(expMs) && expMs <= nowMs) {
         try { rmSync(fullPath, { force: true }) } catch {}
         continue
       }
-      active.push({ ...parsed, filePath: fullPath })
+      const effectiveExpiresAt = overrideRetentionMs !== undefined && Number.isFinite(delMs)
+        ? new Date(delMs + overrideRetentionMs).toISOString()
+        : parsed.expiresAt
+      active.push({ ...parsed, expiresAt: effectiveExpiresAt, filePath: fullPath })
     } catch { /* ignore unreadable file */ }
   }
-  return active.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
+  active.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
+  if (options?.maxCount !== undefined && options.maxCount !== null && active.length > options.maxCount) {
+    const excess = active.splice(Math.max(0, options.maxCount))
+    for (const old of excess) {
+      try { rmSync(old.filePath, { force: true }) } catch {}
+    }
+  }
+  return active
 }
 
 /**

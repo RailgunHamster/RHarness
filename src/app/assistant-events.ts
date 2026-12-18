@@ -18,8 +18,11 @@ const decode = <T>(row?: { data?: unknown }): T | undefined => row ? JSON.parse(
 /** Saves source-owned events, delivery receipts, incident transitions and dated storage snapshots. */
 export class AssistantEvents {
   private db: DatabaseSync
-  constructor(path: string) {
+  private readonly maxSnapshotsPerNode: () => number
+  constructor(path: string, options?: { maxSnapshotsPerNode?: number | (() => number) }) {
     this.db = new DatabaseSync(path)
+    const cap = options?.maxSnapshotsPerNode
+    this.maxSnapshotsPerNode = typeof cap === 'function' ? cap : () => cap ?? 180
     this.db.exec(`PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,origin TEXT,at TEXT,data TEXT,delivery TEXT);
       CREATE INDEX IF NOT EXISTS event_date ON events(origin,at DESC);
@@ -67,7 +70,8 @@ export class AssistantEvents {
     try {
       const inserted = this.db.prepare('INSERT OR IGNORE INTO snapshots VALUES(?,?,?)').run(node, next.at, JSON.stringify(next)).changes
       if (inserted && local && (!last || next.at > last.at)) this.compare(node, next, last)
-      this.db.prepare('DELETE FROM snapshots WHERE node=? AND at NOT IN (SELECT at FROM snapshots WHERE node=? ORDER BY at DESC LIMIT 180)').run(node,node)
+      const limit = Math.max(1, Math.floor(this.maxSnapshotsPerNode()))
+      this.db.prepare('DELETE FROM snapshots WHERE node=? AND at NOT IN (SELECT at FROM snapshots WHERE node=? ORDER BY at DESC LIMIT ?)').run(node, node, limit)
       this.db.exec('COMMIT')
     } catch (e) { this.db.exec('ROLLBACK'); throw e }
   }

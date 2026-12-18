@@ -145,4 +145,8 @@ export const KV = {
   progressCards: {
     bySession: record<Record<string, SessionProgressCard>>('session-progress-cards'),
   },
+  /** Cluster-wide layered configuration overrides stored on the Data Center (`scope: 'cluster'`). */
+  config: {
+    cluster: record<import('./app/layered-config.ts').ConfigLayerDocument>('layered-config-cluster'),
+  },
 }
