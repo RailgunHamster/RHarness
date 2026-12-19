@@ -1,6 +1,7 @@
 /** Standalone workspace: 3-column coordinated workbench, RHFiles/RHRemote-style multi-address device group, per-role N-segment time-window model profiles, 4-stage pipeline audit, and session console. */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
+import workspaceStyles from './workspace.css?raw'
 import { App } from './app.tsx'
 import { Button, Icon, Input, Modal, Switch, Tag, type IconName } from './controls.tsx'
 import {
@@ -76,6 +77,42 @@ const workspaceIcons: Record<string, IconName> = {
   assistant: 'message', workbench: 'session', 'bridge-team': 'team', clawfeed: 'inbox', rhtoolkit: 'hash',
   knowledge: 'review', 'persona-ambient': 'user', 'plugin-center': 'settings',
   'live-inspector': 'running', pipeline: 'pull', management: 'shield',
+}
+
+type WorkspaceLayout = 'focus' | 'studio'
+const layoutKey = 'rharness.web.layout'
+const primaryViews = new Set(['assistant', 'workbench', 'bridge-team'])
+
+function initialLayout(): WorkspaceLayout {
+  const preview = new URLSearchParams(window.location.search).get('layout')
+  if (preview === 'focus' || preview === 'studio') return preview
+  try { return localStorage.getItem(layoutKey) === 'studio' ? 'studio' : 'focus' }
+  catch { return 'focus' }
+}
+
+function useWorkspaceLayout() {
+  const [layout, setLayout] = useState(initialLayout)
+  const [media] = useState(() => window.matchMedia?.('(max-width: 800px)'))
+  const [mobile, setMobile] = useState(!!media?.matches)
+  const [moreOpen, setMoreOpen] = useState(false)
+  useEffect(() => {
+    const resize = () => {
+      setMobile(!!media?.matches)
+      setMoreOpen(false)
+    }
+    media?.addEventListener('change', resize)
+    return () => media?.removeEventListener('change', resize)
+  }, [media])
+  function chooseLayout(value: WorkspaceLayout) {
+    setLayout(value)
+    try { localStorage.setItem(layoutKey, value) } catch { /* Storage may be disabled. */ }
+    const url = new URL(window.location.href)
+    if (url.searchParams.has('layout')) {
+      url.searchParams.set('layout', value)
+      window.history.replaceState(window.history.state, '', url)
+    }
+  }
+  return { layout, chooseLayout, mobile, moreOpen, setMoreOpen }
 }
 
 function moveTabFocus(event: React.KeyboardEvent<HTMLElement>) {
@@ -2744,6 +2781,7 @@ export function StandaloneRoot() {
   }
   const [mdReaderOpen, setMdReaderOpen] = useState(false)
   const [viewMode, setViewMode] = useState<MainViewSlotId>('assistant')
+  const { layout, chooseLayout, mobile, moreOpen, setMoreOpen } = useWorkspaceLayout()
   const [hasSnapshot, setHasSnapshot] = useState(false)
   const [snapshotError, setSnapshotError] = useState('')
   const [snapshotRetry, setSnapshotRetry] = useState(0)
@@ -2961,32 +2999,76 @@ export function StandaloneRoot() {
   const { health: nodeHealth, failed: healthFailed, observe: observeNodeHealth } = useNodeHealth(isDeviceGroupPluginEnabled)
   const onlineNodes = 1 + (nodeHealth?.row.links.filter(l => l.state === 'online').length ?? 0)
 
-  return <WorkspaceApprovals.Provider value={approvals}><div className="dt-standalone-root" data-view-mode={viewMode}>
+  const moreLabel = lang === 'zh' ? '更多' : 'More'
+  const secondaryActive = activeTabBar && !primaryViews.has(activeTabBar.id)
+  const nodeLabel = lang === 'zh' ? '节点' : 'Nodes'
+  const nodeStatus = nodeHealth
+    ? `${onlineNodes}/${nodeHealth.nodes.length} ${lang === 'zh' ? '在线' : 'online'}`
+    : healthFailed ? (lang === 'zh' ? '状态未知' : 'Unknown') : (lang === 'zh' ? '检测中' : 'Checking')
+  const utilities = <>
+    <Button variant="outline" size="sm" onClick={() => { setMoreOpen(false); setMdReaderOpen(true) }} data-testid="open-markdown-reader-btn">
+      {lang === 'zh' ? '文档' : 'Documents'}
+    </Button>
+    <Button variant="outline" size="sm" onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}>{lang === 'zh' ? 'English' : '中文'}</Button>
+  </>
+  const renderView = (group: typeof tabBarGroups[number], inDialog = false) => {
+    const label = group.label(lang, slotCounts).replace(/^[^\p{Letter}\p{Number}]+/u, '')
+    const count = label.match(/ \(([\d/]+)\)$/)
+    const selected = activeTabBar?.id === group.id
+    return <button
+      key={group.id}
+      type="button"
+      role={inDialog ? undefined : 'tab'}
+      className="dt-mode-tab"
+      data-primary={primaryViews.has(group.id)}
+      aria-selected={inDialog ? undefined : selected}
+      aria-pressed={inDialog ? selected : undefined}
+      tabIndex={inDialog || selected || (mobile && secondaryActive) ? 0 : -1}
+      aria-controls="workspace-content"
+      title={label}
+      aria-label={label}
+      onClick={() => { setMoreOpen(false); selectTabBar(group.id) }}
+      data-testid={`view-tab-${group.id}`}
+    >
+      <Icon name={workspaceIcons[group.id] ?? 'queue'} size={19} />
+      <span>{count ? label.slice(0, count.index) : label}</span>
+      {count && <small>{count[0]}</small>}
+    </button>
+  }
+
+  return <WorkspaceApprovals.Provider value={approvals}><div className="dt-standalone-root" data-view-mode={viewMode} data-layout={layout}>
     <div className="dt-standalone-bar">
       <div className="dt-standalone-brand">
         <div className="dt-brand-lockup"><RHarnessLogo size={32} />
         <strong>RHarness</strong>
         </div>
-        <div className="dt-workspace-tabs" role="tablist" onKeyDown={moveTabFocus} aria-label={lang === 'zh' ? '工作台视图模式' : 'Workspace view mode'}>
-          {tabBarGroups.map(group => <button
-            key={group.id}
-            type="button"
-            role="tab"
-            className="dt-mode-tab"
-            aria-selected={activeTabBar?.id === group.id}
-            tabIndex={activeTabBar?.id === group.id ? 0 : -1}
-            aria-controls="workspace-content"
-            onClick={() => selectTabBar(group.id)}
-            data-testid={`view-tab-${group.id}`}
-          >
-            <Icon name={workspaceIcons[group.id] ?? 'queue'} size={18} />
-            {group.label(lang, slotCounts).replace(/^[^\p{Letter}\p{Number}]+/u, '')}
+        <div className="dt-workspace-tabs" role="tablist" aria-orientation={mobile ? 'horizontal' : 'vertical'} onKeyDown={moveTabFocus} aria-label={lang === 'zh' ? '工作台视图模式' : 'Workspace view mode'}>
+          {tabBarGroups.filter(group => !mobile || primaryViews.has(group.id)).map(group => renderView(group))}
+        </div>
+        {mobile && <button type="button" className="dt-nav-more" aria-haspopup="dialog" aria-expanded={moreOpen} data-active={secondaryActive} onClick={() => setMoreOpen(true)}>
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">{[4, 10, 16].map(cx => <circle key={cx} cx={cx} cy="10" r="1.6" />)}</svg>
+          {moreLabel}
+        </button>}
+      </div>
+      <Modal open={moreOpen} onClose={() => setMoreOpen(false)} title={moreLabel} closeLabel={lang === 'zh' ? '关闭' : 'Close'}>
+        <div className="dt-nav-tools">
+          {tabBarGroups.filter(group => !primaryViews.has(group.id)).map(group => renderView(group, true))}
+          {utilities}
+        </div>
+      </Modal>
+      <div className="dt-standalone-actions">
+        <div className="dt-layout-switch" role="group" aria-label={lang === 'zh' ? '页面布局' : 'Page layout'}>
+          {(['focus', 'studio'] as const).map(value => <button key={value} type="button" aria-pressed={layout === value}
+            data-testid={`layout-${value}`} onClick={() => chooseLayout(value)}>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+              <rect x="1.5" y="2" width="13" height="12" rx="2" />
+              <path d={value === 'focus' ? 'M5 2v12' : 'M5 2v12M11 2v12M5 6h6'} />
+            </svg>
+            {value === 'focus' ? (lang === 'zh' ? '简洁' : 'Focus') : (lang === 'zh' ? '工作台' : 'Studio')}
           </button>)}
         </div>
-      </div>
-      <div className="dt-standalone-actions">
         <details className="dt-runtime-menu">
-          <summary><Icon name="settings" />{lang === 'zh' ? '运行配置' : 'Runtime'}</summary>
+          <summary aria-label={lang === 'zh' ? '运行配置' : 'Runtime'}><Icon name="settings" />{!mobile && (lang === 'zh' ? '运行配置' : 'Runtime')}</summary>
           <div className="dt-model-pills" aria-label={lang === 'zh' ? '当前模型与并发状态' : 'Active models and concurrency'}>
           {isProfilesPluginEnabled && profilesList.length > 0 && <div className="dt-mode-switcher" role="group" aria-label={lang === 'zh' ? '快速切换模型配置组' : 'Quick switch model profile'}>
             {profilesList.map((p, idx) => <button
@@ -3028,10 +3110,9 @@ export function StandaloneRoot() {
           </div>
         </details>
           {approvalButton}
-          {isDeviceGroupPluginEnabled && <Button variant="outline" size="sm" onClick={() => setNodesModalOpen(true)} data-testid="open-nodes-modal-btn">
-            {lang === 'zh' ? '节点' : 'Nodes'} · {nodeHealth
-              ? `${onlineNodes}/${nodeHealth.nodes.length} ${lang === 'zh' ? '在线' : 'online'}`
-              : healthFailed ? (lang === 'zh' ? '状态未知' : 'Unknown') : (lang === 'zh' ? '检测中' : 'Checking')}
+          {isDeviceGroupPluginEnabled && <Button variant="outline" size="sm" aria-label={`${nodeLabel} · ${nodeStatus}`} onClick={() => setNodesModalOpen(true)} data-testid="open-nodes-modal-btn">
+            <span className="dt-health-dot" data-ok={!!nodeHealth && onlineNodes === nodeHealth.nodes.length} />
+            {mobile && nodeHealth ? `${onlineNodes}/${nodeHealth.nodes.length}` : `${nodeLabel} · ${nodeStatus}`}
           </Button>}
           {frontendOutdated && serverBuild && (
             <Button
@@ -3062,16 +3143,7 @@ export function StandaloneRoot() {
               {lang === 'zh' ? `🔔 待您拍板 (${pendingQuestions.length})` : `🔔 Decisions (${pendingQuestions.length})`}
             </Button>
           )}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setMdReaderOpen(true)}
-            data-testid="open-markdown-reader-btn"
-          >
-            {lang === 'zh' ? '文档' : 'Documents'}
-          </Button>
-
-        <Button variant="outline" size="sm" onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}>{lang === 'zh' ? 'English' : '中文'}</Button>
+          {!mobile && utilities}
       </div>
     </div>
 
@@ -3268,6 +3340,7 @@ export function StandaloneRoot() {
         setMdReaderOpen(true)
       }}
     />
+    <style>{workspaceStyles}</style>
   </div></WorkspaceApprovals.Provider>
 }
 

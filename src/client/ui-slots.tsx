@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { MessageApprovals, useMessageApprovals } from './workspace-records.tsx'
-import { Button, Icon, Input, Modal, StateDot, Tag } from './controls.tsx'
+import { Button, Icon, Input, Modal, StateDot, Tag, useFollowOnResize } from './controls.tsx'
 import {
   MAX_PANEL_IMAGES,
   MAX_PANEL_IMAGE_BYTES,
@@ -1246,6 +1246,7 @@ export function PersonalAssistantSlotView(props: {
   }
   const fileInputRef = useRef<HTMLInputElement>(null)
   const historyRef = useRef<HTMLDivElement>(null)
+  useFollowOnResize(historyRef, follow)
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
 
   // Clear optimistic user bubble and pending turn tracker once the server message / bot reply arrives
@@ -1569,7 +1570,6 @@ export function PersonalAssistantSlotView(props: {
         <div className="dt-live-head dt-assistant-header">
           <div className="dt-msg-receipt-main">
             <h2>{lang === 'zh' ? '个人助理' : 'Personal Assistant'}</h2>
-            <span className="dt-chip-topic dt-mono">{lang === 'zh' ? '助理' : 'Assistant'}</span>
             {activeAssistantModel && (
               <Tag tone="info">
                 {activeAssistantModel.provider} / {activeAssistantModel.model}
@@ -1785,17 +1785,17 @@ export function PersonalAssistantSlotView(props: {
             />
             <div className="dt-composer-actions">
               <div className="dt-row-buttons">
-                <Button variant="outline" size="sm" disabled={locked} onClick={() => fileInputRef.current?.click()}>
+                <Button variant="outline" size="sm" icon={<Icon name="image" />} disabled={locked} onClick={() => fileInputRef.current?.click()}>
                   {lang === 'zh' ? (readingImages ? '读取图片…' : '添加图片') : (readingImages ? 'Reading…' : 'Add images')}
                 </Button>
-                <Button variant="outline" size="sm" onClick={() => setPersonaTab('stickers')} data-testid="assistant-stickers-btn">{lang === 'zh' ? '表情包' : 'Stickers'}</Button>
+                <Button variant="outline" size="sm" icon={<Icon name="smile" />} onClick={() => setPersonaTab('stickers')} data-testid="assistant-stickers-btn">{lang === 'zh' ? '表情包' : 'Stickers'}</Button>
                 <span className="dt-hint">
                   {lang === 'zh' ? '支持粘贴截图 / 拖拽图片 · 最多 8 张' : 'Paste or drop up to 8 images'}
                 </span>
               </div>
               <div className="dt-row-buttons">
                 <span className="dt-hint">{lang === 'zh' ? 'Ctrl / ⌘ + Enter 发送' : 'Ctrl / ⌘ + Enter to send'}</span>
-                <Button type="submit" variant="primary" disabled={locked || (!draft.trim() && !images.length)}>
+                <Button type="submit" variant="primary" icon={<Icon name="send" />} disabled={locked || (!draft.trim() && !images.length)}>
                   {lang === 'zh' ? (busy ? '发送中…' : '发送消息') : (busy ? 'Sending…' : 'Send message')}
                 </Button>
               </div>
@@ -1827,6 +1827,7 @@ export function PersonalAssistantSlotView(props: {
         <div
           ref={historyRef}
           className="dt-panel-history dt-assistant-stream"
+          data-follow={follow}
           data-testid="assistant-message-stream"
           onScroll={() => {
             const node = historyRef.current
@@ -1869,7 +1870,7 @@ export function PersonalAssistantSlotView(props: {
                   ? 'warning'
                   : 'info'
               return (
-                <div key={msg.id} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div key={msg.id} className="dt-assistant-turn">
                   {showResetDividerBefore && (
                     <div className="dt-msg-receipt" data-active="true">
                       <span className="dt-hint">
@@ -1909,20 +1910,22 @@ export function PersonalAssistantSlotView(props: {
                         size="sm"
                         variant="ghost"
                         onClick={() => setFullscreenMsgId(msg.id)}
+                        title={lang === 'zh' ? '放大查看' : 'Expand'}
+                        aria-label={lang === 'zh' ? '放大查看' : 'Expand'}
                         data-testid={`assistant-fullscreen-${msg.id}`}
                       >
-                        {lang === 'zh' ? '放大查看' : 'Expand'}
+                        <Icon name="expand" />
                       </Button>
                       {isBot && (
                         <Button
                           size="sm"
                           variant="ghost"
                           onClick={() => toggleDetail(msg.id)}
+                          aria-expanded={isDetailOpen}
+                          title={lang === 'zh' ? '原始回复与细节' : 'Raw reply & details'}
                           data-testid={`assistant-detail-btn-${msg.id}`}
                         >
-                          {isDetailOpen
-                            ? (lang === 'zh' ? '收起原始回复与细节' : 'Hide raw details')
-                            : (lang === 'zh' ? '查看原始回复与细节' : 'Raw reply & details')}
+                          {isDetailOpen ? (lang === 'zh' ? '收起' : 'Hide') : (lang === 'zh' ? '详情' : 'Details')}
                         </Button>
                       )}
                       {!isBot && msg.id === latestEditableUserMsgId && editingMsgId !== msg.id && (
@@ -1931,10 +1934,11 @@ export function PersonalAssistantSlotView(props: {
                           variant="ghost"
                           disabled={busy}
                           onClick={() => startEditingLatestUserMessage(msg)}
+                          aria-label={lang === 'zh' ? '编辑并重新发送' : 'Edit & resend'}
                           title={lang === 'zh' ? '修改最近一条提问：删掉原提问与后续回复，并用修改后的问题重新提问' : 'Edit & resend latest message'}
                           data-testid={`assistant-edit-msg-${msg.id}`}
                         >
-                          {lang === 'zh' ? '✏️ 编辑' : '✏️ Edit'}
+                          <Icon name="edit" />
                         </Button>
                       )}
                       {!isBot && !handoff && (
@@ -1954,10 +1958,11 @@ export function PersonalAssistantSlotView(props: {
                         variant="ghost"
                         disabled={busy}
                         onClick={() => { void deleteSingleMessage(msg.id) }}
+                        aria-label={lang === 'zh' ? '删除此条对话' : 'Delete message'}
                         title={lang === 'zh' ? '删除此条对话并移入 30 天反悔恢复箱（30 天内随时可恢复）' : 'Delete message and move to 30-day recovery vault'}
                         data-testid={`assistant-delete-msg-${msg.id}`}
                       >
-                        {lang === 'zh' ? '删除' : 'Delete'}
+                        <Icon name="trash" />
                       </Button>
                     </div>
                   </div>
@@ -2348,12 +2353,13 @@ export function PersonalAssistantSlotView(props: {
           )}
         </div>
         {/* 30-Day Protected Chat Backup & Recovery Vault (`assistant-chat-backups/`) */}
-        <details className="dt-conversation-settings dt-assistant-vault" open={chatBackups.length > 0} data-testid="assistant-chat-backup-vault">
+        <details className="dt-conversation-settings dt-assistant-vault" data-testid="assistant-chat-backup-vault">
           <summary>
             {lang === 'zh'
-              ? `🛡 对话记录 30 天反悔恢复箱 (assistant-chat-backups/ · 共 ${chatBackups.length} 份备份 · 30天内不可手动删除、随时可恢复)`
-              : `🛡 30-Day Chat History Backup & Recovery Vault (${chatBackups.length} backups)`}
+              ? `对话恢复箱 · ${chatBackups.length} 份备份 · 保留 30 天`
+              : `Chat recovery · ${chatBackups.length} backups · 30 days`}
           </summary>
+          <p className="dt-hint">{lang === 'zh' ? '备份保存在 assistant-chat-backups/，30 天内可随时恢复，无法手动删除。' : 'Backups in assistant-chat-backups/ can be restored and cannot be deleted manually for 30 days.'}</p>
           {chatBackups.length === 0 ? (
             <p className="dt-hint">
               {lang === 'zh'

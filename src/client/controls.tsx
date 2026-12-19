@@ -3,8 +3,21 @@
  * Mirrors DSH ui-primitives markup and keyboard behavior without coupling to its internal package API.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type KeyboardEvent,
-  type ReactNode } from 'react'
+  type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
+
+/** Keep a following stream pinned when the rail, keyboard or layout changes its size. */
+export function useFollowOnResize(history: RefObject<HTMLElement | null>, follow: boolean) {
+  useEffect(() => {
+    const node = history.current
+    if (!node || !follow || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (node.clientHeight) node.scrollTop = node.scrollHeight
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [history, follow])
+}
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ')
 
@@ -46,6 +59,11 @@ const ICON_PATHS = {
   running: 'M12 3a9 9 0 1 0 9 9',
   blocked: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM5.6 5.6l12.8 12.8',
   queue: 'M4 6h16M4 12h16M4 18h10',
+  expand: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
+  edit: 'M4 16 16 4l4 4L8 20H4zM13 7l4 4',
+  image: 'M4 4h16v16H4zM4 16l5-5 5 5 3-3 3 3M15 9h.1',
+  smile: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M9 10h.1M15 10h.1M8.5 14a4 4 0 0 0 7 0',
+  send: 'M12 20V4M5 11l7-7 7 7',
 } as const satisfies Record<string, string>
 export type IconName = keyof typeof ICON_PATHS
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
