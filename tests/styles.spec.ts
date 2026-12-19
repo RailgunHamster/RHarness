@@ -14,6 +14,35 @@ it('styles only classes a component uses', () => {
   expect([...classes].filter(name => !used(name))).toEqual([])
 })
 
+it('keeps text, accents and selection labels readable across the six light palettes', () => {
+  const luminance = (hex: string) => {
+    const linear = (offset: number) => {
+      const c = parseInt(hex.slice(offset, offset + 2), 16) / 255
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+    }
+    return 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5)
+  }
+  const palettes = [...css.matchAll(/\.dt-palette-choice\[data-palette='(\w+)'\] \{([^}]+)\}/g)]
+  expect(palettes).toHaveLength(6)
+  for (const [, name, rule] of palettes) {
+    const tokens = new Map([...rule!.matchAll(/--([\w-]+): ([^;]+)/g)].map(match => [match[1]!, match[2]!]))
+    tokens.set('white', '#ffffff')
+    const value = (token: string) => {
+      const raw = tokens.get(token)!
+      const alias = raw.match(/^var\(--([\w-]+)\)$/)
+      return luminance(alias ? tokens.get(alias[1]!)! : raw) + 0.05
+    }
+    const check = (text: string, background: string) => {
+      const ratio = value(text) / value(background)
+      expect(Math.max(ratio, 1 / ratio), `${name} ${text} on ${background}`).toBeGreaterThanOrEqual(4.5)
+    }
+    for (const background of ['white', 'nav', 'rail', 'canvas', 'wash']) {
+      for (const text of ['ink', 'muted', 'accent']) check(text, background)
+    }
+    check('selected-ink', 'selected')
+  }
+})
+
 it('writes one rule per line, each selector once within its block', () => {
   const blocks: string[][] = [[]]
   for (const line of css.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').map(text => text.trim()).filter(Boolean)) {

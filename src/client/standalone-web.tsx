@@ -81,13 +81,102 @@ const workspaceIcons: Record<string, IconName> = {
 
 type WorkspaceLayout = 'focus' | 'studio'
 const layoutKey = 'rharness.web.layout'
+const paletteKey = 'rharness.web.palette'
+const palettes = {
+  jade: { zh: '青瓷', en: 'Jade' },
+  blue: { zh: '海盐蓝', en: 'Marine' },
+  apricot: { zh: '杏茶', en: 'Apricot' },
+  iris: { zh: '鸢尾紫', en: 'Iris' },
+  rose: { zh: '蔷薇', en: 'Rose' },
+  graphite: { zh: '石墨灰', en: 'Graphite' },
+}
+type PaletteId = keyof typeof palettes
 const primaryViews = new Set(['assistant', 'workbench', 'bridge-team'])
 
+function appearancePreference<T extends string>(key: string, param: string, valid: (value: string) => value is T) {
+  const preview = new URLSearchParams(window.location.search).get(param)
+  if (preview && valid(preview)) return preview
+  try {
+    const stored = localStorage.getItem(key)
+    if (stored && valid(stored)) return stored
+  } catch { /* Storage can be disabled. */ }
+}
+
+function saveAppearance(key: string, param: string, value: string) {
+  try { localStorage.setItem(key, value) } catch { /* The choice still works in this tab. */ }
+  const url = new URL(window.location.href)
+  if (url.searchParams.has(param)) {
+    url.searchParams.set(param, value)
+    window.history.replaceState(window.history.state, '', url)
+  }
+}
+
 function initialLayout(): WorkspaceLayout {
-  const preview = new URLSearchParams(window.location.search).get('layout')
-  if (preview === 'focus' || preview === 'studio') return preview
-  try { return localStorage.getItem(layoutKey) === 'studio' ? 'studio' : 'focus' }
-  catch { return 'focus' }
+  return appearancePreference(layoutKey, 'layout', (id): id is WorkspaceLayout => id === 'focus' || id === 'studio') ?? 'studio'
+}
+
+// Keep hover previews local. Repainting the palette must not re-render a long transcript.
+function PalettePicker({ layout, lang }: { layout: WorkspaceLayout; lang: 'zh' | 'en' }) {
+  const [choice, setChoice] = useState(() => appearancePreference(paletteKey, 'palette',
+    (id): id is PaletteId => Object.hasOwn(palettes, id)))
+  const [preview, setPreview] = useState<PaletteId>()
+  const [open, setOpen] = useState(false)
+  const picker = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const selected = choice ?? (layout === 'studio' ? 'jade' : 'blue')
+  const title = lang === 'zh' ? '配色' : 'Colors'
+  const close = useCallback(() => { setOpen(false); setPreview(undefined) }, [])
+  useEffect(() => {
+    if (!open) return
+    // A tap outside the palette may not move focus on touch browsers.
+    const dismiss = (event: PointerEvent) => {
+      if (!picker.current?.contains(event.target as Node)) close()
+    }
+    document.addEventListener('pointerdown', dismiss)
+    return () => document.removeEventListener('pointerdown', dismiss)
+  }, [open, close])
+
+  return <div ref={picker} className="dt-palette" data-palette={preview ?? selected}
+    onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) close() }}
+    onKeyDown={event => {
+      if (open && event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        close()
+        trigger.current?.focus()
+      }
+    }}>
+    <button type="button" className="dt-palette-trigger" ref={trigger} data-testid="palette-trigger"
+      aria-expanded={open} aria-controls={open ? 'workspace-palettes' : undefined}
+      aria-label={`${title} · ${palettes[selected][lang]}`} title={title}
+      onClick={() => open ? close() : setOpen(true)}>
+      <span className="dt-palette-dot" aria-hidden="true" />
+      <span>{title}</span><Icon name="chevron-down" size={14} />
+    </button>
+    {open && <div className="dt-palette-popover" id="workspace-palettes" role="group" aria-label={title}>
+      <div className="dt-palette-heading">
+        <strong>{lang === 'zh' ? '浅色配色' : 'Light palettes'}</strong>
+        <span>{lang === 'zh' ? '点击保存' : 'Select to save'}</span>
+      </div>
+      <div className="dt-palette-grid" onPointerLeave={() => setPreview(undefined)}>
+        {(Object.keys(palettes) as PaletteId[]).map(id => <button key={id} type="button"
+          className="dt-palette-choice" data-palette={id} data-testid={`palette-${id}`}
+          aria-pressed={selected === id}
+          onPointerEnter={event => { if (event.pointerType === 'mouse') setPreview(id) }}
+          onFocus={() => setPreview(id)} onBlur={() => setPreview(undefined)}
+          onClick={() => {
+            setChoice(id)
+            saveAppearance(paletteKey, 'palette', id)
+            close()
+            trigger.current?.focus()
+          }}>
+          <span className="dt-palette-sample" aria-hidden="true"><i /><i /><i /></span>
+          <span>{palettes[id][lang]}</span>
+          {id === selected && <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="m3 8 3 3 7-7" /></svg>}
+        </button>)}
+      </div>
+    </div>}
+  </div>
 }
 
 function useWorkspaceLayout() {
@@ -105,12 +194,7 @@ function useWorkspaceLayout() {
   }, [media])
   function chooseLayout(value: WorkspaceLayout) {
     setLayout(value)
-    try { localStorage.setItem(layoutKey, value) } catch { /* Storage may be disabled. */ }
-    const url = new URL(window.location.href)
-    if (url.searchParams.has('layout')) {
-      url.searchParams.set('layout', value)
-      window.history.replaceState(window.history.state, '', url)
-    }
+    saveAppearance(layoutKey, 'layout', value)
   }
   return { layout, chooseLayout, mobile, moreOpen, setMoreOpen }
 }
@@ -3067,6 +3151,7 @@ export function StandaloneRoot() {
             {value === 'focus' ? (lang === 'zh' ? '简洁' : 'Focus') : (lang === 'zh' ? '工作台' : 'Studio')}
           </button>)}
         </div>
+        <PalettePicker layout={layout} lang={lang} />
         <details className="dt-runtime-menu">
           <summary aria-label={lang === 'zh' ? '运行配置' : 'Runtime'}><Icon name="settings" />{!mobile && (lang === 'zh' ? '运行配置' : 'Runtime')}</summary>
           <div className="dt-model-pills" aria-label={lang === 'zh' ? '当前模型与并发状态' : 'Active models and concurrency'}>

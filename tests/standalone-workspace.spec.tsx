@@ -319,10 +319,47 @@ it('previews either layout without replacing drafts, the active tab or the userâ
   } finally { history.replaceState(null, '', original) }
 })
 
+it('starts in Studio and previews palettes without saving or replacing the conversation', async () => {
+  const original = location.href
+  const control = (id: string) => container.querySelector<HTMLButtonElement>(`[data-testid="palette-${id}"]`)!
+  const current = () => container.querySelector<HTMLElement>('.dt-palette')!.dataset.palette
+  try {
+    history.replaceState(null, '', '?palette=apricot&source=review#management')
+    localStorage.setItem('rharness.web.palette', 'iris')
+    await act(async () => root.render(<StandaloneRoot />))
+    expect(container.querySelector('.dt-standalone-root')?.getAttribute('data-layout')).toBe('studio')
+    const editor = container.querySelector('.dt-assistant-composer textarea')!
+    expect(current()).toBe('apricot')
+    await act(async () => control('trigger').click())
+    expect(container.querySelectorAll('.dt-palette-choice')).toHaveLength(6)
+    expect(control('apricot').getAttribute('aria-pressed')).toBe('true')
+    await act(async () => control('graphite').focus())
+    expect(current()).toBe('graphite')
+    await act(async () => { control('graphite').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    expect(current()).toBe('apricot')
+    expect(document.activeElement).toBe(control('trigger'))
+    expect(localStorage.getItem('rharness.web.palette')).toBe('iris')
+    await act(async () => control('trigger').click())
+    await act(async () => control('rose').click())
+    expect(current()).toBe('rose')
+    expect(localStorage.getItem('rharness.web.palette')).toBe('rose')
+    expect(location.search + location.hash).toBe('?palette=rose&source=review#management')
+    expect(container.querySelector('.dt-assistant-composer textarea')).toBe(editor)
+    history.replaceState(null, '', '?palette=constructor')
+    await act(async () => root.render(<StandaloneRoot key="reload" />))
+    expect(current()).toBe('rose')
+  } finally { history.replaceState(null, '', original) }
+})
+
 it('keeps secondary views and tools reachable from the phone navigation in both layouts', async () => {
   const media = Object.assign(new EventTarget(), { matches: true })
   vi.stubGlobal('matchMedia', () => media)
   await act(async () => root.render(<StandaloneRoot />))
+  const palette = container.querySelector<HTMLButtonElement>('.dt-palette-trigger')!
+  await act(async () => palette.click())
+  expect(container.querySelectorAll('.dt-palette-choice')).toHaveLength(6)
+  await act(async () => { document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })) })
+  expect(palette.getAttribute('aria-expanded')).toBe('false')
   for (const layout of ['focus', 'studio']) {
     await act(async () => container.querySelector<HTMLButtonElement>(`[data-testid="layout-${layout}"]`)!.click())
     expect(container.querySelectorAll('.dt-workspace-tabs [role=tab]')).toHaveLength(3)
