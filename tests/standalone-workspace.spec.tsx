@@ -143,6 +143,8 @@ it('surfaces new approvals in the toolbar and fullscreen chat, previews the exac
   pending = true
   await act(async () => document.dispatchEvent(new Event('visibilitychange')))
   expect(trigger().textContent).toContain('1 待确认')
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="layout-studio"]')!.click())
+  expect(trigger().textContent).toContain('1 待确认')
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!.click())
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="assistant-chat-fullscreen-btn"]')!.click())
   const chatTrigger = container.querySelector<HTMLButtonElement>('[data-fullscreen="true"] .dt-approval-trigger')!
@@ -288,6 +290,53 @@ it('shows inline message receipt cards, coordinates right-hand session inspectio
   expect(container.textContent).toContain('4. 交付结果 (Outbox / Git)')
 })
 
+it('previews either layout without replacing drafts, the active tab or the user’s saved choice', async () => {
+  const original = location.href
+  try {
+    localStorage.setItem('rharness.web.layout', 'studio')
+    history.replaceState(null, '', '?layout=focus&source=review#management')
+    await act(async () => root.render(<StandaloneRoot />))
+    const shell = container.querySelector<HTMLElement>('.dt-standalone-root')!
+    const input = container.querySelector<HTMLTextAreaElement>('.dt-assistant-composer textarea')!
+    expect(shell.dataset.layout).toBe('focus')
+    expect(localStorage.getItem('rharness.web.layout')).toBe('studio')
+    const click = (id: string) => act(async () => container.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!.click())
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'unsent')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click('layout-studio')
+    expect(shell.dataset.layout).toBe('studio')
+    expect(location.search + location.hash).toBe('?layout=studio&source=review#management')
+    expect(container.querySelector('.dt-assistant-composer textarea')).toBe(input)
+    expect(input.value).toBe('unsent')
+    await click('view-tab-workbench')
+    const engineer = container.querySelector('.dt-chat-stage textarea')
+    await click('layout-focus')
+    expect(shell.dataset.viewMode).toBe('workbench')
+    expect(container.querySelector('.dt-chat-stage textarea')).toBe(engineer)
+    expect(localStorage.getItem('rharness.web.layout')).toBe('focus')
+  } finally { history.replaceState(null, '', original) }
+})
+
+it('keeps secondary views and tools reachable from the phone navigation in both layouts', async () => {
+  const media = Object.assign(new EventTarget(), { matches: true })
+  vi.stubGlobal('matchMedia', () => media)
+  await act(async () => root.render(<StandaloneRoot />))
+  for (const layout of ['focus', 'studio']) {
+    await act(async () => container.querySelector<HTMLButtonElement>(`[data-testid="layout-${layout}"]`)!.click())
+    expect(container.querySelectorAll('.dt-workspace-tabs [role=tab]')).toHaveLength(3)
+    await act(async () => container.querySelector<HTMLButtonElement>('.dt-nav-more')!.click())
+    expect(document.querySelector('.dt-nav-tools [data-testid="open-markdown-reader-btn"]')).toBeTruthy()
+    await act(async () => document.querySelector<HTMLButtonElement>('.dt-nav-tools [data-testid="view-tab-live-inspector"]')!.click())
+    expect(container.querySelector('.dt-standalone-root')?.getAttribute('data-view-mode')).toBe('live-inspector')
+    expect(document.querySelector('.dt-nav-tools')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!.click())
+  }
+  await act(async () => { media.matches = false; media.dispatchEvent(new Event('change')) })
+  expect(container.querySelector('.dt-workspace-tabs [data-testid="view-tab-live-inspector"]')).toBeTruthy()
+})
+
 it('keeps the inline input and draft while switching the workspace language', async () => {
   localStorage.clear()
   await act(async () => root.render(<StandaloneRoot />))
@@ -411,6 +460,13 @@ it('opens a scheduled notice beside the assistant without adding it to either co
   const rail = container.querySelector<HTMLElement>('aside[aria-label="助理提示"]')!
   expect(rail.querySelector('h2')?.textContent).toBe('助理提示')
   expect(rail.querySelector('.dt-notice-toggle')?.textContent).toBe('助理提示')
+  const collapse = rail.querySelector<HTMLButtonElement>('h2 button')!
+  await act(async () => collapse.click())
+  expect(collapse.getAttribute('aria-expanded')).toBe('false')
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="layout-studio"]')!.click())
+  expect(rail.getAttribute('data-collapsed')).toBe('true')
+  await act(async () => collapse.click())
+  expect(collapse.getAttribute('aria-expanded')).toBe('true')
   expect(rail.textContent).toContain('今日待办')
   expect(container.querySelector('.dt-assistant-stream')?.textContent).not.toContain('核对行程')
   expect(container.querySelector('#local-chat')?.textContent).not.toContain('核对行程')

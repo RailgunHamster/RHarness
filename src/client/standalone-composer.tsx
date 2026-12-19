@@ -1,6 +1,6 @@
 /** Inline local conversation with topic sidebar, per-message ticket receipt cards, persistent drafts, and image input. */
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Button, Input, Modal, StateDot, Switch, Tag } from './controls.tsx'
+import { Button, Icon, Input, Modal, StateDot, Switch, Tag, useFollowOnResize } from './controls.tsx'
 import { MessageApprovals, useMessageApprovals } from './workspace-records.tsx'
 import { MarkdownText as MarkdownLite } from './markdown-view.tsx'
 import {
@@ -407,6 +407,7 @@ function ConversationForm({
   const [follow, setFollow] = useState(true)
   const [fullscreenMsgId, setFullscreenMsgId] = useState<string | null>(null)
   const history = useRef<HTMLDivElement>(null)
+  useFollowOnResize(history, follow && visible)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const adding = useRef(false)
@@ -563,11 +564,11 @@ function ConversationForm({
       <input ref={fileInput} type="file" accept={supported.join(',')} multiple hidden aria-label={lang === 'zh' ? '添加图片' : 'Add images'}
         onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ''; void addImages(files) }} />
       <div className="dt-composer-actions">
-        <div className="dt-row-buttons"><Button variant="outline" size="sm" disabled={locked} onClick={() => fileInput.current?.click()}>
+        <div className="dt-row-buttons"><Button variant="outline" size="sm" icon={<Icon name="image" />} disabled={locked} onClick={() => fileInput.current?.click()}>
           {lang === 'zh' ? (reading ? '读取图片…' : '添加图片') : (reading ? 'Reading images…' : 'Add images')}</Button>
           <span className="dt-hint">{lang === 'zh' ? '最多 8 张 · 单张 8 MiB · 合计 12 MiB' : 'Up to 8 images · 8 MiB each · 12 MiB total'}</span></div>
         <div className="dt-row-buttons"><span className="dt-hint">{lang === 'zh' ? 'Ctrl / ⌘ + Enter 发送' : 'Ctrl / ⌘ + Enter to send'}</span>
-          <Button type="submit" variant="primary" disabled={locked || (!text.trim() && !images.length)}>
+          <Button type="submit" variant="primary" icon={<Icon name="send" />} disabled={locked || (!text.trim() && !images.length)}>
             {lang === 'zh' ? (busy ? '发送中…' : '发送消息') : (busy ? 'Sending…' : 'Send message')}</Button></div>
       </div>
     </div>
@@ -587,7 +588,7 @@ function ConversationForm({
         {lang === 'zh' ? (follow ? '自动跟随：开' : '自动跟随：关') : (follow ? 'Follow: on' : 'Follow: off')}
       </Button>
     </div>
-    <div className="dt-panel-history" ref={history} tabIndex={0} aria-label={lang === 'zh' ? '面板对话记录' : 'Panel conversation history'}
+    <div className="dt-panel-history" data-follow={follow} ref={history} tabIndex={0} aria-label={lang === 'zh' ? '面板对话记录' : 'Panel conversation history'}
       onScroll={() => { const node = history.current; if (node) setFollow(node.scrollHeight - node.scrollTop - node.clientHeight < 60) }}>
       {!messages.length && <p className="dt-hint">{!loaded ? (lang === 'zh' ? '正在加载对话…' : 'Loading conversation…')
         : (lang === 'zh' ? '发送文字或图片开始对话。' : 'Send text or images to start a conversation.')}</p>}

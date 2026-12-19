@@ -23,6 +23,7 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
   const [more, setMore] = useState(false)
   const [failed, setFailed] = useState(false)
   const [expanded, setExpanded] = useState(false)
+  const [collapsed, setCollapsed] = useState(false)
   const [selected, setSelected] = useState<Notice>()
   const [attempt, setAttempt] = useState(0)
 
@@ -47,8 +48,13 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
     }
   }, [attempt])
 
-  return <aside className="dt-personal-notices" aria-label={title}>
-    <h2><Icon name="inbox" />{title}</h2>
+  return <aside className="dt-personal-notices" aria-label={title} data-collapsed={collapsed}>
+    <h2>
+      <button type="button" aria-expanded={!collapsed} aria-controls="personal-notice-list"
+        title={collapsed ? title : zh ? '收起提示' : 'Hide notices'} onClick={() => setCollapsed(!collapsed)}>
+        <Icon name="inbox" /><span>{title}</span><Icon name={collapsed ? 'chevron-left' : 'chevron-right'} />
+      </button>
+    </h2>
     <style>{discoveryStyle}</style>
     {createElement('rh-discovery', { lang: zh ? 'zh' : 'en' })}
     <button type="button" className="dt-notice-toggle" aria-expanded={expanded} aria-controls="personal-notice-list" onClick={() => setExpanded(!expanded)}>
