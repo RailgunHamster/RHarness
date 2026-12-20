@@ -319,7 +319,21 @@ it('previews either layout without replacing drafts, the active tab or the userâ
   } finally { history.replaceState(null, '', original) }
 })
 
-it('starts in Studio and previews palettes without saving or replacing the conversation', async () => {
+it('defaults to Apricot in Studio without overriding explicit color or layout preferences', async () => {
+  const palette = () => container.querySelector<HTMLElement>('.dt-palette')!.dataset.palette
+  await act(async () => root.render(<StandaloneRoot />))
+  expect(container.querySelector('.dt-standalone-root')?.getAttribute('data-layout')).toBe('studio')
+  expect(palette()).toBe('apricot')
+  expect(localStorage.getItem('rharness.web.palette')).toBeNull()
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="layout-focus"]')!.click())
+  expect(palette()).toBe('blue')
+  localStorage.setItem('rharness.web.layout', 'studio')
+  localStorage.setItem('rharness.web.palette', 'jade')
+  await act(async () => root.render(<StandaloneRoot key="returning" />))
+  expect(palette()).toBe('jade')
+})
+
+it('previews palettes without saving or replacing the conversation', async () => {
   const original = location.href
   const control = (id: string) => container.querySelector<HTMLButtonElement>(`[data-testid="palette-${id}"]`)!
   const current = () => container.querySelector<HTMLElement>('.dt-palette')!.dataset.palette

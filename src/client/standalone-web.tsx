@@ -123,7 +123,7 @@ function PalettePicker({ layout, lang }: { layout: WorkspaceLayout; lang: 'zh' |
   const [open, setOpen] = useState(false)
   const picker = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
-  const selected = choice ?? (layout === 'studio' ? 'jade' : 'blue')
+  const selected = choice ?? (layout === 'studio' ? 'apricot' : 'blue')
   const title = lang === 'zh' ? '配色' : 'Colors'
   const close = useCallback(() => { setOpen(false); setPreview(undefined) }, [])
   useEffect(() => {
