@@ -463,7 +463,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
-| `src/client/workspace.css` | Studio is the initial layout. Studio and Focus share views, enabled plugin slots and drafts. Preview with `?layout=studio&palette=apricot` or `?layout=focus`. Palette IDs are `jade`, `blue`, `apricot`, `iris`, `rose` and `graphite`. Only explicit selections persist in the browser. |
+| `src/client/workspace.css` | Studio with Apricot is the default. Focus defaults to Blue. Both layouts share views, enabled plugin slots and drafts. Preview with `?layout=studio&palette=apricot` or `?layout=focus`. Palette IDs are `jade`, `blue`, `apricot`, `iris`, `rose` and `graphite`. Only explicit selections persist in the browser. |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
 
