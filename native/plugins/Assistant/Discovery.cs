@@ -7,19 +7,19 @@ internal sealed class Discovery(string dir)
     private const string StateKey = "proactive-discovery-state-v2", LeaseKey = "proactive-discovery-run-v1";
     private readonly NodeStore store = new(dir);
     private readonly DiscoveryConfiguration settings = new(dir);
-    private Task? job;
-    private CancellationTokenSource? currentRun;
+    private int activeJobs;
     private bool retiring;
     private DateTimeOffset nextTick;
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     internal Dictionary<string, Func<JsonElement, object>> Methods() => new()
     {
-        ["discovery.status"] = _ => Status(),
-        ["discovery.settings"] = _ => settings.Snapshot(settings.Load(), store),
-        ["discovery.feedback"] = request => DiscoveryFeedback.Update(store, request.GetProperty("body")),
+        ["discovery.status"] = _ => { RequireOwner(); return Status(); },
+        ["discovery.settings"] = _ => { RequireOwner(); return settings.Snapshot(settings.Load(), store); },
+        ["discovery.feedback"] = request => { RequireOwner(); return DiscoveryFeedback.Update(store, request.GetProperty("body")); },
         ["discovery.configure"] = request =>
         {
+            RequireOwner();
             if (retiring) throw new InputError("Plugin is reloading", 409);
             var config = settings.Save(request.GetProperty("body"), store);
             nextTick = default;
@@ -27,10 +27,11 @@ internal sealed class Discovery(string dir)
         },
         ["discovery.inspect"] = request =>
         {
+            RequireOwner();
             using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(5500));
             return TranscriptSources.Scan(request.GetProperty("body"), timeout.Token).Counts;
         },
-        ["discovery.run"] = _ => new { running = Start(true) },
+        ["discovery.run"] = _ => { RequireOwner(); return new { running = Start(true) }; },
         ["directories.browse"] = request => LocalDirectories.Browse(request.GetProperty("query").GetString() ?? ""),
         ["lifecycle.tick"] = _ =>
         {
@@ -41,9 +42,28 @@ internal sealed class Discovery(string dir)
             }
             return new { ok = true };
         },
-        ["lifecycle.drain"] = _ => { retiring = true; return new { idle = job?.IsCompleted != false }; }
+        ["lifecycle.drain"] = _ => { retiring = true; return new { idle = Volatile.Read(ref activeJobs) == 0 }; }
     };
 
+    // The Rust console and the web gateway can each start a scheduler. Gate both at the storage boundary.
+    private static bool Owns(NodeStore.Records? records)
+    {
+        try
+        {
+            var members = GroupMembers.Verify(records?.Get("device-group-packet"), out var selection);
+            if (selection == null) return true;
+            var self = (string?)records?.Get("device-group-identity")?["deviceId"];
+            var tag = (string?)selection["tag"];
+            if (self == null || string.IsNullOrWhiteSpace(tag) || self != (string?)selection["deviceId"]) return false;
+            var owner = members.SingleOrDefault(m => (m["tags"] as JsonArray ?? []).Any(t => (string?)t == tag));
+            return (string?)owner?["deviceId"] == self;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+    private void RequireOwner()
+    {
+        if (!store.Read(Owns)) throw new InputError("主动发现由其他节点管理，请使用 4318 网页面板。", 409);
+    }
     private JsonObject Status()
     {
         var config = settings.Load();
@@ -57,8 +77,8 @@ internal sealed class Discovery(string dir)
         state.Remove("feedback");
         DiscoveryFeedback.Decorate(store, state);
         state["candidates"] ??= new JsonArray();
-        // The result is committed before the cancellation monitor finishes draining.
-        state["running"] = running || job?.IsCompleted == false;
+        // The same SQLite lease gates starts and visibility, even across gateway processes.
+        state["running"] = running;
         state["enabled"] = DiscoveryConfiguration.Enabled(config);
         state["notify"] = DiscoveryConfiguration.Notify(config);
         state["processorAvailable"] = true;
@@ -71,22 +91,25 @@ internal sealed class Discovery(string dir)
         if (retiring) { if (force) throw new InputError("Plugin is reloading", 409); return false; }
         var config = settings.Load();
         if (!DiscoveryConfiguration.Enabled(config)) { if (force) throw new InputError("Discovery is disabled", 409); return false; }
-        if (job?.IsCompleted == false) return true;
         if (!force && (long?)store.Get(StateKey)?["nextAt"] > Now) return false;
         var id = Guid.NewGuid().ToString("N");
         var revision = DiscoveryConfiguration.Revision(config);
         var current = store.Atomic(records =>
         {
             var saved = records.Get(StateKey) as JsonObject ?? new();
-            if (LeaseActive(records.Get(LeaseKey)) || !force && (long?)saved["nextAt"] > Now ||
+            if (!Owns(records) || LeaseActive(records.Get(LeaseKey)) || !force && (long?)saved["nextAt"] > Now ||
                 DiscoveryConfiguration.Revision(settings.Load()) != revision) return null;
             records.Set(LeaseKey, new JsonObject { ["id"] = id, ["until"] = Now + 150_000 });
             return saved;
         });
         if (current == null) return LeaseActive(store.Get(LeaseKey));
-        currentRun?.Dispose();
-        var run = currentRun = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-        job = Task.Run(() => Execute(id, revision, config, current, run));
+        Interlocked.Increment(ref activeJobs);
+        _ = Task.Run(async () =>
+        {
+            using var run = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            try { await Execute(id, revision, config, current, run); }
+            finally { Interlocked.Decrement(ref activeJobs); }
+        });
         return true;
     }
 
@@ -95,7 +118,8 @@ internal sealed class Discovery(string dir)
         var now = DateTimeOffset.UtcNow;
         var inputs = new DiscoveryInputs(dir, store);
         var drivers = new DiscoveryDrivers(store, dir, (string)config["evaluator"]!);
-        bool Valid() => (string?)store.Get(LeaseKey)?["id"] == id && DiscoveryConfiguration.Revision(settings.Load()) == revision;
+        bool Valid() => store.Read(records => (string?)records?.Get(LeaseKey)?["id"] == id && Owns(records))
+            && DiscoveryConfiguration.Revision(settings.Load()) == revision;
         void Consent()
         {
             run.Token.ThrowIfCancellationRequested();
@@ -135,7 +159,7 @@ internal sealed class Discovery(string dir)
             if (inputs.Unavailable > 0) next["nextAt"] = Math.Min((long)next["nextAt"]!, Now + NewsScan.Retry);
             store.Atomic(records =>
             {
-                if ((string?)records.Get(LeaseKey)?["id"] != id || DiscoveryConfiguration.Revision(settings.Load()) != revision) return false;
+                if (!Owns(records) || (string?)records.Get(LeaseKey)?["id"] != id || DiscoveryConfiguration.Revision(settings.Load()) != revision) return false;
                 if (DiscoveryConfiguration.Notify(config) && !Disabled(records, "dsh-clawfeed"))
                     Publish(records, current, next, (bool)config["sharePicks"]!);
                 records.Set(StateKey, next);

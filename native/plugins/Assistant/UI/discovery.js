@@ -48,7 +48,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         noTopics:t('请填写兴趣词或连接评估模型','Add interests or connect a model'),noTasks:t('暂无待执行任务','No pending collections'),
         needsModel:t('筛选要求需要可用的评估模型','A model is needed to apply instructions')
       }
-      let page = 0, latest, listing = 'all', editable = false
+      let page = 0, latest, listing = 'all', editable = false, generation
       const selectPage = i => {
         page=i
         pages.forEach((p,n)=>{p.hidden=n!==i; tabs.children[n].setAttribute('aria-pressed',String(i===n))})
@@ -61,7 +61,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       title.setAttribute('role','heading')
       title.setAttribute('aria-level','2')
       heading.append(title,action(t('关闭','Close'),()=>dialog.close()))
-      dialog.append(heading,tabs,feedback,...pages,footer)
+      const placement=el('details')
+      placement.className='disc-owner'
+      placement.hidden=true
+      dialog.append(heading,placement,tabs,feedback,...pages,footer)
       const line = (...items) => {
         const row=el('div');row.className='disc-line';row.append(...items);return row
       }
@@ -73,7 +76,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const state = data.running ? t('正在查找','Searching') : data.enabled ? t('自动发现已开启','Enabled') : t('自动发现已关闭','Disabled')
         const actions=line(el('strong',state),action(t('刷新结果','Refresh'),loadResults))
         if (editable && data.enabled && !data.running) actions.append(action(t('立即查找','Search now'),async()=>{
-          await api('discovery/run',{}); await loadResults()
+          await api('discovery/run',{generation}); await loadResults()
         }))
         results.append(actions)
         if (data.checkedAt) results.append(el('small',t('上次查找 ','Last run ')+format(data.checkedAt)+
@@ -117,7 +120,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           if(editable)for(const [id,label] of [['save',t('稍后看','Save')],['like',t('喜欢','Like')],['dismiss',t('不感兴趣','Hide')]]){
             const active=(listing==='save'?'save':candidate.feedback)===id
             const b=action((active?t('取消','Undo '):'')+label,async()=>{
-              await api('discovery/feedback',{id:candidate.id,action:active?'clear':id})
+              await api('discovery/feedback',{id:candidate.id,action:active?'clear':id,generation})
               await loadResults()
             });b.setAttribute('aria-pressed',String(active)); controls.append(b)
           }
@@ -197,8 +200,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         if(snapshot.inferred?.length)settings.append(el('small',t('上次提炼的兴趣 · ','Inferred interests · ')+snapshot.inferred.join(' / ')))
         const split=box=>box.value.split(/[，,\n]/).map(s=>s.trim()).filter(Boolean)
         settings.append(el('h3',t('兴趣来源','Interest sources')),el('small',t('所选来源摘录、筛选要求与公共卡片可能发给评估模型。搜索词会发给启用的平台。','The model may receive source excerpts, filters and cards. Search terms go to enabled sites.')))
-        const personal = check(t('个人助理对话','Personal assistant'),cfg.includePersonalAssistant)
-        const engineering = check(t('RHarness 工程与工作组对话','RHarness engineering and Teamwork'),cfg.includeRharnessConversations)
+        const personal = !snapshot.remote && check(t('个人助理对话','Personal assistant'),cfg.includePersonalAssistant)
+        const engineering = !snapshot.remote && check(t('RHarness 工程与工作组对话','RHarness engineering and Teamwork'),cfg.includeRharnessConversations)
         const rows = el('div'); settings.append(rows)
         const selections = []
         const add = (source, note = false) => {
@@ -257,7 +260,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         }
         for (const source of cfg.platforms || []) add(source)
         for (const root of cfg.noteFolders || []) add({root},true)
-        settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})))
+        if(snapshot.remote)settings.append(el('small',t('对话、文件夹和笔记来源只在执行节点本机管理。','Manage local transcripts and folders on the owner.')))
+        else settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})))
         const list=el('div'), subscriptions=[]
         const switches=line()
         tasks.append(el('h3',t('想让助理找什么？','What should I look for?')),switches,
@@ -311,10 +315,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           if(run && !enabled.checked)throw Error(t('请先在平台与兴趣中开启自动发现。','Enable discovery in Preferences first.'))
           const sources={...cfg,enabled:enabled.checked,notify:notify.checked,sharePicks:share.checked,web:web.checked,evaluator:role.value,
             intervalHours:Number(hours.value),dailyLimit:Number(cap.value),interests:split(interests),exclude:split(exclude),
-            social:channels,tasks:jobs,includePersonalAssistant:personal.checked,includeRharnessConversations:engineering.checked,platforms,noteFolders}
-          const updated=await api('discovery/config',{revision:snapshot.revision,sources})
+            social:channels,tasks:jobs,...(snapshot.remote?{}:{includePersonalAssistant:personal.checked,includeRharnessConversations:engineering.checked,platforms,noteFolders})}
+          const updated=await api('discovery/config',{revision:snapshot.revision,sources,generation})
           snapshot.revision=updated.revision
-          if(run)await api('discovery/run',{})
+          if(run)await api('discovery/run',{generation})
           const pending=jobs.filter(j=>j.enabled&&!channels[j.platform].track).length
           feedback.textContent=!sources.enabled?t('已保存。自动发现尚未开启。','Saved. Discovery is off.'):pending?
             t('已保存。仍有任务对应的平台未开启定向追踪。','Saved. Some tasks have tracking off.'):t('已保存。','Saved.')
@@ -324,17 +328,48 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         }
         footer.append(action(t('保存设置','Save'),()=>save(false)),action(t('保存并查找','Save and run'),()=>save(true)))
       }
-      selectPage(0)
-      this.append(action(t('主动发现','Discovery'),async()=>{
-        dialog.showModal();feedback.textContent='';editable=false;listing='all';latest=undefined
+      const showPlacement = info => {
+        generation=info?.generation
+        placement.hidden=!info?.choices?.length && !info?.tag
+        if(placement.hidden)return
+        const summary=el('summary',t('执行与数据 · ','Execution and data · ')+(info.owner||t('未匹配','Unassigned'))+
+          (info.tag?'  /  '+info.tag:t('（本机）',' (local)')))
+        const select=el('select')
+        select.setAttribute('aria-label',t('执行节点标签','Owner tag'))
+        const empty=el('option',t('选择唯一标签','Select a unique tag'));empty.value=''
+        select.append(empty)
+        for(const {tag,name} of info.choices){
+          const option=el('option',tag+' · '+name);option.value=tag;select.append(option)
+        }
+        select.value=info.tag||''
+        const apply=action(t('指定节点','Assign'),async()=>{
+          if(!select.value)throw Error(t('请选择唯一标签。','Select a unique tag.'))
+          const assigned=await api('discovery/placement',{tag:select.value,generation:info.generation})
+          placement.open=false
+          await openPanel(assigned)
+        })
+        placement.replaceChildren(summary,el('small',t('全组使用所选节点的任务、浏览器与数据。切换前请保存编辑并关闭原节点的自动发现。原有数据留在原节点。','The group uses this node’s tasks, browser and storage. Save edits and disable the old schedule first. Existing data stays on its original node.')),line(select,apply))
+        if(info.error){placement.open=true;placement.append(el('p',info.error))}
+      }
+      const openPanel=async assigned=>{
+        feedback.textContent='';editable=false;listing='all';latest=undefined
         for(const p of pages)p.replaceChildren(el('small',t('正在读取…','Loading…')))
         selectPage(0)
-        await loadResults()
+        showPlacement(assigned||await api('discovery/placement').catch(()=>null))
+        try {await loadResults()} catch(err) {
+          for(const p of pages)p.replaceChildren(el('p',err.message),action(t('重试','Retry'),()=>openPanel()))
+          return
+        }
         try {await loadSettings()} catch(err){
           const hint=t('请在执行节点的本机面板编辑设置。','Edit settings on the local node.')
           settings.textContent=hint+' '+err.message;tasks.textContent=hint
         }
         selectPage(page);display()
+      }
+      selectPage(0)
+      this.append(action(t('主动发现','Discovery'),async()=>{
+        dialog.showModal();placement.hidden=true;placement.open=false
+        await openPanel()
       }),dialog)
     }
   })

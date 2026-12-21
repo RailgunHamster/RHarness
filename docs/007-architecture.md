@@ -358,6 +358,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/storage-service.ts` | Owner-signed storage requests, cached replicas, self-test receipts and severity-based Feishu delivery |
 | `src/app/assistant-events.ts` | Durable generic events, disk history and incident transitions in SQLite |
 | `src/app/device-group.ts` | Decentralized ECDSA P-256 device group identity, multi-address discovery (LAN IP + hostname + Tailscale MagicDNS + Tailscale IP) and one-use invitation URI pairing |
+| `src/app/discovery-routing.ts` | Signed tag selection, owner validation and paired discovery requests |
 | `src/app/cluster-update-and-backup.ts` | Data-Center-authoritative cluster auto-update (`git bundle` + `lib/` SHA-256 envelope, dirty-tree protection, drain-before-restart exit code `75`) and Data-Center portable backup, configurable retention/GFS pruning, `dailyAt`/interval scheduling and `merge`/`replace` restore (including sticker binaries) |
 | `src/app/layered-config.ts` | General-purpose 6-layer configuration engine (`default < global < cluster < local < env < runtime`) with Zod validation, full override-chain provenance (`trace`), manual JSON edit detection, hot reload and append-only audit history |
 | `src/cli.ts` | Standalone `rharness` CLI entrypoint for inspecting/mutating layered config (`config get/trace/diff/scopes/history/set/unset/reset/reload`) and backup operations (`backup status/now/prune --dry-run`) in live or offline mode |
@@ -540,6 +541,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/assistant-boundaries.spec.ts` | Personal assistant driver and media restrictions, reviewed SiYuan writes and turn-scoped sticker delivery |
 | `tests/discovery-sources.spec.ts` | Native and exported conversation formats and curated note directories |
 | `tests/discovery-preferences.spec.ts` | Social discovery mode isolation, task validation, feedback, takeover and daily limits |
+| `tests/discovery-routing.spec.ts` | Paired owner selection, task and feedback storage, privacy, duplicate tags and offline behavior |
 | `tests/proactive-discovery.spec.ts` | Evidence, privacy filters, retry, and deduplication for news discovery |
 | `tests/proactive-discovery-server.spec.ts` | End-to-end discovery, local settings, consent, persistence and notices |
 
