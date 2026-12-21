@@ -1,0 +1,106 @@
+import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, vi } from 'vitest'
+import { startStandaloneServer } from '../src/server/standalone.ts'
+import { NativeRuntime } from '../src/server/native-plugin.ts'
+import {
+  createDeviceGroup, createGroupInvitation, createJoinRequest, ensureDeviceIdentity,
+  redeemGroupInvitation, retagOwnClaims, verifySignedClaim,
+} from '../src/app/device-group.ts'
+import { KV } from '../src/kv.ts'
+
+it('routes discovery and feedback to the tagged member, keeps local sources private and fails closed on stale tags and disconnection',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'discovery-owner-'))
+  const open=(name:string)=>startStandaloneServer({host:'127.0.0.1',port:0,stateDir:join(dir,name),repoDir:dir,liveAgents:false})
+  const a=await open('owner'), b=await open('panel')
+  let online=true
+  const identity=(server:typeof a,deviceName:string,tag:string)=>({...ensureDeviceIdentity(undefined,server.port),deviceName,
+    hostname:'127.0.0.1',lanIps:[],tailscaleIps:[],endpoints:[server.url],tags:['both',tag]})
+  const main=identity(a,'Station','background'), panel=identity(b,'Desk','desk')
+  const first=createDeviceGroup(main)
+  const packet=redeemGroupInvitation(main,first,createGroupInvitation(main,first,false).token,createJoinRequest(panel))
+  const raw=(server:typeof a,path:string,body?:unknown)=>fetch(server.url+'/orchestrator/standalone/'+path,{
+    method:body===undefined?'GET':'POST',headers:{'x-orchestrator-request':'1','content-type':'application/json'},
+    body:body===undefined?undefined:JSON.stringify(body)})
+  const call=async(server:typeof a,path:string,body?:unknown)=>{
+    const res=await raw(server,'discovery'+path,body)
+    const value=await res.json()
+    expect(res.ok,JSON.stringify(value)).toBe(true)
+    return value
+  }
+  const second=new NativeRuntime(join(dir,'panel'),{RHARNESS_PROACTIVE_DISCOVERY:'0'})
+  try{
+    for(const [server,id] of [[a,main],[b,panel]] as const){
+      server.runtime.store.set(KV.deviceGroup.identity,id)
+      server.runtime.store.set(KV.deviceGroup.packet,packet)
+      server.runtime.store.set(KV.plugins.state,{disabledPlugins:['dsh-personal-skills']})
+    }
+    const old=await call(a,'/config')
+    await call(a,'/config',{revision:old.revision,sources:{enabled:false,includePersonalAssistant:false,noteFolders:[dir]}})
+    expect((await raw(b,'discovery/peer',{command:{kind:'root'}})).status).toBe(403)
+    const initial=await call(b,'/placement')
+    expect(initial.choices.map((c:{tag:string})=>c.tag).sort()).toEqual(['background','desk'])
+    for(const tag of ['both','missing']){
+      expect((await raw(b,'discovery/placement',{tag,generation:0})).status).toBe(409)
+    }
+    const route=await call(b,'/placement',{tag:'background',generation:0})
+    expect(route).toMatchObject({owner:'Station',local:false,tag:'background',generation:1})
+    expect(await call(a,'/placement')).toMatchObject({owner:'Station',local:true,generation:1})
+    const signed=b.runtime.store.get(KV.deviceGroup.packet)!
+    expect(verifySignedClaim(signed.root).discovery?.deviceId).toBe(main.deviceId)
+    expect((await raw(a,'discovery/placement',{tag:'desk',generation:0})).status).toBe(409)
+    expect((await raw(b,'device-group/sync',{packet})).ok).toBe(false)
+    await expect(second.request('news.discovery','discovery.status',{})).rejects.toThrow()
+    const s=await call(b,'/config')
+    expect((await raw(b,'discovery/run',{generation:0})).status).toBe(409)
+    expect(s.remote).toBe(true)
+    expect(s.sources.noteFolders).toBeUndefined()
+    expect((await raw(b,'discovery/inspect',{root:dir})).status).toBe(403)
+    expect((await raw(b,'discovery/config',{revision:s.revision,sources:{...s.sources,noteFolders:[dir]}})).status).toBe(403)
+    const task={id:'example',platform:'bilibili',kind:'keyword',value:'coffee',brief:'comparisons',once:false,enabled:true}
+    const shared=await call(b,'/config',{revision:s.revision,sources:{...s.sources,enabled:true,web:false,sharePicks:true,notify:true,
+      tasks:[task],social:{bilibili:{track:true}}}})
+    expect(shared.sources.tasks).toEqual([task])
+    expect((await call(a,'/config')).sources.noteFolders).toEqual([dir])
+    expect((await raw(b,'discovery/placement',{tag:'desk',generation:1})).status).toBe(409)
+    a.runtime.store.set(KV.browser.paused,true)
+    await call(b,'/run',{})
+    await vi.waitFor(async()=>expect(await call(b,'')).toMatchObject({running:false,reports:[{taskId:'example',status:'paused'}]}),{timeout:6000})
+    expect(JSON.parse(readFileSync(join(dir,'owner','discovery-sources.json'),'utf8')).tasks).toEqual([task])
+    const at=new Date().toISOString()
+    const card={id:'result',title:'Sample',firstSeenAt:at,publishedAt:at,reason:'match',nextStep:'read',sources:['https://example.test/'],share:true}
+    a.runtime.store.set(KV.discovery.state,{nextAt:Date.now()+3600000,candidates:[card]})
+    a.runtime.store.set(KV.clawfeed.items,[{id:card.id,user:'test',tag:'Proactive discovery',message:'sample',at}])
+    expect((await (await raw(b,'personal-notices')).json()).items).toContainEqual(expect.objectContaining({title:'Sample'}))
+    await call(b,'/feedback',{id:card.id,action:'dismiss'})
+    expect((await call(a,'')).candidates[0].feedback).toBe('dismiss')
+    expect((await (await raw(b,'personal-notices')).json()).items).toHaveLength(0)
+    const duplicate=retagOwnClaims(signed,main,['desk'])
+    b.runtime.store.set(KV.deviceGroup.packet,duplicate)
+    expect((await raw(b,'discovery')).status).toBe(409)
+    b.runtime.store.set(KV.deviceGroup.packet,signed)
+    const off = await call(b,'/config',{revision:shared.revision,sources:{...shared.sources,enabled:false}})
+    expect(off.sources.enabled).toBe(false)
+    expect(await call(a,'/placement',{tag:'desk',generation:1})).toMatchObject({generation:2,owner:'Desk'})
+    expect((await call(a,'')).candidates).toHaveLength(0)
+    expect((await call(b,'/config')).sources.tasks).toHaveLength(0)
+    expect((await raw(b,'discovery/config',{generation:1,revision:off.revision,sources:off.sources})).status).toBe(409)
+    expect(await call(a,'/placement',{tag:'background',generation:2})).toMatchObject({generation:3,owner:'Station'})
+    b.runtime.store.set(KV.deviceGroup.packet,signed)
+    expect(await call(b,'/placement')).toMatchObject({generation:3,owner:'Station'})
+    expect((await call(b,'/config')).sources.tasks).toEqual([task])
+    expect((await call(b,'')).candidates[0].feedback).toBe('dismiss')
+    await a.stop();online=false
+    expect((await raw(b,'discovery/run',{})).status).toBe(503)
+    expect((await raw(b,'discovery')).status).toBe(503)
+    expect(existsSync(join(dir,'panel','discovery-sources.json'))).toBe(false)
+    expect(b.runtime.store.get(KV.discovery.state)).toBeUndefined()
+    expect(b.runtime.store.get(KV.discovery.feedback)).toBeUndefined()
+  }finally{
+    await second.stop()
+    await b.stop()
+    if(online)await a.stop()
+    rmSync(dir,{recursive:true,force:true,maxRetries:3})
+  }
+},45000)

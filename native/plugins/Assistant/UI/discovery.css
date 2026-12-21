@@ -40,6 +40,9 @@
 .discovery-dialog details {background:var(--disc-tint);border:0;border-radius:10px;padding:10px 12px;font-size:13px}
 .discovery-dialog details[open]>*+* {margin-top:7px}
 .discovery-dialog summary {cursor:pointer;color:var(--disc-accent)}
+.discovery-dialog .disc-owner {margin-bottom:12px}
+.discovery-dialog .disc-owner .disc-line {background:none}
+.discovery-dialog .disc-owner select {flex:1 1 160px}
 .discovery-dialog input:not([type=checkbox]),.discovery-dialog select,.discovery-dialog textarea {
   width:100%;min-height:38px;max-width:100%;border:1px solid var(--disc-line);background:white;
   color:var(--ink,#352e28);padding:7px 10px;font:inherit;font-size:14px;border-radius:9px;resize:vertical

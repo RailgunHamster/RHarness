@@ -47,6 +47,8 @@ export interface DeviceIdentityRecord {
 }
 
 export interface GroupClaim {
+  /** Only the signed root controls the discovery assignment. No discovery data travels in claims. */
+  discovery?: { tag: string; deviceId: string; generation: number }
   v: 1
   kind: 'root' | 'member'
   groupId: string

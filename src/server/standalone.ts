@@ -238,6 +238,7 @@ import {
 } from '../app/worker-nodes.ts'
 import { consumeDueReviews, reviewInput, saveReview } from '../app/scheduled-reviews.ts'
 import { NativeRuntime, PluginError } from './native-plugin.ts'
+import { DiscoveryRouter, DiscoveryRouteError, guardDiscoveryRoot } from '../app/discovery-routing.ts'
 import { collectReportFiles } from '../app/report-files.ts'
 import { WorkspaceRecords, RevisionConflict, type WorkspaceRecord, transcriptDocument, workspaceTools } from '../app/workspace-records.ts'
 import { probeModel, type ProbeKind, type ProbeResult } from '../app/model-probe.ts'
@@ -1116,6 +1117,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     maxSnapshotsPerNode: () => getBackupCfg().storageSnapshots.maxPerNode,
   })
   const storageIdentity = () => runtime.store.get(KV.deviceGroup.identity) ?? getDeviceIdentity()
+  const centralizedDiscovery = () => {
+    const packet = runtime.store.get(KV.deviceGroup.packet)
+    return !!packet && !!verifySignedClaim(packet.root).discovery
+  }
   const discoveryNotices = (shared = false): AssistantEvent[] => {
     if (shared) {
       try {
@@ -1135,7 +1140,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }))
   }
   const storage = new StorageService({ db: events, identity: storageIdentity, enabled: () => isPluginEnabled('dsh-storage-health'),
-    additionalEvents: () => discoveryNotices(true),
+    additionalEvents: () => centralizedDiscovery() ? [] : discoveryNotices(true),
     peers: () => teamMembers().map(m => ({ id:m.deviceId, name:m.deviceName, key:m.publicKeyB64, endpoints:teamEndpoints(m) })),
     once: (key,digest,run) => workspaceRecords().performOnce(key,digest,run),
     canDeliver: () => !!loadStandaloneFeishuCredentials()?.dmChatId,
@@ -1519,6 +1524,31 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       RHARNESS_OLLAMA_URL: options.discoveryEndpoints.ollama, SEARXNG_URL: options.discoveryEndpoints.searxng, TAVILY_API_KEY: '',
     } : { RHARNESS_DISCOVERY_MODEL_DISABLED: liveAgents ? '0' : '1' })
   const conversationHistory = new ConversationHistory(native)
+  const discovery = new DiscoveryRouter({
+    identity: storageIdentity, packet: () => runtime.store.get(KV.deviceGroup.packet),
+    save: packet => runtime.store.set(KV.deviceGroup.packet, packet), endpoints:teamEndpoints,
+    invoke: async (method,body,remote) => {
+      if (method === 'discovery.notices') return discoveryNotices(remote)
+      // A paired gateway can maintain subscriptions, but cannot browse or select files on the owner.
+      const localFields = ['platforms','sources','noteFolders','includePersonalAssistant','includeRharnessConversations']
+      if (remote && method === 'discovery.configure') {
+        const current = await native.request('news.discovery','discovery.settings',{}) as {sources:Record<string,unknown>}
+        const sources = body.sources
+        if (!sources || typeof sources !== 'object' || Array.isArray(sources)) throw new DiscoveryRouteError('Invalid source settings',400)
+        for (const key of localFields) {
+          if (Object.hasOwn(sources,key)) throw new DiscoveryRouteError('本机来源只能在发现节点上修改',403)
+          Object.assign(sources,{[key]:current.sources[key]})
+        }
+      }
+      const result = await native.request('news.discovery', method, {body})
+      if (remote && (method === 'discovery.configure' || method === 'discovery.settings')) {
+        const snapshot = result as {sources:Record<string,unknown>}
+        for (const key of localFields) delete snapshot.sources[key]
+        return {...snapshot,remote:true}
+      }
+      return result
+    },
+  })
   if (liveAgents) {
     void host.getCatalog().catch(() => {})
   }
@@ -2895,9 +2925,17 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     return next
   }
   let discoveryTick: Promise<unknown> | undefined
+  let nextPlacementSync = 0
   const runDiscoveryTick = () => {
-    if (discoveryTick || (!existsSync(join(stateDir, 'discovery-sources.json')) && process.env.RHARNESS_PROACTIVE_DISCOVERY !== '1')) return
-    discoveryTick = native.request('', 'gateway.status').catch(error => console.warn('Discovery scheduler:', error.message))
+    if (discoveryTick) return
+    discoveryTick = (async () => {
+      if (liveAgents && runtime.store.get(KV.deviceGroup.packet) && Date.now() >= nextPlacementSync) {
+        nextPlacementSync = Date.now()+60_000
+        await discovery.placement()
+      }
+      if (runtime.lifetime.aborted || (!existsSync(join(stateDir, 'discovery-sources.json')) && process.env.RHARNESS_PROACTIVE_DISCOVERY !== '1')) return
+      await native.request('', 'gateway.status')
+    })().catch(error => console.warn('Discovery scheduler:', error.message))
       .finally(() => { discoveryTick = undefined })
   }
   const scheduleTimer = setInterval(() => {
@@ -3195,7 +3233,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
       const isLanWorkerCall =
-        sub === 'network/peer' || sub === 'storage/peer' ||
+        sub === 'network/peer' || sub === 'storage/peer' || sub === 'discovery/peer' ||
         sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' || sub === 'bridge/control' ||
         sub === 'personal-skills/execute' ||
         sub === 'browser/status' ||
@@ -3366,8 +3404,20 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           sendJson(res,200,await native.request('', 'gateway.status'))
           return
         }
+        if (sub === 'discovery/peer' && req.method === 'POST') {
+          const reply = await discovery.receive(await readJsonBody(req, 80 * 1024))
+          sendJson(res,reply ? 200 : 403,reply ?? {error:'Paired discovery signature required'})
+          return
+        }
         if (sub === 'discovery' || sub.startsWith('discovery/')) {
           if (sub !== 'discovery' && !localOperator) { sendJson(res, 403, { error: 'Local operator required' }); return }
+          if (sub === 'discovery/placement' && (req.method === 'GET' || req.method === 'POST')) {
+            try {
+              const change = req.method === 'POST' ? await readJsonBody(req,4096) : undefined
+              sendJson(res,200,await discovery.placement(change))
+            } catch (e) { sendJson(res,e instanceof DiscoveryRouteError ? e.status : 503,{error:(e as Error).message}) }
+            return
+          }
           const methods: Record<string, string> = {
             'GET discovery': 'discovery.status', 'GET discovery/config': 'discovery.settings',
             'POST discovery/config': 'discovery.configure', 'POST discovery/inspect': 'discovery.inspect',
@@ -3377,8 +3427,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const method = methods[req.method + ' ' + sub]
           if (!method) { sendJson(res, 404, { error: 'Unknown discovery endpoint' }); return }
           const body = req.method === 'POST' ? await readJsonBody(req, sub === 'discovery/config' ? 65536 : 4096) : {}
-          try { sendJson(res, method === 'discovery.run' ? 202 : 200, await native.request('news.discovery', method, { body })) }
-          catch (error) { sendJson(res, error instanceof PluginError ? error.status : 503,
+          try { sendJson(res, method === 'discovery.run' ? 202 : 200, await discovery.invoke(method, body)) }
+          catch (error) { sendJson(res, error instanceof PluginError || error instanceof DiscoveryRouteError ? error.status : 503,
             { error: error instanceof Error ? error.message : 'Native discovery unavailable' }) }
           return
         }
@@ -4752,8 +4802,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (url.searchParams.get('localOnly') === '1') { sendJson(res,200,await legacy()); return }
           const [feed] = await Promise.all([legacy().catch(() => undefined), storage.syncEvents()])
           const names = new Map(storage.nodes().map(n => [n.id,n.name]))
-          const native = events().list().map(e => ({...e,originName:names.get(e.origin)}))
-          const discoveries = discoveryNotices()
+          const central = centralizedDiscovery()
+          const native = events().list().filter(e=>!central || e.type!=='discovery.news').map(e => ({...e,originName:names.get(e.origin)}))
+          const discoveries = central ? await discovery.invoke('discovery.notices',{}).catch(()=>[]) as AssistantEvent[] : discoveryNotices()
           const items = [...native, ...discoveries, ...(feed?.items ?? [])].sort((a,b) => b.at.localeCompare(a.at)).slice(0,50)
           sendJson(res,200,{items,partial:!feed})
           return
@@ -6863,6 +6914,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const current = runtime.store.get(KV.deviceGroup.packet)
           const rootKey = (packet: DeviceGroupPacket) => verifySignedClaim(packet.root).publicKeyB64
           if (!current || current.groupId !== incoming.groupId || rootKey(current) !== rootKey(incoming)) throw new Error('Join the device group locally before accepting updates')
+          guardDiscoveryRoot(current,incoming)
           if (!members.some(m => m.deviceId === identity.deviceId && m.publicKeyB64 === identity.publicKeyB64)) {
             throw new Error('同步的设备组证明不包含本机身份')
           }
@@ -7624,6 +7676,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       clearInterval(backupCheckTimer)
       clearTimeout(backupStartupTimer)
       layeredConfig.close()
+      await discoveryTick
       await native.stop()
       clearInterval(teamSyncTimer)
       clearInterval(eventTimer)

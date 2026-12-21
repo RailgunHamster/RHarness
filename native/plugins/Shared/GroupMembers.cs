@@ -20,11 +20,14 @@ internal static class GroupMembers
             throw new InvalidDataException("Invalid group identity");
         return claim;
     }
-    internal static List<JsonObject> Verify(JsonNode? packet)
+    internal static List<JsonObject> Verify(JsonNode? packet) => Verify(packet, out _);
+    internal static List<JsonObject> Verify(JsonNode? packet, out JsonObject? selection)
     {
+        selection = null;
         if (packet == null) return [];
         var group = Required(packet, "groupId");
         var root = Claim(packet["root"]);
+        selection = root["discovery"]?.AsObject();
         var issuer = Required(root, "publicKeyB64");
         if (root["kind"]?.ToString() != "root" || Required(root, "groupId") != group || Required(root, "issuerPublicKeyB64") != issuer)
             throw new InvalidDataException("Invalid group root");
