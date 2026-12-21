@@ -85,6 +85,7 @@ def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_ap
                             "POST " + BASE + "discovery/config": "discovery.configure",
                             "POST " + BASE + "discovery/inspect": "discovery.inspect",
                             "POST " + BASE + "discovery/run": "discovery.run",
+                            "POST " + BASE + "discovery/preview": "discovery.preview",
                             BASE + "bridge/directories": "directories.browse"},
                  "bodyLimits": {"POST " + BASE + "discovery/config": 64 * 1024}}
     catalog = {"id": "conversations.reader", "revision": "1", "program": str(chat_app), "args": ["--conversations"],

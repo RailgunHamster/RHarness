@@ -116,12 +116,13 @@ try {
   assert.equal(visits.at(-1).search,'')
   assert.equal((await call('settings')).completedTasks.includes('custom'),true)
   await call('configure',{revision:filtered.revision,sources:{...sources,enabled:false}})
-  await call('status')
+  const beforePreview=await call('status')
+  const beforeSettings=await call('settings')
   const page=profile.pages()[0]
   await page.route('http://localhost/**',async route=>{
     const url=new URL(route.request().url())
     if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><rh-discovery lang="zh"></rh-discovery>'})
-    const method=({'discovery':'status','config':route.request().method()==='POST'?'configure':'settings','feedback':'feedback'})[url.pathname.split('/').pop()]
+    const method=({'discovery':'status','config':route.request().method()==='POST'?'configure':'settings','preview':'preview','feedback':'feedback'})[url.pathname.split('/').pop()]
     return method?route.fulfill({json:await call(method,route.request().postDataJSON()??{})}):route.abort()
   })
   await page.goto('http://localhost/')
@@ -132,6 +133,23 @@ try {
   }
   await page.locator('rh-discovery > button').click()
   await page.locator('dialog article').first().waitFor({timeout:5000})
+  await page.locator('.disc-trial summary').click()
+  const count=visits.length
+  for(const platform of ['bilibili','xiaohongshu']){
+    await page.getByLabel('试搜平台').selectOption(platform)
+    await page.getByLabel('试搜关键词').fill('掌机续航')
+    await page.getByRole('button',{name:'试搜一次',exact:true}).click()
+    const link=page.locator('.disc-trial a')
+    await link.waitFor({timeout:10000})
+    assert.equal(new URL(await link.getAttribute('href')).hostname,'www.'+platform+'.com')
+    assert.equal(visits.at(-1).searchParams.get('keyword'),'掌机续航')
+    assert.ok(!String(await link.getAttribute('href')).includes('xsec_token'))
+  }
+  assert.equal(visits.length,count+2)
+  assert.equal(requests.length,1)
+  assert.deepEqual(await call('settings'),beforeSettings)
+  assert.deepEqual(await call('status'),beforePreview)
+  console.log('Both previews returned canonical links, without ranking, saving picks or enabling the schedule')
   for(const width of [1280,390]){
     await page.setViewportSize({width,height:844})
     for(const name of ['精选','定向搜集','平台与兴趣']){

@@ -89,7 +89,7 @@ import {
   createDeviceGroup,
   createGroupInvitation,
   createJoinRequest,
-  DATA_CENTER_TAG,
+  DATA_CENTER_TAG, DISCOVERY_TAG, discoveryTags,
   ensureDeviceIdentity,
   groupMembersToWorkerNodes,
   isDataCenterNode,
@@ -1215,9 +1215,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     const local = defaultLocalNode(actualPort)
     if (!runtime) return [local]
     const identity = getDeviceIdentity()
-    local.tags = identity.tags
     const saved = runtime.store.get(KV.nodes.registry) ?? []
     const groupPacket = runtime.store.get(KV.deviceGroup.packet)
+    const owner = groupPacket && verifySignedClaim(groupPacket.root).discovery
+    local.tags = discoveryTags(identity.tags, owner?.tag === DISCOVERY_TAG && owner.deviceId === identity.deviceId)
     const merged = groupMembersToWorkerNodes(identity.deviceId, groupPacket, saved)
     return [local, ...merged.filter(n => n.id !== 'local')]
   }
@@ -3422,6 +3423,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             'GET discovery': 'discovery.status', 'GET discovery/config': 'discovery.settings',
             'POST discovery/config': 'discovery.configure', 'POST discovery/inspect': 'discovery.inspect',
             'POST discovery/run': 'discovery.run',
+            'POST discovery/preview': 'discovery.preview',
             'POST discovery/feedback': 'discovery.feedback',
           }
           const method = methods[req.method + ' ' + sub]
@@ -3691,7 +3693,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                 tailscaleIps: identity.tailscaleIps,
                 lanIps: identity.lanIps,
                 endpoints: identity.endpoints,
-                tags: identity.tags,
+                tags: nodesList[0]!.tags,
               },
               ...(packet ? { groupId: packet.groupId, groupName: packet.groupName, members: groupMembers } : {}),
             },
@@ -6757,7 +6759,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               tailscaleIps: identity.tailscaleIps,
               lanIps: identity.lanIps,
               endpoints: identity.endpoints,
-              tags: identity.tags,
+              tags: discoveryTags(identity.tags, members.some(m=>m.deviceId===identity.deviceId && m.tags.includes(DISCOVERY_TAG))),
               gitUrl: identity.gitUrl,
             },
             packet,
@@ -6775,6 +6777,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (Array.isArray(body.tags)) {
             identity.tags = body.tags.map(t => String(t).trim()).filter(Boolean)
           }
+          identity.tags = discoveryTags(identity.tags,false)
           runtime.store.set(KV.deviceGroup.identity, identity)
           const groupName = typeof body.groupName === 'string' && body.groupName.trim() ? body.groupName.trim() : 'RHarness 内网设备组'
           const packet = createDeviceGroup(identity, groupName)
@@ -6796,6 +6799,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             const add = Array.isArray(body.addTags) ? body.addTags.map(t => String(t).trim()).filter(Boolean) : []
             const remove = new Set(Array.isArray(body.removeTags) ? body.removeTags.map(t => String(t).trim()) : [])
             tags = [...identity.tags.filter(t => !remove.has(t)), ...add]
+          }
+          if (tags.includes(DISCOVERY_TAG) || (Array.isArray(body.removeTags) && body.removeTags.includes(DISCOVERY_TAG))) {
+            sendJson(res,409,{error:'请在「主动发现 → 执行与数据」中分配专用标签。'})
+            return
           }
           tags = [...new Set(tags)]
           if (tags.includes(DATA_CENTER_TAG) && !identity.tags.includes(DATA_CENTER_TAG)) {
@@ -6866,6 +6873,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           } else if (typeof body.tags === 'string' && body.tags.trim()) {
             identity.tags = body.tags.split(/[\s,]+/).map(t => t.trim()).filter(Boolean)
           }
+          identity.tags = discoveryTags(identity.tags,false)
           runtime.store.set(KV.deviceGroup.identity, identity)
           const invitation = parseInvitationUri(uri)
           const joinReq = createJoinRequest(identity)
@@ -6943,6 +6951,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             : typeof body.tags === 'string'
               ? body.tags.split(/[\s,]+/).map(t => t.trim()).filter(Boolean)
               : []
+          if (tags.includes(DISCOVERY_TAG)) {
+            sendJson(res,409,{error:'请在「主动发现 → 执行与数据」中分配专用标签。'})
+            return
+          }
           const gitUrl = typeof body.gitUrl === 'string' && body.gitUrl.trim() ? body.gitUrl.trim() : undefined
           const nodeHostname = typeof body.hostname === 'string' && body.hostname.trim() ? body.hostname.trim() : undefined
           const tailscaleDnsName = typeof body.tailscaleDnsName === 'string' && body.tailscaleDnsName.trim() ? body.tailscaleDnsName.trim() : undefined

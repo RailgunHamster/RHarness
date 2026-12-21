@@ -47,6 +47,12 @@ internal static class DiscoveryPreferences
             throw new InputError("Invalid collection text length");
         return text;
     }
+    internal static string Keyword(JsonElement raw)
+    {
+        var value = Text(raw, 1, 100);
+        if (NewsScan.IsSensitive(value) || value.Contains('\n')) throw new InputError("请填写可公开的搜索关键词");
+        return value;
+    }
     private static IEnumerable<JsonElement> List(JsonElement raw, string key, int max)
     {
         var items = raw.Field(key);
@@ -95,10 +101,12 @@ internal static class DiscoveryPreferences
             if (!Regex.IsMatch(id, @"\A[a-zA-Z0-9_-]+\z") || !ids.Add(id)) throw new InputError("Invalid collection task ID");
             var site = SocialSite.All.FirstOrDefault(s => s.Id == task.Text("platform")) ?? throw new InputError("Invalid task platform");
             var kind = task.Text("kind");
-            var value = Text(task.Field("value"), 1, 240);
-            if (kind == "author") value = site.Author(value);
-            else if (kind != "keyword" || NewsScan.IsSensitive(value) || value.Length > 100 || value.Contains('\n'))
-                throw new InputError("Use a public keyword or an author ID");
+            var value = kind switch
+            {
+                "author" => site.Author(Text(task.Field("value"), 1, 240)),
+                "keyword" => Keyword(task.Field("value")),
+                _ => throw new InputError("Use a public keyword or an author ID")
+            };
             var brief = Text(task.Field("brief"), 0, 400);
             if (NewsScan.IsSensitive(brief)) throw new InputError("Remove sensitive information from instructions");
             tasks.Add(new JsonObject { ["id"] = id, ["platform"] = site.Id, ["kind"] = kind, ["value"] = value,

@@ -292,6 +292,13 @@ export function detectLocalEndpoints(port: number): string[] {
  * same rule is used by peers to find the data center and by the node itself.
  */
 export const DATA_CENTER_TAG = '数据中心'
+// Only the signed group root assigns this role. Ordinary device labels cannot claim it.
+export const DISCOVERY_TAG = '主动发现'
+
+export function discoveryTags(tags: readonly string[], owner: boolean) {
+  const ordinary = tags.filter(tag => tag !== DISCOVERY_TAG)
+  return owner ? [...ordinary, DISCOVERY_TAG] : ordinary
+}
 
 export function isDataCenterNode(tags: readonly string[] = []): boolean {
   return tags.includes(DATA_CENTER_TAG)
@@ -676,7 +683,8 @@ export function verifyAndExtractGroupMembers(packet: DeviceGroupPacket): GroupCl
     }
   } while (expanded)
   if (claims.some(claim => !issuers.has(claim.issuerPublicKeyB64))) throw new Error('Unknown group invitation issuer')
-  return claims
+  const owner = root.discovery?.tag === DISCOVERY_TAG ? root.discovery.deviceId : undefined
+  return claims.map(m => ({ ...m, tags: discoveryTags(m.tags, m.deviceId === owner) }))
 }
 
 /** Converts verified Device Group members into `WorkerNodeRecord[]` entries with full multi-address failover lists. */
@@ -689,7 +697,7 @@ export function groupMembersToWorkerNodes(
   const claims = verifyAndExtractGroupMembers(packet)
   const byId = new Map<string, WorkerNodeRecord>()
   for (const node of existingNodes) {
-    if (node.id !== 'local') byId.set(node.id, node)
+    if (node.id !== 'local') byId.set(node.id, {...node,tags:discoveryTags(node.tags,false)})
   }
   for (const member of claims) {
     if (member.deviceId === selfDeviceId) continue

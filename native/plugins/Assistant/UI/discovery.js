@@ -48,7 +48,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         noTopics:t('请填写兴趣词或连接评估模型','Add interests or connect a model'),noTasks:t('暂无待执行任务','No pending collections'),
         needsModel:t('筛选要求需要可用的评估模型','A model is needed to apply instructions')
       }
-      let page = 0, latest, listing = 'all', editable = false, generation
+      let page = 0, latest, listing = 'all', editable = false, generation, ownerName
       const selectPage = i => {
         page=i
         pages.forEach((p,n)=>{p.hidden=n!==i; tabs.children[n].setAttribute('aria-pressed',String(i===n))})
@@ -61,6 +61,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       title.setAttribute('role','heading')
       title.setAttribute('aria-level','2')
       heading.append(title,action(t('关闭','Close'),()=>dialog.close()))
+      dialog.addEventListener('close',()=>results.replaceChildren())
       const placement=el('details')
       placement.className='disc-owner'
       placement.hidden=true
@@ -69,6 +70,43 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const row=el('div');row.className='disc-line';row.append(...items);return row
       }
       const format = at => new Date(at).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})
+      const trial = () => {
+        const panel=el('details');panel.className='disc-trial'
+        panel.open=!latest.enabled && !latest.candidates?.length
+        const select=el('select'), query=el('input'), output=el('div')
+        select.setAttribute('aria-label',t('试搜平台','Preview platform'))
+        for(const [id,name] of Object.entries(sites)){
+          const option=el('option',name);option.value=id;select.append(option)
+        }
+        query.type='search';query.maxLength=100
+        query.placeholder=t('例如，掌机续航实测','e.g. handheld battery life')
+        query.setAttribute('aria-label',t('试搜关键词','Preview keyword'))
+        output.setAttribute('aria-live','polite')
+        const go=action(t('试搜一次','Try search'),async()=>{
+          const platform=select.value, keyword=query.value.trim()
+          if(!keyword){output.textContent=t('请输入公开关键词。','Enter a public keyword.');query.focus();return}
+          const prefix=ownerName+' · '+sites[platform]+' · '
+          output.textContent=prefix+t('正在读取…','Reading…')
+          select.disabled=query.disabled=true
+          try {
+            const data=await api('discovery/preview',{generation,platform,keyword})
+            const cards=data.cards||[]
+            output.textContent=prefix+(data.status==='ok'? t('预览 '+cards.length+' 条',cards.length+' results') : statuses[data.status]||data.status)
+            for(const card of cards){
+              if(!/^https:\/\//.test(card.url))continue
+              const link=el('a',card.title+(card.author?' · '+card.author:''))
+              link.href=card.url;link.target='_blank';link.rel='noreferrer noopener'
+              output.append(link)
+            }
+          } catch(err) {output.textContent=prefix+err.message}
+          finally {select.disabled=query.disabled=false}
+        })
+        query.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)go.click()}
+        query.oninput=select.onchange=()=>output.replaceChildren()
+        panel.append(el('summary',t('试搜一次','Try search')),line(select,query,go),
+          el('small',t('仅向所选平台发送关键词，使用执行节点已保存的浏览器设置。不会开启定时任务或写入精选。','Uses the owner’s saved browser settings. Sends only your keyword to this site. No scheduling or saved picks.')),output)
+        return panel
+      }
       const display = () => {
         const data=latest
         if (!data) return
@@ -79,6 +117,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           await api('discovery/run',{generation}); await loadResults()
         }))
         results.append(actions)
+        if(editable) results.append(trial())
         if (data.checkedAt) results.append(el('small',t('上次查找 ','Last run ')+format(data.checkedAt)+
           (data.nextAt && data.enabled ? t('  ·  下次 ','  ·  Next ')+format(data.nextAt):'')+
           t('  ·  当日已选 ','  ·  Daily picks ')+(data.delivered || 0)))
@@ -175,7 +214,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const hint=el('small')
         role.onchange=()=>{hint.textContent=(snapshot.compatibleRoles||[]).includes(role.value)?t('使用该角色的当前模型，不调用工具。','Uses this role’s model without tools.'):t('此角色当前不兼容。可选 Ollama 或兼容的 API 模型。','Use Ollama or a compatible API model.')}
         role.onchange();settings.append(hint)
-        settings.append(el('h3',t('内容平台','Platforms')),el('small',t('使用本节点的 Chrome 调试端口。访客模式不读取登录状态，无法查看关注动态。','Use a local Chrome debugging port. Guest sessions cannot read following feeds.')))
+        settings.append(el('h3',t('内容平台','Platforms')),el('small',t('使用执行节点的 Chrome 调试端口。访客模式不读取登录状态，无法查看关注动态。','Use Chrome on the assigned node. Guest sessions cannot read following feeds.')))
         const social={}
         for(const id of Object.keys(cfg.social||{})){
           const spec=cfg.social[id], panel=el('div');panel.className='disc-platform'
@@ -187,7 +226,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             toggles[mode].setAttribute('aria-label',sites[id]+' '+label)
           }
           const conn=el('details');conn.append(el('summary',t('浏览器与账号','Browser session')))
-          const port=field(conn,t('本机端口','Local port'),input(spec.port,'','number'));port.min=1024;port.max=65535
+          const port=field(conn,t('执行节点端口','Owner port'),input(spec.port,'','number'));port.min=1024;port.max=65535
           const guest=check(t('使用临时访客窗口','Use guest context'),spec.guest,conn)
           panel.append(conn);settings.append(panel)
           const details=check(t('允许打开详情读正文或简介，可能影响浏览历史','Read details, which may affect history'),spec.details,panel)
@@ -330,32 +369,37 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       }
       const showPlacement = info => {
         generation=info?.generation
+        ownerName=info?.owner||t('本机','Local')
         placement.hidden=!info?.choices?.length && !info?.tag
         if(placement.hidden)return
-        const summary=el('summary',t('执行与数据 · ','Execution and data · ')+(info.owner||t('未匹配','Unassigned'))+
-          (info.tag?'  /  '+info.tag:t('（本机）',' (local)')))
+        const summary=el('summary',t('执行与数据 · ','Execution and data · ')+(info.owner||t('待分配','Unassigned'))+
+          (info.tag?'  /  '+info.tag:info.local?t('（本机）',' (local)'):''))
         const select=el('select')
-        select.setAttribute('aria-label',t('执行节点标签','Owner tag'))
-        const empty=el('option',t('选择唯一标签','Select a unique tag'));empty.value=''
+        select.setAttribute('aria-label',t('主动发现执行节点','Discovery device'))
+        const empty=el('option',t('选择执行节点','Select a device'));empty.value=''
         select.append(empty)
-        for(const {tag,name} of info.choices){
-          const option=el('option',tag+' · '+name);option.value=tag;select.append(option)
+        for(const {deviceId,name} of info.choices){
+          const duplicate=info.choices.some(c=>c.name===name && c.deviceId!==deviceId)
+          const option=el('option',duplicate ? name+' · '+deviceId.slice(0,8) : name)
+          option.value=deviceId;select.append(option)
         }
-        select.value=info.tag||''
-        const apply=action(t('指定节点','Assign'),async()=>{
-          if(!select.value)throw Error(t('请选择唯一标签。','Select a unique tag.'))
-          const assigned=await api('discovery/placement',{tag:select.value,generation:info.generation})
+        select.value=info.deviceId||''
+        const apply=action(t('分配标签','Assign tag'),async()=>{
+          if(!select.value)throw Error(t('请选择执行节点。','Select a device.'))
+          const assigned=await api('discovery/placement',{tag:'主动发现',deviceId:select.value,generation:info.generation})
           placement.open=false
           await openPanel(assigned)
         })
-        placement.replaceChildren(summary,el('small',t('全组使用所选节点的任务、浏览器与数据。切换前请保存编辑并关闭原节点的自动发现。原有数据留在原节点。','The group uses this node’s tasks, browser and storage. Save edits and disable the old schedule first. Existing data stays on its original node.')),line(select,apply))
-        if(info.error){placement.open=true;placement.append(el('p',info.error))}
+        placement.replaceChildren(summary,el('small',t('「主动发现」专用标签只分给一台设备。搜集和存储都在该设备上完成。切换前请关闭原节点的自动发现，旧数据留在原处。','Only one device holds the discovery tag. It runs searches and stores results. Disable the previous schedule before switching. Existing data stays on its original node.')),line(select,apply))
+        if(info.error)placement.open=true
       }
       const openPanel=async assigned=>{
         feedback.textContent='';editable=false;listing='all';latest=undefined
         for(const p of pages)p.replaceChildren(el('small',t('正在读取…','Loading…')))
         selectPage(0)
-        showPlacement(assigned||await api('discovery/placement').catch(()=>null))
+        const info=assigned||await api('discovery/placement').catch(()=>null)
+        showPlacement(info)
+        if(info?.error){for(const p of pages)p.replaceChildren(el('p',info.error));return}
         try {await loadResults()} catch(err) {
           for(const p of pages)p.replaceChildren(el('p',err.message),action(t('重试','Retry'),()=>openPanel()))
           return

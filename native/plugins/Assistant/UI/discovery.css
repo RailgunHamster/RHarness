@@ -43,6 +43,11 @@
 .discovery-dialog .disc-owner {margin-bottom:12px}
 .discovery-dialog .disc-owner .disc-line {background:none}
 .discovery-dialog .disc-owner select {flex:1 1 160px}
+.discovery-dialog .disc-trial .disc-line {background:none;gap:6px}
+.discovery-dialog .disc-trial select {width:auto;flex:0 0 94px}
+.discovery-dialog .disc-trial input {flex:1 1 135px}
+.discovery-dialog .disc-trial small {display:block}
+.discovery-dialog .disc-trial a {display:block;color:var(--disc-accent);padding:7px 0;border-top:1px solid var(--disc-line);margin-top:6px}
 .discovery-dialog input:not([type=checkbox]),.discovery-dialog select,.discovery-dialog textarea {
   width:100%;min-height:38px;max-width:100%;border:1px solid var(--disc-line);background:white;
   color:var(--ink,#352e28);padding:7px 10px;font:inherit;font-size:14px;border-radius:9px;resize:vertical
