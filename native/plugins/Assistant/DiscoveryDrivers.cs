@@ -57,6 +57,8 @@ internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string 
                 CreateNoWindow = true,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
+                StandardInputEncoding = new System.Text.UTF8Encoding(false),
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
                 RedirectStandardError = true
             };
             start.ArgumentList.Add(script);
