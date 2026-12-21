@@ -46,6 +46,7 @@
 .discovery-dialog .disc-trial .disc-line {background:none;gap:6px}
 .discovery-dialog .disc-trial select {width:auto;flex:0 0 94px}
 .discovery-dialog .disc-trial input {flex:1 1 135px}
+.discovery-dialog .disc-trial button {background:var(--disc-accent);color:white}
 .discovery-dialog .disc-trial small {display:block}
 .discovery-dialog .disc-trial a {display:block;color:var(--disc-accent);padding:7px 0;border-top:1px solid var(--disc-line);margin-top:6px}
 .discovery-dialog input:not([type=checkbox]),.discovery-dialog select,.discovery-dialog textarea {
@@ -57,6 +58,7 @@
 .discovery-source {display:flex;gap:6px;flex-wrap:wrap;padding:8px 0}
 .discovery-source input,.discovery-source select {flex:1 1 12rem}
 @media(max-width:600px) {
+  .discovery-dialog .disc-trial button {flex:1 0 100%}
   .discovery-dialog {padding:0 14px;max-height:92dvh;border-radius:16px}
   .discovery-dialog .disc-tabs {gap:4px}
   .discovery-dialog button,.discovery-dialog article a {padding:6px 9px;min-height:38px}

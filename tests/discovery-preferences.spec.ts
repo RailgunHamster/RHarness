@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { startStandaloneServer } from '../src/server/standalone.ts'
@@ -9,6 +10,19 @@ const dir = mkdtempSync(join(tmpdir(),'discovery-settings-'))
 let server: Awaited<ReturnType<typeof startStandaloneServer>>
 const platforms = ['bilibili','xiaohongshu']
 const modes = ['recommend','following','search','track','guest']
+const extractor=readFileSync(new URL('../native/plugins/Assistant/Social/cards.js',import.meta.url),'utf8')
+const pageState=(title:string,innerText:string,readyState='complete')=>{
+  const location=new URL('https://www.xiaohongshu.com/search_result?keyword=test')
+  const document={title,readyState,body:{innerText},querySelector:()=>null,querySelectorAll:()=>[]}
+  return runInNewContext('('+extractor+')("xiaohongshu","track",location.href,false)',{document,location,URL}).state
+}
+it('recognizes title-only verification and distinguishes optional sign-in prompts from hard login gates',()=>{
+  expect(pageState('验证码_哔哩哔哩','','loading')).toBe('verify')
+  expect(pageState('验证码教程_哔哩哔哩','')).toBe('unknown')
+  expect(pageState('搜索','登录后搜索更多笔记')).toBe('login')
+  expect(pageState('搜索','登录后推荐更懂你的笔记')).toBe('guest')
+  expect(pageState('搜索','登录后推荐更懂你的笔记 暂无相关结果')).toBe('empty')
+})
 const request = (path: string, body?: unknown, extra = {}) => fetch(server.url+'/orchestrator/standalone/discovery'+path,{
   method:body === undefined?'GET':'POST',
   headers:{'x-orchestrator-request':'1','content-type':'application/json',...extra},

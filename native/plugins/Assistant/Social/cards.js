@@ -2,12 +2,15 @@
 (platform, mode, expected, scroll) => {
   const clean = (s, max = 160) => (s || '').replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\s]+/g, ' ').trim().slice(0, max)
   const page = new URL(expected)
-  if (location.href === 'about:blank' || document.readyState === 'loading') return {state:'loading'}
+  if (location.href === 'about:blank') return {state:'loading'}
+  // Some challenge pages only set a title while the verification widget is loading.
+  if (/^(?:验证码|安全验证|访问验证|风控验证|访问受限)(?:$|[_\s·|\-])/.test(document.title.trim())) return {state:'verify'}
+  if (document.readyState === 'loading') return {state:'loading'}
   if (location.origin !== page.origin) return {state:/login|passport|account/i.test(location.hostname) ? 'login' : 'redirect'}
   const text = (document.body?.innerText || '').slice(0, 2500)
-  if (/安全验证|安全限制|请完成验证|拖动滑块|访问频繁|网络(?:环境)?存在风险|请完成安全校验/.test(text) ||
+  if (/安全验证|安全限制|请完成验证|拖动滑块|访问频繁|网络(?:环境)?存在风险|请完成安全校验|请通过验证后继续访问|请完成以下验证/.test(text) ||
       document.querySelector('iframe[src*="captcha"],.geetest_panel,.captcha-modal')) return {state:'verify'}
-  if (/扫码登录|登录后查看|登录后可查看|请先登录|登录后浏览|登录探索更多内容|登录后才能|登录后可浏览/.test(text) ||
+  if (/扫码登录|登录后查看|登录后可查看|请先登录|登录后浏览|登录探索更多内容|登录后才能|登录后可浏览|登录后[可再]*搜索|登录后看更多|登录后继续/.test(text) ||
       document.querySelector('.login-modal,.login-container .qrcode,.bili-mini-login,.login-modal-container')) return {state:'login'}
   const path = location.pathname.replace(/\/+$/, '')
   const target = page.pathname.replace(/\/+$/, '')
@@ -67,6 +70,8 @@
     if (items.size >= 30) break
   }
   if (!items.size && /暂无动态|没有找到相关|暂时没有内容|暂无笔记|还没有投稿|暂无相关结果/.test(text)) return {state:'empty'}
+  if (!items.size && platform === 'xiaohongshu' && /登录后推荐更懂你的笔记|登录查看更多|登录即可查看/.test(text))
+    return {state:'guest'}
   if (!items.size) return {state:'unknown'}
   if (scroll) window.scrollBy(0, Math.min(1800, Math.max(600, innerHeight * 1.6)))
   return {state:'ok',items:[...items.values()]}
