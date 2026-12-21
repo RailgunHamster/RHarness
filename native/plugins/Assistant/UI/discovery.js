@@ -44,6 +44,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         needsDetails:t('请先允许该平台打开详情','Enable details for this platform'),
         needsQuery:t('未生成安全的检索词，可手动指定','No safe search phrase. Supply one below.'),
         unverified:t('模型证据未通过核对','Unverified evidence'),
+        invalidResponse:t('模型回复格式错误，本次未采纳，请重试','Invalid model response format. No picks saved. Try again.'),
+        modelFailed:t('模型请求失败，请检查主动发现模型、账号和额度','Model request failed. Check the discovery model, account and quota.'),
         ok:t('已读取','Read'),empty:t('暂无更新','No updates'),verify:t('请在执行节点的浏览器中手动完成平台验证','Complete verification in the owner’s browser'),
         login:t('请先在执行节点的浏览器中登录','Sign in on the owner'),offline:t('无法连接执行节点的浏览器，请打开 Chrome 并检查调试端口','Open Chrome on the owner and check the debugging port.'),
         guest:t('访客页面未显示内容，可在执行节点登录后重试','No guest results. Try signing in on the owner.'),

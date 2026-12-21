@@ -58,9 +58,8 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
     private async Task<JsonElement> Ask(string prompt,object input,CancellationToken ct,string[]? images=null)
     {
         Guard();
-        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(18));
-        var answer=await drivers.Evaluate(prompt,input,timeout.Token,images);
+        // The entire review shares one deadline. Give a slower judgement the unused screening time.
+        var answer=await drivers.Evaluate(prompt,input,ct,images);
         Guard();
         return answer;
     }
@@ -97,8 +96,11 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         timeout.CancelAfter(TimeSpan.FromSeconds(88));
         try { report["status"]=await Assess(task,cfg,state,context,budget,at,report,timeout.Token); }
         catch (BrowserPaused) { report["status"]="paused"; }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { report["status"]="timeout"; }
+        catch (Exception e) when (!ct.IsCancellationRequested && e is not OutOfMemoryException &&
+            (timeout.IsCancellationRequested || e is OperationCanceledException)) { report["status"]="timeout"; }
+        catch (JsonException) { report["status"]="invalidResponse"; }
         catch (InvalidDataException) { report["status"]="unverified"; }
+        catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or HttpRequestException) { report["status"]="modelFailed"; }
         catch (Exception e) when (!ct.IsCancellationRequested && e is not OutOfMemoryException) { report["status"]="needsModel"; }
         return report;
     }
@@ -203,7 +205,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                 screened=await Ask(Screen,Screening(true),ct,covers.Select(c=>c.cover!).ToArray());
                 report["covers"]=covers.Length;
             }
-            catch(Exception ex) when(!ct.IsCancellationRequested && ex is not (OutOfMemoryException or BrowserPaused))
+            catch(Exception ex) when(!ct.IsCancellationRequested && ex is not (OutOfMemoryException or BrowserPaused or JsonException))
             {
                 report["visionUnavailable"]=true;
                 screened=await Ask(Screen,Screening(false),ct);
@@ -242,7 +244,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                 decision=await Ask(Decide,Input(),ct,frames.Length>0?frames:null);
                 if(frames.Length>0)report["frames"]=(int)report["frames"]!+frames.Length;
             }
-            catch(Exception ex) when(frames.Length>0 && !ct.IsCancellationRequested && ex is not (OutOfMemoryException or BrowserPaused))
+            catch(Exception ex) when(frames.Length>0 && !ct.IsCancellationRequested && ex is not (OutOfMemoryException or BrowserPaused or JsonException))
             {
                 report["visionUnavailable"]=true;
                 batch[0].evidence.RemoveAll(e=>e.image!=null);

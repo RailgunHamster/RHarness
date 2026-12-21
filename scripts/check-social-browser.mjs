@@ -17,7 +17,7 @@ const temp = mkdtempSync(join(tmpdir(),'rh-social-smoke-'))
 const rid = ({win32:'win',darwin:'osx',linux:'linux'})[process.platform]+'-'+process.arch
 const bin = join('.artifacts/native/assistant',rid,'RHarness.Assistant'+(process.platform === 'win32'?'.exe':''))
 const requests=[]
-let observing=false, forged=false, video=false, audioCalls=0
+let observing=false, forged=false, video=false, audioCalls=0, malformed=false
 const media=process.argv.includes('--media')
 const clip=join(temp,'test.webm')
 if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=6','-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
@@ -48,7 +48,9 @@ const model=createHttpServer(async(req,res)=>{
       const ev=input.cards[0].evidence.find(e=>e.type==='frame')
       answer={picks:[{index:0,evidence:ev?.index,observation:'纯蓝色的测试画面',reason:'模拟采样判断'}]}
     }
-    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content:JSON.stringify(answer)}}))
+    if(malformed==='offline' && phase==='Select'){res.writeHead(503).end();return}
+    const content=malformed && phase==='Select'?'Here is a general summary.':JSON.stringify(answer)
+    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content}}))
     return
   }
   requests.push(input)
@@ -278,6 +280,16 @@ try {
   assert.equal(blocked.report.status,'verify')
   assert.equal(visits.length,start+7)
   challenge=false
+  malformed=true
+  const invalid=await trial({...task,depth:'quick',queries:['设备'],channels:['search']})
+  assert.equal(invalid.report.status,'invalidResponse')
+  assert.equal(invalid.cards.length,0)
+  assert.equal(invalid.report.visionUnavailable,undefined)
+  malformed='offline'
+  const unavailable=await trial({...task,depth:'quick',cover:false,queries:['设备'],channels:['search']})
+  assert.equal(unavailable.report.status,'modelFailed')
+  assert.equal(unavailable.cards.length,0)
+  malformed=false
   if(media){
     video=true
     const at=visits.length
