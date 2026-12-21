@@ -54,6 +54,9 @@ it.each(platforms.flatMap(p=>modes.map(m=>[p,m] as const)))('isolates %s.%s acro
   for(const p of platforms) for(const m of modes) expect(sources.social[p][m]).toBe(p===platform && m===mode)
 })
 it.each([
+  {model:'test'},{model:{provider:'codex',model:'tool'}},
+  {model:{provider:'provider',model:'test',endpoint:'https://example.test'}},
+  {model:{provider:'provider',model:'https://example.test'}},
   {social:{other:{track:true}}},{social:{bilibili:{port:65536}}},{social:{xiaohongshu:{track:1}}},
   {web:'true'},{interests:['token sk-aaaaaaaaaaaaaaa']},{dailyLimit:0},{exclude:[123]},{intervalHours:-1},
   {tasks:[{id:'bad',kind:'keyword',platform:'bilibili',value:'password abc'}]},
@@ -76,7 +79,7 @@ it('normalizes profile links, removes tracking parameters and rejects duplicate 
 })
 const observation={id:'watch',platform:'bilibili',kind:'observe',value:'有可复现实测的掌机功耗对比',channels:['search'],brief:'要有对照组',once:true}
 it.each([{channels:[]},{channels:['external']},{channels:['author'],author:'not a profile'},
-  {queries:['https://example.test']},{depth:'download'},{limit:0},{limit:6},{intervalHours:0},{vision:'arbitrary'},
+  {queries:['https://example.test']},{depth:'download'},{limit:0},{limit:6},{intervalHours:0},{intervalHours:169},
   {value:'password = foo'},{cover:'yes'},{context:1}])('refuses invalid observation options %#',async fields=>{
   const previous=await config()
   expect((await save({tasks:[{...observation,...fields}]})).status).toBe(400)

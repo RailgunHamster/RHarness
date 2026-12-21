@@ -6,22 +6,24 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Web;
 
-internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string role = "eval")
+internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string role = "eval",
+    ModelChoice? pinned=null)
 {
     private static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false })
     {
         Timeout = Timeout.InfiniteTimeSpan,
         MaxResponseContentBufferSize = 2 * 1024 * 1024
     };
+    private ModelChoice? Selected => pinned==null ? ModelSchedule.Active(store,role,DateTimeOffset.Now) :
+        DiscoveryModels.Catalog(stateDir).Contains(pinned) ? pinned : null;
     internal bool CanEvaluate => Environment.GetEnvironmentVariable("RHARNESS_DISCOVERY_MODEL_DISABLED") != "1"
-        && ModelSchedule.Active(store, role, DateTimeOffset.Now)?.provider is not (null or "codex" or "cursor" or "antigravity" or "human");
+        && Selected?.provider is not (null or "codex" or "cursor" or "antigravity" or "human");
 
-    internal DiscoveryDrivers ForRole(string selectedRole) => new(store,stateDir,selectedRole);
     internal async Task<JsonElement> Evaluate(string systemPrompt, object input, CancellationToken cancel, string[]? images = null)
     {
         if (Environment.GetEnvironmentVariable("RHARNESS_DISCOVERY_MODEL_DISABLED") == "1")
             throw new InvalidOperationException("Live model drivers disabled");
-        var selected = ModelSchedule.Active(store, role, DateTimeOffset.Now) ?? throw new InvalidOperationException("Configure an evaluation model on this node");
+        var selected = Selected ?? throw new InvalidOperationException("Configure an evaluation model on this node");
         if (selected.provider is "codex" or "cursor" or "antigravity" or "human") throw new InvalidOperationException("A tool-free evaluation model is required");
         var prompt = JsonSerializer.Serialize(input);
         if (images != null && (images.Length > 5 || images.Any(i => i.Length is < 20 or > 160_000 || !i.StartsWith("/9j/"))))

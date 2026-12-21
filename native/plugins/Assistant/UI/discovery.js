@@ -51,7 +51,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         network:t('页面加载失败','Network error'),browser:t('浏览器操作失败','Browser error'),timeout:t('读取超时','Timed out'),
         paused:t('浏览器已暂停或插件已关闭','Browser paused or disabled'),queued:t('等待下一轮','Queued'),
         noTopics:t('请填写兴趣词或连接评估模型','Add interests or connect a model'),noTasks:t('暂无待执行任务','No pending collections'),
-        needsModel:t('筛选要求需要可用的评估模型','A model is needed to apply instructions')
+        needsModel:t('筛选要求需要可用的主动发现模型','A model is needed to apply instructions')
       }
       let page = 0, latest, listing = 'all', editable = false, generation, ownerName
       const selectPage = i => {
@@ -89,7 +89,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         r.plausible!=null&&t('通过初筛 ','Shortlisted ')+r.plausible,
         r.contextTopics>0&&t('背景主题 ','Background topics ')+r.contextTopics,
         r.frames!=null&&t('画面 ','Frames ')+r.frames,r.speech!=null&&t('转写 ','Transcripts ')+r.speech,
-        r.visionUnavailable&&t('视觉模型不可用','Vision unavailable'),r.audioUnavailable&&t('转写不可用','ASR unavailable'),
+        r.visionUnavailable&&t('模型无法读取图片','Vision unavailable'),r.audioUnavailable&&t('转写不可用','ASR unavailable'),
         r.accepted!=null&&t('符合 ','Matches ')+r.accepted
       ].filter(Boolean).join(' · ')
       const trial = () => {
@@ -236,10 +236,38 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         hours.min=1;hours.max=168
         const cap=field(limits,t('每日推荐上限','Daily limit'),input(cfg.dailyLimit??8,'','number'))
         cap.min=1;cap.max=50
-        const role=field(limits,t('评估模型角色','Model role'),options({eval:t('评估','Evaluation'),assistant:t('助理','Assistant'),executor:t('执行','Executor')},cfg.evaluator||'eval'))
+        const models=snapshot.models||[]
+        const modelKey=m=>JSON.stringify([m.provider,m.model])
+        const control=field(settings,t('主动发现模型','Discovery model'),options({
+          eval:t('跟随评估角色','Follow evaluation'),assistant:t('跟随个人助理','Follow assistant'),executor:t('跟随执行角色','Follow executor')
+        },cfg.evaluator||'eval'))
+        const groups=new Map()
+        for(const model of models){
+          if(!groups.has(model.provider)){
+            const group=el('optgroup');group.label=model.provider
+            groups.set(model.provider,group);control.append(group)
+          }
+          const o=el('option',model.provider+' / '+model.model)
+          o.value=modelKey(model);groups.get(model.provider).append(o)
+        }
+        if(cfg.model){
+          const id=modelKey(cfg.model)
+          if(!models.some(m=>modelKey(m)===id)){
+            const unavailable=el('option',t('不可用 · ','Unavailable · ')+cfg.model.provider+' / '+cfg.model.model)
+            unavailable.value=id;control.append(unavailable)
+          }
+          control.value=id
+        }
+        const selectedModel=()=>control.value.startsWith('[')?models.find(m=>modelKey(m)===control.value)||cfg.model:null
         const hint=el('small')
-        role.onchange=()=>{hint.textContent=(snapshot.compatibleRoles||[]).includes(role.value)?t('使用该角色的当前模型，不调用工具。','Uses this role’s model without tools.'):t('此角色当前不兼容。可选 Ollama 或兼容的 API 模型。','Use Ollama or a compatible API model.')}
-        role.onchange();settings.append(hint)
+        const showModel=()=>{
+          const fixed=selectedModel()
+          const missing=fixed?!models.includes(fixed):!(snapshot.compatibleRoles||[]).includes(control.value)
+          hint.textContent=ownerName+' · '+(missing?t('当前不可用，请重新选择。','Currently unavailable. Choose another model.'):
+            t('选一个多模态模型即可判断文字、字幕、封面和视频画面。保存后生效，仅影响主动发现。',
+              'Choose one multimodal model for text, captions, covers and video frames. Save to apply to discovery only.'))
+        }
+        control.onchange=showModel;showModel();settings.append(hint)
         settings.append(el('h3',t('内容平台','Platforms')),el('small',t('使用执行节点的 Chrome 调试端口。访客模式不读取登录状态，无法查看关注动态。','Use Chrome on the assigned node. Guest sessions cannot read following feeds.')))
         const social={}
         for(const id of Object.keys(cfg.social||{})){
@@ -352,8 +380,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const advanced=el('details')
           advanced.append(el('summary',t('检索词、封面和关联背景','Queries, covers and context')))
           const queries=field(advanced,t('公开检索词（选填，最多 4 个）','Optional search phrases, up to 4'),input(task.queries?.join('，'),t('留空由模型生成，逗号分隔','Leave blank for model suggestions')))
-          const cover=check(t('把可读取的封面交给视觉模型初筛','Screen accessible covers with a vision model'),task.cover??true,advanced)
-          const vision=field(advanced,t('视觉模型角色','Vision role'),options({eval:t('评估','Evaluation'),assistant:t('助理','Assistant'),executor:t('执行','Executor')},task.vision||'assistant'))
+          const cover=check(t('把可读取的封面交给模型初筛','Screen accessible covers with a vision model'),task.cover??true,advanced)
           const context=check(t('结合已授权对话与笔记提炼的主题','Use inferred topics from approved conversations and notes'),task.context,advanced)
           const notice=el('small')
           const detail=check(t('允许此平台定时打开详情（可能影响历史）','Allow scheduled detail reads on this platform'),false,area)
@@ -362,7 +389,6 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             const enabled=k=>picks.find(([key])=>key===k)[1].checked
             author.parentElement.hidden=!enabled('author')
             queries.parentElement.hidden=!enabled('search')
-            vision.parentElement.hidden=!cover.checked&&depth.value!=='av'
             detail.checked=social[platform.value].details.checked
             detail.parentElement.hidden=depth.value==='quick'
             notice.textContent=[
@@ -370,7 +396,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               t('目标与材料交给模型判断。','The model receives the goal and evidence.'),
               cover.checked&&t('含可读取的封面。','Includes accessible covers.'),
               depth.value!=='quick'&&t('试判也会打开详情。','Trial opens detail pages.'),
-              depth.value==='av'&&t('仅初筛通过后，发送最多 3 帧给视觉模型。','Only shortlisted videos send up to three frames to the vision model.'),
+              depth.value==='av'&&t('仅初筛通过后，发送最多 3 帧给模型。','Only shortlisted videos send up to three frames to the vision model.'),
               depth.value==='av'&&(snapshot.asrConfigured?t('本机转写约 4 秒音频。','Transcribes 4 seconds locally.'):t('未配置本地转写。','Local transcription unavailable.'))
             ].filter(Boolean).join(' ')
           }
@@ -381,7 +407,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           area.append(advanced,notice)
           const output=el('div');output.className='disc-watch';output.hidden=true;output.setAttribute('aria-live','polite');item.append(output)
           const read=()=>({channels:picks.filter(p=>p[1].checked).map(p=>p[0]),author:author.value.trim(),queries:split(queries),
-            depth:depth.value,limit:Number(limit.value),intervalHours:Number(interval.value),cover:cover.checked,vision:vision.value,context:context.checked})
+            depth:depth.value,limit:Number(limit.value),intervalHours:Number(interval.value),cover:cover.checked,context:context.checked})
           const review=async task=>{
             output.hidden=false
             if(!task.value||!task.channels.length){output.textContent=t('请填写目标并选择来源。','Add a goal and source.');return}
@@ -404,7 +430,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
                 link.href=href.href;link.target='_blank';link.rel='noopener noreferrer'
                 output.append(link,el('p',card.reason),el('small',proofLabel(card)),el('blockquote',card.excerpt))
               }
-              output.append(el('small',t('试判使用已保存的浏览器和评估设置。未修改任务、精选或自动发现。','Uses the saved browser and evaluator. No task, pick or schedule changes.')))
+              output.append(el('small',t('试判使用已保存的浏览器和模型设置。未修改任务、精选或自动发现。','Uses the saved browser and evaluator. No task, pick or schedule changes.')))
             }catch(err){output.textContent=err.message}
           }
           return {read,review}
@@ -463,7 +489,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const jobs=subscriptions.map(read=>read())
           if(jobs.some(task=>!task.value))throw Error(t('请填写要搜集的内容。','Enter the collection target.'))
           if(run && !enabled.checked)throw Error(t('请先在平台与兴趣中开启自动发现。','Enable discovery in Preferences first.'))
-          const sources={...cfg,enabled:enabled.checked,notify:notify.checked,sharePicks:share.checked,web:web.checked,evaluator:role.value,
+          const sources={...cfg,enabled:enabled.checked,notify:notify.checked,sharePicks:share.checked,web:web.checked,
+            evaluator:selectedModel()?cfg.evaluator||'eval':control.value,model:selectedModel(),
             intervalHours:Number(hours.value),dailyLimit:Number(cap.value),interests:split(interests),exclude:split(exclude),
             social:channels,tasks:jobs,...(snapshot.remote?{}:{includePersonalAssistant:personal.checked,includeRharnessConversations:engineering.checked,platforms,noteFolders})}
           const updated=await api('discovery/config',{revision:snapshot.revision,sources,generation})

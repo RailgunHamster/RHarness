@@ -123,8 +123,6 @@ internal static class DiscoveryPreferences
                 item["channels"] = JsonSerializer.SerializeToNode(channels);
                 item["depth"] = depth;
                 item["cover"] = Flag(task,"cover");
-                var vision = task.Text("vision") ?? role;
-                item["vision"] = vision is "eval" or "assistant" or "executor" ? vision : throw new InputError("请选择视觉模型角色");
                 item["author"] = channels.Contains("author") ? site.Author(Text(task.Field("author"),1,240)) : "";
                 item["queries"] = JsonSerializer.SerializeToNode(List(task,"queries",4).Select(Keyword).Distinct().ToArray());
                 item["context"] = Flag(task,"context");

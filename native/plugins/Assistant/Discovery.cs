@@ -189,7 +189,8 @@ internal sealed class Discovery(string dir)
     {
         var now = DateTimeOffset.UtcNow;
         var inputs = new DiscoveryInputs(dir, store);
-        var drivers = new DiscoveryDrivers(store, dir, (string)config["evaluator"]!);
+        var drivers = new DiscoveryDrivers(store, dir, (string)config["evaluator"]!,
+            DiscoveryModels.Fixed(config));
         bool Valid() => store.Read(records => (string?)records?.Get(LeaseKey)?["id"] == id && Owns(records))
             && DiscoveryConfiguration.Revision(settings.Load()) == revision;
         void Consent()

@@ -4,7 +4,7 @@ import { chromium } from 'playwright-core'
 import { execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -36,7 +36,7 @@ const model=createHttpServer(async(req,res)=>{
   const input=JSON.parse(packet.messages[1].content)
   if(observing){
     const phase=packet.messages[0].content.split(' ')[0]
-    phases.push({phase,input,images:packet.messages[1].images?.length||0})
+    phases.push({phase,input,model:packet.model,images:packet.messages[1].images?.length||0})
     let answer
     if(phase==='Generate')answer={queries:['掌机 功耗','便携设备 测试']}
     if(phase==='Select')answer={indices:[1]}
@@ -44,7 +44,10 @@ const model=createHttpServer(async(req,res)=>{
       const ev=input.cards[0].evidence.find(e=>e.type==='caption')
       answer={picks:[{index:0,evidence:ev?.index??0,quote:forged?'虚构的实验数据':'实测续航六小时',reason:'有续航对比和实测数据'}]}
     }
-    if(phase==='Describe')answer={frames:[{index:0,text:'帧率对比图'}]}
+    if(phase==='Judge' && video){
+      const ev=input.cards[0].evidence.find(e=>e.type==='frame')
+      answer={picks:[{index:0,evidence:ev?.index,observation:'纯蓝色的测试画面',reason:'模拟采样判断'}]}
+    }
     res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content:JSON.stringify(answer)}}))
     return
   }
@@ -54,6 +57,12 @@ const model=createHttpServer(async(req,res)=>{
 })
 model.listen(0,'127.0.0.1')
 await once(model,'listening')
+const catalog=join(temp,'model-catalog-cache.json')
+const fixture=JSON.stringify({catalogVersion:3,groups:[
+  {id:'ollama-local',models:[{id:'test-text'},{id:'test-vision'}]},
+  {id:'codex',models:[{id:'tool-model'}]}
+]})
+writeFileSync(catalog,fixture)
 const child = spawn(bin, ['--discovery'], { windowsHide:true, env:{...process.env, RHARNESS_STATE_DIR:temp,
   RHARNESS_DISCOVERY_MODEL_DISABLED:'0', RHARNESS_PROACTIVE_DISCOVERY:'0',
   RHARNESS_DISCOVERY_ASR_URL:media?'http://127.0.0.1:'+model.address().port+'/asr':'',
@@ -201,6 +210,9 @@ try {
       await page.screenshot({path:'.artifacts/discovery-'+width+'-'+name+'.png'})
     }
   }
+  assert.equal(beforeSettings.models.length,2)
+  assert.equal(await page.getByLabel('主动发现模型').count(),1)
+  await page.getByLabel('主动发现模型').selectOption(JSON.stringify(['ollama-local','test-vision']))
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   await page.getByRole('button',{name:'＋ 新建搜集任务'}).click()
   await page.getByLabel('观察目标').last().fill('希望找到真实电池寿命的对比')
@@ -211,7 +223,13 @@ try {
   console.log('Passed 8 platform modes, one-off replay, verification stop, model filtering, feedback, task editing and 6 responsive views')
   observing=true
   const baseline=await call('settings'),original=await call('status')
-  const task={...baseline.sources.tasks.at(-1),vision:'eval',context:false,limit:2,cover:true,once:true}
+  assert.equal(await page.getByLabel('视觉模型角色').count(),0)
+  assert.deepEqual(baseline.sources.model,{provider:'ollama-local',model:'test-vision'})
+  const checkDb=new DatabaseSync(join(temp,'orchestrator.sqlite'),{readOnly:true})
+  assert.deepEqual(JSON.parse(checkDb.prepare('SELECT value FROM kv WHERE key=?').get('model-profiles-config').value),
+    {profiles:[{id:'fixture',eval:{defaultModel:{provider:'ollama-local',model:'fixture'}}}]})
+  checkDb.close()
+  const task={...baseline.sources.tasks.at(-1),context:false,limit:2,cover:true,once:true}
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   for(const width of [390,1280]){
     await page.setViewportSize({width,height:844})
@@ -227,6 +245,10 @@ try {
     assert.ok(state.report,JSON.stringify(state))
     return state
   }
+  writeFileSync(catalog,'{}')
+  assert.equal((await trial(task)).report.status,'needsModel')
+  assert.equal(phases.length,0)
+  writeFileSync(catalog,fixture)
   const judged=await trial(task)
   console.log(JSON.stringify(judged.report))
   assert.equal(judged.report.status,'ok')
@@ -239,6 +261,8 @@ try {
   assert.equal(visits[start].searchParams.get('keyword'),'掌机 功耗')
   assert.ok(!JSON.stringify(visits).includes(task.brief))
   assert.deepEqual(phases.map(p=>p.phase),['Generate','Select','Judge'])
+  assert.deepEqual(phases.map(p=>p.model),['test-vision','test-vision','test-vision'])
+  console.log('One independent multimodal model verified, unchanged profiles, no fallback on missing model')
   assert.equal(phases[1].images,2)
   assert.equal(phases[2].input.cards.length,1)
   assert.ok(!JSON.stringify(judged).includes('xsec_token'))
@@ -260,12 +284,22 @@ try {
     const deep=await trial({...task,depth:'av'})
     console.log('Sampled',deep.report)
     assert.equal(deep.report.status,'ok')
-    assert.equal(deep.report.frames,1)
+    assert.equal(deep.report.frames,3)
     assert.equal(deep.report.speech,1)
     assert.equal(audioCalls,1)
     assert.equal(visits.length-at,4)
     assert.ok(visits.at(-1).pathname.endsWith('2'))
-    assert.equal(phases.find(p=>p.phase==='Describe').images,3)
+    const joint=phases.at(-1)
+    assert.equal(joint.phase,'Judge')
+    assert.equal(joint.images,3)
+    assert.equal(joint.model,'test-vision')
+    assert.ok(phases.every(p=>p.model==='test-vision'))
+    assert.ok(!JSON.stringify(deep).includes('/9j/'))
+    const evidence=joint.input.cards[0].evidence
+    assert.ok(['caption','speech','frame'].every(kind=>evidence.some(e=>e.type===kind)))
+    assert.equal(deep.cards[0].proof,'frame')
+    assert.equal(deep.cards[0].second,evidence.find(e=>e.type==='frame').second)
+    console.log('Verified direct multimodal judgement with caption, transcript and 3 frames in one request')
     video=false
   }
   const one=await call('configure',{revision:baseline.revision,sources:{...baseline.sources,enabled:true,web:false,
