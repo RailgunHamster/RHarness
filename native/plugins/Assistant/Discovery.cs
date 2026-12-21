@@ -32,6 +32,7 @@ internal sealed class Discovery(string dir)
             return TranscriptSources.Scan(request.GetProperty("body"), timeout.Token).Counts;
         },
         ["discovery.run"] = _ => { RequireOwner(); return new { running = Start(true) }; },
+        ["discovery.preview"] = request => { RequireOwner(); return Preview(request.GetProperty("body")); },
         ["directories.browse"] = request => LocalDirectories.Browse(request.GetProperty("query").GetString() ?? ""),
         ["lifecycle.tick"] = _ =>
         {
@@ -51,12 +52,10 @@ internal sealed class Discovery(string dir)
         try
         {
             var members = GroupMembers.Verify(records?.Get("device-group-packet"), out var selection);
-            if (selection == null) return true;
+            if (selection == null) return members.Count < 2;
             var self = (string?)records?.Get("device-group-identity")?["deviceId"];
-            var tag = (string?)selection["tag"];
-            if (self == null || string.IsNullOrWhiteSpace(tag) || self != (string?)selection["deviceId"]) return false;
-            var owner = members.SingleOrDefault(m => (m["tags"] as JsonArray ?? []).Any(t => (string?)t == tag));
-            return (string?)owner?["deviceId"] == self;
+            return self != null && (string?)selection["tag"] == "主动发现" &&
+                self == (string?)selection["deviceId"] && members.Any(m => (string?)m["deviceId"] == self);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
@@ -85,6 +84,42 @@ internal sealed class Discovery(string dir)
         return state;
     }
     private static bool LeaseActive(JsonNode? lease) => (long?)lease?["until"] > Now;
+
+    // A single public search. Never start the scheduler, load personal material, rank or publish.
+    private object Preview(JsonElement body)
+    {
+        if (retiring) throw new InputError("Plugin is reloading", 409);
+        var site = SocialSite.All.FirstOrDefault(s => s.Id == body.Text("platform")) ?? throw new InputError("请选择平台");
+        var query = DiscoveryPreferences.Keyword(body.Field("keyword"));
+        var options = settings.Load()["social"]![site.Id]!;
+        bool Paused() => (bool?)store.Get("browser-input-paused") == true ||
+            store.Read(r => r != null && Disabled(r, "dsh-browser-bridge"));
+        if (Paused()) return new { status = "paused" };
+        var id = Guid.NewGuid().ToString("N");
+        store.Atomic(records =>
+        {
+            if (!Owns(records) || LeaseActive(records.Get(LeaseKey))) throw new InputError("执行节点忙或已切换，请刷新后重试", 409);
+            records.Set(LeaseKey, new JsonObject { ["id"] = id, ["until"] = Now + 20_000 });
+            return true;
+        });
+        try
+        {
+            using var reader = new BrowserReader();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(7500));
+            var page = reader.Read(site, "track", site.Search + Uri.EscapeDataString(query),
+                (int)options["port"]!, (bool)options["guest"]!, timeout.Token).GetAwaiter().GetResult();
+            RequireOwner();
+            if (Paused()) return new { status = "paused" };
+            var cards = page.Cards.Where(c => !NewsScan.IsSensitive(c.title + " " + c.author))
+                .Take(5).Select(c => new { c.url, c.title, c.author }).ToArray();
+            return new { status = page.State, cards };
+        }
+        catch (OperationCanceledException) { return new { status = "timeout" }; }
+        finally
+        {
+            store.Atomic(records => { if ((string?)records.Get(LeaseKey)?["id"] == id) records.Delete(LeaseKey); return true; });
+        }
+    }
 
     private bool Start(bool force)
     {

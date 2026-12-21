@@ -1,16 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import {
-  signClaim, signOperation, validOperation, verifyAndExtractGroupMembers, verifySignedClaim,
+  DISCOVERY_TAG, signClaim, signOperation, validOperation, verifyAndExtractGroupMembers, verifySignedClaim,
   type DeviceGroupPacket, type DeviceIdentityRecord, type GroupClaim, type PeerOperation, type SignedGroupClaim,
 } from './device-group.ts'
 import { diagnosticEndpoints } from './node-connectivity.ts'
 
 const domain = 'rh-discovery-v1'
-const methods = z.enum(['discovery.status','discovery.settings','discovery.configure','discovery.run','discovery.feedback','discovery.notices'])
-const assignment = z.object({ tag:z.string().trim().min(1).max(80), generation:z.number().int().nonnegative() }).strict()
+const methods = z.enum(['discovery.status','discovery.settings','discovery.configure','discovery.run','discovery.preview','discovery.feedback','discovery.notices'])
+const assignment = z.object({ tag:z.literal(DISCOVERY_TAG), deviceId:z.string().regex(/^[a-f0-9]{64}$/), generation:z.number().int().nonnegative() }).strict()
 const command = z.discriminatedUnion('kind',[
   z.object({ kind:z.literal('root') }),
+  z.object({ kind:z.literal('capability') }),
   z.object({ kind:z.literal('select'), change:assignment }),
   z.object({ kind:z.literal('install'), root:z.object({payload:z.string(),signature:z.string()}) }),
   z.object({ kind:z.literal('invoke'), generation:z.number().int().positive(), method:methods, body:z.record(z.string(),z.unknown()) }),
@@ -61,11 +62,12 @@ export class DiscoveryRouter {
   private resolve() {
     const group = this.group()
     const selected = group?.root.discovery
-    if (!group || !selected) return
-    const matches = group.members.filter(m => m.tags.includes(selected.tag))
-    if (matches.length !== 1 || matches[0]!.deviceId !== selected.deviceId)
-      throw new DiscoveryRouteError('发现标签未唯一匹配原节点，请重新分配')
-    return {owner:matches[0]!, generation:selected.generation}
+    if (!group || (!selected && group.members.length === 1)) return
+    if (!selected) throw new DiscoveryRouteError('请先给一台设备分配「主动发现」标签。')
+    if (selected.tag !== DISCOVERY_TAG) throw new DiscoveryRouteError('旧标签已停用，请重新分配「主动发现」标签。')
+    const owner = group.members.find(m => m.deviceId === selected.deviceId && m.tags.includes(DISCOVERY_TAG))
+    if (!owner) throw new DiscoveryRouteError('原执行节点已离组，请重新分配「主动发现」标签。')
+    return {owner,generation:selected.generation}
   }
 
   private install(root:SignedGroupClaim) {
@@ -84,7 +86,7 @@ export class DiscoveryRouter {
     const self = this.deps.identity()
     if (change !== undefined) {
       const parsed = assignment.safeParse(change)
-      if (!parsed.success || !group) throw new DiscoveryRouteError('请选择设备组内唯一标签',400)
+      if (!parsed.success || !group) throw new DiscoveryRouteError('请选择接收「主动发现」标签的设备',400)
       const root = group.authority.deviceId === self.deviceId ? await this.select(parsed.data) :
         await this.send(group.authority, {kind:'select',change:parsed.data})
       this.install(root as SignedGroupClaim)
@@ -103,15 +105,13 @@ export class DiscoveryRouter {
   private describe() {
     const group = this.group(), selected = group?.root.discovery
     const members = group?.members ?? []
-    const choices = [...new Set(members.flatMap(m=>m.tags))].flatMap(tag=>{
-      const matches = members.filter(m=>m.tags.includes(tag))
-      return matches.length === 1 ? [{tag,name:matches[0]!.deviceName}] : []
-    })
+    const choices = members.map(m=>({deviceId:m.deviceId,name:m.deviceName}))
     const self = this.deps.identity()
     let owner:GroupClaim|undefined, error:string|undefined
     try { owner = this.resolve()?.owner } catch (e) {error=(e as Error).message}
-    return {choices, generation:selected?.generation ?? 0, tag:selected?.tag,
-      owner:owner?.deviceName ?? (selected ? undefined : self.deviceName), local:!selected || owner?.deviceId === self.deviceId,error}
+    return {choices, generation:selected?.generation ?? 0, tag:owner ? DISCOVERY_TAG : undefined,
+      owner:owner?.deviceName ?? (error ? undefined : self.deviceName), deviceId:owner?.deviceId,
+      local:!error && (!owner || owner.deviceId === self.deviceId),error}
   }
 
   private async select(change:z.infer<typeof assignment>): Promise<SignedGroupClaim> {
@@ -119,18 +119,18 @@ export class DiscoveryRouter {
     if (!group || group.authority.deviceId !== self.deviceId) throw new DiscoveryRouteError('仅设备组根节点可签发分配',403)
     if (this.selecting || (group.root.discovery?.generation ?? 0) !== change.generation)
       throw new DiscoveryRouteError('节点分配已变更，请刷新')
-    const matches = group.members.filter(m=>m.tags.includes(change.tag))
-    if (matches.length !== 1) throw new DiscoveryRouteError('请选择只匹配一台节点的标签')
-    const owner = matches[0]!
+    const owner = group.members.find(m=>m.deviceId === change.deviceId)
+    if (!owner) throw new DiscoveryRouteError('目标设备不在当前设备组')
     this.selecting = true
     try {
       const old = group.root.discovery
-      const previous = old && group.members.filter(m=>m.tags.includes(old.tag))
-      if (old && old.deviceId !== owner.deviceId && previous?.length === 1 && previous[0]!.deviceId === old.deviceId) {
+      if (old?.tag === DISCOVERY_TAG && old.deviceId === owner.deviceId) return group.packet.root
+      if (old?.tag === DISCOVERY_TAG && group.members.some(m=>m.deviceId===old.deviceId)) {
         const status = await this.invoke('discovery.status',{}) as {running:boolean;enabled:boolean}
         if (status.running || status.enabled) throw new DiscoveryRouteError('请先关闭原节点的主动发现并等待查找结束')
       }
-      if (owner.deviceId !== self.deviceId) await this.send(owner,{kind:'root'})
+      if (owner.deviceId !== self.deviceId && await this.send(owner,{kind:'capability'}) !== DISCOVERY_TAG)
+        throw new DiscoveryRouteError('请先更新目标节点')
       const current=this.deps.packet()
       if (current?.root.signature !== group.packet.root.signature || current.updatedAt !== group.packet.updatedAt)
         throw new DiscoveryRouteError('设备组已变更，请刷新')
@@ -163,6 +163,7 @@ export class DiscoveryRouter {
     const handle = async () => {
       const cmd=command.parse(raw.command)
       if (cmd.kind==='root') return group.packet.root
+      if (cmd.kind==='capability') return DISCOVERY_TAG
       if (cmd.kind==='install') {
         if (issuer.deviceId !== group.authority.deviceId) throw new DiscoveryRouteError('未授权的分配',403)
         this.install(cmd.root)
@@ -201,7 +202,8 @@ export class DiscoveryRouter {
     const self=this.deps.identity()
     const proof=signOperation(self,randomUUID(),domain,[to.deviceId,cmd])
     const urls=diagnosticEndpoints([this.preferred.get(to.deviceId) ?? '',...this.deps.endpoints(to)])
-    const limit = cmd.kind==='select'?24_000:cmd.kind==='invoke'?cmd.method==='discovery.notices'?2000:12_000:4_000
+    const preview = cmd.kind==='invoke' && cmd.method==='discovery.preview'
+    const limit = cmd.kind==='select'?24_000:preview?16_000:cmd.kind==='invoke'?cmd.method==='discovery.notices'?2000:12_000:4_000
     const deadline=Date.now()+limit
     for(const url of urls) {
       const remaining=deadline-Date.now()
@@ -209,7 +211,7 @@ export class DiscoveryRouter {
       try {
         const response=await fetch(url+'/orchestrator/standalone/discovery/peer',{
           method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({command:cmd,proof}),
-          signal:AbortSignal.timeout(Math.min(remaining,cmd.kind==='select'?limit:cmd.kind==='invoke'?6500:1600)),redirect:'error',
+          signal:AbortSignal.timeout(Math.min(remaining,cmd.kind==='select'||preview?limit:cmd.kind==='invoke'?6500:1600)),redirect:'error',
         })
         if(!response.ok){await response.body?.cancel();continue}
         const {result,proof:reply}=await response.json()
