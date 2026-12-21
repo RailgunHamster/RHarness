@@ -16,13 +16,32 @@
   const target = page.pathname.replace(/\/+$/, '')
   if (path !== target && !(target && path.startsWith(target + '/'))) return {state:'redirect'}
   if (page.searchParams.has('keyword') && new URL(location.href).searchParams.get('keyword') !== page.searchParams.get('keyword')) return {state:'redirect'}
-  if (mode === 'detail') {
+  if (mode === 'detail' || mode === 'inspect' || mode === 'media') {
     const sections = platform === 'bilibili'
       ? '#v_desc .desc-info-text,.video-desc-container .desc-info,#v_desc .desc-info,.video-chapter__title,.bpx-player-subtitle-panel-text,.opus-module-content'
       : '#detail-desc,.note-content .desc,.note-detail-mask .note-text'
     const parts = [...document.querySelectorAll(sections)].slice(0, 40).map(s => clean(s.innerText, 900)).filter(Boolean)
-    if (!parts.length) return {state:'unknown'}
-    return {state:'ok',items:[{url:expected,title:'',author:'',excerpt:[...new Set(parts)].join(' ').slice(0,900)}]}
+    const video=document.querySelector('video')
+    if(mode==='inspect' && video)video.pause()
+    if (!parts.length && (mode==='detail'||(!video&&!document.querySelector('.video-container,.note-content')))) return {state:'unknown'}
+    const cues=[]
+    if(mode==='inspect'){
+      for(const track of Array.from(video?.textTracks || [])){
+        if(!['subtitles','captions'].includes(track.kind))continue
+        for(const cue of Array.from(track.cues||[]).slice(0,500)){
+          const text=clean(cue.text,200)
+          if(text&&Number.isFinite(cue.startTime)) cues.push({text,second:Math.floor(cue.startTime)})
+        }
+      }
+      for(const node of document.querySelectorAll('.bpx-player-subtitle-panel-item,.subtitle-item,[data-subtitle-time]')){
+        const stamp=node.querySelector('.bpx-player-subtitle-panel-time,.time')?.innerText||node.dataset.subtitleTime||''
+        const text=clean(node.querySelector('.bpx-player-subtitle-panel-text,.text')?.innerText||node.innerText,200)
+        if(text&&/^(?:\d{1,2}:)?\d{1,3}:\d{2}$/.test(stamp))cues.push({text,second:stamp.split(':').reduce((s,n)=>60*s+Number(n),0)})
+      }
+    }
+    const stride=Math.max(1,Math.ceil(cues.length/48))
+    return {state:'ok',items:[{url:expected,title:'',author:'',excerpt:[...new Set(parts)].join(' ').slice(0,mode==='inspect'?3500:900),
+      cues:cues.filter((_,i)=>i%stride===0).slice(0,48)}]}
   }
   const sites = {
     bilibili: {
@@ -66,7 +85,20 @@
     if (!title) continue
     const author = clean(card.querySelector(site.author)?.innerText, 60)
     const excerpt = clean(card.querySelector(site.detail)?.innerText, 240)
-    items.set(url, {url,title,author,excerpt})
+    let cover
+    if(mode==='observe' && items.size<8){
+      const image=card.querySelector('img')
+      if(image?.naturalWidth && image.naturalHeight){
+        try {
+          const canvas=document.createElement('canvas')
+          canvas.width=256;canvas.height=Math.min(360,Math.max(1,Math.round(256*image.naturalHeight/image.naturalWidth)))
+          canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height)
+          const jpeg=canvas.toDataURL('image/jpeg',.68).split(',')[1]
+          if(jpeg?.length<60000)cover=jpeg
+        } catch { /* Origin-protected covers stay on the page. */ }
+      }
+    }
+    items.set(url, {url,title,author,excerpt,cover})
     if (items.size >= 30) break
   }
   if (!items.size && /暂无动态|没有找到相关|暂时没有内容|暂无笔记|还没有投稿|暂无相关结果/.test(text)) return {state:'empty'}

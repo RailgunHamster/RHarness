@@ -67,6 +67,12 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     const s=await call(b,'/config')
     a.runtime.store.set(KV.browser.paused,true)
     const preview={keyword:'coffee',platform:'bilibili',generation:1}
+    const observe={kind:'observe',id:'first',platform:'bilibili',value:'find coffee reviews',channels:['search'],depth:'read'}
+    const trial=await call(b,'/trial',{task:observe,generation:1,openDetails:true})
+    expect((await raw(b,'discovery/trial',{ticket:trial.ticket,generation:0})).status).toBe(409)
+    await vi.waitFor(async()=>expect(await call(b,'/trial',{ticket:trial.ticket,generation:1})).toMatchObject({
+      running:false,cards:[],report:{status:'needsModel'}
+    }))
     expect(await call(b,'/preview',preview)).toEqual({status:'paused'})
     expect((await raw(b,'discovery/preview',{...preview,platform:'other'})).ok).toBe(false)
     expect((await raw(b,'discovery/preview',{...preview,generation:0})).status).toBe(409)

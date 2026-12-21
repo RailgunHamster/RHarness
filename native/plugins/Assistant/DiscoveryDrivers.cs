@@ -16,13 +16,16 @@ internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string 
     internal bool CanEvaluate => Environment.GetEnvironmentVariable("RHARNESS_DISCOVERY_MODEL_DISABLED") != "1"
         && ModelSchedule.Active(store, role, DateTimeOffset.Now)?.provider is not (null or "codex" or "cursor" or "antigravity" or "human");
 
-    internal async Task<JsonElement> Evaluate(string systemPrompt, object input, CancellationToken cancel)
+    internal DiscoveryDrivers ForRole(string selectedRole) => new(store,stateDir,selectedRole);
+    internal async Task<JsonElement> Evaluate(string systemPrompt, object input, CancellationToken cancel, string[]? images = null)
     {
         if (Environment.GetEnvironmentVariable("RHARNESS_DISCOVERY_MODEL_DISABLED") == "1")
             throw new InvalidOperationException("Live model drivers disabled");
         var selected = ModelSchedule.Active(store, role, DateTimeOffset.Now) ?? throw new InvalidOperationException("Configure an evaluation model on this node");
         if (selected.provider is "codex" or "cursor" or "antigravity" or "human") throw new InvalidOperationException("A tool-free evaluation model is required");
         var prompt = JsonSerializer.Serialize(input);
+        if (images != null && (images.Length > 5 || images.Any(i => i.Length is < 20 or > 160_000 || !i.StartsWith("/9j/"))))
+            throw new InvalidDataException("Invalid observation frames");
         string result;
         if (selected.provider == "ollama-local")
         {
@@ -31,8 +34,8 @@ internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string 
             {
                 model = selected.model,
                 stream = false,
-                messages = new[]{
-                new {role="system",content=systemPrompt},new {role="user",content=prompt}}
+                messages = new object[]{
+                new {role="system",content=systemPrompt}, images == null ? (object)new {role="user",content=prompt} : new {role="user",content=prompt,images}}
             }, cancel);
             reply.EnsureSuccessStatusCode();
             var response = await reply.Content.ReadFromJsonAsync<JsonElement>(cancel);
@@ -61,7 +64,7 @@ internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string 
             try
             {
                 var drainErrors = child.StandardError.BaseStream.CopyToAsync(Stream.Null, cancel);
-                await child.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { selected.provider, selected.model, selected.reasoningEffort, systemPrompt, prompt }));
+                await child.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { selected.provider, selected.model, selected.reasoningEffort, systemPrompt, prompt, images }));
                 await child.StandardInput.FlushAsync(cancel);
                 string? answer = null;
                 while (await child.StandardOutput.ReadLineAsync(cancel) is { } line)

@@ -40,6 +40,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const modes = {recommend:t('推荐流','Home'),following:t('关注动态','Following'),search:t('兴趣搜索','Search'),track:t('定向追踪','Track')}
       const sites = {bilibili:t('B 站','Bilibili'),xiaohongshu:t('小红书','RedNote')}
       const statuses = {
+        noMatch:t('未满足观察条件','No match'),noEvidence:t('正文或视听证据不足','Insufficient evidence'),
+        needsDetails:t('请先允许该平台打开详情','Enable details for this platform'),
+        needsQuery:t('未生成安全的检索词，可手动指定','No safe search phrase. Supply one below.'),
+        unverified:t('模型证据未通过核对','Unverified evidence'),
         ok:t('已读取','Read'),empty:t('暂无更新','No updates'),verify:t('请在执行节点的浏览器中手动完成平台验证','Complete verification in the owner’s browser'),
         login:t('请先在执行节点的浏览器中登录','Sign in on the owner'),offline:t('无法连接执行节点的浏览器，请打开 Chrome 并检查调试端口','Open Chrome on the owner and check the debugging port.'),
         guest:t('访客页面未显示内容，可在执行节点登录后重试','No guest results. Try signing in on the owner.'),
@@ -71,6 +75,23 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const row=el('div');row.className='disc-line';row.append(...items);return row
       }
       const format = at => new Date(at).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})
+      const proofLabel=c=>{
+        const label=({caption:t('字幕','Caption'),body:t('正文或简介','Page text'),summary:t('卡片摘要','Card summary'),
+          frame:t('采样画面解读','Frame analysis'),speech:t('语音转写','Transcript')})[c.proof]
+        if(!label)return ''
+        return label+(Number.isInteger(c.second)?' · '+Math.floor(c.second/60)+':'+String(c.second%60).padStart(2,'0'):'')
+      }
+      const reportText=r=>[
+        statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
+        r.queries?.length>1&&t('其他检索词 ','Alternatives ')+r.queries.filter(q=>q!==r.query).join(' / '),
+        t('候选 ','Candidates ')+r.count,t('已读 ','Reviewed ')+r.reviewed,
+        r.captions!=null&&t('字幕 ','Captions ')+r.captions,r.covers!=null&&t('封面 ','Covers ')+r.covers,
+        r.plausible!=null&&t('通过初筛 ','Shortlisted ')+r.plausible,
+        r.contextTopics>0&&t('背景主题 ','Background topics ')+r.contextTopics,
+        r.frames!=null&&t('画面 ','Frames ')+r.frames,r.speech!=null&&t('转写 ','Transcripts ')+r.speech,
+        r.visionUnavailable&&t('视觉模型不可用','Vision unavailable'),r.audioUnavailable&&t('转写不可用','ASR unavailable'),
+        r.accepted!=null&&t('符合 ','Matches ')+r.accepted
+      ].filter(Boolean).join(' · ')
       const trial = () => {
         const panel=el('details');panel.className='disc-trial'
         panel.open=!latest.enabled && !latest.candidates?.length
@@ -129,10 +150,11 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         if (data.sourceCoverageLimited || data.unavailableSources) results.append(el('p',t('部分来源未能完整读取','Some sources could not be fully read')))
         if(data.reports?.length || data.coverage?.length) {
           const details=el('details')
-          const failed=data.reports?.filter(r=>!['ok','empty','noTasks'].includes(r.status)).length || 0
+          const failed=data.reports?.filter(r=>!['ok','empty','noTasks','noMatch'].includes(r.status)).length || 0
           details.append(el('summary',t('读取记录','Source activity')+(failed?' · '+failed+t(' 项需留意',' need attention'):'')))
           details.open=failed>0
-          for(const r of data.reports || []) details.append(el('p',[sites[r.platform],modes[r.mode],statuses[r.status]||r.status,
+          for(const r of data.reports || []) if(r.mode==='observe')details.append(el('p',sites[r.platform]+' · '+t('观察','Observation')+' · '+reportText(r)))
+          else details.append(el('p',[sites[r.platform],modes[r.mode],statuses[r.status]||r.status,
             r.count!==undefined?r.count+t(' 条',' items'):'',r.detail?t('详情 ','Details ')+(statuses[r.detail]||r.detail):'',
             r.completed?t('已完成','Completed'):''].filter(Boolean).join(' · ')))
           for(const s of data.coverage || []) details.append(el('small',s.provider+' · '+s.files+t(' 个文件，',' files, ')+s.messages+t(' 条记录',' records')))
@@ -146,15 +168,17 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const cards=listing==='save'?data.saved:(data.candidates || []).filter(c=>listing==='all'?c.feedback!=='dismiss':c.feedback===listing)
         for(const candidate of cards || []) {
           const card=el('article')
-          card.append(el('small',[sites[candidate.platform],modes[candidate.mode],candidate.author,format(candidate.firstSeenAt)].filter(Boolean).join(' · ')),
+          card.append(el('small',[sites[candidate.platform],candidate.mode==='observe'?t('观察任务','Observation'):modes[candidate.mode],candidate.author,format(candidate.firstSeenAt)].filter(Boolean).join(' · ')),
             el('h3',candidate.title),el('p',candidate.reason))
-          if(candidate.excerpt || !candidate.platform) card.append(el('p',candidate.excerpt||candidate.nextStep))
+          if(candidate.proof)card.append(el('small',proofLabel(candidate)),el('blockquote',candidate.excerpt))
+          else if(candidate.excerpt || !candidate.platform) card.append(el('p',candidate.excerpt||candidate.nextStep))
           const controls=line()
           for(const href of candidate.sources || []) {
             let url
             try {url=new URL(href)} catch {continue}
             if(url.protocol!=='https:' || url.username || url.password)continue
             const a=el('a',t('查看原文 ↗','Open ↗'))
+            if(url.hostname==='www.bilibili.com' && Number.isInteger(candidate.second))url.searchParams.set('t',candidate.second)
             a.href=url.href;a.target='_blank';a.rel='noreferrer noopener'
             controls.append(a)
           }
@@ -305,12 +329,85 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         else settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})))
         const list=el('div'), subscriptions=[]
         const switches=line()
-        tasks.append(el('h3',t('想让助理找什么？','What should I look for?')),switches,
-          el('small',t('开启平台追踪后才会执行。关键词会发给平台，筛选说明只发给评估模型。','Enable tracking per platform. Sites receive the keyword, only the model receives the filter.')),list)
+        tasks.append(el('h3',t('想让助理关注什么？','What should I watch for?')),switches,
+          el('small',t('写下要判断的内容。定时执行需要开启自动发现和对应平台的定向追踪。试判不用开定时。','Describe the content you want. Scheduled reviews require discovery and tracking. Trials run independently.')),list)
         for(const [id,p] of Object.entries(social)){
           const toggle=check(sites[id]+t(' 定向追踪',' tracking'),p.toggles.track.checked,switches)
           toggle.onchange=()=>{p.toggles.track.checked=toggle.checked}
           p.toggles.track.onchange=()=>{toggle.checked=p.toggles.track.checked}
+        }
+        const observationFields=(item,controls,platform,task)=>{
+          const area=el('div');area.className='disc-watch'
+          item.insertBefore(area,controls)
+          const channels=line()
+          const picks=Object.entries({search:t('主动检索','Explore'),recommend:t('推荐流','Home'),following:t('关注动态','Following'),author:t('指定作者','Author')})
+            .map(([key,name])=>[key,check(name,(task.channels||['search']).includes(key),channels)])
+          area.append(el('strong',t('从哪里发现','Sources')),channels)
+          const author=field(area,t('作者主页或 ID','Profile link or ID'),input(task.author))
+          const params=line();area.append(params)
+          const depth=field(params,t('判断深度','Review depth'),options({quick:t('快速 · 卡片摘要','Quick · card text'),
+            read:t('深入 · 正文和字幕','Read · text and captions'),av:t('深入后采样视听','Read then sample video')},task.depth||'read'))
+          const limit=field(params,t('每轮候选数','Cards per run'),input(task.limit??2,'','number'));limit.min=1;limit.max=5
+          const interval=field(params,t('间隔（小时）','Interval (hours)'),input(task.intervalHours??6,'','number'));interval.min=1;interval.max=168
+          const advanced=el('details')
+          advanced.append(el('summary',t('检索词、封面和关联背景','Queries, covers and context')))
+          const queries=field(advanced,t('公开检索词（选填，最多 4 个）','Optional search phrases, up to 4'),input(task.queries?.join('，'),t('留空由模型生成，逗号分隔','Leave blank for model suggestions')))
+          const cover=check(t('把可读取的封面交给视觉模型初筛','Screen accessible covers with a vision model'),task.cover??true,advanced)
+          const vision=field(advanced,t('视觉模型角色','Vision role'),options({eval:t('评估','Evaluation'),assistant:t('助理','Assistant'),executor:t('执行','Executor')},task.vision||'assistant'))
+          const context=check(t('结合已授权对话与笔记提炼的主题','Use inferred topics from approved conversations and notes'),task.context,advanced)
+          const notice=el('small')
+          const detail=check(t('允许此平台定时打开详情（可能影响历史）','Allow scheduled detail reads on this platform'),false,area)
+          detail.onchange=()=>{social[platform.value].details.checked=detail.checked;social[platform.value].details.dispatchEvent(new Event('change'))}
+          const refresh=()=>{
+            const enabled=k=>picks.find(([key])=>key===k)[1].checked
+            author.parentElement.hidden=!enabled('author')
+            queries.parentElement.hidden=!enabled('search')
+            vision.parentElement.hidden=!cover.checked&&depth.value!=='av'
+            detail.checked=social[platform.value].details.checked
+            detail.parentElement.hidden=depth.value==='quick'
+            notice.textContent=[
+              enabled('search')&&t('平台只收到公开检索词。','Only search phrases go to the site.'),
+              t('目标与材料交给模型判断。','The model receives the goal and evidence.'),
+              cover.checked&&t('含可读取的封面。','Includes accessible covers.'),
+              depth.value!=='quick'&&t('试判也会打开详情。','Trial opens detail pages.'),
+              depth.value==='av'&&t('仅初筛通过后，发送最多 3 帧给视觉模型。','Only shortlisted videos send up to three frames to the vision model.'),
+              depth.value==='av'&&(snapshot.asrConfigured?t('本机转写约 4 秒音频。','Transcribes 4 seconds locally.'):t('未配置本地转写。','Local transcription unavailable.'))
+            ].filter(Boolean).join(' ')
+          }
+          for(const s of Object.values(social))s.details.addEventListener('change',refresh)
+          for(const box of [platform,depth,cover,...picks.map(p=>p[1])])box.onchange=refresh
+          if(!task.id)advanced.open=false
+          refresh()
+          area.append(advanced,notice)
+          const output=el('div');output.className='disc-watch';output.hidden=true;output.setAttribute('aria-live','polite');item.append(output)
+          const read=()=>({channels:picks.filter(p=>p[1].checked).map(p=>p[0]),author:author.value.trim(),queries:split(queries),
+            depth:depth.value,limit:Number(limit.value),intervalHours:Number(interval.value),cover:cover.checked,vision:vision.value,context:context.checked})
+          const review=async task=>{
+            output.hidden=false
+            if(!task.value||!task.channels.length){output.textContent=t('请填写目标并选择来源。','Add a goal and source.');return}
+            output.textContent=ownerName+t(' · 正在筛选与核对证据…',' · Reviewing evidence…')
+            const rev=generation
+            try{
+              let state=await api('discovery/trial',{task,openDetails:task.depth!=='quick',generation:rev})
+              for(let i=0;state.running&&i<52;i++){
+                await new Promise(resolve=>setTimeout(resolve,2000))
+                if(!dialog.open||!output.isConnected)return
+                state=await api('discovery/trial',{ticket:state.ticket,generation:rev})
+              }
+              if(!state.report)throw Error(state.error||statuses.timeout)
+              output.textContent=reportText(state.report)
+              for(const card of state.cards||[]){
+                const link=el('a',card.title+' ↗')
+                const href=new URL(card.sources[0])
+                if(href.protocol!=='https:')continue
+                if(href.hostname==='www.bilibili.com'&&Number.isInteger(card.second))href.searchParams.set('t',card.second)
+                link.href=href.href;link.target='_blank';link.rel='noopener noreferrer'
+                output.append(link,el('p',card.reason),el('small',proofLabel(card)),el('blockquote',card.excerpt))
+              }
+              output.append(el('small',t('试判使用已保存的浏览器和评估设置。未修改任务、精选或自动发现。','Uses the saved browser and evaluator. No task, pick or schedule changes.')))
+            }catch(err){output.textContent=err.message}
+          }
+          return {read,review}
         }
         const addTask=(task={})=>{
           if(subscriptions.length>=24)throw Error(t('最多可保存 24 条。','Up to 24 collections.'))
@@ -318,21 +415,33 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const item=el('div');item.className='disc-platform'
           const row=line();item.append(row)
           const platform=field(row,t('平台','Platform'),options(Object.fromEntries(Object.keys(social).map(k=>[k,sites[k]])),task.platform||Object.keys(social)[0]))
-          const kind=field(row,t('目标','Target'),options({keyword:t('关键词','Keyword'),author:t('指定作者','Author')},task.kind||'keyword'))
-          const cycle=field(row,t('频率','Repeat'),options({repeat:t('持续追踪','Ongoing'),once:t('搜一次','Once')},task.once?'once':'repeat'))
-          const value=field(item,t('要搜集的内容','Look for'),input(task.value))
-          const update=()=>{value.placeholder=kind.value==='author'?t('作者主页链接或 ID','Profile URL or ID'):t('例如，掌机续航实测','e.g. handheld battery life')}
-          kind.onchange=update;update()
+          const observe=!task.kind||task.kind==='observe'
+          const kind=observe?null:field(row,t('旧版任务','Legacy task'),options({keyword:t('关键词','Keyword'),author:t('指定作者','Author')},task.kind))
+          const cycle=field(row,t('频率','Repeat'),options({repeat:t('持续追踪','Ongoing'),once:t('只观察一次','Once')},task.once?'once':'repeat'))
+          const value=field(item,observe?t('观察目标','Objective'):t('要搜集的内容','Look for'),observe?el('textarea'):input(task.value))
+          if(observe){
+            value.value=task.value||'';value.rows=3;value.maxLength=800
+            value.placeholder=t('例如，找真正跑过续航实测的掌机评测，关注功耗、帧率和电池表现。','Find real handheld battery tests with power and frame rate measurements.')
+          }else{
+            const update=()=>{value.placeholder=kind.value==='author'?t('作者主页链接或 ID','Profile URL or ID'):t('例如，掌机续航实测','e.g. handheld battery life')}
+            kind.onchange=update;update()
+          }
           const brief=field(item,t('筛选说明（可选）','Filter instructions (optional)'),el('textarea'))
           brief.value=task.brief||'';brief.maxLength=400;brief.rows=2
           brief.placeholder=t('只看实际测试，有帧率和续航数据。排除开箱。','Only benchmarks with battery life and frame rates.')
           const controls=line();item.append(controls)
+          const extra=observe?observationFields(item,controls,platform,task):null
           const active=check(t('启用任务','Active'),task.enabled!==false,controls)
           const last=latest?.reports?.find(r=>r.taskId===id)
           if(snapshot.completedTasks?.includes(id)) controls.append(el('small',t('已完成','Completed')))
-          else if(last) controls.append(el('small',statuses[last.status]||last.status))
-          const entry=()=>({id,platform:platform.value,kind:kind.value,value:value.value.trim(),brief:brief.value.trim(),enabled:active.checked,once:cycle.value==='once'})
+          else if(last) controls.append(el('small',observe?reportText(last):statuses[last.status]||last.status))
+          const entry=()=>({id,platform:platform.value,kind:observe?'observe':kind.value,value:value.value.trim(),brief:brief.value.trim(),enabled:active.checked,once:cycle.value==='once',...extra?.read()})
           subscriptions.push(entry)
+          if(extra){
+            const test=action(t('试判一次','Try review'),()=>extra.review(entry()))
+            test.className='disc-review'
+            controls.append(test)
+          }
           controls.append(action(t('移除','Remove'),()=>{subscriptions.splice(subscriptions.indexOf(entry),1);item.remove()}))
           list.append(item)
           if(!task.id)value.focus()
@@ -367,7 +476,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           await loadSettings()
           selectPage(run?0:page)
         }
-        footer.append(action(t('保存设置','Save'),()=>save(false)),action(t('保存并查找','Save and run'),()=>save(true)))
+        const runNow=action(t('保存并查找','Save and run'),()=>save(true))
+        runNow.hidden=!enabled.checked
+        enabled.onchange=()=>{runNow.hidden=!enabled.checked}
+        footer.append(action(t('保存设置','Save'),()=>save(false)),runNow)
       }
       const showPlacement = info => {
         generation=info?.generation

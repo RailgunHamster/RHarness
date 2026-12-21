@@ -45,6 +45,7 @@ internal sealed class NewsScan(DiscoveryDrivers drivers, NodeStore store)
         ["nextAt"] = at.ToUnixTimeMilliseconds() + Interval,
         ["checkedAt"] = Iso(at),
         ["completed"] = current["completed"]?.DeepClone() ?? new JsonArray(),
+        ["observations"] = current["observations"]?.DeepClone() ?? new JsonObject(),
         ["cursor"] = current["cursor"]?.DeepClone(),
         ["day"] = current["day"]?.DeepClone(),
         ["delivered"] = current["delivered"]?.DeepClone(),

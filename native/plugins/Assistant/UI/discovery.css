@@ -47,6 +47,15 @@
 .discovery-dialog .disc-trial select {width:auto;flex:0 0 94px}
 .discovery-dialog .disc-trial input {flex:1 1 135px}
 .discovery-dialog .disc-trial button {background:var(--disc-accent);color:white}
+.discovery-dialog .disc-watch {display:grid;gap:9px}
+.discovery-dialog .disc-watch .disc-line {flex-wrap:wrap}
+.discovery-dialog .disc-watch .disc-line label {font-size:13px}
+.discovery-dialog .disc-watch a {color:var(--disc-accent)}
+.discovery-dialog .disc-watch[aria-live] {background:var(--disc-tint);padding:12px;border-radius:11px}
+.discovery-dialog blockquote {margin:0;border-left:3px solid var(--disc-accent);padding:4px 12px;color:var(--disc-subtle)}
+.discovery-dialog .disc-platform button:disabled {opacity:.55;cursor:wait}
+.discovery-dialog .disc-platform button.disc-review,.discovery-dialog footer button:first-child:has(+button[hidden]) {background:var(--disc-accent);color:white}
+.discovery-dialog .disc-platform button.disc-review {margin-left:auto}
 .discovery-dialog .disc-trial small {display:block}
 .discovery-dialog .disc-trial a {display:block;color:var(--disc-accent);padding:7px 0;border-top:1px solid var(--disc-line);margin-top:6px}
 .discovery-dialog input:not([type=checkbox]),.discovery-dialog select,.discovery-dialog textarea {
