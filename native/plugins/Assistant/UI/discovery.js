@@ -40,8 +40,9 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const modes = {recommend:t('推荐流','Home'),following:t('关注动态','Following'),search:t('兴趣搜索','Search'),track:t('定向追踪','Track')}
       const sites = {bilibili:t('B 站','Bilibili'),xiaohongshu:t('小红书','RedNote')}
       const statuses = {
-        ok:t('已读取','Read'),empty:t('暂无更新','No updates'),verify:t('需要手动验证','Verification required'),
-        login:t('请先登录','Sign in first'),offline:t('无法连接浏览器，检查调试端口','Browser offline. Check port.'),
+        ok:t('已读取','Read'),empty:t('暂无更新','No updates'),verify:t('请在执行节点的浏览器中手动完成平台验证','Complete verification in the owner’s browser'),
+        login:t('请先在执行节点的浏览器中登录','Sign in on the owner'),offline:t('无法连接执行节点的浏览器，请打开 Chrome 并检查调试端口','Open Chrome on the owner and check the debugging port.'),
+        guest:t('访客页面未显示内容，可在执行节点登录后重试','No guest results. Try signing in on the owner.'),
         unknown:t('没有识别到内容卡片','Unrecognized cards'),redirect:t('页面跳转，请检查登录或页面地址','Unexpected redirect'),
         network:t('页面加载失败','Network error'),browser:t('浏览器操作失败','Browser error'),timeout:t('读取超时','Timed out'),
         paused:t('浏览器已暂停或插件已关闭','Browser paused or disabled'),queued:t('等待下一轮','Queued'),
@@ -98,6 +99,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               link.href=card.url;link.target='_blank';link.rel='noreferrer noopener'
               output.append(link)
             }
+            if(data.status==='offline')output.append(el('small',t('在「平台与兴趣 → 浏览器与账号」查看配置的端口，默认为 9222。','See Preferences → Browser session. The default port is 9222.')))
           } catch(err) {output.textContent=prefix+err.message}
           finally {select.disabled=query.disabled=false}
         })

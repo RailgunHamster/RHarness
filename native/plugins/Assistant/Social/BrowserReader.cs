@@ -73,6 +73,7 @@ internal sealed class BrowserReader : IDisposable
             var frameId = nav.GetProperty("frameId").GetString();
             var cards = new Dictionary<string, SocialCard>();
             error = "unknown";
+            int guestPrompts = 0;
             for (int attempt = 0; attempt < 12; attempt++)
             {
                 await Task.Delay(cards.Count > 0 ? 850 : 550, token);
@@ -85,6 +86,9 @@ internal sealed class BrowserReader : IDisposable
                     var page = eval.Field("result").Field("value");
                     var state = page.Text("state") ?? "unknown";
                     if (state is "verify" or "login" or "redirect" or "empty") return new(state, []);
+                    // A guest banner can coexist with a loading public feed. Wait for cards before suggesting sign-in.
+                    guestPrompts = state == "guest" ? guestPrompts + 1 : 0;
+                    if (guestPrompts >= 5 && cards.Count == 0) return new("guest", []);
                     if (state != "ok") continue;
                     bool second = cards.Count > 0;
                     foreach (var item in page.GetProperty("items").EnumerateArray().Take(30))
