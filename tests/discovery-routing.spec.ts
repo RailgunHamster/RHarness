@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -54,6 +54,10 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     expect(await call(a,'/placement')).toMatchObject({owner:'Station',local:true,generation:1})
     expect(await call(b,'/placement',assign(main.deviceId,1))).toEqual(route)
     const old=await call(a,'/config')
+    for(const node of ['panel','owner'])writeFileSync(join(dir,node,'model-catalog-cache.json'),JSON.stringify({
+      catalogVersion:3,groups:[{id:'ollama-local',label:'private name',models:[
+        {id:node+'-text',key:'private'},{id:node+'-vision',endpoint:'https://example.test'}]}]
+    }))
     await call(a,'/config',{revision:old.revision,sources:{enabled:false,includePersonalAssistant:false,noteFolders:[dir]}})
     const signed=b.runtime.store.get(KV.deviceGroup.packet)!
     expect(verifySignedClaim(signed.root).discovery?.deviceId).toBe(main.deviceId)
@@ -65,6 +69,10 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     expect((await raw(b,'device-group/sync',{packet})).ok).toBe(false)
     await expect(second.request('news.discovery','discovery.status',{})).rejects.toThrow()
     const s=await call(b,'/config')
+    const analysisModel={provider:'ollama-local',model:'owner-text'},visionModel={provider:'ollama-local',model:'owner-vision'}
+    expect(s.models).toEqual([analysisModel,visionModel])
+    expect((await raw(b,'discovery/config',{revision:s.revision,sources:{...s.sources,
+      model:{provider:'ollama-local',model:'panel-text'}}})).status).toBe(409)
     a.runtime.store.set(KV.browser.paused,true)
     const preview={keyword:'coffee',platform:'bilibili',generation:1}
     const observe={kind:'observe',id:'first',platform:'bilibili',value:'find coffee reviews',channels:['search'],depth:'read'}
@@ -85,7 +93,8 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     expect((await raw(b,'discovery/config',{revision:s.revision,sources:{...s.sources,noteFolders:[dir]}})).status).toBe(403)
     const task={id:'example',platform:'bilibili',kind:'keyword',value:'coffee',brief:'comparisons',once:false,enabled:true}
     const shared=await call(b,'/config',{revision:s.revision,sources:{...s.sources,enabled:true,web:false,sharePicks:true,notify:true,
-      tasks:[task],social:{bilibili:{track:true}}}})
+      model:visionModel,tasks:[task],social:{bilibili:{track:true}}}})
+    expect((await call(a,'/config')).sources).toMatchObject({model:visionModel})
     expect(shared.sources.tasks).toEqual([task])
     expect((await call(a,'/config')).sources.noteFolders).toEqual([dir])
     expect((await raw(b,'discovery/placement',assign(panel.deviceId,1))).status).toBe(409)

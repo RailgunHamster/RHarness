@@ -360,6 +360,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/device-group.ts` | Decentralized ECDSA P-256 device group identity, multi-address discovery (LAN IP + hostname + Tailscale MagicDNS + Tailscale IP) and one-use invitation URI pairing |
 | `src/app/discovery-routing.ts` | Exclusive 主动发现 tag assignment, signed owner validation and paired discovery requests including one-off previews |
 | `native/plugins/Assistant/Social/ObservationScan.cs` | Goal-driven discovery, content screening, optional media sampling, citation validation and isolated trial reviews |
+| `native/plugins/Assistant/Social/DiscoveryModels.cs` | Owner catalogue allowlist for one independent multimodal discovery model |
 | `src/app/cluster-update-and-backup.ts` | Data-Center-authoritative cluster auto-update (`git bundle` + `lib/` SHA-256 envelope, dirty-tree protection, drain-before-restart exit code `75`) and Data-Center portable backup, configurable retention/GFS pruning, `dailyAt`/interval scheduling and `merge`/`replace` restore (including sticker binaries) |
 | `src/app/layered-config.ts` | General-purpose 6-layer configuration engine (`default < global < cluster < local < env < runtime`) with Zod validation, full override-chain provenance (`trace`), manual JSON edit detection, hot reload and append-only audit history |
 | `src/cli.ts` | Standalone `rharness` CLI entrypoint for inspecting/mutating layered config (`config get/trace/diff/scopes/history/set/unset/reset/reload`) and backup operations (`backup status/now/prune --dry-run`) in live or offline mode |

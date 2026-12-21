@@ -56,6 +56,7 @@ internal sealed class DiscoveryConfiguration(string directory)
                 else throw new InputError("Invalid selected conversation");
             }
         }
+        DiscoveryModels.Normalize(raw,config);
         DiscoveryPreferences.Normalize(raw, config);
         return config;
     }
@@ -83,6 +84,7 @@ internal sealed class DiscoveryConfiguration(string directory)
         compatibleRoles = new[] { "eval", "assistant", "executor" }.Where(role => new DiscoveryDrivers(store, directory, role).CanEvaluate).ToArray(),
         inferred = store.Get("proactive-discovery-state-v2")?["inferred"],
         completedTasks = Completed(config, store),asrConfigured=ObservationScan.HasAsr,
+        models=DiscoveryModels.Catalog(directory).Select(m=>new {m.provider,m.model}).ToArray(),
         revision = Revision(config), processorAvailable = true, sites = SocialSite.All.Select(s => new { id = s.Id, name = s.Name }) };
     private static string[] Completed(JsonObject config, NodeStore store)
     {
@@ -98,7 +100,9 @@ internal sealed class DiscoveryConfiguration(string directory)
         if (contents.Length > 65536) throw new InputError("Source settings are too large");
         return store.Atomic(records =>
         {
-            if (body.Text("revision") != Revision(Load())) throw new InputError("Reload the latest source settings", 409);
+            var previous=Load();
+            if (body.Text("revision") != Revision(previous)) throw new InputError("Reload the latest source settings", 409);
+            DiscoveryModels.Validate(directory,previous,next);
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
