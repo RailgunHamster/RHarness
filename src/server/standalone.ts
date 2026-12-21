@@ -1116,7 +1116,26 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     maxSnapshotsPerNode: () => getBackupCfg().storageSnapshots.maxPerNode,
   })
   const storageIdentity = () => runtime.store.get(KV.deviceGroup.identity) ?? getDeviceIdentity()
+  const discoveryNotices = (shared = false): AssistantEvent[] => {
+    if (shared) {
+      try {
+        const cfg = JSON.parse(readFileSync(join(stateDir,'discovery-sources.json'),'utf8'))
+        if (cfg.sharePicks !== true || cfg.enabled !== true || cfg.notify !== true) return []
+      } catch { return [] }
+    }
+    const ids = new Set((runtime.store.get(KV.clawfeed.items) ?? []).filter(n => n.tag === 'Proactive discovery').map(n => n.id))
+    const feedback = runtime.store.get(KV.discovery.feedback) ?? {}
+    const origin = storageIdentity().deviceId
+    return (runtime.store.get(KV.discovery.state)?.candidates ?? [])
+      .filter(c => (!shared || c.share === true) && ids.has(c.id) && feedback[c.id]?.action !== 'dismiss')
+      .map(c => ({
+        id:c.id, kind:'event', source:'主动发现', type:'discovery.news', severity:'info', at:c.firstSeenAt,
+        origin, key:c.id, title:c.title.slice(0,200),
+        text:[c.reason,c.nextStep,...c.sources].join('\n'), data:{sources:c.sources,publishedAt:c.publishedAt ?? null},
+      }))
+  }
   const storage = new StorageService({ db: events, identity: storageIdentity, enabled: () => isPluginEnabled('dsh-storage-health'),
+    additionalEvents: () => discoveryNotices(true),
     peers: () => teamMembers().map(m => ({ id:m.deviceId, name:m.deviceName, key:m.publicKeyB64, endpoints:teamEndpoints(m) })),
     once: (key,digest,run) => workspaceRecords().performOnce(key,digest,run),
     canDeliver: () => !!loadStandaloneFeishuCredentials()?.dmChatId,
@@ -3353,6 +3372,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             'GET discovery': 'discovery.status', 'GET discovery/config': 'discovery.settings',
             'POST discovery/config': 'discovery.configure', 'POST discovery/inspect': 'discovery.inspect',
             'POST discovery/run': 'discovery.run',
+            'POST discovery/feedback': 'discovery.feedback',
           }
           const method = methods[req.method + ' ' + sub]
           if (!method) { sendJson(res, 404, { error: 'Unknown discovery endpoint' }); return }
@@ -4733,12 +4753,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const [feed] = await Promise.all([legacy().catch(() => undefined), storage.syncEvents()])
           const names = new Map(storage.nodes().map(n => [n.id,n.name]))
           const native = events().list().map(e => ({...e,originName:names.get(e.origin)}))
-          const notices = new Set((runtime.store.get(KV.clawfeed.items) ?? []).filter(n => n.tag === 'Proactive discovery').map(n => n.id))
-          const discoveries = (runtime.store.get(KV.discovery.state)?.candidates ?? []).filter(c => notices.has(c.id)).map(c => ({
-            id:c.id, kind:'event', source:'主动发现', type:'discovery.news', severity:'info', at:c.firstSeenAt,
-            origin:storageIdentity().deviceId, key:c.id, title:c.title,
-            text:[c.reason,c.nextStep,...c.sources].join('\n'), data:{sources:c.sources,publishedAt:c.publishedAt},
-          }))
+          const discoveries = discoveryNotices()
           const items = [...native, ...discoveries, ...(feed?.items ?? [])].sort((a,b) => b.at.localeCompare(a.at)).slice(0,50)
           sendJson(res,200,{items,partial:!feed})
           return

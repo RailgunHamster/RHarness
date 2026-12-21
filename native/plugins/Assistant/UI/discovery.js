@@ -30,62 +30,173 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       }
       const dialog = el('dialog')
       dialog.className = 'discovery-dialog'
-      dialog.setAttribute('aria-label', t('主动发现资讯','News discovery'))
+      dialog.setAttribute('aria-label',t('主动发现','Discovery'))
       const feedback = el('p')
       feedback.setAttribute('role','status')
-      const results = el('section'), settings = el('section')
-      const heading = el('header')
-      heading.append(el('h2',t('主动发现资讯','News discovery')),action(t('关闭','Close'),()=>dialog.close()))
-      dialog.append(heading,feedback,results,settings)
-      const loadResults = async () => {
-        const data = await api('discovery')
+      const heading = el('header'), tabs = el('div'), footer = el('footer')
+      const results = el('section'), tasks = el('section'), settings = el('section')
+      const pages = [results, tasks, settings]
+      const names = [t('精选','Discover'), t('定向搜集','Collections'), t('平台与兴趣','Preferences')]
+      const modes = {recommend:t('推荐流','Home'),following:t('关注动态','Following'),search:t('兴趣搜索','Search'),track:t('定向追踪','Track')}
+      const sites = {bilibili:t('B 站','Bilibili'),xiaohongshu:t('小红书','RedNote')}
+      const statuses = {
+        ok:t('已读取','Read'),empty:t('暂无更新','No updates'),verify:t('需要手动验证','Verification required'),
+        login:t('请先登录','Sign in first'),offline:t('无法连接浏览器，检查调试端口','Browser offline. Check port.'),
+        unknown:t('没有识别到内容卡片','Unrecognized cards'),redirect:t('页面跳转，请检查登录或页面地址','Unexpected redirect'),
+        network:t('页面加载失败','Network error'),browser:t('浏览器操作失败','Browser error'),timeout:t('读取超时','Timed out'),
+        paused:t('浏览器已暂停或插件已关闭','Browser paused or disabled'),queued:t('等待下一轮','Queued'),
+        noTopics:t('请填写兴趣词或连接评估模型','Add interests or connect a model'),noTasks:t('暂无待执行任务','No pending collections'),
+        needsModel:t('筛选要求需要可用的评估模型','A model is needed to apply instructions')
+      }
+      let page = 0, latest, listing = 'all', editable = false
+      const selectPage = i => {
+        page=i
+        pages.forEach((p,n)=>{p.hidden=n!==i; tabs.children[n].setAttribute('aria-pressed',String(i===n))})
+        footer.hidden=!editable || i===0
+        dialog.scrollTop=0
+      }
+      tabs.className='disc-tabs'
+      names.forEach((label,i)=>tabs.append(action(label,()=>selectPage(i))))
+      const title=el('strong',t('主动发现','Discovery'))
+      title.setAttribute('role','heading')
+      title.setAttribute('aria-level','2')
+      heading.append(title,action(t('关闭','Close'),()=>dialog.close()))
+      dialog.append(heading,tabs,feedback,...pages,footer)
+      const line = (...items) => {
+        const row=el('div');row.className='disc-line';row.append(...items);return row
+      }
+      const format = at => new Date(at).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})
+      const display = () => {
+        const data=latest
+        if (!data) return
         results.replaceChildren()
-        const state = data.processorAvailable === false ? t('已保存的查找结果','Saved search results') :
-          data.running ? t('正在查找资讯','Searching') : data.enabled ? t('已启用','Enabled') : t('未启用','Disabled')
-        results.append(el('strong', state + (data.checkedAt ? ' · ' + new Date(data.checkedAt).toLocaleString() : '')))
-        if (data.error) results.append(el('p',data.error))
-        if (data.sourceCoverageLimited || data.unavailableSources) results.append(el('p',t('部分来源未能完整读取','Some sources could not be fully read')))
-        for (const source of data.coverage || []) results.append(el('small',source.provider + ' · ' + source.files + t(' 个文件，',' files, ') +
-          source.messages + t(' 条记录',' records') + (source.unavailable ? t('，部分不可用',', partially unavailable') : '')))
-        results.append(action(t('刷新结果','Refresh results'),loadResults))
-        if (data.enabled && !data.running) results.append(action(t('立即查找','Search now'),async()=>{
+        const state = data.running ? t('正在查找','Searching') : data.enabled ? t('自动发现已开启','Enabled') : t('自动发现已关闭','Disabled')
+        const actions=line(el('strong',state),action(t('刷新结果','Refresh'),loadResults))
+        if (editable && data.enabled && !data.running) actions.append(action(t('立即查找','Search now'),async()=>{
           await api('discovery/run',{}); await loadResults()
         }))
-        for (const candidate of data.candidates || []) {
-          const card = el('article')
-          card.append(el('h3',candidate.title),el('p',candidate.reason),el('p',candidate.nextStep))
-          for (const href of candidate.sources || []) {
-            let url
-            try { url = new URL(href) } catch { continue }
-            if (url.protocol !== 'https:') continue
-            const a = el('a',url.hostname)
-            a.href = url.href; a.target = '_blank'; a.rel = 'noreferrer noopener'
-            card.append(a)
-          }
-          results.append(card)
+        results.append(actions)
+        if (data.checkedAt) results.append(el('small',t('上次查找 ','Last run ')+format(data.checkedAt)+
+          (data.nextAt && data.enabled ? t('  ·  下次 ','  ·  Next ')+format(data.nextAt):'')+
+          t('  ·  当日已选 ','  ·  Daily picks ')+(data.delivered || 0)))
+        if(data.limited) results.append(el('p',t('已达到当日上限。','Daily limit reached.')))
+        if(data.modelUnavailable) results.append(el('p',t('评估模型不可用，当前仅做本地匹配。带筛选要求的任务会保留。','Model unavailable. Only local matching is active. Filtered tasks are pending.')))
+        if (data.error) results.append(el('p',data.error))
+        if (data.sourceCoverageLimited || data.unavailableSources) results.append(el('p',t('部分来源未能完整读取','Some sources could not be fully read')))
+        if(data.reports?.length || data.coverage?.length) {
+          const details=el('details')
+          const failed=data.reports?.filter(r=>!['ok','empty','noTasks'].includes(r.status)).length || 0
+          details.append(el('summary',t('读取记录','Source activity')+(failed?' · '+failed+t(' 项需留意',' need attention'):'')))
+          details.open=failed>0
+          for(const r of data.reports || []) details.append(el('p',[sites[r.platform],modes[r.mode],statuses[r.status]||r.status,
+            r.count!==undefined?r.count+t(' 条',' items'):'',r.detail?t('详情 ','Details ')+(statuses[r.detail]||r.detail):'',
+            r.completed?t('已完成','Completed'):''].filter(Boolean).join(' · ')))
+          for(const s of data.coverage || []) details.append(el('small',s.provider+' · '+s.files+t(' 个文件，',' files, ')+s.messages+t(' 条记录',' records')))
+          results.append(details)
         }
-        if (!data.candidates?.length) results.append(el('p',t('还没有匹配的资讯。','No matching news yet.')))
+        const bar=line()
+        for(const [id,name] of [['all',t('全部','All')],['save',t('稍后看','Saved')],['like',t('喜欢','Liked')],['dismiss',t('不感兴趣','Hidden')]]){
+          const b=action(name,()=>{listing=id;display()});b.setAttribute('aria-pressed',String(id===listing));bar.append(b)
+        }
+        results.append(bar)
+        const cards=listing==='save'?data.saved:(data.candidates || []).filter(c=>listing==='all'?c.feedback!=='dismiss':c.feedback===listing)
+        for(const candidate of cards || []) {
+          const card=el('article')
+          card.append(el('small',[sites[candidate.platform],modes[candidate.mode],candidate.author,format(candidate.firstSeenAt)].filter(Boolean).join(' · ')),
+            el('h3',candidate.title),el('p',candidate.reason))
+          if(candidate.excerpt || !candidate.platform) card.append(el('p',candidate.excerpt||candidate.nextStep))
+          const controls=line()
+          for(const href of candidate.sources || []) {
+            let url
+            try {url=new URL(href)} catch {continue}
+            if(url.protocol!=='https:' || url.username || url.password)continue
+            const a=el('a',t('查看原文 ↗','Open ↗'))
+            a.href=url.href;a.target='_blank';a.rel='noreferrer noopener'
+            controls.append(a)
+          }
+          if(editable)for(const [id,label] of [['save',t('稍后看','Save')],['like',t('喜欢','Like')],['dismiss',t('不感兴趣','Hide')]]){
+            const active=(listing==='save'?'save':candidate.feedback)===id
+            const b=action((active?t('取消','Undo '):'')+label,async()=>{
+              await api('discovery/feedback',{id:candidate.id,action:active?'clear':id})
+              await loadResults()
+            });b.setAttribute('aria-pressed',String(active)); controls.append(b)
+          }
+          if(this.closest('.dt-assistant-page')){
+            for(const [label,request] of [[t('让助理总结','Summarize'),t('请阅读并总结','Read and summarize')],[t('收录到思源','Save to SiYuan'),t('请整理成思源笔记草稿，等我确认','Prepare a SiYuan note for review')]]){
+              controls.append(action(label,()=>{
+                this.dispatchEvent(new CustomEvent('rh-discovery-draft',{bubbles:true,detail:[request,candidate.title,...candidate.sources].join('\n')}))
+                dialog.close()
+              }))
+            }
+          }
+          card.append(controls);results.append(card)
+        }
+        if(!cards?.length) results.append(el('p',listing!=='all'?t('这里还没有内容。','Nothing here yet.'):t('还没有匹配的内容。可以先写一条定向搜集任务。','No results yet. Add a collection to get started.')))
+        if(editable && !cards?.length && listing==='all') results.append(action(t('写搜集任务','Create a collection'),()=>selectPage(1)))
       }
+      const loadResults=async()=>{latest=await api('discovery');display()}
       const loadSettings = async () => {
         const snapshot = await api('discovery/config')
         const cfg = snapshot.sources
-        settings.replaceChildren(el('h3',t('来源与设置','Sources and settings')))
-        if (snapshot.processorAvailable === false) {
-          if (cfg.includePersonalAssistant) settings.append(el('p',t('个人助理对话','Personal assistant')))
-          if (cfg.includeRharnessConversations) settings.append(el('p',t('RHarness 工程与工作组对话','RHarness engineering and Teamwork')))
-          for (const s of cfg.platforms || []) settings.append(el('p',[s.provider,s.root].filter(Boolean).join(' · ')))
-          for (const p of cfg.noteFolders || []) settings.append(el('p',p))
-          settings.append(el('p',t('连接本机的资讯服务后可更改来源和发起查找。','Connect the news service on this node to edit sources or run a search.')))
-          return
-        }
-        const check = (label,checked) => {
-          const box = el('input'); box.type = 'checkbox'; box.checked = checked
-          const row = el('label'); row.append(box,document.createTextNode(label)); settings.append(row)
+        for(const site of snapshot.sites||[]) sites[site.id]??=site.name
+        editable=snapshot.processorAvailable!==false
+        settings.replaceChildren();tasks.replaceChildren();footer.replaceChildren()
+        if(!editable) {settings.append(el('p',t('请连接本机的发现服务。','Connect the local discovery service.')));return}
+        const check = (label,checked,into=settings) => {
+          const box=el('input');box.type='checkbox';box.checked=checked
+          const row=el('label');row.append(box,document.createTextNode(label));into.append(row)
           return box
         }
-        const enabled = check(t('每六小时查找资讯','Check every six hours'),snapshot.enabled)
-        const notify = check(t('在助理提示显示新资讯','Show new matches in assistant notices'),snapshot.notify)
-        settings.append(el('p',t('所选来源的近期摘录会发给此节点的评估模型。搜索服务只收到提炼后的查询。','Selected excerpts go to this node’s evaluation model. Search receives derived queries.')))
+        const field=(parent,label,control)=>{
+          const wrap=el('label',label);wrap.className='disc-field';wrap.append(control);parent.append(wrap);return control
+        }
+        const input=(value,placeholder='',type='text')=>{
+          const x=el('input');x.type=type;x.value=value??'';x.placeholder=placeholder;return x
+        }
+        const options=(choices,value)=>{
+          const x=el('select')
+          for(const [key,label] of Object.entries(choices)){const o=el('option',label);o.value=key;x.append(o)}
+          x.value=value;return x
+        }
+        const enabled=check(t('开启自动发现','Enable automatic discovery'),snapshot.enabled)
+        const notify=check(t('新内容显示在助理提示','Show picks in assistant notices'),snapshot.notify)
+        const share=check(t('将新提示共享给已配对节点','Share new notices with paired nodes'),cfg.sharePicks)
+        notify.onchange=()=>{share.disabled=!notify.checked;if(share.disabled)share.checked=false}
+        notify.onchange()
+        const limits=line();settings.append(limits)
+        const hours=field(limits,t('间隔（小时）','Hours between runs'),input(cfg.intervalHours??6,'','number'))
+        hours.min=1;hours.max=168
+        const cap=field(limits,t('每日推荐上限','Daily limit'),input(cfg.dailyLimit??8,'','number'))
+        cap.min=1;cap.max=50
+        const role=field(limits,t('评估模型角色','Model role'),options({eval:t('评估','Evaluation'),assistant:t('助理','Assistant'),executor:t('执行','Executor')},cfg.evaluator||'eval'))
+        const hint=el('small')
+        role.onchange=()=>{hint.textContent=(snapshot.compatibleRoles||[]).includes(role.value)?t('使用该角色的当前模型，不调用工具。','Uses this role’s model without tools.'):t('此角色当前不兼容。可选 Ollama 或兼容的 API 模型。','Use Ollama or a compatible API model.')}
+        role.onchange();settings.append(hint)
+        settings.append(el('h3',t('内容平台','Platforms')),el('small',t('使用本节点的 Chrome 调试端口。访客模式不读取登录状态，无法查看关注动态。','Use a local Chrome debugging port. Guest sessions cannot read following feeds.')))
+        const social={}
+        for(const id of Object.keys(cfg.social||{})){
+          const spec=cfg.social[id], panel=el('div');panel.className='disc-platform'
+          const grid=line()
+          panel.append(el('strong',sites[id]||id),grid)
+          const toggles={}
+          for(const [mode,label] of Object.entries(modes)){
+            toggles[mode]=check(label,spec[mode],grid)
+            toggles[mode].setAttribute('aria-label',sites[id]+' '+label)
+          }
+          const conn=el('details');conn.append(el('summary',t('浏览器与账号','Browser session')))
+          const port=field(conn,t('本机端口','Local port'),input(spec.port,'','number'));port.min=1024;port.max=65535
+          const guest=check(t('使用临时访客窗口','Use guest context'),spec.guest,conn)
+          panel.append(conn);settings.append(panel)
+          const details=check(t('允许打开详情读正文或简介，可能影响浏览历史','Read details, which may affect history'),spec.details,panel)
+          social[id]={toggles,guest,port,details}
+        }
+        const web=check(t('同时搜索通用网页','Include web news'),cfg.web!==false)
+        settings.append(el('h3',t('我的兴趣','Interests')))
+        const interests=field(settings,t('兴趣词，用逗号分隔','Interests, comma separated'),input(cfg.interests?.join('，'),t('独立游戏，Rust，摄影','Indie games, Rust')))
+        const exclude=field(settings,t('排除词','Exclude'),input(cfg.exclude?.join('，'),t('开箱，广告','Unboxing, ads')))
+        if(snapshot.inferred?.length)settings.append(el('small',t('上次提炼的兴趣 · ','Inferred interests · ')+snapshot.inferred.join(' / ')))
+        const split=box=>box.value.split(/[，,\n]/).map(s=>s.trim()).filter(Boolean)
+        settings.append(el('h3',t('兴趣来源','Interest sources')),el('small',t('所选来源摘录、筛选要求与公共卡片可能发给评估模型。搜索词会发给启用的平台。','The model may receive source excerpts, filters and cards. Search terms go to enabled sites.')))
         const personal = check(t('个人助理对话','Personal assistant'),cfg.includePersonalAssistant)
         const engineering = check(t('RHarness 工程与工作组对话','RHarness engineering and Teamwork'),cfg.includeRharnessConversations)
         const rows = el('div'); settings.append(rows)
@@ -146,23 +257,84 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         }
         for (const source of cfg.platforms || []) add(source)
         for (const root of cfg.noteFolders || []) add({root},true)
-        settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})),
-          action(t('保存设置','Save settings'),async()=>{
-            const platforms=[], noteFolders=[]
-            for (const {descriptor} of selections) {
-              const item = descriptor()
-              if (item.format === 'notes') noteFolders.push(item.root)
-              else platforms.push(item)
-            }
-            await api('discovery/config',{revision:snapshot.revision,sources:{...cfg,enabled:enabled.checked,notify:notify.checked,
-              includePersonalAssistant:personal.checked,includeRharnessConversations:engineering.checked,platforms,noteFolders}})
-            feedback.textContent=t('设置已保存。','Settings saved.')
-            await Promise.all([loadSettings(),loadResults()])
-          }))
+        settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})))
+        const list=el('div'), subscriptions=[]
+        const switches=line()
+        tasks.append(el('h3',t('想让助理找什么？','What should I look for?')),switches,
+          el('small',t('开启平台追踪后才会执行。关键词会发给平台，筛选说明只发给评估模型。','Enable tracking per platform. Sites receive the keyword, only the model receives the filter.')),list)
+        for(const [id,p] of Object.entries(social)){
+          const toggle=check(sites[id]+t(' 定向追踪',' tracking'),p.toggles.track.checked,switches)
+          toggle.onchange=()=>{p.toggles.track.checked=toggle.checked}
+          p.toggles.track.onchange=()=>{toggle.checked=p.toggles.track.checked}
+        }
+        const addTask=(task={})=>{
+          if(subscriptions.length>=24)throw Error(t('最多可保存 24 条。','Up to 24 collections.'))
+          const id=task.id || crypto.randomUUID()
+          const item=el('div');item.className='disc-platform'
+          const row=line();item.append(row)
+          const platform=field(row,t('平台','Platform'),options(Object.fromEntries(Object.keys(social).map(k=>[k,sites[k]])),task.platform||Object.keys(social)[0]))
+          const kind=field(row,t('目标','Target'),options({keyword:t('关键词','Keyword'),author:t('指定作者','Author')},task.kind||'keyword'))
+          const cycle=field(row,t('频率','Repeat'),options({repeat:t('持续追踪','Ongoing'),once:t('搜一次','Once')},task.once?'once':'repeat'))
+          const value=field(item,t('要搜集的内容','Look for'),input(task.value))
+          const update=()=>{value.placeholder=kind.value==='author'?t('作者主页链接或 ID','Profile URL or ID'):t('例如，掌机续航实测','e.g. handheld battery life')}
+          kind.onchange=update;update()
+          const brief=field(item,t('筛选说明（可选）','Filter instructions (optional)'),el('textarea'))
+          brief.value=task.brief||'';brief.maxLength=400;brief.rows=2
+          brief.placeholder=t('只看实际测试，有帧率和续航数据。排除开箱。','Only benchmarks with battery life and frame rates.')
+          const controls=line();item.append(controls)
+          const active=check(t('启用任务','Active'),task.enabled!==false,controls)
+          const last=latest?.reports?.find(r=>r.taskId===id)
+          if(snapshot.completedTasks?.includes(id)) controls.append(el('small',t('已完成','Completed')))
+          else if(last) controls.append(el('small',statuses[last.status]||last.status))
+          const entry=()=>({id,platform:platform.value,kind:kind.value,value:value.value.trim(),brief:brief.value.trim(),enabled:active.checked,once:cycle.value==='once'})
+          subscriptions.push(entry)
+          controls.append(action(t('移除','Remove'),()=>{subscriptions.splice(subscriptions.indexOf(entry),1);item.remove()}))
+          list.append(item)
+          if(!task.id)value.focus()
+        }
+        for(const item of cfg.tasks||[])addTask(item)
+        tasks.append(action(t('＋ 新建搜集任务','+ New collection'),()=>addTask()))
+        const save = async run=>{
+          const platforms=[],noteFolders=[]
+          for(const {descriptor} of selections){
+            const item=descriptor()
+            if(item.format==='notes')noteFolders.push(item.root)
+            else platforms.push(item)
+          }
+          const channels={}
+          for(const [id,p] of Object.entries(social)){
+            channels[id]={port:Number(p.port.value),guest:p.guest.checked,details:p.details.checked}
+            for(const [mode,box] of Object.entries(p.toggles)) channels[id][mode]=box.checked
+          }
+          const jobs=subscriptions.map(read=>read())
+          if(jobs.some(task=>!task.value))throw Error(t('请填写要搜集的内容。','Enter the collection target.'))
+          if(run && !enabled.checked)throw Error(t('请先在平台与兴趣中开启自动发现。','Enable discovery in Preferences first.'))
+          const sources={...cfg,enabled:enabled.checked,notify:notify.checked,sharePicks:share.checked,web:web.checked,evaluator:role.value,
+            intervalHours:Number(hours.value),dailyLimit:Number(cap.value),interests:split(interests),exclude:split(exclude),
+            social:channels,tasks:jobs,includePersonalAssistant:personal.checked,includeRharnessConversations:engineering.checked,platforms,noteFolders}
+          const updated=await api('discovery/config',{revision:snapshot.revision,sources})
+          snapshot.revision=updated.revision
+          if(run)await api('discovery/run',{})
+          const pending=jobs.filter(j=>j.enabled&&!channels[j.platform].track).length
+          feedback.textContent=!sources.enabled?t('已保存。自动发现尚未开启。','Saved. Discovery is off.'):pending?
+            t('已保存。仍有任务对应的平台未开启定向追踪。','Saved. Some tasks have tracking off.'):t('已保存。','Saved.')
+          await loadResults()
+          await loadSettings()
+          selectPage(run?0:page)
+        }
+        footer.append(action(t('保存设置','Save'),()=>save(false)),action(t('保存并查找','Save and run'),()=>save(true)))
       }
-      this.append(action(t('主动发现资讯','News discovery'),async()=>{
-        dialog.showModal(); feedback.textContent=''
-        await Promise.all([loadResults(),loadSettings().catch(err=>{settings.textContent=err.message})])
+      selectPage(0)
+      this.append(action(t('主动发现','Discovery'),async()=>{
+        dialog.showModal();feedback.textContent='';editable=false;listing='all';latest=undefined
+        for(const p of pages)p.replaceChildren(el('small',t('正在读取…','Loading…')))
+        selectPage(0)
+        await loadResults()
+        try {await loadSettings()} catch(err){
+          const hint=t('请在执行节点的本机面板编辑设置。','Edit settings on the local node.')
+          settings.textContent=hint+' '+err.message;tasks.textContent=hint
+        }
+        selectPage(page);display()
       }),dialog)
     }
   })

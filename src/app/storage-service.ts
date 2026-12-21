@@ -20,6 +20,7 @@ const batch = z.array(snapshotSchema).max(30)
 const domain = 'rh-storage-events-v1'
 type Once = (key: string, digest: string, run: () => Promise<unknown>) => Promise<unknown>
 type Options = {
+  additionalEvents?: () => AssistantEvent[]
   db: () => AssistantEvents; identity: () => DeviceIdentityRecord; peers: () => LinkPeer[]; enabled: () => boolean
   once: Once; canDeliver: () => boolean; deliver: (event: AssistantEvent) => Promise<void>
 }
@@ -47,7 +48,8 @@ export class StorageService {
   cached() { return this.nodes().map(n => ({ ...n, snapshot: this.options.db().history(n.id)[0] })) }
   private async local(cmd: Command, issuer: string): Promise<unknown> {
     const self = this.options.identity().deviceId, db = this.options.db()
-    if (cmd.kind === 'events') return db.list(self)
+    if (cmd.kind === 'events') return [...db.list(self), ...(this.options.additionalEvents?.() ?? [])]
+      .sort((a,b) => b.at.localeCompare(a.at)).slice(0,50)
     if (cmd.kind === 'delivery-status') return this.options.canDeliver()
     if (cmd.kind === 'deliver') {
       if (cmd.event.origin !== issuer || cmd.event.severity !== 'critical' || !this.options.canDeliver()) throw new Error('Delivery unavailable')

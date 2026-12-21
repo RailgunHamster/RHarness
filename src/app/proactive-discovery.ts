@@ -10,6 +10,7 @@ const maxAge = 7 * day
 const sensitive = /password|passwd|passphrase|secret|(?:api|access|auth)[ _-]?(?:key|token)|(?:sk|ghp|gho|xoxb)-?[A-Za-z0-9_-]{12,}|\b(?:\d[ -]?){8,}\d\b|密码|令牌|密钥|口令|证件|身份证/i
 
 export interface DiscoveryCandidate {
+  share?: boolean
   id: string
   title: string
   reason: string
@@ -20,6 +21,8 @@ export interface DiscoveryCandidate {
 }
 
 export interface DiscoveryState {
+  day?: string
+  delivered?: number
   checkedAt?: string
   nextAt: number
   error?: string

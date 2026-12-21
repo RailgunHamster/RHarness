@@ -16,13 +16,14 @@ internal sealed class Discovery(string dir)
     internal Dictionary<string, Func<JsonElement, object>> Methods() => new()
     {
         ["discovery.status"] = _ => Status(),
-        ["discovery.settings"] = _ => settings.Snapshot(settings.Load()),
+        ["discovery.settings"] = _ => settings.Snapshot(settings.Load(), store),
+        ["discovery.feedback"] = request => DiscoveryFeedback.Update(store, request.GetProperty("body")),
         ["discovery.configure"] = request =>
         {
             if (retiring) throw new InputError("Plugin is reloading", 409);
             var config = settings.Save(request.GetProperty("body"), store);
             nextTick = default;
-            return settings.Snapshot(config);
+            return settings.Snapshot(config, store);
         },
         ["discovery.inspect"] = request =>
         {
@@ -50,8 +51,14 @@ internal sealed class Discovery(string dir)
             records?.Get(StateKey) as JsonObject ?? new JsonObject(),
             LeaseActive(records?.Get(LeaseKey))));
         state.Remove("seen");
+        state.Remove("completed");
+        state.Remove("inferred");
+        state.Remove("cursor");
+        state.Remove("feedback");
+        DiscoveryFeedback.Decorate(store, state);
         state["candidates"] ??= new JsonArray();
-        state["running"] = running;
+        // The result is committed before the cancellation monitor finishes draining.
+        state["running"] = running || job?.IsCompleted == false;
         state["enabled"] = DiscoveryConfiguration.Enabled(config);
         state["notify"] = DiscoveryConfiguration.Notify(config);
         state["processorAvailable"] = true;
@@ -87,7 +94,7 @@ internal sealed class Discovery(string dir)
     {
         var now = DateTimeOffset.UtcNow;
         var inputs = new DiscoveryInputs(dir, store);
-        var drivers = new DiscoveryDrivers(store, dir);
+        var drivers = new DiscoveryDrivers(store, dir, (string)config["evaluator"]!);
         bool Valid() => (string?)store.Get(LeaseKey)?["id"] == id && DiscoveryConfiguration.Revision(settings.Load()) == revision;
         void Consent()
         {
@@ -111,9 +118,9 @@ internal sealed class Discovery(string dir)
             JsonObject next;
             try
             {
-                inputs.Collect(config, run.Token);
+                if (SocialScan.NeedsTopics(config) && drivers.CanEvaluate) inputs.Collect(config, run.Token);
                 Consent();
-                next = await new NewsScan(drivers, store).Run(current, inputs, now, Consent, run.Token);
+                next = await new SocialScan(drivers, store).Run(config, current, inputs, now, Consent, run.Token);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -129,8 +136,9 @@ internal sealed class Discovery(string dir)
             store.Atomic(records =>
             {
                 if ((string?)records.Get(LeaseKey)?["id"] != id || DiscoveryConfiguration.Revision(settings.Load()) != revision) return false;
+                if (DiscoveryConfiguration.Notify(config) && !Disabled(records, "dsh-clawfeed"))
+                    Publish(records, current, next, (bool)config["sharePicks"]!);
                 records.Set(StateKey, next);
-                if (DiscoveryConfiguration.Notify(config) && !Disabled(records, "dsh-clawfeed")) Publish(records, current, next);
                 records.Delete(LeaseKey);
                 return true;
             });
@@ -143,7 +151,7 @@ internal sealed class Discovery(string dir)
     }
     private static bool Disabled(NodeStore.Records records, string id) =>
         (records.Get("plugin-registry-state")?["disabledPlugins"] as JsonArray ?? []).Any(v => (string?)v == id);
-    private static void Publish(NodeStore.Records records, JsonObject current, JsonObject next)
+    private static void Publish(NodeStore.Records records, JsonObject current, JsonObject next, bool sharePicks)
     {
         const string key = "clawfeed-plugin-notifications";
         var feed = records.Get(key) as JsonArray ?? [];
@@ -153,6 +161,7 @@ internal sealed class Discovery(string dir)
         {
             var id = (string?)item["id"];
             if (!seen.Add(id)) continue;
+            if (sharePicks) item["share"] = true;
             var lines = new[] { (string?)item["title"], (string?)item["reason"], (string?)item["nextStep"] }
                 .Concat(item["sources"]!.AsArray().Select(s => (string?)s));
             inserted.Add(JsonSerializer.SerializeToNode(new

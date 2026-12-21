@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -99,6 +99,16 @@ it('serves signed remote snapshots without automatic collection, keeps offline h
     const feed=await (await query(a,'personal-notices')).json()
     expect(feed.items).toHaveLength(1)
     expect(feed.items[0]).toMatchObject({...event,origin:bob.deviceId})
+    const candidate={id:'discovery-1',title:'Sample',firstSeenAt:at,publishedAt:at,reason:'match',nextStep:'read',sources:['https://example.org/item']}
+    b.runtime.store.set(KV.clawfeed.items,[candidate.id,'discovery-2'].map(id=>({id,tag:'Proactive discovery',user:'test',at,message:'msg'})))
+    b.runtime.store.set(KV.discovery.state,{nextAt:Date.now()+3600000,candidates:[candidate,{...candidate,id:'discovery-2',share:true}]})
+    expect((await (await query(a,'personal-notices')).json()).items).toHaveLength(1)
+    writeFileSync(join(root,'b','discovery-sources.json'),JSON.stringify({enabled:true,notify:true,sharePicks:true}))
+    for (let i=0;i<2;i++) {
+      const items=(await (await query(a,'personal-notices')).json()).items
+      expect(items).toHaveLength(2)
+      expect(items).toContainEqual(expect.objectContaining({origin:bob.deviceId,key:'discovery-2',type:'discovery.news'}))
+    }
     const propose=()=>records.propose('claw-assistant-main','storage_run_selftest',bob.deviceId,{node:'Storage',device:disk.id,type:'short',model:disk.model})
     const skipped=propose()
     await query(a,'workspace/decide',{id:skipped.id,revision:skipped.revision,approve:false})

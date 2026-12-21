@@ -1248,6 +1248,16 @@ export function PersonalAssistantSlotView(props: {
   const historyRef = useRef<HTMLDivElement>(null)
   useFollowOnResize(historyRef, follow)
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    const insert = (event: Event) => {
+      const text = (event as CustomEvent<unknown>).detail
+      if (typeof text !== 'string' || !(event.target instanceof HTMLElement) || event.target.localName !== 'rh-discovery') return
+      setDraft([draft, text].filter(Boolean).join('\n\n'))
+      requestAnimationFrame(() => composerInputRef.current?.focus())
+    }
+    document.addEventListener('rh-discovery-draft', insert)
+    return () => document.removeEventListener('rh-discovery-draft', insert)
+  }, [draft, setDraft])
 
   // Clear optimistic user bubble and pending turn tracker once the server message / bot reply arrives
   useEffect(() => {

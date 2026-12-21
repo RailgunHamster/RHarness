@@ -1,0 +1,73 @@
+// Executed in a fresh isolated world, never in a user tab. Only return visible public card fields.
+(platform, mode, expected, scroll) => {
+  const clean = (s, max = 160) => (s || '').replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\s]+/g, ' ').trim().slice(0, max)
+  const page = new URL(expected)
+  if (location.href === 'about:blank' || document.readyState === 'loading') return {state:'loading'}
+  if (location.origin !== page.origin) return {state:/login|passport|account/i.test(location.hostname) ? 'login' : 'redirect'}
+  const text = (document.body?.innerText || '').slice(0, 2500)
+  if (/安全验证|安全限制|请完成验证|拖动滑块|访问频繁|网络(?:环境)?存在风险|请完成安全校验/.test(text) ||
+      document.querySelector('iframe[src*="captcha"],.geetest_panel,.captcha-modal')) return {state:'verify'}
+  if (/扫码登录|登录后查看|登录后可查看|请先登录|登录后浏览|登录探索更多内容|登录后才能|登录后可浏览/.test(text) ||
+      document.querySelector('.login-modal,.login-container .qrcode,.bili-mini-login,.login-modal-container')) return {state:'login'}
+  const path = location.pathname.replace(/\/+$/, '')
+  const target = page.pathname.replace(/\/+$/, '')
+  if (path !== target && !(target && path.startsWith(target + '/'))) return {state:'redirect'}
+  if (page.searchParams.has('keyword') && new URL(location.href).searchParams.get('keyword') !== page.searchParams.get('keyword')) return {state:'redirect'}
+  if (mode === 'detail') {
+    const sections = platform === 'bilibili'
+      ? '#v_desc .desc-info-text,.video-desc-container .desc-info,#v_desc .desc-info,.video-chapter__title,.bpx-player-subtitle-panel-text,.opus-module-content'
+      : '#detail-desc,.note-content .desc,.note-detail-mask .note-text'
+    const parts = [...document.querySelectorAll(sections)].slice(0, 40).map(s => clean(s.innerText, 900)).filter(Boolean)
+    if (!parts.length) return {state:'unknown'}
+    return {state:'ok',items:[{url:expected,title:'',author:'',excerpt:[...new Set(parts)].join(' ').slice(0,900)}]}
+  }
+  const sites = {
+    bilibili: {
+      link:'a[href*="/video/BV"],a[href*="/opus/"],a[href*="t.bilibili.com/"]',
+      container:'.bili-video-card,.bili-dyn-item,.video-card,.bili-cover-card,.small-item,.bili-video-card__wrap,.video-page-card-small,article,li',
+      title:'.bili-video-card__info--tit,.bili-dyn-card-video__title,.bili-dyn-content__orig__desc,.bili-cover-card__title,.title,h3',
+      author:'.bili-video-card__info--author,.bili-dyn-title__text,.up-name,.author,a[href*="space.bilibili.com/"]',
+      detail:'.bili-dyn-rich-text,.bili-video-card__stats__duration,.desc,.duration',
+      canonical: url => {
+        const video = /^\/video\/(BV[a-zA-Z0-9]{10})(?:\/|$)/.exec(url.pathname)
+        if (url.hostname === 'www.bilibili.com' && video) return 'https://www.bilibili.com/video/' + video[1]
+        const post = /^(?:\/opus)?\/([0-9]{5,24})\/?$/.exec(url.pathname)
+        if (post && (url.hostname === 't.bilibili.com' || (url.hostname === 'www.bilibili.com' && url.pathname.startsWith('/opus/'))))
+          return 'https://t.bilibili.com/' + post[1]
+      }
+    },
+    xiaohongshu: {
+      link:'a[href*="/explore/"],a[href*="/discovery/item/"],a[href*="/search_result/"]',
+      container:'section.note-item,.note-item,.feed-card,.note-card,article,li',
+      title:'.footer .title,.note-title,.title,h3',
+      author:'.author .name,.author-wrapper .name,.author,.nickname',
+      detail:'.desc,.note-desc,.description',
+      canonical: url => {
+        const note = /^\/(?:explore|discovery\/item|search_result)\/([a-fA-F0-9]{24})\/?$/.exec(url.pathname)
+        if (url.hostname === 'www.xiaohongshu.com' && note) return 'https://www.xiaohongshu.com/explore/' + note[1]
+      }
+    }
+  }
+  const site = sites[platform]
+  const items = new Map()
+  for (const a of document.querySelectorAll(site.link)) {
+    if (!a.getClientRects().length) continue
+    let uri
+    try { uri = new URL(a.href) } catch { continue }
+    if (uri.protocol !== 'https:' || uri.port || uri.username || uri.password) continue
+    const url = site.canonical(uri)
+    if (!url || items.has(url)) continue
+    const card = a.closest(site.container) || a
+    if (card.closest('nav,aside,.ad-report,.ad-floor,.bili-video-card.is-rcmd-ad') || /(^|\n)广告(\n|$)/.test(card.innerText)) continue
+    const title = clean(card.querySelector(site.title)?.innerText || a.title || a.innerText || card.querySelector('img')?.alt)
+    if (!title) continue
+    const author = clean(card.querySelector(site.author)?.innerText, 60)
+    const excerpt = clean(card.querySelector(site.detail)?.innerText, 240)
+    items.set(url, {url,title,author,excerpt})
+    if (items.size >= 30) break
+  }
+  if (!items.size && /暂无动态|没有找到相关|暂时没有内容|暂无笔记|还没有投稿|暂无相关结果/.test(text)) return {state:'empty'}
+  if (!items.size) return {state:'unknown'}
+  if (scroll) window.scrollBy(0, Math.min(1800, Math.max(600, innerHeight * 1.6)))
+  return {state:'ok',items:[...items.values()]}
+}

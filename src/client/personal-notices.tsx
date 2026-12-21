@@ -84,6 +84,9 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
       className="dt-notice-dialog" closeLabel={zh ? '关闭' : 'Close'} onClose={() => setSelected(undefined)}
       description={selected && `${selected.kind === 'event' ? [selected.originName,selected.source,selected.severity].filter(Boolean).join(' · ') : zh ? '飞书' : 'Feishu'} · ${formatSmartTimestamp(selected.at, lang)}`}>
       <div className="dt-notice-text">{selected?.text}</div>
+      {selected?.kind === 'event' && selected.type === 'discovery.news' &&
+        selected.text.split('\n').filter(line => /^https:\/\/[^\s]+$/.test(line)).map(href =>
+          <a href={href} key={href} rel="noopener noreferrer" target="_blank">{zh ? '打开来源 ↗' : 'Open source ↗'}</a>)}
       {selected?.kind === 'event' && selected.data !== undefined && <details><summary>{zh ? '事件数据' : 'Event data'}</summary><pre>{JSON.stringify(selected.data,null,2)}</pre></details>}
     </Modal>
   </aside>

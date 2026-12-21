@@ -56,6 +56,7 @@ internal sealed class DiscoveryConfiguration(string directory)
                 else throw new InputError("Invalid selected conversation");
             }
         }
+        DiscoveryPreferences.Normalize(raw, config);
         return config;
     }
 
@@ -78,7 +79,18 @@ internal sealed class DiscoveryConfiguration(string directory)
     internal static bool Enabled(JsonObject config) => (bool?)config["enabled"] ?? Environment.GetEnvironmentVariable("RHARNESS_PROACTIVE_DISCOVERY") == "1";
     internal static bool Notify(JsonObject config) => Enabled(config) && ((bool?)config["notify"] ?? Environment.GetEnvironmentVariable("RHARNESS_PROACTIVE_DISCOVERY_NOTIFY") == "1");
 
-    internal object Snapshot(JsonObject config) => new { sources = config, enabled = Enabled(config), notify = Notify(config), revision = Revision(config), processorAvailable = true };
+    internal object Snapshot(JsonObject config, NodeStore store) => new { sources = config, enabled = Enabled(config), notify = Notify(config),
+        compatibleRoles = new[] { "eval", "assistant", "executor" }.Where(role => new DiscoveryDrivers(store, directory, role).CanEvaluate).ToArray(),
+        inferred = store.Get("proactive-discovery-state-v2")?["inferred"],
+        completedTasks = Completed(config, store),
+        revision = Revision(config), processorAvailable = true, sites = SocialSite.All.Select(s => new { id = s.Id, name = s.Name }) };
+    private static string[] Completed(JsonObject config, NodeStore store)
+    {
+        var done = (store.Get("proactive-discovery-state-v2")?["completed"] as JsonArray ?? []).Select(s => (string?)s).ToHashSet();
+        return config["tasks"]!.AsArray().OfType<JsonObject>()
+            .Where(t => (bool)t["once"]! && done.Contains(SocialScan.Signature(t))).Select(t => (string)t["id"]!).ToArray();
+    }
+
     internal JsonObject Save(JsonElement body, NodeStore store)
     {
         var next = Normalize(body.Field("sources"));
