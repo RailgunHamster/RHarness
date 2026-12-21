@@ -23,6 +23,7 @@
     <Compile Include="../Shared/*.cs" />
     <EmbeddedResource Include="../../../src/app/calendar-dates.json" LogicalName="calendar-dates.json" />
     <EmbeddedResource Include="UI/*" LogicalName="UI.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Social/*.js" LogicalName="Social.%(Filename)%(Extension)" />
     <ProjectReference Include="../../sdk/RHarness.PluginSdk.csproj" />
     <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.9" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.3" />

@@ -1,0 +1,88 @@
+import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { startStandaloneServer } from '../src/server/standalone.ts'
+import { KV } from '../src/kv.ts'
+
+const dir = mkdtempSync(join(tmpdir(),'discovery-settings-'))
+let server: Awaited<ReturnType<typeof startStandaloneServer>>
+const platforms = ['bilibili','xiaohongshu']
+const modes = ['recommend','following','search','track','guest']
+const request = (path: string, body?: unknown, extra = {}) => fetch(server.url+'/orchestrator/standalone/discovery'+path,{
+  method:body === undefined?'GET':'POST',
+  headers:{'x-orchestrator-request':'1','content-type':'application/json',...extra},
+  body:body === undefined ? undefined : JSON.stringify(body),
+})
+const config = async () => (await request('/config')).json()
+const save = async (sources:unknown) => request('/config',{revision:(await config()).revision,sources})
+beforeAll(async()=>{
+  vi.stubEnv('RHARNESS_PROACTIVE_DISCOVERY','0')
+  writeFileSync(join(dir,'discovery-sources.json'),JSON.stringify({enabled:false,includePersonalAssistant:false,noteFolders:[dir]}))
+  server=await startStandaloneServer({stateDir:dir,host:'127.0.0.1',port:0,liveAgents:false})
+})
+afterAll(async()=>{
+  await server?.stop()
+  vi.unstubAllEnvs()
+  rmSync(dir,{recursive:true,force:true,maxRetries:3})
+})
+
+it('reads existing config without enabling any browser access',async()=>{
+  const {sources}=await config()
+  expect(sources).toMatchObject({enabled:false,web:true,interests:[],exclude:[],tasks:[],includePersonalAssistant:false,noteFolders:[dir]})
+  for(const platform of platforms) for(const mode of modes) expect(sources.social[platform][mode]).toBe(false)
+})
+it.each(platforms.flatMap(p=>modes.map(m=>[p,m] as const)))('isolates %s.%s across platforms and modes',async(platform,mode)=>{
+  const res=await save({enabled:false,web:false,social:{[platform]:{[mode]:true}}})
+  expect(res.status).toBe(200)
+  const {sources}=await config()
+  expect(sources.web).toBe(false)
+  for(const p of platforms) for(const m of modes) expect(sources.social[p][m]).toBe(p===platform && m===mode)
+})
+it.each([
+  {social:{other:{track:true}}},{social:{bilibili:{port:65536}}},{social:{xiaohongshu:{track:1}}},
+  {web:'true'},{interests:['token sk-aaaaaaaaaaaaaaa']},{dailyLimit:0},{exclude:[123]},{intervalHours:-1},
+  {tasks:[{id:'bad',kind:'keyword',platform:'bilibili',value:'password abc'}]},
+  ...platforms.flatMap(platform=>['file:///tmp/file','https://invalid.test/u/123','https://space.bilibili.com.evil.test/123',
+    'javascript:alert(1)'].map(value=>({tasks:[{id:'bad',kind:'author',platform,value}]}))),
+])('invalid settings leave the previous version intact %#',async bad=>{
+  const previous=await config()
+  expect((await save({...bad,enabled:false})).status).toBe(400)
+  expect(await config()).toEqual(previous)
+})
+it('normalizes profile links, removes tracking parameters and rejects duplicate IDs',async()=>{
+  const tasks=[{id:'b1',platform:'bilibili',kind:'author',value:'https://space.bilibili.com/123456?ref=fixture',once:true},
+    {id:'x2',platform:'xiaohongshu',kind:'author',value:'https://www.xiaohongshu.com/user/profile/123456789abcdef123456789?xsec_token=fixture'},
+    {id:'x3',platform:'xiaohongshu',kind:'keyword',value:'手冲咖啡',brief:'只看评测，不要广告'}]
+  expect((await save({tasks,enabled:false})).status).toBe(200)
+  const saved=await config()
+  expect(saved.sources.tasks.map((t:{value:string})=>t.value)).toEqual(['123456','123456789abcdef123456789','手冲咖啡'])
+  expect((await save({tasks:[...tasks,tasks[0]],enabled:false})).status).toBe(400)
+  expect(await config()).toEqual(saved)
+})
+it('respects browser takeover, unsupported model, local feedback access and daily budget',async()=>{
+  server.runtime.store.set(KV.browser.paused,true)
+  const cfg={enabled:true,web:false,social:{bilibili:{recommend:true},xiaohongshu:{search:true,following:true}}}
+  expect((await save(cfg)).status).toBe(200)
+  const run=async()=>{
+    expect((await request('/run',{})).status).toBe(202)
+    await vi.waitFor(async()=>expect((await (await request('')).json()).running).toBe(false))
+    return (await request('')).json()
+  }
+  const first=await run()
+  expect(first.modelUnavailable).toBe(true)
+  expect(first.reports.map((r:{status:string})=>r.status)).toEqual(['paused','paused','noTopics'])
+  const card={id:'fixture',title:'Demo',sources:['https://example.test'],firstSeenAt:new Date().toISOString(),
+    publishedAt:new Date().toISOString(),reason:'test',nextStep:'read'}
+  const prior=server.runtime.store.get(KV.discovery.state)!
+  expect(first.day).toMatch(/^\d{4}-\d\d-\d\d$/)
+  server.runtime.store.set(KV.discovery.state,{...prior,day:first.day,delivered:8,candidates:[card]})
+  expect((await (await request('')).json()).delivered).toBe(8)
+  const body={id:card.id,action:'dismiss'}
+  expect((await request('/feedback',body,{'x-forwarded-for':'192.0.2.4'})).status).toBe(403)
+  expect((await request('/feedback',{...body,id:'missing'})).status).toBe(404)
+  expect((await request('/feedback',body)).status).toBe(200)
+  expect(await run()).toMatchObject({limited:true,reports:[],candidates:[{feedback:'dismiss'}]})
+  expect((await request('/feedback',{...body,action:'clear'})).status).toBe(200)
+  expect((await (await request('')).json()).candidates[0].feedback).toBeUndefined()
+})

@@ -6,18 +6,21 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Web;
 
-internal sealed class DiscoveryDrivers(NodeStore store, string stateDir)
+internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string role = "eval")
 {
     private static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false })
     {
         Timeout = Timeout.InfiniteTimeSpan,
         MaxResponseContentBufferSize = 2 * 1024 * 1024
     };
+    internal bool CanEvaluate => Environment.GetEnvironmentVariable("RHARNESS_DISCOVERY_MODEL_DISABLED") != "1"
+        && ModelSchedule.Active(store, role, DateTimeOffset.Now)?.provider is not (null or "codex" or "cursor" or "antigravity" or "human");
+
     internal async Task<JsonElement> Evaluate(string systemPrompt, object input, CancellationToken cancel)
     {
         if (Environment.GetEnvironmentVariable("RHARNESS_DISCOVERY_MODEL_DISABLED") == "1")
             throw new InvalidOperationException("Live model drivers disabled");
-        var selected = ModelSchedule.Active(store, "eval", DateTimeOffset.Now) ?? throw new InvalidOperationException("Configure an evaluation model on this node");
+        var selected = ModelSchedule.Active(store, role, DateTimeOffset.Now) ?? throw new InvalidOperationException("Configure an evaluation model on this node");
         if (selected.provider is "codex" or "cursor" or "antigravity" or "human") throw new InvalidOperationException("A tool-free evaluation model is required");
         var prompt = JsonSerializer.Serialize(input);
         string result;

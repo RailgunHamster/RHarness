@@ -1,0 +1,117 @@
+using System.Net.WebSockets;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+internal record SocialCard(string url, string title, string author, string excerpt);
+internal record PageResult(string State, List<SocialCard> Cards);
+
+// A short-lived connection to a user-selected, local Chromium debug port. Never enumerate other tabs or cookies.
+internal sealed class BrowserReader : IDisposable
+{
+    private static readonly HttpClient Local = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+        { MaxResponseContentBufferSize = 65536, Timeout = TimeSpan.FromSeconds(3) };
+    private static readonly Lazy<string> Extract = new(() =>
+    {
+        using var reader = new StreamReader(typeof(BrowserReader).Assembly.GetManifestResourceStream("Social.cards.js")!);
+        return reader.ReadToEnd();
+    });
+    private readonly ClientWebSocket socket = new();
+    private int sequence;
+    public void Dispose() => socket.Dispose();
+
+    private async Task<JsonElement> Call(string method, object args, CancellationToken token, string? session = null)
+    {
+        int id = ++sequence;
+        var message = new JsonObject { ["id"] = id, ["method"] = method, ["params"] = JsonSerializer.SerializeToNode(args) };
+        if (session != null) message["sessionId"] = session;
+        await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(message).AsMemory(), WebSocketMessageType.Text, true, token);
+        var bytes = new byte[16384];
+        while (true)
+        {
+            using var frame = new MemoryStream();
+            ValueWebSocketReceiveResult read;
+            do
+            {
+                read = await socket.ReceiveAsync(bytes.AsMemory(), token);
+                if (read.MessageType != WebSocketMessageType.Text || frame.Length + read.Count > 1024 * 1024) throw new IOException();
+                frame.Write(bytes, 0, read.Count);
+            } while (!read.EndOfMessage);
+            using var doc = JsonDocument.Parse(frame.GetBuffer().AsMemory(0, (int)frame.Length));
+            var reply = doc.RootElement;
+            if (!reply.TryGetProperty("id", out var request) || request.GetInt32() != id) continue;
+            if (!reply.TryGetProperty("result", out var result)) throw new IOException("Browser command unavailable");
+            return result.Clone();
+        }
+    }
+
+    internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel)
+    {
+        if (guest && mode == "following") return new("login", []);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        var token = timeout.Token;
+        var endpoint = "http://127.0.0.1:" + port;
+        string? target = null, context = null;
+        var error = "offline";
+        try
+        {
+            var version = await Local.GetFromJsonAsync<JsonElement>(endpoint + "/json/version", token);
+            if (!Uri.TryCreate(version.Text("webSocketDebuggerUrl"), UriKind.Absolute, out var ws) ||
+                ws.Scheme != "ws" || ws.Host != "127.0.0.1" || ws.Port != port || ws.UserInfo != "" || !ws.AbsolutePath.StartsWith("/devtools/browser/"))
+                return new("offline", []);
+            socket.Options.Proxy = null;
+            await socket.ConnectAsync(ws, token);
+            error = "browser";
+            if (guest) context = (await Call("Target.createBrowserContext", new { disposeOnDetach = true }, token)).GetProperty("browserContextId").GetString()!;
+            var options = new JsonObject { ["url"] = "about:blank", ["background"] = true };
+            if (context != null) options["browserContextId"] = context;
+            target = (await Call("Target.createTarget", options, token)).GetProperty("targetId").GetString()!;
+            var session = (await Call("Target.attachToTarget", new { targetId = target, flatten = true }, token)).GetProperty("sessionId").GetString()!;
+            var nav = await Call("Page.navigate", new { url }, token, session);
+            if (nav.Text("errorText") != null) return new("network", []);
+            var frameId = nav.GetProperty("frameId").GetString();
+            var cards = new Dictionary<string, SocialCard>();
+            error = "unknown";
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                await Task.Delay(cards.Count > 0 ? 850 : 550, token);
+                try
+                {
+                    var world = await Call("Page.createIsolatedWorld", new { frameId, worldName = "RHarness cards" }, token, session);
+                    var expression = "(" + Extract.Value + ")\n(..."+ JsonSerializer.Serialize(new object[] {site.Id, mode, url, cards.Count == 0}) + ")";
+                    var eval = await Call("Runtime.evaluate", new { expression, contextId = world.GetProperty("executionContextId").GetInt32(),
+                        returnByValue = true }, token, session);
+                    var page = eval.Field("result").Field("value");
+                    var state = page.Text("state") ?? "unknown";
+                    if (state is "verify" or "login" or "redirect" or "empty") return new(state, []);
+                    if (state != "ok") continue;
+                    bool second = cards.Count > 0;
+                    foreach (var item in page.GetProperty("items").EnumerateArray().Take(30))
+                    {
+                        var card = item.Deserialize<SocialCard>();
+                        if (card != null) cards.TryAdd(card.url, card);
+                    }
+                    if (mode == "detail" || second || cards.Count >= 30) return new("ok", cards.Values.Take(30).ToList());
+                }
+                catch (IOException) when (socket.State == WebSocketState.Open) { /* Navigation replaced the frame. */ }
+            }
+            return cards.Count > 0 ? new("ok", cards.Values.ToList()) : new("unknown", []);
+        }
+        catch (Exception ex) when (!cancel.IsCancellationRequested && ex is not OutOfMemoryException)
+        { return new(timeout.IsCancellationRequested ? "timeout" : error, []); }
+        finally
+        {
+            if (target != null)
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try { await Call("Target.closeTarget", new { targetId = target }, cleanup.Token); }
+                catch
+                {
+                    try { using var reply = await Local.GetAsync(endpoint + "/json/close/" + Uri.EscapeDataString(target), cleanup.Token); }
+                    catch { /* Connection was closed. Guest contexts are disposed on detach. */ }
+                }
+            }
+        }
+    }
+}

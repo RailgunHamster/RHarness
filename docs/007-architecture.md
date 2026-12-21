@@ -539,6 +539,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 | `tests/assistant-boundaries.spec.ts` | Personal assistant driver and media restrictions, reviewed SiYuan writes and turn-scoped sticker delivery |
 | `tests/discovery-sources.spec.ts` | Native and exported conversation formats and curated note directories |
+| `tests/discovery-preferences.spec.ts` | Social discovery mode isolation, task validation, feedback, takeover and daily limits |
 | `tests/proactive-discovery.spec.ts` | Evidence, privacy filters, retry, and deduplication for news discovery |
 | `tests/proactive-discovery-server.spec.ts` | End-to-end discovery, local settings, consent, persistence and notices |
 
