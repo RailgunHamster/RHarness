@@ -74,6 +74,39 @@ it('normalizes profile links, removes tracking parameters and rejects duplicate 
   expect((await save({tasks:[...tasks,tasks[0]],enabled:false})).status).toBe(400)
   expect(await config()).toEqual(saved)
 })
+const observation={id:'watch',platform:'bilibili',kind:'observe',value:'有可复现实测的掌机功耗对比',channels:['search'],brief:'要有对照组',once:true}
+it.each([{channels:[]},{channels:['external']},{channels:['author'],author:'not a profile'},
+  {queries:['https://example.test']},{depth:'download'},{limit:0},{limit:6},{intervalHours:0},{vision:'arbitrary'},
+  {value:'password = foo'},{cover:'yes'},{context:1}])('refuses invalid observation options %#',async fields=>{
+  const previous=await config()
+  expect((await save({tasks:[{...observation,...fields}]})).status).toBe(400)
+  expect(await config()).toEqual(previous)
+})
+it('keeps semantic goals separate from search phrases and cannot turn missing models into successful recommendations',async()=>{
+  const cfg={enabled:false,web:false,social:{bilibili:{track:true,details:true}},tasks:[observation]}
+  expect((await save(cfg)).ok).toBe(true)
+  const before=await config()
+  expect(before.sources.tasks[0]).toMatchObject({...observation,queries:[],depth:'read',cover:false,context:false})
+  expect((await request('/trial',{task:observation})).status).toBe(400)
+  const submit=await request('/trial',{task:observation,openDetails:true})
+  expect(submit.ok).toBe(true)
+  const {ticket}=await submit.json()
+  expect((await request('/trial',{ticket:'unknown'})).status).toBe(404)
+  await vi.waitFor(async()=>{
+    expect(await (await request('/trial',{ticket})).json()).toMatchObject({running:false,report:{status:'needsModel'},cards:[]})
+  })
+  expect(await config()).toEqual(before)
+  expect((await request('/run',{})).status).toBe(409)
+  expect((await save({...cfg,enabled:true})).ok).toBe(true)
+  const started=await request('/run',{})
+  expect(await started.json()).toMatchObject({running:true})
+  await vi.waitFor(async()=>{
+    const current=await (await request('')).json()
+    expect(current,JSON.stringify(current)).toMatchObject({running:false,reports:[{status:'needsModel',taskId:'watch'}],candidates:[]})
+  },{timeout:4000})
+  expect((await config()).completedTasks).toEqual([])
+  await save({enabled:false})
+})
 it('respects browser takeover, unsupported model, local feedback access and daily budget',async()=>{
   server.runtime.store.set(KV.browser.paused,true)
   const cfg={enabled:true,web:false,social:{bilibili:{recommend:true},xiaohongshu:{search:true,following:true}}}

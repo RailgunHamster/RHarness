@@ -82,7 +82,7 @@ internal sealed class DiscoveryConfiguration(string directory)
     internal object Snapshot(JsonObject config, NodeStore store) => new { sources = config, enabled = Enabled(config), notify = Notify(config),
         compatibleRoles = new[] { "eval", "assistant", "executor" }.Where(role => new DiscoveryDrivers(store, directory, role).CanEvaluate).ToArray(),
         inferred = store.Get("proactive-discovery-state-v2")?["inferred"],
-        completedTasks = Completed(config, store),
+        completedTasks = Completed(config, store),asrConfigured=ObservationScan.HasAsr,
         revision = Revision(config), processorAvailable = true, sites = SocialSite.All.Select(s => new { id = s.Id, name = s.Name }) };
     private static string[] Completed(JsonObject config, NodeStore store)
     {

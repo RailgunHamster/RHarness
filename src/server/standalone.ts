@@ -3424,11 +3424,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             'POST discovery/config': 'discovery.configure', 'POST discovery/inspect': 'discovery.inspect',
             'POST discovery/run': 'discovery.run',
             'POST discovery/preview': 'discovery.preview',
+            'POST discovery/trial': 'discovery.trial',
             'POST discovery/feedback': 'discovery.feedback',
           }
           const method = methods[req.method + ' ' + sub]
           if (!method) { sendJson(res, 404, { error: 'Unknown discovery endpoint' }); return }
-          const body = req.method === 'POST' ? await readJsonBody(req, sub === 'discovery/config' ? 65536 : 4096) : {}
+          const body = req.method === 'POST' ? await readJsonBody(req, sub === 'discovery/config' ? 65536 : sub==='discovery/trial'? 12288 : 4096) : {}
           try { sendJson(res, method === 'discovery.run' ? 202 : 200, await discovery.invoke(method, body)) }
           catch (error) { sendJson(res, error instanceof PluginError || error instanceof DiscoveryRouteError ? error.status : 503,
             { error: error instanceof Error ? error.message : 'Native discovery unavailable' }) }

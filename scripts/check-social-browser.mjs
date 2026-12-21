@@ -1,7 +1,7 @@
 // Optional integration check. Run after node scripts/build-managed.mjs, with playwright-core and local Chromium installed.
 // Network requests from every tab in the throwaway profile are fulfilled from fixtures.
 import { chromium } from 'playwright-core'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -17,10 +17,37 @@ const temp = mkdtempSync(join(tmpdir(),'rh-social-smoke-'))
 const rid = ({win32:'win',darwin:'osx',linux:'linux'})[process.platform]+'-'+process.arch
 const bin = join('.artifacts/native/assistant',rid,'RHarness.Assistant'+(process.platform === 'win32'?'.exe':''))
 const requests=[]
+let observing=false, forged=false, video=false, audioCalls=0
+const media=process.argv.includes('--media')
+const clip=join(temp,'test.webm')
+if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=6','-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
+const phases=[]
 const model=createHttpServer(async(req,res)=>{
   const chunks=[]
   for await (const chunk of req)chunks.push(chunk)
-  const input=JSON.parse(JSON.parse(Buffer.concat(chunks).toString()).messages[1].content)
+  if(req.url==='/asr'){
+    const bytes=Buffer.concat(chunks)
+    assert.ok(bytes.length>500 && bytes.includes('audio/webm'))
+    audioCalls++
+    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({text:'语音实测续航六小时'}))
+    return
+  }
+  const packet=JSON.parse(Buffer.concat(chunks).toString())
+  const input=JSON.parse(packet.messages[1].content)
+  if(observing){
+    const phase=packet.messages[0].content.split(' ')[0]
+    phases.push({phase,input,images:packet.messages[1].images?.length||0})
+    let answer
+    if(phase==='Generate')answer={queries:['掌机 功耗','便携设备 测试']}
+    if(phase==='Select')answer={indices:[1]}
+    if(phase==='Judge'){
+      const ev=input.cards[0].evidence.find(e=>e.type==='caption')
+      answer={picks:[{index:0,evidence:ev?.index??0,quote:forged?'虚构的实验数据':'实测续航六小时',reason:'有续航对比和实测数据'}]}
+    }
+    if(phase==='Describe')answer={frames:[{index:0,text:'帧率对比图'}]}
+    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content:JSON.stringify(answer)}}))
+    return
+  }
   requests.push(input)
   const content=JSON.stringify({picks:[{index:0,reason:'Only the benchmark matches the requested filter.'}]})
   res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content}}))
@@ -29,6 +56,7 @@ model.listen(0,'127.0.0.1')
 await once(model,'listening')
 const child = spawn(bin, ['--discovery'], { windowsHide:true, env:{...process.env, RHARNESS_STATE_DIR:temp,
   RHARNESS_DISCOVERY_MODEL_DISABLED:'0', RHARNESS_PROACTIVE_DISCOVERY:'0',
+  RHARNESS_DISCOVERY_ASR_URL:media?'http://127.0.0.1:'+model.address().port+'/asr':'',
   RHARNESS_OLLAMA_URL:'http://127.0.0.1:'+model.address().port} })
 const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]()
 const call = async(method,body={})=>{
@@ -50,9 +78,24 @@ try {
     serviceWorkers:'block',args:['--remote-debugging-port='+port,'--disable-background-networking']})
   await profile.route('**/*',route=>{
     const url=new URL(route.request().url())
+    if(video && url.pathname==='/test.webm')return route.fulfill({path:clip,contentType:'video/webm'})
     if (route.request().resourceType()!=='document') return route.abort()
     visits.push(url)
     const bili=url.hostname.endsWith('.bilibili.com')
+    if(observing){
+      const single=url.pathname.startsWith('/video/')||url.pathname.startsWith('/explore/')
+      const matched=url.pathname.endsWith('2')
+      const base=bili?'https://www.bilibili.com/video/BV':'https://www.xiaohongshu.com/explore/'
+      const cover='<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
+      const list=['掌机续航实测（广告）','我最近折腾的小工具','额外候选'].map((title,i)=>
+        '<article>'+cover+'<a href="'+base+String(i+1).padStart(bili?10:24,'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
+      const body=matched?
+        '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
+        '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
+      const player=video&&matched?'<video muted preload="auto" src="/test.webm"></video>':''
+      const html=challenge?'<title>验证码_哔哩哔哩</title>':single?body+player:list
+      return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
+    }
     const id=String(visits.length).padStart(bili?10:24,'0')
     const href=bili?'https://www.bilibili.com/video/BV'+id:'https://www.xiaohongshu.com/explore/'+id
     const html=challenge?'安全限制 当前网络存在风险':url.pathname.startsWith('/video/')
@@ -122,7 +165,7 @@ try {
   await page.route('http://localhost/**',async route=>{
     const url=new URL(route.request().url())
     if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><rh-discovery lang="zh"></rh-discovery>'})
-    const method=({'discovery':'status','config':route.request().method()==='POST'?'configure':'settings','preview':'preview','feedback':'feedback'})[url.pathname.split('/').pop()]
+    const method=({'discovery':'status','config':route.request().method()==='POST'?'configure':'settings','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
     return method?route.fulfill({json:await call(method,route.request().postDataJSON()??{})}):route.abort()
   })
   await page.goto('http://localhost/')
@@ -160,12 +203,87 @@ try {
   }
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   await page.getByRole('button',{name:'＋ 新建搜集任务'}).click()
-  await page.getByLabel('要搜集的内容').last().fill('coffee')
+  await page.getByLabel('观察目标').last().fill('希望找到真实电池寿命的对比')
   await page.getByLabel('筛选说明').last().fill('Only comparisons')
   await page.getByRole('button',{name:'保存设置'}).click()
   await page.getByRole('status').filter({hasText:'已保存'}).waitFor({timeout:5000})
   assert.equal((await call('settings')).sources.tasks.at(-1).brief,'Only comparisons')
   console.log('Passed 8 platform modes, one-off replay, verification stop, model filtering, feedback, task editing and 6 responsive views')
+  observing=true
+  const baseline=await call('settings'),original=await call('status')
+  const task={...baseline.sources.tasks.at(-1),vision:'eval',context:false,limit:2,cover:true,once:true}
+  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  for(const width of [390,1280]){
+    await page.setViewportSize({width,height:844})
+    await page.getByLabel('观察目标').last().evaluate(n=>n.closest('.disc-platform').scrollIntoView({block:'start'}))
+    await page.locator('dialog[open]').evaluate(d=>d.scrollTop-=55)
+    assert.ok(await page.locator('dialog[open]').evaluate(d=>d.scrollWidth<=d.clientWidth+1))
+    await page.screenshot({path:'.artifacts/observation-'+width+'.png'})
+  }
+  const start=visits.length
+  const trial=async item=>{
+    let state=await call('trial',{task:item,openDetails:true})
+    for(let i=0;state.running&&i<120;i++){await delay(200);state=await call('trial',{ticket:state.ticket})}
+    assert.ok(state.report,JSON.stringify(state))
+    return state
+  }
+  const judged=await trial(task)
+  console.log(JSON.stringify(judged.report))
+  assert.equal(judged.report.status,'ok')
+  assert.equal(judged.cards.length,1)
+  assert.equal(judged.cards[0].title,'我最近折腾的小工具')
+  assert.equal(judged.cards[0].proof,'caption')
+  assert.equal(judged.cards[0].second,83)
+  assert.equal(judged.cards[0].excerpt,'实测续航六小时')
+  assert.equal(visits.length,start+3)
+  assert.equal(visits[start].searchParams.get('keyword'),'掌机 功耗')
+  assert.ok(!JSON.stringify(visits).includes(task.brief))
+  assert.deepEqual(phases.map(p=>p.phase),['Generate','Select','Judge'])
+  assert.equal(phases[1].images,2)
+  assert.equal(phases[2].input.cards.length,1)
+  assert.ok(!JSON.stringify(judged).includes('xsec_token'))
+  assert.deepEqual(await call('settings'),baseline)
+  assert.deepEqual(await call('status'),original)
+  forged=true
+  const rejected=await trial({...task,platform:'xiaohongshu',channels:['recommend']})
+  assert.equal(rejected.report.status,'unverified')
+  assert.equal(rejected.cards.length,0)
+  assert.equal(visits[start+3].pathname,'/explore')
+  forged=false;challenge=true
+  const blocked=await trial({...task,channels:['recommend','search']})
+  assert.equal(blocked.report.status,'verify')
+  assert.equal(visits.length,start+7)
+  challenge=false
+  if(media){
+    video=true
+    const at=visits.length
+    const deep=await trial({...task,depth:'av'})
+    console.log('Sampled',deep.report)
+    assert.equal(deep.report.status,'ok')
+    assert.equal(deep.report.frames,1)
+    assert.equal(deep.report.speech,1)
+    assert.equal(audioCalls,1)
+    assert.equal(visits.length-at,4)
+    assert.ok(visits.at(-1).pathname.endsWith('2'))
+    assert.equal(phases.find(p=>p.phase==='Describe').images,3)
+    video=false
+  }
+  const one=await call('configure',{revision:baseline.revision,sources:{...baseline.sources,enabled:true,web:false,
+    social:{bilibili:{port,track:true,details:true}},tasks:[task]}})
+  const finished=await run()
+  assert.equal(finished.reports[0].status,'ok')
+  assert.deepEqual((await call('settings')).completedTasks,[task.id])
+  const done=visits.length
+  await run()
+  assert.equal(visits.length,done)
+  await call('configure',{revision:one.revision,sources:{...baseline.sources,enabled:false}})
+  await page.getByRole('button',{name:'试判一次',exact:true}).click()
+  const answer=page.locator('.disc-watch[aria-live]')
+  await answer.locator('a').waitFor({timeout:16000})
+  assert.ok((await answer.innerText()).includes('1:23'))
+  assert.ok((await answer.locator('a').getAttribute('href')).endsWith('?t=83'))
+  assert.equal((await call('settings')).enabled,false)
+  console.log('Passed semantic review, covers, precise subtitles, evidence rejection, opt-in detail budget, trial isolation and one-off scheduling')
 } finally {
   model.close()
   child.stdin.end()

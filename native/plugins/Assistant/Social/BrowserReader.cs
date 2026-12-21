@@ -3,8 +3,12 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-internal record SocialCard(string url, string title, string author, string excerpt);
-internal record PageResult(string State, List<SocialCard> Cards);
+internal record Caption(string text,int second);
+internal record SocialCard(string url, string title, string author, string excerpt, string? cover = null, Caption[]? cues = null);
+internal record VideoFrame(string image,int second);
+internal record AudioSample(string webm,int second);
+internal record VideoSample(VideoFrame[] frames,AudioSample? speech);
+internal record PageResult(string State, List<SocialCard> Cards, VideoSample? Sample = null);
 
 // A short-lived connection to a user-selected, local Chromium debug port. Never enumerate other tabs or cookies.
 internal sealed class BrowserReader : IDisposable
@@ -17,6 +21,11 @@ internal sealed class BrowserReader : IDisposable
         return reader.ReadToEnd();
     });
     private readonly ClientWebSocket socket = new();
+    private static readonly Lazy<string> Sample = new(() =>
+    {
+        using var reader = new StreamReader(typeof(BrowserReader).Assembly.GetManifestResourceStream("Social.sample.js")!);
+        return reader.ReadToEnd();
+    });
     private int sequence;
     public void Dispose() => socket.Dispose();
 
@@ -45,11 +54,11 @@ internal sealed class BrowserReader : IDisposable
         }
     }
 
-    internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel)
+    internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel, bool audio = false)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        timeout.CancelAfter(TimeSpan.FromSeconds(mode=="media" ? 22 : 12));
         var token = timeout.Token;
         var endpoint = "http://127.0.0.1:" + port;
         string? target = null, context = null;
@@ -90,11 +99,21 @@ internal sealed class BrowserReader : IDisposable
                     guestPrompts = state == "guest" ? guestPrompts + 1 : 0;
                     if (guestPrompts >= 5 && cards.Count == 0) return new("guest", []);
                     if (state != "ok") continue;
+                    if (mode == "media")
+                    {
+                        var sample = await Call("Runtime.evaluate", new {
+                            expression = "(" + Sample.Value + ")(..." + JsonSerializer.Serialize(new object[]{url,audio}) + ")",
+                            contextId = world.GetProperty("executionContextId").GetInt32(), awaitPromise = true, returnByValue = true
+                        }, token, session);
+                        var payload = sample.Field("result").Field("value");
+                        return payload.ValueKind == JsonValueKind.Object
+                            ? new("ok", [], payload.Deserialize<VideoSample>()) : new("unknown", []);
+                    }
                     bool second = cards.Count > 0;
                     foreach (var item in page.GetProperty("items").EnumerateArray().Take(30))
                     {
                         var card = item.Deserialize<SocialCard>();
-                        if (card != null) cards.TryAdd(card.url, card);
+                        if (card != null && (mode == "inspect" || !cards.ContainsKey(card.url))) cards[card.url] = card;
                     }
                     if (mode == "detail" || second || cards.Count >= 30) return new("ok", cards.Values.Take(30).ToList());
                 }

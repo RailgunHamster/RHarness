@@ -7,7 +7,7 @@ import {
 import { diagnosticEndpoints } from './node-connectivity.ts'
 
 const domain = 'rh-discovery-v1'
-const methods = z.enum(['discovery.status','discovery.settings','discovery.configure','discovery.run','discovery.preview','discovery.feedback','discovery.notices'])
+const methods = z.enum(['discovery.status','discovery.settings','discovery.configure','discovery.run','discovery.preview','discovery.trial','discovery.feedback','discovery.notices'])
 const assignment = z.object({ tag:z.literal(DISCOVERY_TAG), deviceId:z.string().regex(/^[a-f0-9]{64}$/), generation:z.number().int().nonnegative() }).strict()
 const command = z.discriminatedUnion('kind',[
   z.object({ kind:z.literal('root') }),
@@ -181,7 +181,8 @@ export class DiscoveryRouter {
     try {
       // Retrying another address must not run a collection or change a setting twice.
       const op=raw.command as Partial<Command> | undefined
-      const write=op?.kind==='select' || op?.kind==='invoke' && !['discovery.status','discovery.settings','discovery.notices'].includes(op.method!)
+      const write=op?.kind==='select' || op?.kind==='invoke' && !['discovery.status','discovery.settings','discovery.notices'].includes(op.method!) &&
+        !(op.method==='discovery.trial' && typeof op.body?.ticket==='string')
       if (!write) result={value:await handle()}
       else {
         let pending=this.replies.get(key)

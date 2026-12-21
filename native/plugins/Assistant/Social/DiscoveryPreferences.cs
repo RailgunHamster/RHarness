@@ -105,12 +105,33 @@ internal static class DiscoveryPreferences
             {
                 "author" => site.Author(Text(task.Field("value"), 1, 240)),
                 "keyword" => Keyword(task.Field("value")),
+                "observe" => Text(task.Field("value"), 2, 800),
                 _ => throw new InputError("Use a public keyword or an author ID")
             };
             var brief = Text(task.Field("brief"), 0, 400);
-            if (NewsScan.IsSensitive(brief)) throw new InputError("Remove sensitive information from instructions");
-            tasks.Add(new JsonObject { ["id"] = id, ["platform"] = site.Id, ["kind"] = kind, ["value"] = value,
-                ["brief"] = brief, ["enabled"] = Flag(task, "enabled", true), ["once"] = Flag(task, "once") });
+            if (NewsScan.IsSensitive(brief) || kind == "observe" && NewsScan.IsSensitive(value))
+                throw new InputError("请移除目标或筛选说明中的私密信息");
+            var item = new JsonObject { ["id"] = id, ["platform"] = site.Id, ["kind"] = kind, ["value"] = value,
+                ["brief"] = brief, ["enabled"] = Flag(task, "enabled", true), ["once"] = Flag(task, "once") };
+            if (kind == "observe")
+            {
+                var channels = List(task,"channels",4).Select(x => Text(x,1,12)).Distinct().ToArray();
+                if (channels.Length == 0 || channels.Any(c => c is not ("search" or "recommend" or "following" or "author")))
+                    throw new InputError("请至少选择一个观察来源");
+                var depth = task.Text("depth") ?? "read";
+                if (depth is not ("quick" or "read" or "av")) throw new InputError("请选择分析深度");
+                item["channels"] = JsonSerializer.SerializeToNode(channels);
+                item["depth"] = depth;
+                item["cover"] = Flag(task,"cover");
+                var vision = task.Text("vision") ?? role;
+                item["vision"] = vision is "eval" or "assistant" or "executor" ? vision : throw new InputError("请选择视觉模型角色");
+                item["author"] = channels.Contains("author") ? site.Author(Text(task.Field("author"),1,240)) : "";
+                item["queries"] = JsonSerializer.SerializeToNode(List(task,"queries",4).Select(Keyword).Distinct().ToArray());
+                item["context"] = Flag(task,"context");
+                item["limit"] = Number(task,"limit",2,1,5);
+                item["intervalHours"] = Number(task,"intervalHours",6,1,168);
+            }
+            tasks.Add(item);
         }
         config["tasks"] = tasks;
     }

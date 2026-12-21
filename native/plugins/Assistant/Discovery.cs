@@ -8,6 +8,8 @@ internal sealed class Discovery(string dir)
     private readonly NodeStore store = new(dir);
     private readonly DiscoveryConfiguration settings = new(dir);
     private int activeJobs;
+    private sealed record TrialResult(string Ticket,long Until,object Value);
+    private volatile TrialResult? trial;
     private bool retiring;
     private DateTimeOffset nextTick;
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -33,6 +35,7 @@ internal sealed class Discovery(string dir)
         },
         ["discovery.run"] = _ => { RequireOwner(); return new { running = Start(true) }; },
         ["discovery.preview"] = request => { RequireOwner(); return Preview(request.GetProperty("body")); },
+        ["discovery.trial"] = request => { RequireOwner(); return Trial(request.GetProperty("body")); },
         ["directories.browse"] = request => LocalDirectories.Browse(request.GetProperty("query").GetString() ?? ""),
         ["lifecycle.tick"] = _ =>
         {
@@ -71,6 +74,7 @@ internal sealed class Discovery(string dir)
             LeaseActive(records?.Get(LeaseKey))));
         state.Remove("seen");
         state.Remove("completed");
+        state.Remove("observations");
         state.Remove("inferred");
         state.Remove("cursor");
         state.Remove("feedback");
@@ -121,11 +125,29 @@ internal sealed class Discovery(string dir)
         }
     }
 
-    private bool Start(bool force)
+    private object Trial(JsonElement body)
+    {
+        if (body.Text("ticket") is { } ticket)
+        {
+            var last=trial;
+            if(last==null || last.Ticket!=ticket || last.Until<Now)throw new InputError("试判结果已过期，请重新试判",404);
+            return last.Value;
+        }
+        var task=body.Field("task");
+        if(task.Text("kind")!="observe")throw new InputError("仅支持观察任务");
+        var normalized=DiscoveryConfiguration.Normalize(JsonSerializer.SerializeToElement(new {tasks=new[]{task}}));
+        var sample=normalized["tasks"]![0]!.AsObject();
+        if((string?)sample["depth"]!="quick" && body.Field("openDetails").ValueKind!=JsonValueKind.True)
+            throw new InputError("请先允许试判打开候选详情");
+        Start(true,sample);
+        return trial!.Value;
+    }
+
+    private bool Start(bool force,JsonObject? sample=null)
     {
         if (retiring) { if (force) throw new InputError("Plugin is reloading", 409); return false; }
         var config = settings.Load();
-        if (!DiscoveryConfiguration.Enabled(config)) { if (force) throw new InputError("Discovery is disabled", 409); return false; }
+        if (sample==null && !DiscoveryConfiguration.Enabled(config)) { if (force) throw new InputError("Discovery is disabled", 409); return false; }
         if (!force && (long?)store.Get(StateKey)?["nextAt"] > Now) return false;
         var id = Guid.NewGuid().ToString("N");
         var revision = DiscoveryConfiguration.Revision(config);
@@ -137,18 +159,33 @@ internal sealed class Discovery(string dir)
             records.Set(LeaseKey, new JsonObject { ["id"] = id, ["until"] = Now + 150_000 });
             return saved;
         });
-        if (current == null) return LeaseActive(store.Get(LeaseKey));
+        if (current == null) {
+            if(sample!=null)throw new InputError("执行节点正在查找或配置已变更，请稍后重试",409);
+            return LeaseActive(store.Get(LeaseKey));
+        }
+        if (sample!=null)
+        {
+            trial=new(id,Now+300_000,new {ticket=id,running=true});
+            config["social"]![(string)sample["platform"]!]!["details"]=(string?)sample["depth"]!="quick";
+            current=new JsonObject();
+        }
         Interlocked.Increment(ref activeJobs);
         _ = Task.Run(async () =>
         {
             using var run = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            try { await Execute(id, revision, config, current, run); }
-            finally { Interlocked.Decrement(ref activeJobs); }
+            try { await Execute(id, revision, config, current, run,sample); }
+            catch(Exception e) when(sample!=null && e is not OutOfMemoryException) { }
+            finally {
+                if (sample!=null && trial?.Ticket==id && trial.Value is not TrialDone)
+                    trial=new(id,Now+300_000,new {ticket=id,running=false,error="试判中断，请检查节点与配置"});
+                Interlocked.Decrement(ref activeJobs);
+            }
         });
         return true;
     }
 
-    private async Task Execute(string id, string revision, JsonObject config, JsonObject current, CancellationTokenSource run)
+    private sealed record TrialDone(string ticket,bool running,JsonObject report,JsonNode? cards);
+    private async Task Execute(string id, string revision, JsonObject config, JsonObject current, CancellationTokenSource run,JsonObject? sample)
     {
         var now = DateTimeOffset.UtcNow;
         var inputs = new DiscoveryInputs(dir, store);
@@ -172,14 +209,23 @@ internal sealed class Discovery(string dir)
             catch { run.Cancel(); }
         }
         var watch = Watch();
+        TrialDone? outcome=null;
         try
         {
+            var observations=new ObservationScan(drivers,store,Consent);
+            if(sample!=null)
+            {
+                var preview=NewsScan.Baseline(current,now);
+                var topics=(bool)sample["context"]! ? ReadTopics(store.Get(StateKey)?["inferred"]) : [];
+                var report=await observations.Review(sample,config,preview,topics,5,now,run.Token);
+                Consent();
+                outcome=new TrialDone(id,false,report,preview["candidates"]);
+                return;
+            }
             JsonObject next;
             try
             {
-                if (SocialScan.NeedsTopics(config) && drivers.CanEvaluate) inputs.Collect(config, run.Token);
-                Consent();
-                next = await new SocialScan(drivers, store).Run(config, current, inputs, now, Consent, run.Token);
+                next=await Scheduled(config,current,now,inputs,drivers,observations,Consent,run.Token);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -206,7 +252,92 @@ internal sealed class Discovery(string dir)
         {
             monitor.Cancel(); await watch;
             store.Atomic(records => { if ((string?)records.Get(LeaseKey)?["id"] == id) records.Delete(LeaseKey); return true; });
+            if(outcome!=null && trial?.Ticket==id)trial=new(id,Now+300_000,outcome);
         }
+    }
+    private static string[] ReadTopics(JsonNode? list) => (list as JsonArray ?? []).Select(v=>v?.ToString()??"")
+        .Where(v=>v.Length is >0 and <=100 && !NewsScan.IsSensitive(v)).Take(8).ToArray();
+
+    // Keep the general feeds on their own clock. Run one due observation per lease so a slow
+    // platform cannot consume the next task's time budget.
+    private async Task<JsonObject> Scheduled(JsonObject cfg,JsonObject current,DateTimeOffset at,DiscoveryInputs inputs,
+        DiscoveryDrivers drivers,ObservationScan observations,Action consent,CancellationToken ct)
+    {
+        var ms=at.ToUnixTimeMilliseconds();
+        var all=cfg["tasks"]!.AsArray().OfType<JsonObject>().ToArray();
+        bool Active(JsonObject task) => (bool)task["enabled"]! && (bool)cfg["social"]![(string)task["platform"]!]!["track"]!;
+        var active=all.Where(t=>(string?)t["kind"]=="observe" && Active(t)).ToArray();
+        var regular=SocialScan.NeedsTopics(cfg) || all.Any(t=>(string?)t["kind"]!="observe" && Active(t)) ||
+            SocialSite.All.Any(site=>(bool)cfg["social"]![site.Id]!["recommend"]! || (bool)cfg["social"]![site.Id]!["following"]!);
+        var pending=active.Where(t=>!(bool)t["once"]! || !(current["completed"] as JsonArray ?? [])
+            .Any(v=>(string?)v==SocialScan.Signature(t))).ToArray();
+        var clocks=current["observations"] as JsonObject ?? new();
+        var due=pending.OrderBy(t=>(long?)clocks[SocialScan.Signature(t)]?["nextAt"]??0)
+            .FirstOrDefault(t=>((long?)clocks[SocialScan.Signature(t)]?["nextAt"]??0)<=ms);
+        var generalAt=(long?)current["generalAt"]??0;
+        var day=at.ToLocalTime().ToString("yyyy-MM-dd");
+        int used=(string?)current["day"]==day ? (int?)current["delivered"]??0 : 0;
+        int budget=(int)cfg["dailyLimit"]!-used;
+        JsonObject next;
+        if (due!=null && budget>0)
+        {
+            next=NewsScan.Baseline(current,at);
+            var key=SocialScan.Signature(due);
+            string[] context=[];
+            if ((bool)due["context"]! && drivers.CanEvaluate)
+            {
+                inputs.Collect(cfg,ct);
+                using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(12));
+                try {
+                    var topics=await new NewsScan(drivers,store).Infer(inputs,at,consent,deadline.Token);
+                    next["inferred"]=JsonSerializer.SerializeToNode(topics.Select(t=>t.query));
+                }
+                catch(Exception e) when(!ct.IsCancellationRequested && e is not OutOfMemoryException) { next["inferred"]=null; }
+                context=ReadTopics(next["inferred"]);
+            }
+            var report=await observations.Review(due,cfg,next,context,budget,at,ct);
+            var success=(string?)report["status"] is "ok" or "empty" or "noMatch";
+            if(success && (bool)due["once"]!) {
+                next["completed"]!.AsArray().Add(key);
+                report["completed"]=true;
+            }
+            long interval=(int)due["intervalHours"]!*3600000L;
+            var clock=new JsonObject { ["round"]=((int?)clocks[key]?["round"]??0)+1,
+                ["nextAt"]=ms+(success?interval:Math.Min(interval,NewsScan.Retry)),
+                ["queries"]=report["queries"]?.DeepClone(),["accepted"]=report["accepted"]?.DeepClone(),["report"]=report.DeepClone() };
+            next["observations"]![key]=clock;
+            next["checkedAt"]=at.UtcDateTime.ToString("O");
+            next["day"]=day;
+            next["delivered"]=used+(int)report["accepted"]!;
+            next["reports"]=new JsonArray();
+        }
+        else if (regular || active.Length==0 || budget<=0)
+        {
+            if (SocialScan.NeedsTopics(cfg) && drivers.CanEvaluate) inputs.Collect(cfg,ct);
+            consent();
+            next=await new SocialScan(drivers, store).Run(cfg,current,inputs,at,consent,ct);
+            generalAt=(long)next["nextAt"]!;
+        }
+        else next=NewsScan.Baseline(current,at);
+        var keep=all.Select(SocialScan.Signature).ToHashSet();
+        var schedule=next["observations"]!.AsObject();
+        foreach(var k in schedule.Select(p=>p.Key).Where(k=>!keep.Contains(k)).ToArray())schedule.Remove(k);
+        next["completed"]=JsonSerializer.SerializeToNode(next["completed"]!.AsArray().Select(v=>(string)v!).Where(keep.Contains).Distinct().ToArray());
+        if (active.Length==0)return next;
+        next["generalAt"]=generalAt;
+        next["reports"]??=new JsonArray();
+        long upcoming=regular?generalAt:ms+(int)cfg["intervalHours"]!*3600000L;
+        foreach(var task in active)
+        {
+            var signature=SocialScan.Signature(task);
+            var slot=schedule[signature];
+            if(slot?["report"] is JsonObject previous)next["reports"]!.AsArray().Add(previous.DeepClone());
+            if((bool)task["once"]! && next["completed"]!.AsArray().Any(v=>(string?)v==signature))continue;
+            upcoming=Math.Min(upcoming,(long?)slot?["nextAt"]??0);
+        }
+        if (budget>0)next["nextAt"]=Math.Max(upcoming,ms+30_000);
+        return next;
     }
     private static bool Disabled(NodeStore.Records records, string id) =>
         (records.Get("plugin-registry-state")?["disabledPlugins"] as JsonArray ?? []).Any(v => (string?)v == id);

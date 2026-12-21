@@ -10,8 +10,10 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
         string? Signature = null, string Brief = "", string Query = "");
     private sealed record Match(Visit Visit, SocialCard Card, string Id, int Score, string Reason);
     private static string Digest(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..24];
-    internal static string Signature(JsonObject task) => Digest(JsonSerializer.Serialize(
-        new[] { "id","platform","kind","value","brief" }.Select(key => (string?)task[key])));
+    internal static string CardId(string url) => "discovery-" + Digest(url);
+    internal static string Signature(JsonObject task) => (string?)task["kind"] == "observe"
+        ? Digest(task.ToJsonString())
+        : Digest(JsonSerializer.Serialize(new[] { "id","platform","kind","value","brief" }.Select(key => (string?)task[key])));
     private static string[] Terms(JsonObject cfg, string key) => cfg[key]!.AsArray().Select(v => (string)v!).ToArray();
     private static bool On(JsonObject cfg, SocialSite site, string mode) => (bool)cfg["social"]![site.Id]![mode]!;
     internal static bool NeedsTopics(JsonObject cfg) => (bool)cfg["web"]! || SocialSite.All.Any(site => On(cfg,site,"search"));
@@ -31,6 +33,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
         var tracking = new List<Visit>();
         foreach (var t in cfg["tasks"]!.AsArray().OfType<JsonObject>())
         {
+            if ((string?)t["kind"] == "observe") continue;
             var site = SocialSite.All.Single(s => s.Id == (string)t["platform"]!);
             if (!On(cfg, site, "track") || !(bool)t["enabled"]!) continue;
             var signature = (bool)t["once"]! ? Signature(t) : null;
@@ -158,7 +161,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             if (page.State is not ("ok" or "empty")) continue;
             foreach (var card in page.Cards)
             {
-                var id = "discovery-" + Digest(card.url);
+                var id = CardId(card.url);
                 if (seen.Any(s => (string?)s?["url"] == card.url) || feedback.ContainsKey(id)) continue;
                 var text = card.title + " " + card.author + " " + card.excerpt;
                 if (excluded.Any(s => text.Contains(s, StringComparison.OrdinalIgnoreCase)) || NewsScan.IsSensitive(text)) continue;
@@ -178,7 +181,8 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
         {
             if (On(cfg,site,"search") && topics.Count == 0)
                 reports.Add(new JsonObject {["platform"]=site.Id,["mode"]="search",["status"]="noTopics"});
-            if (On(cfg,site,"track") && !visits.Any(v => v.Site == site && v.Mode == "track"))
+            if (On(cfg,site,"track") && !visits.Any(v => v.Site == site && v.Mode == "track") &&
+                !cfg["tasks"]!.AsArray().Any(t=>(string?)t?["platform"]==site.Id && (string?)t?["kind"]=="observe"))
                 reports.Add(new JsonObject {["platform"]=site.Id,["mode"]="track",["status"]="noTasks"});
         }
         // Take one card per visit before considering a second card from the same feed.

@@ -48,7 +48,7 @@ for (const rid of targets) {
       [base + 'discovery']: 'discovery.status', [base + 'discovery/config']: 'discovery.settings',
       ['POST ' + base + 'discovery/config']: 'discovery.configure', ['POST ' + base + 'discovery/inspect']: 'discovery.inspect',
       ['POST ' + base + 'discovery/run']: 'discovery.run', ['POST ' + base + 'discovery/preview']: 'discovery.preview',
-      ['POST ' + base + 'discovery/feedback']: 'discovery.feedback' } },
+      ['POST ' + base + 'discovery/trial']: 'discovery.trial', ['POST ' + base + 'discovery/feedback']: 'discovery.feedback' } },
     { id: 'conversations.reader', args: ['--conversations'], routes: {
       [base + 'conversations']: 'conversations.read', [base + 'conversations/*']: 'conversations.read' } },
     { id: 'workspace.records', args: ['--workspace-gateway'], privateMethods:['workspace.begin','workspace.finish'], routes:{
