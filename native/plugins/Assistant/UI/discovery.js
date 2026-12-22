@@ -84,7 +84,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         return label+(Number.isInteger(c.second)?' · '+Math.floor(c.second/60)+':'+String(c.second%60).padStart(2,'0'):'')
       }
       const reportText=r=>[
-        statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
+        r.status==='offline'&&r.browserPort?
+          t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
+            `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
+          statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
         r.queries?.length>1&&t('其他检索词 ','Alternatives ')+r.queries.filter(q=>q!==r.query).join(' / '),
         t('候选 ','Candidates ')+r.count,t('已读 ','Reviewed ')+r.reviewed,
         r.captions!=null&&t('字幕 ','Captions ')+r.captions,r.covers!=null&&t('封面 ','Covers ')+r.covers,
@@ -359,6 +362,13 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         else settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})))
         const list=el('div'), subscriptions=[]
         const switches=line()
+        const configureModel=()=>{
+          selectPage(2)
+          control.focus({preventScroll:true})
+          control.scrollIntoView({block:'center'})
+        }
+        tasks.append(line(el('small',ownerName+' · '+control.selectedOptions[0].textContent),
+          action(t('设置模型','Model settings'),configureModel)))
         tasks.append(el('h3',t('想让助理关注什么？','What should I watch for?')),switches,
           el('small',t('写下要判断的内容。定时执行需要开启自动发现和对应平台的定向追踪。试判不用开定时。','Describe the content you want. Scheduled reviews require discovery and tracking. Trials run independently.')),list)
         for(const [id,p] of Object.entries(social)){
@@ -424,6 +434,15 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               }
               if(!state.report)throw Error(state.error||statuses.timeout)
               output.textContent=reportText(state.report)
+              if(['modelFailed','needsModel','invalidResponse'].includes(state.report.status))
+                output.append(action(t('检查模型设置','Check model settings'),configureModel))
+              if(state.report.status==='offline')output.append(action(t('检查浏览器设置','Check browser settings'),()=>{
+                const port=social[task.platform].port
+                selectPage(2)
+                port.closest('details').open=true
+                port.focus({preventScroll:true})
+                port.scrollIntoView({block:'center'})
+              }))
               for(const card of state.cards||[]){
                 const link=el('a',card.title+' ↗')
                 const href=new URL(card.sources[0])

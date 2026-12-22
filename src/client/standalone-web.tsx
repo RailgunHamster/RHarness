@@ -948,9 +948,6 @@ function WorkerNodesModal({
     onClose={onClose}
     title={lang === 'zh' ? '节点与连接' : 'Nodes and connections'}
     closeLabel={lang === 'zh' ? '关闭' : 'Close'}
-    description={lang === 'zh'
-      ? '结合 RHFiles 公钥签名设备组与 RHRemote 多路径寻址：每台节点同时保存「局域网 IP + 不变机器名 + Tailscale 固定域名 (机器名.xxx.ts.net) + Tailscale IP」，局域网 IP 变化时自动按序无缝回退。'
-      : 'Stores LAN IP, invariant hostname, Tailscale MagicDNS FQDN, and Tailscale IP for every node with automatic failover.'}
   >
     <div className="dt-form">
       {error && <p className="dt-error" role="status">{error}</p>}

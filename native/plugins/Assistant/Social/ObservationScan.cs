@@ -94,7 +94,11 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             ["count"]=0,["reviewed"]=0,["accepted"]=0,["depth"]=(string)task["depth"]! };
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(88));
-        try { report["status"]=await Assess(task,cfg,state,context,budget,at,report,timeout.Token); }
+        try {
+            var status=await Assess(task,cfg,state,context,budget,at,report,timeout.Token);
+            report["status"]=status;
+            if(status=="offline")report["browserPort"]=(int)cfg["social"]![(string)task["platform"]!]!["port"]!;
+        }
         catch (BrowserPaused) { report["status"]="paused"; }
         catch (Exception e) when (!ct.IsCancellationRequested && e is not OutOfMemoryException &&
             (timeout.IsCancellationRequested || e is OperationCanceledException)) { report["status"]="timeout"; }
@@ -130,6 +134,8 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         {
             if (queries.Length==0)
             {
+                // Avoid sending the goal to a model when there is no browser to run the search.
+                if(await BrowserReader.DebuggerEndpoint((int)settings["port"]!,ct)==null)return "offline";
                 var plan=await Ask(Plan,new {goal,previousSearches=prior?["queries"],priorMatches=(int?)prior?["accepted"]},ct);
                 queries=Rows(plan,"queries",3).Select(r=>r.Str()?.Trim()??"")
                     .Where(q=>Safe(q,48) && q.Length>=2 && !q.Contains(goal,StringComparison.OrdinalIgnoreCase) &&
