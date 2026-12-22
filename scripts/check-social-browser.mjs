@@ -219,6 +219,10 @@ try {
   await page.getByRole('button',{name:'＋ 新建搜集任务'}).click()
   await page.getByLabel('观察目标').last().fill('希望找到真实电池寿命的对比')
   await page.getByLabel('筛选说明').last().fill('Only comparisons')
+  await page.getByRole('button',{name:'设置模型',exact:true}).click()
+  assert.ok(await page.getByLabel('主动发现模型').evaluate(n=>document.activeElement===n))
+  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  assert.equal(await page.getByLabel('观察目标').last().inputValue(),'希望找到真实电池寿命的对比')
   await page.getByRole('button',{name:'保存设置'}).click()
   await page.getByRole('status').filter({hasText:'已保存'}).waitFor({timeout:5000})
   assert.equal((await call('settings')).sources.tasks.at(-1).brief,'Only comparisons')
@@ -330,6 +334,28 @@ try {
   assert.ok((await answer.locator('a').getAttribute('href')).endsWith('?t=83'))
   assert.equal((await call('settings')).enabled,false)
   console.log('Passed semantic review, covers, precise subtitles, evidence rejection, opt-in detail budget, trial isolation and one-off scheduling')
+  const countBefore=phases.length
+  const offline=createHttpServer((_req,res)=>res.writeHead(404).end())
+  offline.listen(0,'127.0.0.1')
+  await once(offline,'listening')
+  try {
+    const cfg=await call('settings')
+    const otherPort=offline.address().port
+    cfg.sources.social.bilibili.port=otherPort
+    const saved=await call('configure',{revision:cfg.revision,sources:cfg.sources})
+    await page.getByRole('button',{name:'关闭',exact:true}).first().click()
+    await page.locator('rh-discovery > button').click()
+    await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+    await page.getByRole('button',{name:'试判一次',exact:true}).click()
+    const fix=page.getByRole('button',{name:'检查浏览器设置'})
+    await fix.waitFor({timeout:10000})
+    assert.ok((await answer.innerText()).includes(String(otherPort)))
+    await fix.click()
+    assert.equal(await page.locator('dialog :focus').inputValue(),String(otherPort))
+    assert.equal(phases.length,countBefore)
+    assert.equal((await call('settings')).revision,saved.revision)
+    console.log('Offline browser detected before model calls, both settings shortcuts verified')
+  } finally {offline.close()}
 } finally {
   model.close()
   child.stdin.end()

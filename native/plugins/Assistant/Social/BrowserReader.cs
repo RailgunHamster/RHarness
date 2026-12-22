@@ -54,6 +54,19 @@ internal sealed class BrowserReader : IDisposable
         }
     }
 
+    internal static async Task<Uri?> DebuggerEndpoint(int port,CancellationToken token)
+    {
+        try
+        {
+            var version = await Local.GetFromJsonAsync<JsonElement>($"http://127.0.0.1:{port}/json/version", token);
+            return Uri.TryCreate(version.Text("webSocketDebuggerUrl"), UriKind.Absolute, out var ws) &&
+                ws.Scheme == "ws" && ws.Host == "127.0.0.1" && ws.Port == port && ws.UserInfo == "" &&
+                ws.AbsolutePath.StartsWith("/devtools/browser/",StringComparison.Ordinal) ? ws : null;
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
+        { return null; }
+    }
+
     internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel, bool audio = false)
     {
         if (guest && mode == "following") return new("login", []);
@@ -65,10 +78,8 @@ internal sealed class BrowserReader : IDisposable
         var error = "offline";
         try
         {
-            var version = await Local.GetFromJsonAsync<JsonElement>(endpoint + "/json/version", token);
-            if (!Uri.TryCreate(version.Text("webSocketDebuggerUrl"), UriKind.Absolute, out var ws) ||
-                ws.Scheme != "ws" || ws.Host != "127.0.0.1" || ws.Port != port || ws.UserInfo != "" || !ws.AbsolutePath.StartsWith("/devtools/browser/"))
-                return new("offline", []);
+            var ws = await DebuggerEndpoint(port, token);
+            if (ws == null) return new("offline", []);
             socket.Options.Proxy = null;
             await socket.ConnectAsync(ws, token);
             error = "browser";
