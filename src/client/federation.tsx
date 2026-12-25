@@ -270,7 +270,8 @@ const phases = {
   error: ['审计异常', 'Review failed', 'danger'],
 } as const
 
-const FED_NAV_STORAGE_KEY = 'rharness:federation:nav-v1'
+const FED_NAV_STORAGE_KEY = 'rharness:federation:nav-v2'
+const FED_NAV_LEGACY_KEY = 'rharness:federation:nav-v1'
 interface PersistedFederationNav {
   section?: Section
   id?: string
@@ -285,9 +286,22 @@ function readPersistedNav(): PersistedFederationNav {
   if (typeof window === 'undefined') return {}
   try {
     const raw = window.localStorage.getItem(FED_NAV_STORAGE_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw) as PersistedFederationNav
-    return parsed && typeof parsed === 'object' ? parsed : {}
+    if (raw) {
+      const parsed = JSON.parse(raw) as PersistedFederationNav
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    }
+    const legacyRaw = window.localStorage.getItem(FED_NAV_LEGACY_KEY)
+    if (!legacyRaw) return {}
+    const legacy = JSON.parse(legacyRaw) as PersistedFederationNav
+    if (!legacy || typeof legacy !== 'object') return {}
+    return {
+      section: legacy.section,
+      id: legacy.id,
+      spaceId: legacy.spaceId,
+      pane: legacy.pane,
+      deviceFilter: legacy.deviceFilter,
+      runtimeFilter: legacy.runtimeFilter,
+    }
   } catch {
     return {}
   }
@@ -295,6 +309,68 @@ function readPersistedNav(): PersistedFederationNav {
 function writePersistedNav(nav: PersistedFederationNav): void {
   if (typeof window === 'undefined') return
   try { window.localStorage.setItem(FED_NAV_STORAGE_KEY, JSON.stringify(nav)) } catch {}
+}
+
+type ActionMenuItem = {
+  label: string
+  onClick: () => void
+  disabled?: boolean
+  danger?: boolean
+  sep?: boolean
+}
+
+function ActionMenu({ label, items }: { label: string; items: ActionMenuItem[] }) {
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+  return (
+    <div className="rf-menu-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="dt-btn dt-btn-ghost dt-btn-sm rf-menu-trigger"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={label}
+        onClick={() => setOpen(v => !v)}
+      >
+        ⋯
+      </button>
+      {open && (
+        <div className="rf-menu-popover" role="menu" aria-label={label}>
+          {items.map((item, idx) => (
+            <div key={`${item.label}-${idx}`}>
+              {item.sep && <div className="rf-menu-sep" role="separator" />}
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-menu-item"
+                data-danger={item.danger ? 'true' : undefined}
+                disabled={item.disabled}
+                onClick={() => { setOpen(false); item.onClick() }}
+              >
+                {item.label}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
 }
 
 // Each endpoint returns a complete snapshot. Never append a partial reply or let a slow
@@ -1413,7 +1489,7 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
         <div className="rf-history-nav-wrap" ref={navRef}>
           <Button
             size="sm"
-            variant="outline"
+            variant="ghost"
             aria-expanded={navOpen}
             disabled={!userTurns.length}
             onClick={() => setNavOpen(v => !v)}
@@ -1733,25 +1809,25 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
         {b.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发审计。' : 'Only a final [RH:DELIVER] line triggers review.'}</p>}
         {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
-        <Button variant="outline" size="sm" disabled={disabled} icon={<Icon name="settings" />} onClick={() => {
-          setPrompt(b.prompt)
-          setFocus(b.focus ?? '')
-          setAuto(b.auto)
-          setLimits({
-            maxReworks: b.maxReworks,
-            unlimitedReworks: Boolean(b.unlimitedReworks),
-            maxDurationMinutes: b.maxDurationMinutes ?? 0,
-            maxNoProgressRounds: b.maxNoProgressRounds ?? 0,
-            stopCondition: b.stopCondition ?? '',
-          })
-          setEditing(b.auditor)
-        }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
         <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(b.phase)} onClick={() => void act('submit')}>
           {zh ? '提交验收' : 'Submit for review'}</Button>
-        <div className="rf-row">
-          <Button size="sm" disabled={disabled} icon={<Icon name={b.phase === 'paused' ? 'play' : 'pause'} />} onClick={() => void act(b.phase === 'paused' ? 'resume' : 'pause')}>
+        <div className="rf-audit-subactions">
+          <Button variant="ghost" size="sm" disabled={disabled} icon={<Icon name="settings" />} onClick={() => {
+            setPrompt(b.prompt)
+            setFocus(b.focus ?? '')
+            setAuto(b.auto)
+            setLimits({
+              maxReworks: b.maxReworks,
+              unlimitedReworks: Boolean(b.unlimitedReworks),
+              maxDurationMinutes: b.maxDurationMinutes ?? 0,
+              maxNoProgressRounds: b.maxNoProgressRounds ?? 0,
+              stopCondition: b.stopCondition ?? '',
+            })
+            setEditing(b.auditor)
+          }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
+          <Button variant="ghost" size="sm" disabled={disabled} icon={<Icon name={b.phase === 'paused' ? 'play' : 'pause'} />} onClick={() => void act(b.phase === 'paused' ? 'resume' : 'pause')}>
             {b.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}</Button>
-          <Button size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b.auditor)}>{zh ? '解除绑定' : 'Unbind'}</Button>
+          <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b.auditor)}>{zh ? '解除绑定' : 'Unbind'}</Button>
         </div>
         <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
         {b.log.length ? <ol className="rf-log">{[...b.log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
@@ -2001,6 +2077,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const [backlogPriority, setBacklogPriority] = useState<'high' | 'normal' | 'low'>('normal')
   const [backlogTrackId, setBacklogTrackId] = useState('')
   const [editingRules, setEditingRules] = useState(false)
+  const [drawerTab, setDrawerTab] = useState<'rules' | 'roles'>('rules')
   const [spaceAuto, setSpaceAuto] = useState(true)
   const [spaceLimits, setSpaceLimits] = useState<ReworkLimitsValue>({
     maxReworks: 2,
@@ -2076,6 +2153,15 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
   const tracks = space?.tracks ?? []
   const sharedRoles = (space?.participants ?? []).filter(p => p.role !== 'executor' && p.role !== 'auditor')
+  const showBootstrapBox = Boolean(
+    space && (
+      space.iterationConfig?.enabled ||
+      editingBootstrap ||
+      space.lastVisualQa ||
+      (space.backlog?.length ?? 0) > 0 ||
+      qaNotice
+    ),
+  )
   const spaceStats = (() => {
     const approved = tracks.filter(t => t.phase === 'approved').length
     const asked = tracks.filter(t => t.phase === 'asked').length
@@ -2136,20 +2222,44 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             <Button size="sm" variant="primary" icon={<Icon name="plus" />} disabled={busy} onClick={() => setAddingTrack(true)}>
               {zh ? '新增任务线' : 'Add track'}
             </Button>
-            <Button size="sm" variant="outline" disabled={busy || runningQa} onClick={() => void runPreviewQa()}>
-              {runningQa ? (zh ? '巡检中…' : 'Checking…') : (zh ? '🧪 预览回归' : '🧪 Preview QA')}
-            </Button>
-            <Button size="sm" variant="outline" disabled={busy || space.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit' })}>
-              {tracks.length > 1 ? (zh ? '全部验收' : 'Review all') : (zh ? '提交验收' : 'Submit review')}
-            </Button>
-            <Button size="sm" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: space.phase === 'paused' ? 'resume' : 'pause' })}>
-              {space.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}
-            </Button>
-            <Button size="sm" disabled={busy} onClick={() => { void runAction({ spaceId: space.id, action: 'delete' }).then(ok => { if (ok) setActiveSpaceId('') }) }}>
-              {zh ? '删除' : 'Delete'}
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => setSidebarOpen(!sidebarOpen)}>
-              {sidebarOpen ? (zh ? '收起侧栏 ▸' : 'Hide info ▸') : (zh ? '◂ 全局约束与公共角色' : '◂ Goal & roles')}
+            <ActionMenu
+              label={zh ? '空间操作' : 'Space actions'}
+              items={[
+                {
+                  label: tracks.length > 1 ? (zh ? '全部提交验收' : 'Review all tracks') : (zh ? '提交验收' : 'Submit review'),
+                  disabled: busy || space.phase === 'paused',
+                  onClick: () => void runAction({ spaceId: space.id, action: 'submit' }),
+                },
+                {
+                  label: runningQa ? (zh ? '预览巡检中…' : 'Checking preview…') : (zh ? `运行 ${space.iterationConfig?.previewPort ?? 4319} 预览回归` : 'Run preview QA'),
+                  disabled: busy || runningQa,
+                  onClick: () => void runPreviewQa(),
+                },
+                {
+                  label: zh ? '全员发协议卡' : 'Send protocol cards',
+                  disabled: busy,
+                  onClick: () => void runAction({ spaceId: space.id, action: 'inject_protocol' }),
+                },
+                {
+                  label: zh ? '自举迭代设置' : 'Self-bootstrap settings',
+                  onClick: openBootstrapEditor,
+                },
+                {
+                  sep: true,
+                  label: space.phase === 'paused' ? (zh ? '恢复空间' : 'Resume space') : (zh ? '暂停空间' : 'Pause space'),
+                  disabled: busy,
+                  onClick: () => void runAction({ spaceId: space.id, action: space.phase === 'paused' ? 'resume' : 'pause' }),
+                },
+                {
+                  label: zh ? '删除空间' : 'Delete space',
+                  danger: true,
+                  disabled: busy,
+                  onClick: () => { void runAction({ spaceId: space.id, action: 'delete' }).then(ok => { if (ok) setActiveSpaceId('') }) },
+                },
+              ]}
+            />
+            <Button size="sm" variant="ghost" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(!sidebarOpen)}>
+              {sidebarOpen ? (zh ? '收起 ▸' : 'Hide ▸') : (zh ? '侧栏' : 'Details')}
             </Button>
           </div>
         </header>
@@ -2289,44 +2399,60 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                     </div>
                   </details>
 
-                  <div className="rf-row" style={{ flexWrap: 'wrap', borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+                  <div className="rf-row" style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
                     <div className="rf-chips">
-                      <Button size="sm" variant="primary" disabled={busy || tr.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit', trackId: tr.id })}>
+                      <Button size="sm" variant={tr.phase === 'approved' ? 'outline' : 'primary'} disabled={busy || tr.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit', trackId: tr.id })}>
                         {zh ? '提交验收' : 'Submit'}
-                      </Button>
-                      <Button size="sm" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: tr.phase === 'paused' ? 'resume' : 'pause', trackId: tr.id })}>
-                        {tr.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}
-                      </Button>
-                      <Button size="sm" variant="outline" disabled={busy} title={zh ? '向该任务线执行者与审计员发送角色协议卡' : 'Inject role protocol card'}
-                        onClick={() => void runAction({ spaceId: space.id, action: 'inject_protocol', trackId: tr.id })}>
-                        📋 {zh ? '协议卡' : 'Protocol'}
-                      </Button>
-                      <Button size="sm" variant="outline" disabled={busy || runningQa} title={zh ? '用该任务线目录启动 4319 隔离预览并跑真实浏览器视觉回归' : 'Run isolated preview QA for this track'}
-                        onClick={() => void runPreviewQa(tr.id)}>
-                        🧪 {zh ? '预览' : 'Preview'}
                       </Button>
                       <Button size="sm" variant={tr.phase === 'approved' ? 'primary' : 'outline'} disabled={busy} title={zh ? '预检并把该任务线 Worktree 分支安全合入 main、跑校验并发布到集群 4318' : 'Merge worktree branch to main & publish'}
                         onClick={() => setMergingTrack(tr)}>
                         🚀 {zh ? '合入并发布' : 'Merge & Publish'}
                       </Button>
-                      {sharedRoles[0] && (
-                        <Button size="sm" variant="outline" disabled={busy} title={zh ? `邀请 ${sharedRoles[0].name} 聚焦诊断此任务线` : 'Consult shared role'}
-                          onClick={() => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: sharedRoles[0]!.sessionRef, trackId: tr.id })}>
-                          ⚡ {sharedRoles[0].name}
-                        </Button>
-                      )}
                     </div>
-                    <div className="rf-actions">
-                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditingTrack(tr)}>{zh ? '编辑' : 'Edit'}</Button>
-                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'remove_track', trackId: tr.id })}>{zh ? '移出' : 'Remove'}</Button>
-                    </div>
+                    <ActionMenu
+                      label={zh ? '任务线操作' : 'Track actions'}
+                      items={[
+                        {
+                          label: tr.phase === 'paused' ? (zh ? '恢复任务线' : 'Resume track') : (zh ? '暂停任务线' : 'Pause track'),
+                          disabled: busy,
+                          onClick: () => void runAction({ spaceId: space.id, action: tr.phase === 'paused' ? 'resume' : 'pause', trackId: tr.id }),
+                        },
+                        {
+                          label: zh ? '运行 4319 预览回归' : 'Preview QA (4319)',
+                          disabled: busy || runningQa,
+                          onClick: () => void runPreviewQa(tr.id),
+                        },
+                        {
+                          label: zh ? '发送角色协议卡' : 'Send protocol card',
+                          disabled: busy,
+                          onClick: () => void runAction({ spaceId: space.id, action: 'inject_protocol', trackId: tr.id }),
+                        },
+                        ...(sharedRoles[0] ? [{
+                          label: zh ? `请 ${sharedRoles[0].name} 诊断` : `Consult ${sharedRoles[0].name}`,
+                          disabled: busy,
+                          onClick: () => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: sharedRoles[0]!.sessionRef, trackId: tr.id }),
+                        }] : []),
+                        {
+                          sep: true,
+                          label: zh ? '编辑任务线' : 'Edit track',
+                          disabled: busy,
+                          onClick: () => setEditingTrack(tr),
+                        },
+                        {
+                          label: zh ? '移出任务线' : 'Remove track',
+                          danger: true,
+                          disabled: busy,
+                          onClick: () => void runAction({ spaceId: space.id, action: 'remove_track', trackId: tr.id }),
+                        },
+                      ]}
+                    />
                   </div>
                 </div>
               })}
             </div>
           )}
 
-          <div className="rf-bootstrap-box" data-enabled={space.iterationConfig?.enabled ? 'true' : 'false'}>
+          {showBootstrapBox && <div className="rf-bootstrap-box" data-enabled={space.iterationConfig?.enabled ? 'true' : 'false'}>
             <div className="rf-row" style={{ flexWrap: 'wrap' }}>
               <div className="rf-chips">
                 <strong>🔄 {zh ? '自举迭代与视觉回归门禁' : 'Self-bootstrap & Visual QA'}</strong>
@@ -2465,7 +2591,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                 )}
               </div>
             </details>
-          </div>
+          </div>}
 
           <div className="rf-events-box">
             <strong>{zh ? `空间正式协作动态 (${space.events.length})` : `Collaboration timeline (${space.events.length})`}</strong>
@@ -2511,110 +2637,121 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     <aside className="rf-audit">
       <h2><Icon name="shield" />{zh ? '全局约束与公共角色' : 'Global Rules & Roles'}</h2>
       {!space ? <p>{zh ? '选择或创建一个协作空间后，可在此管理空间总目标、全局约束与跨任务线公共角色。' : 'Select or create a space to manage shared goals, global criteria, and shared roles.'}</p> : <div className="rf-form">
-        <div className="rf-card">
-          <small>{zh ? '空间总目标' : 'Space goal'}</small>
-          <p style={{ color: 'var(--ink)', marginTop: 4 }}>{space.goal}</p>
-        </div>
-        <div>
-          <strong style={{ fontSize: 13 }}>{zh ? '空间全局约束（全部任务线继承）' : 'Global criteria (all tracks inherit)'}</strong>
-          <ul className="rf-criteria" style={{ marginTop: 8 }}>
-            {space.criteria.map(c => <li key={c.id} data-status={c.status}>
-              <button type="button" title={zh ? '切换状态' : 'Cycle status'} onClick={() => {
-                const next = c.status === 'pending' ? 'met' : c.status === 'met' ? 'waived' : 'pending'
-                void runAction({ spaceId: space.id, action: 'update_criterion', criterionId: c.id, status: next })
-              }}>{c.status === 'met' ? '✓' : c.status === 'waived' ? '⊘' : '○'}</button>
-              <div style={{ flex: 1 }}>
-                <span>{c.text}</span>
-                <div><small>{c.source}</small></div>
-              </div>
-              <button type="button" onClick={() => void runAction({ spaceId: space.id, action: 'remove_criterion', criterionId: c.id })}>×</button>
-            </li>)}
-          </ul>
-          <div className="rf-row" style={{ marginTop: 8 }}>
-            <Input placeholder={zh ? '新增全局约束…' : 'Add global criterion…'} value={newCriterion} onChange={e => setNewCriterion(e.target.value)} />
-            <Button size="sm" disabled={busy || !newCriterion.trim()} onClick={async () => {
-              if (await runAction({ spaceId: space.id, action: 'add_criterion', text: newCriterion.trim() })) setNewCriterion('')
-            }}>{zh ? '添加' : 'Add'}</Button>
+        <SegmentedControl<'rules' | 'roles'>
+          label={zh ? '空间侧栏面板' : 'Space drawer section'}
+          value={drawerTab}
+          onChange={setDrawerTab}
+          options={[
+            { value: 'rules', label: zh ? '约束与规则' : 'Rules' },
+            { value: 'roles', label: zh ? `公共角色 (${sharedRoles.length})` : `Roles (${sharedRoles.length})` },
+          ]}
+        />
+        {drawerTab === 'rules' ? <>
+          <div className="rf-card">
+            <small>{zh ? '空间总目标' : 'Space goal'}</small>
+            <p style={{ color: 'var(--ink)', marginTop: 4 }}>{space.goal}</p>
           </div>
-        </div>
-        <div className="rf-card">
-          <div className="rf-row">
-            <small>{zh ? '默认返工与熔断规则' : 'Default rework & stop rules'}</small>
-            {!editingRules && <Button size="sm" variant="outline" onClick={openRulesEditor}>{zh ? '编辑规则' : 'Edit'}</Button>}
-          </div>
-          {!editingRules ? (
-            <p style={{ color: 'var(--ink)', marginTop: 4 }}>
-              {space.rules.autoReview ? `${zh ? '自动审计' : 'Auto review'} · ${formatReworkLimits(space.rules, zh)}` : (zh ? '仅手动验收' : 'Manual review')}
-              {space.rules.stopCondition ? `（${space.rules.stopCondition}）` : ''}
-            </p>
-          ) : (
-            <div className="rf-form" style={{ marginTop: 8 }}>
-              <div className="rf-row"><strong>{zh ? '自动审计' : 'Auto review'}</strong><Switch label="auto" checked={spaceAuto} onChange={setSpaceAuto} /></div>
-              {spaceAuto && <ReworkLimitsEditor value={spaceLimits} onChange={setSpaceLimits} zh={zh} />}
-              <div className="rf-row">
-                <Button size="sm" variant="primary" disabled={busy} onClick={async () => {
-                  const ok = await runAction({
-                    spaceId: space.id,
-                    action: 'update_rules',
-                    rules: {
-                      autoReview: spaceAuto,
-                      maxReworks: spaceLimits.maxReworks,
-                      unlimitedReworks: spaceLimits.unlimitedReworks,
-                      maxDurationMinutes: spaceLimits.maxDurationMinutes,
-                      maxNoProgressRounds: spaceLimits.maxNoProgressRounds,
-                      stopCondition: spaceLimits.stopCondition.trim(),
-                    },
-                  })
-                  if (ok) setEditingRules(false)
-                }}>{zh ? '保存规则' : 'Save'}</Button>
-                <Button size="sm" onClick={() => setEditingRules(false)}>{zh ? '取消' : 'Cancel'}</Button>
-              </div>
-            </div>
-          )}
-        </div>
-        <strong className="rf-log-head">{zh ? '空间公共角色（跨任务线统筹）' : 'Shared space roles'}</strong>
-        {!sharedRoles.length && <p>{zh ? '可添加架构师/设计师、协调员、顾问或助理，横跨空间内全部任务线协助把关。' : 'Add shared roles across all tracks in this space.'}</p>}
-        {sharedRoles.map(p => {
-          const consultLabel = ROLE_CONSULT_LABELS[p.role]
-          return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
-            <div className="rf-participant-meta">
-              <strong>{p.name}</strong>
-              <div className="rf-chips">
-                <span className="rf-badge" data-rt={p.runtime}>{RUNTIME_LABELS[p.runtime]}</span>
-                <span className="rf-badge">{ROLE_LABELS[p.role][zh ? 0 : 1]}</span>
-                <small>{p.deviceName}</small>
-              </div>
-            </div>
-            <div className="rf-actions">
-              {consultLabel && (
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: p.sessionRef })}>
-                  {consultLabel[zh ? 0 : 1]}
-                </Button>
-              )}
-              <Button size="sm" variant="outline" onClick={() => openChat(p.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
-              <Button size="sm" onClick={() => void runAction({ spaceId: space.id, action: 'remove_participant', sessionRef: p.sessionRef })}>×</Button>
+          <div>
+            <strong style={{ fontSize: 13 }}>{zh ? '空间全局约束（全部任务线继承）' : 'Global criteria (all tracks inherit)'}</strong>
+            <ul className="rf-criteria" style={{ marginTop: 8 }}>
+              {space.criteria.map(c => <li key={c.id} data-status={c.status}>
+                <button type="button" title={zh ? '切换状态' : 'Cycle status'} onClick={() => {
+                  const next = c.status === 'pending' ? 'met' : c.status === 'met' ? 'waived' : 'pending'
+                  void runAction({ spaceId: space.id, action: 'update_criterion', criterionId: c.id, status: next })
+                }}>{c.status === 'met' ? '✓' : c.status === 'waived' ? '⊘' : '○'}</button>
+                <div style={{ flex: 1 }}>
+                  <span>{c.text}</span>
+                  <div><small>{c.source}</small></div>
+                </div>
+                <button type="button" onClick={() => void runAction({ spaceId: space.id, action: 'remove_criterion', criterionId: c.id })}>×</button>
+              </li>)}
+            </ul>
+            <div className="rf-row" style={{ marginTop: 8 }}>
+              <Input placeholder={zh ? '新增全局约束…' : 'Add global criterion…'} value={newCriterion} onChange={e => setNewCriterion(e.target.value)} />
+              <Button size="sm" disabled={busy || !newCriterion.trim()} onClick={async () => {
+                if (await runAction({ spaceId: space.id, action: 'add_criterion', text: newCriterion.trim() })) setNewCriterion('')
+              }}>{zh ? '添加' : 'Add'}</Button>
             </div>
           </div>
-        })}
-        <div className="rf-form">
-          <select value={addRole} onChange={e => setAddRole(e.target.value as AgentRole)}>
-            {(['designer', 'coordinator', 'advisor', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
-          </select>
-          <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
-          <div className="rf-select-with-new">
+          <div className="rf-card">
+            <div className="rf-row">
+              <small>{zh ? '默认返工与熔断规则' : 'Default rework & stop rules'}</small>
+              {!editingRules && <Button size="sm" variant="outline" onClick={openRulesEditor}>{zh ? '编辑规则' : 'Edit'}</Button>}
+            </div>
+            {!editingRules ? (
+              <p style={{ color: 'var(--ink)', marginTop: 4 }}>
+                {space.rules.autoReview ? `${zh ? '自动审计' : 'Auto review'} · ${formatReworkLimits(space.rules, zh)}` : (zh ? '仅手动验收' : 'Manual review')}
+                {space.rules.stopCondition ? `（${space.rules.stopCondition}）` : ''}
+              </p>
+            ) : (
+              <div className="rf-form" style={{ marginTop: 8 }}>
+                <div className="rf-row"><strong>{zh ? '自动审计' : 'Auto review'}</strong><Switch label="auto" checked={spaceAuto} onChange={setSpaceAuto} /></div>
+                {spaceAuto && <ReworkLimitsEditor value={spaceLimits} onChange={setSpaceLimits} zh={zh} />}
+                <div className="rf-row">
+                  <Button size="sm" variant="primary" disabled={busy} onClick={async () => {
+                    const ok = await runAction({
+                      spaceId: space.id,
+                      action: 'update_rules',
+                      rules: {
+                        autoReview: spaceAuto,
+                        maxReworks: spaceLimits.maxReworks,
+                        unlimitedReworks: spaceLimits.unlimitedReworks,
+                        maxDurationMinutes: spaceLimits.maxDurationMinutes,
+                        maxNoProgressRounds: spaceLimits.maxNoProgressRounds,
+                        stopCondition: spaceLimits.stopCondition.trim(),
+                      },
+                    })
+                    if (ok) setEditingRules(false)
+                  }}>{zh ? '保存规则' : 'Save'}</Button>
+                  <Button size="sm" onClick={() => setEditingRules(false)}>{zh ? '取消' : 'Cancel'}</Button>
+                </div>
+              </div>
+            )}
+          </div>
+        </> : <>
+          {!sharedRoles.length && <p>{zh ? '可添加架构师/设计师、协调员、顾问或助理，横跨空间内全部任务线协助把关。' : 'Add shared roles across all tracks in this space.'}</p>}
+          {sharedRoles.map(p => {
+            const consultLabel = ROLE_CONSULT_LABELS[p.role]
+            return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+              <div className="rf-participant-meta">
+                <strong>{p.name}</strong>
+                <div className="rf-chips">
+                  <span className="rf-badge" data-rt={p.runtime}>{RUNTIME_LABELS[p.runtime]}</span>
+                  <span className="rf-badge">{ROLE_LABELS[p.role][zh ? 0 : 1]}</span>
+                  <small>{p.deviceName}</small>
+                </div>
+              </div>
+              <div className="rf-actions">
+                {consultLabel && (
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: p.sessionRef })}>
+                    {consultLabel[zh ? 0 : 1]}
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" onClick={() => openChat(p.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
+                <Button size="sm" onClick={() => void runAction({ spaceId: space.id, action: 'remove_participant', sessionRef: p.sessionRef })}>×</Button>
+              </div>
+            </div>
+          })}
+          <div className="rf-form">
+            <select value={addRole} onChange={e => setAddRole(e.target.value as AgentRole)}>
+              {(['designer', 'coordinator', 'advisor', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
+            </select>
+            <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
             <select value={addRef} onChange={e => setAddRef(e.target.value)}>
-              <option value="">{zh ? '添加公共角色会话…' : 'Add shared role session…'}</option>
+              <option value="">{zh ? '选择要加入的会话…' : 'Select a session to add…'}</option>
               {index.sessions.filter(s => !sharedRoles.some(p => p.sessionRef === s.id)).map(s =>
                 <option key={s.id} value={s.id}>{`${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}`}</option>)}
             </select>
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setCreatingMember(true)}>
-              {zh ? '＋ 新建并加入' : '+ New'}
-            </Button>
+            <div className="rf-row">
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setCreatingMember(true)}>
+                {zh ? '＋ 新建并加入' : '+ New'}
+              </Button>
+              <Button size="sm" variant="primary" disabled={busy || !addRef} onClick={async () => {
+                if (await runAction({ spaceId: space.id, action: 'add_participant', sessionRef: addRef, role: addRole })) setAddRef('')
+              }}>{zh ? '加入空间' : 'Add to space'}</Button>
+            </div>
           </div>
-          <Button size="sm" disabled={busy || !addRef} onClick={async () => {
-            if (await runAction({ spaceId: space.id, action: 'add_participant', sessionRef: addRef, role: addRole })) setAddRef('')
-          }}>{zh ? '加入空间' : 'Add to space'}</Button>
-        </div>
+        </>}
       </div>}
     </aside>
 
@@ -2852,7 +2989,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [deviceFilter, setDeviceFilter] = useState(persisted.deviceFilter ?? '')
   const [runtimeFilter, setRuntimeFilter] = useState(persisted.runtimeFilter ?? '')
   const [auditOpen, setAuditOpen] = useState(persisted.auditOpen ?? false)
-  const [spaceSidebarOpen, setSpaceSidebarOpen] = useState(persisted.spaceSidebarOpen ?? true)
+  const [spaceSidebarOpen, setSpaceSidebarOpen] = useState(persisted.spaceSidebarOpen ?? false)
   const [pane, setPane] = useState<Pane>(hashSession || memory?.id || persisted.id ? 'chat' : (persisted.pane ?? 'sessions'))
   const [creating, setCreating] = useState(false)
   const [refresh, setRefresh] = useState(0), [paused, setPaused] = useState(memory?.paused ?? false)
@@ -2949,7 +3086,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       />
       <div className="rf-topbar-meta">
         {index?.devices && <small>{zh ? `设备组 ${index.devices.filter(d => d.online).length}/${index.devices.length} 在线` : `${index.devices.filter(d => d.online).length}/${index.devices.length} devices online`}</small>}
-        {index?.mcp?.enabled && <Button size="sm" variant="outline" onClick={() => setSection('agents')}>MCP ✓</Button>}
+        {index?.mcp?.enabled && <Button size="sm" variant="ghost" onClick={() => setSection('agents')}>MCP ✓</Button>}
       </div>
     </div>
 
@@ -3026,26 +3163,28 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 </h2>
                 <small title={active?.cwd}>{[active?.deviceName, active?.model, active?.cwd].filter(Boolean).join(' · ')}</small>
               </div>
-              {view && <Tag tone={view.running ? 'info' : 'neutral'}>{viewStale || error ? (zh ? '历史快照' : 'Snapshot') : view.running ? (zh ? '运行中' : 'Running') : view.pending.length ? (zh ? '有待办' : 'Pending') : view.lastEnd && view.lastEnd !== 'completed' ? (zh ? '未完成' : 'Incomplete') : (zh ? '等待输入' : 'Ready')}</Tag>}
+              {view && (viewStale || error || view.running || view.pending.length > 0 || (view.lastEnd && view.lastEnd !== 'completed')) && (
+                <Tag tone={view.running ? 'info' : 'neutral'}>{viewStale || error ? (zh ? '历史快照' : 'Snapshot') : view.running ? (zh ? '运行中' : 'Running') : view.pending.length ? (zh ? '有待办' : 'Pending') : (zh ? '未完成' : 'Incomplete')}</Tag>
+              )}
               {url && /^(?:https?:\/\/|codex:\/\/)/i.test(url)
                 ? <a href={url} target="_blank" rel="noopener noreferrer"><Icon name="external" size={14} />{zh ? `打开 ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}` : `Open ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}`}</a>
                 : active?.nativeHint ? <small>{active.nativeHint}</small> : null}
               <Button
                 size="sm"
-                variant={decision ? 'primary' : 'outline'}
+                variant={decision ? 'primary' : 'ghost'}
                 aria-expanded={auditOpen}
                 aria-label={zh ? '展开或收起协作面板' : 'Toggle collaboration panel'}
                 onClick={() => setAuditOpen(v => !v)}
               >
                 <Icon name="shield" size={14} />
                 {auditOpen
-                  ? (zh ? '收起协作 ▸' : 'Hide review ▸')
-                  : (zh ? `◂ 协作${decision ? ' · 待拍板' : index?.bindings.some(b => b.executor === id || b.auditor === id) ? ' · 已绑定' : ''}` : `◂ Review${decision ? ' •' : ''}`)}
+                  ? (zh ? '收起 ▸' : 'Hide ▸')
+                  : (zh ? `协作${decision ? ' •' : index?.bindings.some(b => b.executor === id || b.auditor === id) ? ' · 已绑' : ''}` : `Review${decision ? ' •' : ''}`)}
               </Button>
             </header>
             {view ? <History key={id} view={view} lang={lang} /> : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
             <form className="rf-compose" onSubmit={e => { e.preventDefault(); void send() }}>
-              <textarea rows={3} aria-label={zh ? '回复' : 'Reply'} placeholder={zh ? '发送消息，Shift + Enter 换行' : 'Message · Shift + Enter for a new line'}
+              <textarea rows={2} aria-label={zh ? '回复' : 'Reply'} placeholder={zh ? '发送消息，Shift + Enter 换行' : 'Message · Shift + Enter for a new line'}
                 value={draft} readOnly={busy} onChange={e => setDraft(e.target.value)} onKeyDown={e => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void send() }
                 }} />

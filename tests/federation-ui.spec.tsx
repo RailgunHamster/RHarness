@@ -380,6 +380,9 @@ it('supports flexible rework budgets (>5, unlimited, time limit, stop condition)
   await mount()
   const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
   await act(async () => { spacesTab.click() })
+  // Right sidebar defaults to collapsed for a clean content-first layout; expand to inspect rules.
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('false')
+  await act(async () => { button('侧栏').click() })
   expect(host.textContent).toContain('最多 12 次')
   expect(host.textContent).toContain('限 45 分钟')
   expect(host.textContent).toContain('同错 2 轮熔断')
@@ -649,4 +652,60 @@ it('uses instant scroll teleport and clears saved middle reading progress when c
   expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'instant' }))
   const saved = JSON.parse(window.sessionStorage.getItem('rharness:federation:scroll-v1') || '{}') as Record<string, { follow: boolean }>
   expect(saved[first.id]?.follow).toBe(true)
+})
+
+it('declutters Spaces workspace: collapses right drawer by default, ignores legacy v1 drawer flag, hides inactive bootstrap card, and groups secondary actions under overflow menus', async () => {
+  window.localStorage.setItem('rharness:federation:nav-v1', JSON.stringify({
+    section: 'spaces',
+    spaceId: 'sp-clean',
+    spaceSidebarOpen: true,
+  }))
+  index.spaces = [{
+    id: 'sp-clean',
+    name: 'CleanSpace',
+    goal: 'Focus on content',
+    cwd: 'D:\\git\\RHarness',
+    participants: [],
+    tracks: [{
+      id: 'tr-1',
+      name: 'Track One',
+      goal: 'Ship clean UI',
+      executor: { sessionRef: first.id, deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: first.id, name: 'Exec', role: 'executor' },
+      auditors: [{ sessionRef: second.id, deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: second.id, name: 'Audit' }],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    }],
+    criteria: [{ id: 'c1', text: 'Zero clutter', status: 'pending', source: '用户', updatedAt: 1000 }],
+    rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+    phase: 'waiting',
+    round: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+    events: [],
+  }]
+  await mount()
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('false')
+  expect(host.querySelector('.rf-bootstrap-box')).toBeNull()
+
+  // Space overflow menu exposes secondary actions and reveals bootstrap settings on demand
+  const spaceMenuBtn = host.querySelector<HTMLButtonElement>('button[aria-label="空间操作"]')!
+  await act(async () => { spaceMenuBtn.click() })
+  const menuItems = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].map(b => b.textContent)
+  expect(menuItems).toContain('自举迭代设置')
+  expect(menuItems).toContain('删除空间')
+  const bootstrapItem = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].find(b => b.textContent === '自举迭代设置')!
+  await act(async () => { bootstrapItem.click() })
+  expect(host.querySelector('.rf-bootstrap-box')).toBeTruthy()
+
+  // Track card overflow menu holds secondary track actions
+  const trackMenuBtn = host.querySelector<HTMLButtonElement>('button[aria-label="任务线操作"]')!
+  await act(async () => { trackMenuBtn.click() })
+  const trackItems = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].map(b => b.textContent)
+  expect(trackItems).toContain('暂停任务线')
+  expect(trackItems).toContain('编辑任务线')
+  expect(trackItems).toContain('移出任务线')
 })
