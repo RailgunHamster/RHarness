@@ -70,11 +70,16 @@ export interface AuditConfig {
   prompt: string
   auto: boolean
   maxReworks: number
+  unlimitedReworks?: boolean
+  maxDurationMinutes?: number
+  maxNoProgressRounds?: number
+  stopCondition?: string
 }
 
 export interface AuditState extends AuditConfig {
   phase: 'waiting' | 'reviewing' | 'reworking' | 'asked' | 'approved' | 'paused' | 'error'
   round: number
+  startedAt?: number
   question?: string
   log: { at: number; text: string }[]
 }
@@ -121,6 +126,10 @@ export interface SpaceParticipant {
 export interface SpaceRules {
   autoReview: boolean
   maxReworks: number
+  unlimitedReworks?: boolean
+  maxDurationMinutes?: number
+  maxNoProgressRounds?: number
+  stopCondition?: string
   syncRequirements: boolean
   askOnConflict: boolean
 }
@@ -162,6 +171,9 @@ export interface CollaborationSpace {
   rules: SpaceRules
   phase: AuditState['phase']
   round: number
+  cycleStartedAt?: number
+  lastFindingDigest?: string
+  consecutiveSameFindings?: number
   question?: string
   createdAt: number
   updatedAt: number

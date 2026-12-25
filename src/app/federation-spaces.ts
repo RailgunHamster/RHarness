@@ -209,6 +209,9 @@ export class FederationSpaces {
     participants?: SpaceParticipant[]
     phase?: AuditState['phase']
     round?: number
+    cycleStartedAt?: number | null
+    lastFindingDigest?: string | null
+    consecutiveSameFindings?: number
     question?: string | null
   }, event?: Omit<SpaceEvent, 'id' | 'at'>): CollaborationSpace {
     const space = this.getSpace(id)
@@ -220,6 +223,11 @@ export class FederationSpaces {
     if (patch.participants) space.participants = patch.participants
     if (patch.phase !== undefined) space.phase = patch.phase
     if (patch.round !== undefined) space.round = patch.round
+    if (patch.cycleStartedAt === null) delete space.cycleStartedAt
+    else if (patch.cycleStartedAt !== undefined) space.cycleStartedAt = patch.cycleStartedAt
+    if (patch.lastFindingDigest === null) delete space.lastFindingDigest
+    else if (patch.lastFindingDigest !== undefined) space.lastFindingDigest = patch.lastFindingDigest
+    if (patch.consecutiveSameFindings !== undefined) space.consecutiveSameFindings = patch.consecutiveSameFindings
     if (patch.question === null) delete space.question
     else if (patch.question !== undefined) space.question = patch.question
     if (event) {

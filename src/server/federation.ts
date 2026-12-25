@@ -1,10 +1,11 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { DeviceIdentityRecord, GroupClaim } from '../app/device-group.ts'
 import { sameOrigin } from '../app/http.ts'
 import { FederationAudit } from '../app/federation-audit.ts'
+import { createDeviceDirectory, listDeviceDirectories, type DirectoryListing } from '../app/federation-fs.ts'
 import {
   callFederationPeer,
   FederationPeerReceiver,
@@ -54,7 +55,11 @@ const binding = z.object({
   auditor: sessionRefSchema,
   prompt: z.string().trim().max(12000),
   auto: z.boolean(),
-  maxReworks: z.int().min(0).max(5),
+  maxReworks: z.int().min(0).max(999),
+  unlimitedReworks: z.boolean().optional(),
+  maxDurationMinutes: z.number().int().min(0).max(1440).optional(),
+  maxNoProgressRounds: z.number().int().min(0).max(20).optional(),
+  stopCondition: z.string().trim().max(2000).optional(),
 }).strict()
 const auditAction = z.object({
   executor: sessionRefSchema,
@@ -73,23 +78,29 @@ const participantInputSchema = z.object({
   role: roleSchema,
   name: z.string().trim().min(1).max(120).optional(),
 }).strict()
+const spaceRulesSchema = z.object({
+  autoReview: z.boolean().optional(),
+  maxReworks: z.int().min(0).max(999).optional(),
+  unlimitedReworks: z.boolean().optional(),
+  maxDurationMinutes: z.number().int().min(0).max(1440).optional(),
+  maxNoProgressRounds: z.number().int().min(0).max(20).optional(),
+  stopCondition: z.string().trim().max(2000).optional(),
+  syncRequirements: z.boolean().optional(),
+  askOnConflict: z.boolean().optional(),
+})
 const spaceCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
   goal: z.string().trim().min(1).max(8000),
   cwd: z.string().trim().max(4096).optional(),
   participants: z.array(participantInputSchema).min(1).max(16),
   criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
-  rules: z.object({
-    autoReview: z.boolean().optional(),
-    maxReworks: z.int().min(0).max(5).optional(),
-    syncRequirements: z.boolean().optional(),
-    askOnConflict: z.boolean().optional(),
-  }).optional(),
+  rules: spaceRulesSchema.optional(),
 }).strict()
 const spaceActionSchema = z.object({
   spaceId: z.string().trim().min(1).max(128),
   action: z.enum([
     'relay',
+    'consult_role',
     'add_criterion',
     'update_criterion',
     'remove_criterion',
@@ -109,12 +120,7 @@ const spaceActionSchema = z.object({
   role: roleSchema.optional(),
   sessionRef: sessionRefSchema.optional(),
   name: z.string().trim().max(120).optional(),
-  rules: z.object({
-    autoReview: z.boolean().optional(),
-    maxReworks: z.int().min(0).max(5).optional(),
-    syncRequirements: z.boolean().optional(),
-    askOnConflict: z.boolean().optional(),
-  }).optional(),
+  rules: spaceRulesSchema.optional(),
 }).strict()
 const chatgptConfigSchema = z.object({
   action: z.enum(['configure', 'register', 'remove']),
@@ -199,7 +205,12 @@ export class Federation {
   private watching = ''
   private refreshedAt = 0
   private closing = false
+  private readonly shutdownAbort = new AbortController()
   private lastKnownSessions = new Map<string, NativeSession>()
+  private localIndexCache?: { data: { url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }; at: number }
+  private localIndexInFlight?: Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }>
+  private peerIndexCache = new Map<string, { online: boolean; runtimes: RuntimeStatus[]; sessions: NativeSession[]; at: number }>()
+  private peerIndexInFlight = new Map<string, Promise<void>>()
 
   constructor(dirOrOptions: string | FederationOptions, legacyConnector?: SessionConnector) {
     const opts: FederationOptions = typeof dirOrOptions === 'string'
@@ -434,7 +445,7 @@ export class Federation {
 
   private peerExecutor(): FederationPeerExecutor {
     return {
-      index: () => this.registry!.index(),
+      index: () => this.fetchLocalIndex(),
       models: runtime => this.registry!.models(runtime),
       view: (runtime, id) => this.registry!.view(runtime, id),
       create: (runtime, options) => this.registry!.create(runtime, options),
@@ -445,6 +456,14 @@ export class Federation {
         this.spaces.mergeSnapshot(incoming)
         return this.spaces.exportSnapshot()
       },
+      fsList: async (dirPath, showHidden) => {
+        const self = this.localDevice()
+        const knownCwds = [...this.lastKnownSessions.values()]
+          .filter(s => s.deviceId === self.deviceId && s.cwd)
+          .map(s => s.cwd!)
+        return listDeviceDirectories(dirPath, { showHidden, extraQuickPaths: knownCwds })
+      },
+      fsMkdir: async (parent, name) => createDeviceDirectory(parent, name),
     }
   }
 
@@ -453,50 +472,121 @@ export class Federation {
     return this.peerReceiver.receive(this.peers.identity(), this.peers.members(), this.peerExecutor(), envelope)
   }
 
+  private fetchLocalIndex(force = false): Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }> {
+    const now = Date.now()
+    if (!force && this.localIndexCache && now - this.localIndexCache.at < 2500) {
+      return Promise.resolve(this.localIndexCache.data)
+    }
+    if (this.localIndexInFlight) return this.localIndexInFlight
+    const promise = this.registry!.index()
+      .then(data => {
+        this.localIndexCache = { data, at: Date.now() }
+        return data
+      })
+      .finally(() => {
+        if (this.localIndexInFlight === promise) this.localIndexInFlight = undefined
+      })
+    this.localIndexInFlight = promise
+    return promise
+  }
+
+  private refreshPeerIndex(peer: GroupClaim): Promise<void> {
+    const existing = this.peerIndexInFlight.get(peer.deviceId)
+    if (existing) return existing
+    const promise = (async () => {
+      try {
+        const remote = await callFederationPeer<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }>(
+          this.peers!.identity(),
+          peer,
+          this.endpointsFor(peer),
+          { kind: 'index' },
+          this.shutdownAbort.signal,
+          ep => this.workingEndpoints.set(peer.deviceId, ep),
+        )
+        const runtimes: RuntimeStatus[] = (remote.runtimes ?? []).map(rt => ({
+          ...rt,
+          deviceId: peer.deviceId,
+          deviceName: peer.deviceName,
+        }))
+        const sessions: NativeSession[] = (remote.sessions ?? []).map(s => {
+          const decoded = decodeSessionRef(s.id, peer.deviceId, s.runtime ?? 'dsh')
+          const nativeId = s.nativeSessionId ?? decoded?.nativeSessionId ?? s.id
+          const rt = s.runtime ?? decoded?.runtime ?? 'dsh'
+          return {
+            ...s,
+            id: encodeSessionRef(peer.deviceId, rt, nativeId),
+            nativeSessionId: nativeId,
+            runtime: rt,
+            deviceId: peer.deviceId,
+            deviceName: peer.deviceName,
+          }
+        })
+        this.peerIndexCache.set(peer.deviceId, { online: true, runtimes, sessions, at: Date.now() })
+      } catch {
+        const prev = this.peerIndexCache.get(peer.deviceId)
+        this.peerIndexCache.set(peer.deviceId, {
+          online: false,
+          runtimes: prev?.runtimes ?? [],
+          sessions: prev?.sessions ?? [],
+          at: Date.now(),
+        })
+      }
+    })().finally(() => {
+      if (this.peerIndexInFlight.get(peer.deviceId) === promise) {
+        this.peerIndexInFlight.delete(peer.deviceId)
+      }
+    })
+    this.peerIndexInFlight.set(peer.deviceId, promise)
+    return promise
+  }
+
+  private warmPeerIndexCache(): void {
+    if (!this.peers || this.closing) return
+    for (const peer of this.peers.members()) {
+      void this.refreshPeerIndex(peer)
+    }
+  }
+
   private async aggregatedIndex(): Promise<NativeIndex> {
     if (this.legacyConnector) {
       return { ...await this.legacyConnector.index(), bindings: this.audit.list(), spaces: this.spaces.listSpaces(), agents: this.spaces.listAgents() }
     }
     const self = this.localDevice()
-    const localRes = await this.registry!.index()
+    const localRes = await this.fetchLocalIndex()
     const devices: NativeDeviceInfo[] = [{ deviceId: self.deviceId, deviceName: self.deviceName, online: true, local: true }]
     const runtimes: RuntimeStatus[] = [...localRes.runtimes]
     const sessions: NativeSession[] = [...localRes.sessions]
 
     if (this.peers) {
-      await Promise.all(
-        this.peers.members().map(async peer => {
-          try {
-            const remote = await callFederationPeer<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }>(
-              this.peers!.identity(),
-              peer,
-              this.endpointsFor(peer),
-              { kind: 'index' },
-              undefined,
-              ep => this.workingEndpoints.set(peer.deviceId, ep),
-            )
-            devices.push({ deviceId: peer.deviceId, deviceName: peer.deviceName, online: true, local: false })
-            for (const rt of remote.runtimes ?? []) {
-              runtimes.push({ ...rt, deviceId: peer.deviceId, deviceName: peer.deviceName })
-            }
-            for (const s of remote.sessions ?? []) {
-              const decoded = decodeSessionRef(s.id, peer.deviceId, s.runtime ?? 'dsh')
-              const nativeId = s.nativeSessionId ?? decoded?.nativeSessionId ?? s.id
-              const rt = s.runtime ?? decoded?.runtime ?? 'dsh'
-              sessions.push({
-                ...s,
-                id: encodeSessionRef(peer.deviceId, rt, nativeId),
-                nativeSessionId: nativeId,
-                runtime: rt,
-                deviceId: peer.deviceId,
-                deviceName: peer.deviceName,
-              })
-            }
-          } catch {
-            devices.push({ deviceId: peer.deviceId, deviceName: peer.deviceName, online: false, local: false })
+      const members = this.peers.members()
+      const coldWaiters: Promise<void>[] = []
+      const now = Date.now()
+      for (const peer of members) {
+        const cached = this.peerIndexCache.get(peer.deviceId)
+        if (!cached) {
+          coldWaiters.push(this.refreshPeerIndex(peer))
+        } else if (now - cached.at > 8000) {
+          void this.refreshPeerIndex(peer)
+        }
+      }
+      if (coldWaiters.length) {
+        await Promise.race([
+          Promise.allSettled(coldWaiters),
+          new Promise<void>(resolve => setTimeout(resolve, 2500).unref()),
+        ])
+      }
+      for (const peer of members) {
+        const cached = this.peerIndexCache.get(peer.deviceId)
+        if (cached) {
+          devices.push({ deviceId: peer.deviceId, deviceName: peer.deviceName, online: cached.online, local: false })
+          if (cached.online) {
+            runtimes.push(...cached.runtimes)
+            sessions.push(...cached.sessions)
           }
-        }),
-      )
+        } else {
+          devices.push({ deviceId: peer.deviceId, deviceName: peer.deviceName, online: false, local: false })
+        }
+      }
     }
 
     const uniqueDevices = new Map<string, NativeDeviceInfo>()
@@ -527,6 +617,49 @@ export class Federation {
       mcp: this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318'),
       chatgpt: this.registry!.chatgpt.summary(),
     }
+  }
+
+  private async listDirectories(deviceId?: string, dirPath?: string, showHidden = false): Promise<DirectoryListing & { deviceId: string; deviceName: string }> {
+    const self = this.localDevice()
+    const targetId = deviceId?.trim() || self.deviceId
+    if (targetId === self.deviceId || !this.peers) {
+      const knownCwds = [...this.lastKnownSessions.values()]
+        .filter(s => (!s.deviceId || s.deviceId === self.deviceId) && s.cwd)
+        .map(s => s.cwd!)
+      const listing = listDeviceDirectories(dirPath, { showHidden, extraQuickPaths: knownCwds })
+      return { ...listing, deviceId: self.deviceId, deviceName: self.deviceName }
+    }
+    const peer = this.peers.members().find(m => m.deviceId === targetId)
+    if (!peer) throw new Error('目标设备不存在或未配对')
+    const listing = await callFederationPeer<DirectoryListing>(
+      this.peers.identity(),
+      peer,
+      this.endpointsFor(peer),
+      { kind: 'fs_list', ...(dirPath ? { path: dirPath } : {}), ...(showHidden ? { showHidden: true } : {}) },
+      undefined,
+      ep => this.workingEndpoints.set(peer.deviceId, ep),
+    )
+    return { ...listing, deviceId: peer.deviceId, deviceName: peer.deviceName }
+  }
+
+  private async makeDirectory(deviceId: string | undefined, parent: string, name: string): Promise<{ path: string; deviceId: string }> {
+    const self = this.localDevice()
+    const targetId = deviceId?.trim() || self.deviceId
+    if (targetId === self.deviceId || !this.peers) {
+      const res = createDeviceDirectory(parent, name)
+      return { ...res, deviceId: self.deviceId }
+    }
+    const peer = this.peers.members().find(m => m.deviceId === targetId)
+    if (!peer) throw new Error('目标设备不存在或未配对')
+    const res = await callFederationPeer<{ path: string }>(
+      this.peers.identity(),
+      peer,
+      this.endpointsFor(peer),
+      { kind: 'fs_mkdir', parent, name },
+      undefined,
+      ep => this.workingEndpoints.set(peer.deviceId, ep),
+    )
+    return { ...res, deviceId: peer.deviceId }
   }
 
   private async aggregatedModels(deviceId?: string, runtime?: RuntimeId): Promise<{ models: NativeModel[] }> {
@@ -568,13 +701,67 @@ export class Federation {
     }
   }
 
+  private spaceRoleRosterLine(space: CollaborationSpace): string {
+    const others = space.participants.filter(p => p.role !== 'executor' && p.role !== 'auditor')
+    if (!others.length) return ''
+    return `空间内其他协作角色（可通过 MCP rh_request_help / rh_send_message 协同）：${others.map(p => `${p.role}=${p.name}(${p.runtime}@${p.deviceName})`).join('、')}`
+  }
+
+  private async notifyRequirementSync(space: CollaborationSpace, summary: string): Promise<void> {
+    if (!space.rules.syncRequirements) return
+    const watchers = space.participants.filter(p => p.role === 'coordinator' || p.role === 'designer')
+    if (!watchers.length) return
+    const criteriaLines = space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n') || '（暂无）'
+    const text = [
+      `[RH:SYNC:${space.id}] 协作空间「${space.name}」验收标准已更新：${summary}`,
+      `最新验收标准：\n${criteriaLines}`,
+      '请同步知悉；如有需要可通过 RHarness MCP（rh_send_message / rh_update_criteria）介入协调。',
+    ].join('\n\n')
+    await Promise.allSettled(watchers.map(w => this.sendSession(w.sessionRef, text, randomUUID(), 'queue')))
+  }
+
+  private async consultSpaceRole(space: CollaborationSpace, targetSessionRef: string, customPrompt?: string): Promise<CollaborationSpace> {
+    const participant = space.participants.find(p => p.sessionRef === targetSessionRef || p.role === targetSessionRef)
+    if (!participant) throw new Error('空间内未找到目标角色或参与者')
+    const evidence = await this.getSpaceEvidence(space.id)
+    const latestDelivery = String(evidence.latest_delivery ?? '').slice(0, 4000)
+    const criteriaText = space.criteria.length
+      ? space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')
+      : '（暂未设置具体验收标准）'
+    const roleTaskMap: Record<AgentRole, string> = {
+      designer: '请以「设计师」身份评审当前架构、交互或技术方案，指出潜在设计隐患并给出可落地的优化建议。',
+      advisor: '请以「顾问」身份给出独立诊断与第二意见，帮助判断当前卡点、权衡利弊并提供决策建议。',
+      coordinator: '请以「协调员」身份汇总当前多成员进展、未决验收标准与阻塞项，梳理清晰的下阶段分工建议。',
+      assistant: '请以「助理」身份整理当前协作空间的目标、验收结论与关键动态，输出结构化纪要以便归档。',
+      executor: '请以「执行者」身份继续推进当前任务目标并在完成后提交验收。',
+      auditor: '请以「审计员」身份独立核对最新交付与验收标准，给出正式结论。',
+    }
+    const prompt = [
+      `[RH:CONSULT:${space.id}:${participant.role}]`,
+      `协作空间「${space.name}」（space_id: ${space.id}）邀请你（角色：${participant.role}）介入协作。`,
+      customPrompt?.trim() ? `本次邀请说明：${customPrompt.trim()}` : roleTaskMap[participant.role],
+      `原始目标：${space.goal}`,
+      ...(space.cwd ? [`工作目录：${space.cwd}`] : []),
+      `当前阶段：${space.phase}（已返工 ${space.round} 次）`,
+      `验收标准：\n${criteriaText}`,
+      ...(latestDelivery ? [`执行者最新进展摘要：\n${latestDelivery}`] : []),
+      '回复后，如需向空间内其他成员转发意见，可调用 RHarness MCP 工具 rh_send_message / rh_update_criteria。',
+    ].join('\n\n')
+    this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: participant.sessionRef, text: customPrompt?.trim() || roleTaskMap[participant.role] })
+    this.spaces.addEvent(space.id, 'help_requested', '用户', `邀请 ${participant.name}（${participant.role}）介入：${customPrompt?.trim() || roleTaskMap[participant.role]}`, { role: 'user' })
+    await this.sendSession(participant.sessionRef, prompt, randomUUID(), 'queue')
+    return this.spaces.getSpace(space.id)!
+  }
+
   private async syncSpaceAuditBinding(space: CollaborationSpace): Promise<void> {
     const executor = space.participants.find(p => p.role === 'executor')
     const auditor = space.participants.find(p => p.role === 'auditor')
     if (!executor || !auditor) return
+    const roster = this.spaceRoleRosterLine(space)
     const promptLines = [
       `协作空间：${space.name}`,
       `原始目标：${space.goal}`,
+      ...(roster ? [roster] : []),
       ...(space.criteria.length
         ? ['验收标准：', ...space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`)]
         : []),
@@ -585,6 +772,10 @@ export class Federation {
       prompt: promptLines.join('\n'),
       auto: space.rules.autoReview,
       maxReworks: space.rules.maxReworks,
+      ...(space.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
+      ...(space.rules.maxDurationMinutes ? { maxDurationMinutes: space.rules.maxDurationMinutes } : {}),
+      ...(space.rules.maxNoProgressRounds ? { maxNoProgressRounds: space.rules.maxNoProgressRounds } : {}),
+      ...(space.rules.stopCondition ? { stopCondition: space.rules.stopCondition } : {}),
     })
     await this.updateWatch().catch(() => {})
   }
@@ -599,12 +790,13 @@ export class Federation {
         kind: 'approved', actor: 'RHarness', role: 'system', text: '无绑定审计员，交付已记录完成',
       })
     }
-    this.spaces.updateSpace(spaceId, { phase: 'reviewing' }, {
+    this.spaces.updateSpace(spaceId, { phase: 'reviewing', ...(!space.cycleStartedAt ? { cycleStartedAt: Date.now() } : {}) }, {
       kind: 'review_started', actor: 'RHarness', role: 'system', text: `已提交交付给审计员 ${auditor.name}`,
     })
     const criteriaText = space.criteria.length
       ? space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')
       : '检查目标是否达成、证据是否充分、有无遗漏或回归。'
+    const roster = this.spaceRoleRosterLine(space)
     const reqId = randomUUID()
     await this.sendSession(
       auditor.sessionRef,
@@ -612,7 +804,11 @@ export class Federation {
         `[RH:AUDIT:${reqId}]`,
         `协作空间「${space.name}」（space_id: ${space.id}）提交了新交付，请独立验收。`,
         `原始目标：${space.goal}`,
+        ...(roster ? [roster] : []),
         `当前验收标准：\n${criteriaText}`,
+        ...(space.rules.stopCondition?.trim()
+          ? [`人工升级/终止条件（触发时直接 ask_user）：${space.rules.stopCondition.trim()}`]
+          : []),
         `执行者提交摘要：\n${summary}`,
         '请通过 RHarness MCP 工具 rh_submit_verdict 提交结论，或直接回复 JSON {"id":"' + reqId + '","decision":"approve|rework|ask_user","text":"..."}。',
       ].join('\n\n'),
@@ -636,7 +832,7 @@ export class Federation {
       this.registry.chatgpt.recordReply(auditor.nativeSessionId, `[${decision}] ${text}`)
     }
     if (decision === 'approve') {
-      return this.spaces.updateSpace(spaceId, { phase: 'approved', question: null }, {
+      return this.spaces.updateSpace(spaceId, { phase: 'approved', question: null, cycleStartedAt: null, lastFindingDigest: null, consecutiveSameFindings: 0 }, {
         kind: 'approved', actor, role: 'auditor', text: `已通过：${text}`,
       })
     }
@@ -645,13 +841,44 @@ export class Federation {
         kind: 'question_asked', actor, role: 'auditor', text: `请用户确认：${text}`,
       })
     }
-    if (space.round >= space.rules.maxReworks) {
-      return this.spaces.updateSpace(spaceId, { phase: 'waiting', question: null }, {
-        kind: 'status_changed', actor, role: 'auditor', text: `已达最大返工上限（${space.rules.maxReworks} 次），修改建议：${text}`,
+    const elapsedMinutes = space.cycleStartedAt ? Math.floor((Date.now() - space.cycleStartedAt) / 60_000) : 0
+    const digest = createHash('sha256').update(text.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 400)).digest('hex').slice(0, 16)
+    const sameCount = space.lastFindingDigest === digest ? (space.consecutiveSameFindings ?? 1) + 1 : 1
+
+    if (!space.rules.unlimitedReworks && space.round >= space.rules.maxReworks) {
+      return this.spaces.updateSpace(spaceId, { phase: 'waiting', question: null, lastFindingDigest: digest, consecutiveSameFindings: sameCount }, {
+        kind: 'status_changed', actor, role: 'auditor', text: `已达最大返工次数上限（${space.rules.maxReworks} 次），修改建议：${text}`,
+      })
+    }
+    if (space.rules.maxDurationMinutes && space.rules.maxDurationMinutes > 0 && elapsedMinutes >= space.rules.maxDurationMinutes) {
+      return this.spaces.updateSpace(spaceId, {
+        phase: 'asked',
+        question: `本轮返工已耗时 ${elapsedMinutes} 分钟，达到设定上限（${space.rules.maxDurationMinutes} 分钟）。请决定是否继续返工或人工介入。\n\n最新审计意见：\n${text}`,
+        lastFindingDigest: digest,
+        consecutiveSameFindings: sameCount,
+      }, {
+        kind: 'question_asked', actor, role: 'auditor', text: `已达最长耗时上限（${space.rules.maxDurationMinutes} 分钟），暂停并请用户确认`,
+      })
+    }
+    if (space.rules.maxNoProgressRounds && space.rules.maxNoProgressRounds > 0 && sameCount >= space.rules.maxNoProgressRounds) {
+      return this.spaces.updateSpace(spaceId, {
+        phase: 'asked',
+        question: `审计员已连续 ${sameCount} 轮报告相似缺陷（触发无进展熔断），请人工确认下一步。\n\n最新审计意见：\n${text}`,
+        lastFindingDigest: digest,
+        consecutiveSameFindings: sameCount,
+      }, {
+        kind: 'question_asked', actor, role: 'auditor', text: `连续 ${sameCount} 轮相似缺陷触发熔断，暂停并请用户确认`,
       })
     }
     const nextRound = space.round + 1
-    const updated = this.spaces.updateSpace(spaceId, { phase: 'reworking', round: nextRound, question: null }, {
+    const updated = this.spaces.updateSpace(spaceId, {
+      phase: 'reworking',
+      round: nextRound,
+      question: null,
+      lastFindingDigest: digest,
+      consecutiveSameFindings: sameCount,
+      ...(!space.cycleStartedAt ? { cycleStartedAt: Date.now() } : {}),
+    }, {
       kind: 'rework_requested', actor, role: 'auditor', text: `第 ${nextRound} 次返工：${text}`,
     })
     if (executor) {
@@ -705,6 +932,14 @@ export class Federation {
         const q = z.object({ deviceId: z.string().optional(), runtime: runtimeSchema.optional() }).parse(data)
         return this.aggregatedModels(q.deviceId || undefined, q.runtime)
       }
+      if (op === 'fs/list') {
+        const q = z.object({
+          deviceId: z.string().optional(),
+          path: z.string().max(4096).optional(),
+          showHidden: z.string().optional(),
+        }).parse(data)
+        return this.listDirectories(q.deviceId || undefined, q.path || undefined, q.showHidden === '1' || q.showHidden === 'true')
+      }
       if (op === 'mcp-config') {
         return {
           ...this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318'),
@@ -715,6 +950,14 @@ export class Federation {
     if (method !== 'POST') throw new Error('不支持的请求方式')
     switch (op) {
       case 'create': return this.createSession(creation.parse(data))
+      case 'fs/mkdir': {
+        const m = z.object({
+          deviceId: z.string().trim().max(128).optional(),
+          parent: z.string().trim().min(1).max(4096),
+          name: z.string().trim().min(1).max(255),
+        }).strict().parse(data)
+        return this.makeDirectory(m.deviceId || undefined, m.parent, m.name)
+      }
       case 'send': {
         const m = message.parse(data)
         await this.sendSession(m.id, m.text, m.requestId, m.mode)
@@ -790,18 +1033,28 @@ export class Federation {
         if (a.action === 'add_criterion') {
           const updated = this.spaces.upsertCriterion(a.spaceId, { text: a.text, status: a.status ?? 'pending', source: '用户' })
           await this.syncSpaceAuditBinding(updated).catch(() => {})
+          void this.notifyRequirementSync(updated, `新增标准「${a.text ?? ''}」`)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
         if (a.action === 'update_criterion') {
           const updated = this.spaces.upsertCriterion(a.spaceId, { id: a.criterionId, text: a.text, status: a.status, source: '用户' })
           await this.syncSpaceAuditBinding(updated).catch(() => {})
+          void this.notifyRequirementSync(updated, `更新标准状态为 ${a.status ?? 'pending'}`)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
         if (a.action === 'remove_criterion') {
           const updated = this.spaces.removeCriterion(a.spaceId, a.criterionId ?? '')
           await this.syncSpaceAuditBinding(updated).catch(() => {})
+          void this.notifyRequirementSync(updated, '移除了 1 条验收标准')
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'consult_role') {
+          const targetRef = a.sessionRef || a.target || a.role
+          if (!targetRef) throw new Error('请选择要邀请介入的角色或参与者')
+          const updated = await this.consultSpaceRole(space, targetRef, a.text)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
@@ -923,6 +1176,7 @@ export class Federation {
 
   async close() {
     this.closing = true
+    this.shutdownAbort.abort()
     clearInterval(this.timer)
     clearInterval(this.heartbeat)
     if (this.syncTimer) clearInterval(this.syncTimer)

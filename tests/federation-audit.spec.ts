@@ -60,7 +60,10 @@ function fixture() {
 
 it('enforces disjoint session pairs, integer bounds, and clean unbind across restarts', async () => {
   const f = fixture()
-  for (const maxReworks of [-1, 1.5, 6, NaN]) await expect(f.bind({ maxReworks })).rejects.toThrow()
+  for (const maxReworks of [-1, 1.5, 1000, NaN]) await expect(f.bind({ maxReworks })).rejects.toThrow()
+  await expect(f.bind({ maxDurationMinutes: -5 })).rejects.toThrow()
+  await expect(f.bind({ maxDurationMinutes: 1441 })).rejects.toThrow()
+  await expect(f.bind({ maxNoProgressRounds: 21 })).rejects.toThrow()
   await expect(f.bind({ auditor: 'main' })).rejects.toThrow()
   const attempts = await Promise.allSettled([f.bind(), f.bind({ executor: 'other' })])
   expect(attempts.map(a => a.status)).toEqual(['fulfilled', 'rejected'])

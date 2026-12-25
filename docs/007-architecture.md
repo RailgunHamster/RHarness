@@ -348,6 +348,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |
 | `src/app/federation-spaces.ts` | Durable SQLite store for persistent Agent Identities, multi-role Collaboration Spaces, criteria, events and sync snapshots |
 | `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for cross-device federation |
+| `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |
 | `src/app/federation-audit.ts` | Durable 1:1 review state machine, correlated JSON verdicts, user questions and bounded rework (0–5) |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
@@ -452,6 +453,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/image-composer.tsx` | Shared image attachment limits, MIME validation and standalone composer controls |
 | `src/client/markdown-view.tsx` | Context-free safe Markdown rendering (documents, images, video/audio, lightbox), shared by the management panel and standalone workspace |
 | `src/client/context-menu.tsx` | Full-page custom right-click context menu unifying session ID, native deep-link, RHarness link, file path, message, and clipboard actions |
+| `src/client/directory-picker.tsx` | Cross-machine Web GUI directory browser modal & input for choosing local or remote working directories |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |

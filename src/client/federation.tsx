@@ -12,6 +12,7 @@ import type {
   RuntimeId,
 } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag, useFollowOnResize } from './controls.tsx'
+import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
 import styles from './federation.css?raw'
@@ -43,6 +44,171 @@ const ROLE_LABELS: Record<AgentRole, [string, string]> = {
   assistant: ['助理', 'Assistant'],
 }
 
+const ROLE_DESCRIPTIONS: Record<AgentRole, [string, string]> = {
+  executor: ['负责实现、执行命令并提交交付，触发自动验收。', 'Implements tasks and submits deliveries for review.'],
+  auditor: ['独立核对验收标准与证据，给出通过、返工或请人拍板结论。', 'Independently verifies evidence and issues approve/rework/ask_user verdicts.'],
+  designer: ['架构、交互与方案评审；验收标准变更时自动同步，也可一键邀审方案或由执行者通过 MCP 求助。', 'Architecture & UX reviewer; receives requirement syncs and on-demand design reviews.'],
+  advisor: ['领域专家与第二意见（如 ChatGPT/Claude 会话）；返工受阻或有技术分歧时一键诊断参考。', 'Domain advisor for second opinions and diagnosing stuck rework loops.'],
+  coordinator: ['任务拆解与进度同步；验收标准变更时自动收到同步，可一键汇总多成员进展与下阶段分工。', 'Tracks progress across members; auto-synced on requirement updates.'],
+  assistant: ['记录、整理与文档归档；可一键将当前空间目标、动态与验收结论整理为纪要。', 'Summarizes space decisions, criteria, and outcomes into clean notes.'],
+}
+
+const ROLE_CONSULT_LABELS: Partial<Record<AgentRole, [string, string]>> = {
+  designer: ['审方案', 'Review design'],
+  advisor: ['请诊断', 'Consult'],
+  coordinator: ['汇总推进', 'Sync plan'],
+  assistant: ['整理纪要', 'Summarize'],
+}
+
+interface ReworkLimitsValue {
+  maxReworks: number
+  unlimitedReworks: boolean
+  maxDurationMinutes: number
+  maxNoProgressRounds: number
+  stopCondition: string
+}
+
+function formatReworkLimits(
+  cfg: { maxReworks: number; unlimitedReworks?: boolean; maxDurationMinutes?: number; maxNoProgressRounds?: number; stopCondition?: string },
+  zh: boolean,
+): string {
+  const parts: string[] = [
+    cfg.unlimitedReworks
+      ? (zh ? '次数不限' : 'Unlimited reworks')
+      : (zh ? `最多 ${cfg.maxReworks} 次` : `Up to ${cfg.maxReworks} reworks`),
+  ]
+  if (cfg.maxDurationMinutes && cfg.maxDurationMinutes > 0) {
+    parts.push(zh ? `限 ${cfg.maxDurationMinutes} 分钟` : `Max ${cfg.maxDurationMinutes}m`)
+  }
+  if (cfg.maxNoProgressRounds && cfg.maxNoProgressRounds > 0) {
+    parts.push(zh ? `同错 ${cfg.maxNoProgressRounds} 轮熔断` : `Fuse after ${cfg.maxNoProgressRounds} repeats`)
+  }
+  if (cfg.stopCondition?.trim()) {
+    parts.push(zh ? '含自定义终止条件' : 'Custom stop rule')
+  }
+  return parts.join(' · ')
+}
+
+function ReworkLimitsEditor({
+  value,
+  onChange,
+  zh,
+}: {
+  value: ReworkLimitsValue
+  onChange: (next: ReworkLimitsValue) => void
+  zh: boolean
+}) {
+  const patch = (p: Partial<ReworkLimitsValue>) => onChange({ ...value, ...p })
+  return (
+    <div className="rf-limits-box">
+      <div className="rf-row">
+        <strong>{zh ? '返工预算与熔断限制' : 'Rework budget & stop limits'}</strong>
+        <Switch
+          label={zh ? '不限返工次数' : 'Unlimited count'}
+          checked={value.unlimitedReworks}
+          onChange={unlimitedReworks => patch({ unlimitedReworks })}
+        />
+      </div>
+      <div className="rf-limits-grid">
+        <label>
+          <span>{zh ? '最多返工次数' : 'Max rework rounds'}</span>
+          <input
+            type="number"
+            aria-label="max-reworks"
+            min={0}
+            max={999}
+            disabled={value.unlimitedReworks}
+            value={value.unlimitedReworks ? '' : value.maxReworks}
+            placeholder={value.unlimitedReworks ? (zh ? '不限次数' : 'Unlimited') : '2'}
+            onChange={e => patch({ maxReworks: Math.max(0, Math.min(999, Math.floor(Number(e.target.value) || 0))) })}
+          />
+          <div className="rf-preset-row">
+            {[0, 2, 5, 10, 20].map(n => (
+              <button
+                key={n}
+                type="button"
+                className="rf-preset-btn"
+                data-active={!value.unlimitedReworks && value.maxReworks === n}
+                onClick={() => patch({ unlimitedReworks: false, maxReworks: n })}
+              >
+                {n === 0 ? (zh ? '0次' : '0') : `${n}${zh ? '次' : 'x'}`}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="rf-preset-btn"
+              data-active={value.unlimitedReworks}
+              onClick={() => patch({ unlimitedReworks: true })}
+            >
+              ∞ {zh ? '不限' : 'Inf'}
+            </button>
+          </div>
+        </label>
+
+        <label>
+          <span>{zh ? '最长耗时（分钟，0=不限）' : 'Time limit (min, 0=none)'}</span>
+          <input
+            type="number"
+            aria-label="max-duration-minutes"
+            min={0}
+            max={1440}
+            value={value.maxDurationMinutes}
+            onChange={e => patch({ maxDurationMinutes: Math.max(0, Math.min(1440, Math.floor(Number(e.target.value) || 0))) })}
+          />
+          <div className="rf-preset-row">
+            {[0, 15, 30, 60, 120].map(m => (
+              <button
+                key={m}
+                type="button"
+                className="rf-preset-btn"
+                data-active={value.maxDurationMinutes === m}
+                onClick={() => patch({ maxDurationMinutes: m })}
+              >
+                {m === 0 ? (zh ? '不限' : 'None') : `${m}m`}
+              </button>
+            ))}
+          </div>
+        </label>
+
+        <label>
+          <span>{zh ? '连续同错熔断（轮，0=关）' : 'No-progress fuse (0=off)'}</span>
+          <input
+            type="number"
+            aria-label="max-no-progress-rounds"
+            min={0}
+            max={20}
+            value={value.maxNoProgressRounds}
+            onChange={e => patch({ maxNoProgressRounds: Math.max(0, Math.min(20, Math.floor(Number(e.target.value) || 0))) })}
+          />
+          <div className="rf-preset-row">
+            {[0, 2, 3].map(r => (
+              <button
+                key={r}
+                type="button"
+                className="rf-preset-btn"
+                data-active={value.maxNoProgressRounds === r}
+                onClick={() => patch({ maxNoProgressRounds: r })}
+              >
+                {r === 0 ? (zh ? '关闭' : 'Off') : (zh ? `${r}轮` : `${r}x`)}
+              </button>
+            ))}
+          </div>
+        </label>
+      </div>
+      <label>
+        <span>{zh ? '自定义终止 / 人工升级条件（可选）' : 'Custom stop / escalation rule (optional)'}</span>
+        <input
+          type="text"
+          aria-label="stop-condition"
+          value={value.stopCondition}
+          placeholder={zh ? '例如：若需修改数据库结构、删除数据或单次改动超过 10 个文件，立即停止并询问我' : 'e.g. Stop and ask me if destructive changes or schema edits are required'}
+          onChange={e => patch({ stopCondition: e.target.value })}
+        />
+      </label>
+    </div>
+  )
+}
+
 const phases = {
   waiting: ['待验收', 'Waiting', 'neutral'],
   reviewing: ['审计中', 'Reviewing', 'info'],
@@ -64,7 +230,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
     async function load() {
       let delay = path === 'index' ? 6000 : 2000
       try {
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)])
         const data = await standaloneFetch<T>(api + path, 'GET', undefined, signal)
         if (controller.signal.aborted) return
         if ('running' in data) {
@@ -133,7 +299,16 @@ function CreateSession({ index, zh, close, created }: { index?: NativeIndex; zh:
       </label>}
       <label>{zh ? '标题（可选）' : 'Title (optional)'}<Input value={title} onChange={e => setTitle(e.target.value)} /></label>
       <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}
-        <Input placeholder={defaults} value={cwd} onChange={e => setCwd(e.target.value)} /></label>
+        <DirectoryInput
+          value={cwd}
+          onChange={setCwd}
+          placeholder={defaults}
+          zh={zh}
+          deviceId={deviceId || index?.localDeviceId}
+          devices={index?.devices}
+          onDeviceChange={nextDev => { setDeviceId(nextDev); setChoice(''); setEffort('') }}
+        />
+      </label>
       <label>{zh ? '模型' : 'Model'}<select value={choice} onChange={e => { setChoice(e.target.value); setEffort('') }}>
         <option value="">{defaults}</option>
         {data?.models.map((model, i) => <option key={i} value={i}>{model.name || model.id} · {model.provider}</option>)}
@@ -157,12 +332,19 @@ function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; z
   const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>([])
   const [criteriaText, setCriteriaText] = useState('')
   const [autoReview, setAutoReview] = useState(true)
-  const [maxReworks, setMaxReworks] = useState(2)
+  const [limits, setLimits] = useState<ReworkLimitsValue>({
+    maxReworks: 2,
+    unlimitedReworks: false,
+    maxDurationMinutes: 0,
+    maxNoProgressRounds: 0,
+    stopCondition: '',
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   const optionLabel = (s: NativeSession) =>
     `${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}${s.model ? ` (${s.model})` : ''}`
+  const execDeviceId = index.sessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
 
   async function submit() {
     if (busy || !name.trim() || !goal.trim() || !executor) return
@@ -180,7 +362,16 @@ function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; z
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
         participants,
         criteria,
-        rules: { autoReview, maxReworks, syncRequirements: true, askOnConflict: true },
+        rules: {
+          autoReview,
+          maxReworks: limits.maxReworks,
+          ...(limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
+          ...(limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
+          ...(limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
+          ...(limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
+          syncRequirements: true,
+          askOnConflict: true,
+        },
       }, AbortSignal.timeout(30000))
       created(res.space.id)
     } catch (e) { setError(errorText(e)); setBusy(false) }
@@ -191,7 +382,16 @@ function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; z
     <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
       <label>{zh ? '空间名称' : 'Space name'}<Input required placeholder={zh ? '例如：RHarness 前端重构' : 'Example: Frontend redesign'} value={name} onChange={e => setName(e.target.value)} /></label>
       <label>{zh ? '任务目标' : 'Goal'}<textarea required rows={3} placeholder={zh ? '描述本次需要交付的完整目标' : 'Describe the full deliverable'} value={goal} onChange={e => setGoal(e.target.value)} /></label>
-      <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}<Input placeholder="D:\git\..." value={cwd} onChange={e => setCwd(e.target.value)} /></label>
+      <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}
+        <DirectoryInput
+          value={cwd}
+          onChange={setCwd}
+          placeholder="D:\git\..."
+          zh={zh}
+          deviceId={execDeviceId}
+          devices={index.devices}
+        />
+      </label>
       <label>{zh ? '执行者（任意设备与平台的真实会话）' : 'Executor session'}
         <select required value={executor} onChange={e => setExecutor(e.target.value)}>
           <option value="">{zh ? '选择执行会话' : 'Select executor session'}</option>
@@ -204,26 +404,27 @@ function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; z
           {index.sessions.filter(s => s.id !== executor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
         </select>
       </label>
-      {extras.map((item, idx) => <div key={idx} className="rf-row">
-        <select value={item.role} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: e.target.value as AgentRole } : x))}>
-          {(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
-        </select>
-        <select value={item.sessionRef} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
-          <option value="">{zh ? '选择会话' : 'Select session'}</option>
-          {index.sessions.filter(s => s.id !== executor && s.id !== auditor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-        </select>
-        <Button size="sm" onClick={() => setExtras(list => list.filter((_, i) => i !== idx))}>{zh ? '移除' : 'Remove'}</Button>
+      {extras.map((item, idx) => <div key={idx} className="rf-form" style={{ gap: 4 }}>
+        <div className="rf-row">
+          <select value={item.role} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: e.target.value as AgentRole } : x))}>
+            {(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
+          </select>
+          <select value={item.sessionRef} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
+            <option value="">{zh ? '选择会话' : 'Select session'}</option>
+            {index.sessions.filter(s => s.id !== executor && s.id !== auditor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+          </select>
+          <Button size="sm" onClick={() => setExtras(list => list.filter((_, i) => i !== idx))}>{zh ? '移除' : 'Remove'}</Button>
+        </div>
+        <small>{ROLE_DESCRIPTIONS[item.role][zh ? 0 : 1]}</small>
       </div>)}
       <Button size="sm" variant="outline" onClick={() => setExtras(list => [...list, { sessionRef: '', role: 'designer' }])}>
-        {zh ? '＋ 添加其他角色（设计师 / 顾问 / 协调员）' : '+ Add participant role'}
+        {zh ? '＋ 添加其他角色（设计师 / 顾问 / 协调员 / 助理）' : '+ Add participant role'}
       </Button>
       <label>{zh ? '初始验收标准（每行一条，可随时增删或由审计员通过 MCP 更新）' : 'Acceptance criteria (one per line)'}
         <textarea rows={3} placeholder={zh ? '核对测试全部通过\n保留已有配置与历史数据' : 'All tests pass\nPreserve existing data'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
       </label>
-      <div className="rf-row"><strong>{zh ? '自动审计与有界返工' : 'Automatic review & bounded rework'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
-      {autoReview && <label>{zh ? '最多自动返工次数' : 'Max reworks'}
-        <select value={maxReworks} onChange={e => setMaxReworks(Number(e.target.value))}>{[0, 1, 2, 3, 4, 5].map(n => <option key={n}>{n}</option>)}</select>
-      </label>}
+      <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Automatic review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
+      {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
       {error && <p role="alert">{error}</p>}
       <Button type="submit" variant="primary" disabled={busy || !name.trim() || !goal.trim() || !executor}>
         {busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '开始协作' : 'Create space')}
@@ -313,7 +514,14 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, post }: 
 }) {
   const zh = lang === 'zh'
   const [auditor, setAuditor] = useState(''), [prompt, setPrompt] = useState('')
-  const [auto, setAuto] = useState(false), [maxReworks, setMax] = useState(2)
+  const [auto, setAuto] = useState(false)
+  const [limits, setLimits] = useState<ReworkLimitsValue>({
+    maxReworks: 2,
+    unlimitedReworks: false,
+    maxDurationMinutes: 0,
+    maxNoProgressRounds: 0,
+    stopCondition: '',
+  })
   const [confirm, setConfirm] = useState(false), [editing, setEditing] = useState('')
   const binding = index.bindings.find(b => b.executor === id || b.auditor === id)
   const linkedSpace = index.spaces?.find(s => s.participants.some(p => p.sessionRef === id))
@@ -325,7 +533,18 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, post }: 
     const autoLabel = zh ? '自动审计与返工' : 'Automatic review & rework'
     return <form className="rf-form" onSubmit={async e => {
       e.preventDefault()
-      if (target && !disabled && await post('bind', { executor: id, auditor: target, prompt: prompt.trim(), auto, maxReworks: auto ? maxReworks : 0 } satisfies AuditConfig)) setEditing('')
+      const payload: AuditConfig = {
+        executor: id,
+        auditor: target!,
+        prompt: prompt.trim(),
+        auto,
+        maxReworks: auto ? limits.maxReworks : 0,
+        ...(auto && limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
+        ...(auto && limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
+        ...(auto && limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
+        ...(auto && limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
+      }
+      if (target && !disabled && await post('bind', payload)) setEditing('')
     }}>
       {linkedSpace && <div className="rf-peer">
         <small>{zh ? '所属协作空间' : 'Space'}</small>
@@ -346,8 +565,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, post }: 
       <div className="rf-row"><strong>{autoLabel}</strong><Switch label={autoLabel} checked={auto} onChange={setAuto} /></div>
       <p>{auto ? (zh ? '执行者在交付末尾单独写一行 [RH:DELIVER]（或调用 MCP rh_submit_delivery）才会触发审计。' : 'Only a final line of [RH:DELIVER] triggers review, not ordinary chat.')
         : (zh ? '仅手动提交验收，不自动返工。' : 'Submit for review manually. No automatic rework.')}</p>
-      {auto && <label>{zh ? '最多自动返工次数' : 'Maximum automatic reworks'}<select value={maxReworks} onChange={e => setMax(Number(e.target.value))}>
-        {[0, 1, 2, 3, 4, 5].map(n => <option key={n}>{n}</option>)}</select></label>}
+      {auto && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
       <Button variant="primary" type="submit" disabled={!target || disabled}>{binding ? (zh ? '保存设置' : 'Save changes') : (zh ? '绑定审计员' : 'Bind auditor')}</Button>
       {binding && <Button onClick={() => setEditing('')}>{zh ? '取消' : 'Cancel'}</Button>}
     </form>
@@ -370,13 +588,22 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, post }: 
         {reviewing ? (zh ? '返回执行会话' : 'Back to executor') : (zh ? '与审计员交流' : 'Chat with auditor')}</Button>
     </div>
     {phase === 'asked' && question && <Decision key={`${round}:${question}`} binding={binding} zh={zh} disabled={disabled} post={post} />}
-    <p>{binding.auto ? (zh ? `自动审计 · 最多返工 ${binding.maxReworks} 次` : `Automatic review · up to ${binding.maxReworks} reworks`)
+    <p>{binding.auto ? (zh ? `自动审计 · ${formatReworkLimits(binding, zh)}` : `Automatic review · ${formatReworkLimits(binding, zh)}`)
       : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
     {binding.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发审计。' : 'Only a final [RH:DELIVER] line triggers review.'}</p>}
     {binding.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{binding.prompt}</p></details>}
     {!reviewing && <>
       <Button variant="outline" size="sm" disabled={disabled} icon={<Icon name="settings" />} onClick={() => {
-        setPrompt(binding.prompt); setAuto(binding.auto); setMax(binding.maxReworks); setEditing(binding.auditor)
+        setPrompt(binding.prompt)
+        setAuto(binding.auto)
+        setLimits({
+          maxReworks: binding.maxReworks,
+          unlimitedReworks: Boolean(binding.unlimitedReworks),
+          maxDurationMinutes: binding.maxDurationMinutes ?? 0,
+          maxNoProgressRounds: binding.maxNoProgressRounds ?? 0,
+          stopCondition: binding.stopCondition ?? '',
+        })
+        setEditing(binding.auditor)
       }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
       <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(phase)} onClick={() => void action('submit')}>
         {zh ? '提交验收' : 'Submit for review'}</Button>
@@ -432,6 +659,32 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
   const [addRef, setAddRef] = useState('')
   const [addRole, setAddRole] = useState<AgentRole>('advisor')
   const [busy, setBusy] = useState(false)
+  const [editingRules, setEditingRules] = useState(false)
+  const [spaceAuto, setSpaceAuto] = useState(true)
+  const [spaceLimits, setSpaceLimits] = useState<ReworkLimitsValue>({
+    maxReworks: 2,
+    unlimitedReworks: false,
+    maxDurationMinutes: 0,
+    maxNoProgressRounds: 0,
+    stopCondition: '',
+  })
+
+  useEffect(() => {
+    setEditingRules(false)
+  }, [space?.id])
+
+  const openRulesEditor = () => {
+    if (!space) return
+    setSpaceAuto(space.rules.autoReview)
+    setSpaceLimits({
+      maxReworks: space.rules.maxReworks,
+      unlimitedReworks: Boolean(space.rules.unlimitedReworks),
+      maxDurationMinutes: space.rules.maxDurationMinutes ?? 0,
+      maxNoProgressRounds: space.rules.maxNoProgressRounds ?? 0,
+      stopCondition: space.rules.stopCondition ?? '',
+    })
+    setEditingRules(true)
+  }
 
   const runAction = async (body: object) => {
     setBusy(true)
@@ -469,7 +722,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
         <header className="rf-row" data-ctx-space-id={space.id}>
           <div className="rf-heading">
             <h2>{space.name}</h2>
-            <small>{[space.cwd, `${space.participants.length} ${zh ? '位参与者' : 'participants'}`, zh ? `返工 ${space.round}/${space.rules.maxReworks}` : `Reworks ${space.round}/${space.rules.maxReworks}`].filter(Boolean).join(' · ')}</small>
+            <small>{[space.cwd, `${space.participants.length} ${zh ? '位参与者' : 'participants'}`, `${zh ? '返工' : 'Reworks'} ${space.round} · ${formatReworkLimits(space.rules, zh)}`].filter(Boolean).join(' · ')}</small>
           </div>
           <Tag tone={phases[space.phase][2]}>{phases[space.phase][zh ? 0 : 1]}</Tag>
           <div className="rf-actions">
@@ -486,9 +739,25 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
         </header>
 
         <div className="rf-participant-inline">
-          {space.participants.map(p => <Button key={p.sessionRef} size="sm" variant="outline" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })} onClick={() => openChat(p.sessionRef)}>
-            {ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name} ({RUNTIME_LABELS[p.runtime]})
-          </Button>)}
+          {space.participants.map(p => {
+            const consultLabel = ROLE_CONSULT_LABELS[p.role]
+            return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+              <Button size="sm" variant="ghost" onClick={() => openChat(p.sessionRef)}>
+                {ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name} ({RUNTIME_LABELS[p.runtime]})
+              </Button>
+              {consultLabel && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  title={ROLE_DESCRIPTIONS[p.role][zh ? 0 : 1]}
+                  onClick={() => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: p.sessionRef })}
+                >
+                  ⚡ {consultLabel[zh ? 0 : 1]}
+                </Button>
+              )}
+            </div>
+          })}
         </div>
 
         <div className="rf-thread">
@@ -562,25 +831,69 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
             }}>{zh ? '添加' : 'Add'}</Button>
           </div>
         </div>
+        <div className="rf-card">
+          <div className="rf-row">
+            <small>{zh ? '返工与熔断规则' : 'Rework & stop rules'}</small>
+            {!editingRules && <Button size="sm" variant="outline" onClick={openRulesEditor}>{zh ? '编辑规则' : 'Edit'}</Button>}
+          </div>
+          {!editingRules ? (
+            <p style={{ color: 'var(--ink)', marginTop: 4 }}>
+              {space.rules.autoReview ? `${zh ? '自动审计' : 'Auto review'} · ${formatReworkLimits(space.rules, zh)}` : (zh ? '仅手动验收' : 'Manual review')}
+              {space.rules.stopCondition ? `（${space.rules.stopCondition}）` : ''}
+            </p>
+          ) : (
+            <div className="rf-form" style={{ marginTop: 8 }}>
+              <div className="rf-row"><strong>{zh ? '自动审计' : 'Auto review'}</strong><Switch label="auto" checked={spaceAuto} onChange={setSpaceAuto} /></div>
+              {spaceAuto && <ReworkLimitsEditor value={spaceLimits} onChange={setSpaceLimits} zh={zh} />}
+              <div className="rf-row">
+                <Button size="sm" variant="primary" disabled={busy} onClick={async () => {
+                  const ok = await runAction({
+                    spaceId: space.id,
+                    action: 'update_rules',
+                    rules: {
+                      autoReview: spaceAuto,
+                      maxReworks: spaceLimits.maxReworks,
+                      unlimitedReworks: spaceLimits.unlimitedReworks,
+                      maxDurationMinutes: spaceLimits.maxDurationMinutes,
+                      maxNoProgressRounds: spaceLimits.maxNoProgressRounds,
+                      stopCondition: spaceLimits.stopCondition.trim(),
+                    },
+                  })
+                  if (ok) setEditingRules(false)
+                }}>{zh ? '保存规则' : 'Save'}</Button>
+                <Button size="sm" onClick={() => setEditingRules(false)}>{zh ? '取消' : 'Cancel'}</Button>
+              </div>
+            </div>
+          )}
+        </div>
         <strong className="rf-log-head">{zh ? '参与者' : 'Participants'}</strong>
-        {space.participants.map(p => <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
-          <div className="rf-participant-meta">
-            <strong>{p.name}</strong>
-            <div className="rf-chips">
-              <span className="rf-badge" data-rt={p.runtime}>{RUNTIME_LABELS[p.runtime]}</span>
-              <span className="rf-badge">{ROLE_LABELS[p.role][zh ? 0 : 1]}</span>
-              <small>{p.deviceName}</small>
+        {space.participants.map(p => {
+          const consultLabel = ROLE_CONSULT_LABELS[p.role]
+          return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+            <div className="rf-participant-meta">
+              <strong>{p.name}</strong>
+              <div className="rf-chips">
+                <span className="rf-badge" data-rt={p.runtime}>{RUNTIME_LABELS[p.runtime]}</span>
+                <span className="rf-badge">{ROLE_LABELS[p.role][zh ? 0 : 1]}</span>
+                <small>{p.deviceName}</small>
+              </div>
+            </div>
+            <div className="rf-actions">
+              {consultLabel && (
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: p.sessionRef })}>
+                  {consultLabel[zh ? 0 : 1]}
+                </Button>
+              )}
+              <Button size="sm" variant="outline" onClick={() => openChat(p.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
+              {space.participants.length > 1 && <Button size="sm" onClick={() => void runAction({ spaceId: space.id, action: 'remove_participant', sessionRef: p.sessionRef })}>×</Button>}
             </div>
           </div>
-          <div className="rf-actions">
-            <Button size="sm" variant="outline" onClick={() => openChat(p.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
-            {space.participants.length > 1 && <Button size="sm" onClick={() => void runAction({ spaceId: space.id, action: 'remove_participant', sessionRef: p.sessionRef })}>×</Button>}
-          </div>
-        </div>)}
+        })}
         <div className="rf-form">
           <select value={addRole} onChange={e => setAddRole(e.target.value as AgentRole)}>
             {(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
           </select>
+          <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
           <select value={addRef} onChange={e => setAddRef(e.target.value)}>
             <option value="">{zh ? '添加已有会话到空间…' : 'Add existing session…'}</option>
             {index.sessions.filter(s => !space.participants.some(p => p.sessionRef === s.id)).map(s =>
