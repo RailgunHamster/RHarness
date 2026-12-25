@@ -347,9 +347,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |
 | `src/app/federation-spaces.ts` | Durable SQLite store for persistent Agent Identities, multi-role Collaboration Spaces, criteria, events and sync snapshots |
-| `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for cross-device federation |
+| `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for the cross-device Coordination Broker (协调中介) |
 | `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |
-| `src/app/federation-audit.ts` | Durable 1:1 review state machine, correlated JSON verdicts, user questions and bounded rework (0–5) |
+| `src/app/federation-audit.ts` | Durable 1:1 review state machine, correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |
@@ -430,13 +430,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel-images.ts` | Validates panel image uploads, stores immutable local image references and restores images for conversation history |
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
-| `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin coordinating local runtimes, peer routing, Spaces and reviews |
+| `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
 | `src/server/federation-mcp.ts` | Built-in Streamable HTTP JSON-RPC 2.0 MCP Server exposing all 13 `rh_*` collaboration tools |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
 | `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
-| `src/client/federation.tsx` | Unified Agent Federation workspace replacing Teamwork: Native Chats, Collaboration Spaces and Agents/Runtimes/MCP |
-| `src/client/federation.css` | Responsive styles for Native Chats, Collaboration Spaces and Runtime Capability Matrix |
+| `src/client/federation.tsx` | Unified Coordination Broker (协调中介) UI: Native Chats (with search, prompt navigator, collapsible review panel & SSE live stream), Collaboration Spaces and Agents/Runtimes/MCP |
+| `src/client/federation.css` | Responsive styles for the Coordination Broker (Native Chats, Collaboration Spaces and Runtime Capability Matrix) |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |
 | `src/client/ui-slots.tsx` | First-class UI slot plugin registry (`BUILTIN_UI_VIEW_SLOTS`) and the Claw Personal Assistant window with one-way verbatim engineering handoff cards |
 | `src/client/scheduled-reviews.tsx` | Schedule, pause and resume recurring or one-time reviews |

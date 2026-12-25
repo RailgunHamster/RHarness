@@ -297,8 +297,9 @@ function writePersistedNav(nav: PersistedFederationNav): void {
 }
 
 // Each endpoint returns a complete snapshot. Never append a partial reply or let a slow
-// response replace another session. Uses authenticated fetch SSE push in browsers (preserving
-// x-orchestrator-request same-origin enforcement), with instant fallback to HTTP polling.
+// response replace another session. Always fetches the initial snapshot immediately over standard
+// HTTP (never blocked by SSE buffering or connection pool limits), and attaches a single
+// authenticated SSE stream for live session view updates when supported.
 function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, refresh = 0, paused = false) {
   const [result, setResult] = useState<{ path: string; data?: T; error?: string; epoch?: number }>({ path })
   useEffect(() => {
@@ -306,8 +307,10 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     let consecutiveErrors = 0
+    const isView = path.startsWith('view?id=')
+    const canStreamView = isView && typeof EventSource !== 'undefined' && typeof ReadableStream !== 'undefined'
 
-    async function load() {
+    async function load(scheduleNext = true) {
       let delay = path === 'index' ? 6000 : 2000
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)])
@@ -332,28 +335,26 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           })
         }
       }
-      if (!controller.signal.aborted && !path.startsWith('models')) timer = setTimeout(load, delay)
+      if (scheduleNext && !controller.signal.aborted && !path.startsWith('models')) {
+        timer = setTimeout(() => { void load(true) }, delay)
+      }
     }
 
-    async function streamLoop() {
-      const streamUrl = path === 'index'
-        ? `/orchestrator/standalone/${api}stream`
-        : `/orchestrator/standalone/${api}stream?${path.slice('view?'.length)}`
-      const expectedEvent = path === 'index' ? 'index' : 'view'
+    async function streamViewLoop() {
+      const streamUrl = `/orchestrator/standalone/${api}stream?${path.slice('view?'.length)}`
       try {
         const res = await fetch(streamUrl, {
+          cache: 'no-store',
           headers: { 'x-orchestrator-request': '1', accept: 'text/event-stream' },
           signal: controller.signal,
         })
         if (!res.ok || !res.body) {
-          // Immediately fall back to HTTP polling if SSE is unavailable or rejected
-          if (!controller.signal.aborted) void load()
+          if (!controller.signal.aborted) timer = setTimeout(() => { void load(true) }, 1500)
           return
         }
         const reader = res.body.getReader()
         const decoder = new TextDecoder()
         let buffer = ''
-        let receivedAny = false
         while (!controller.signal.aborted) {
           const { done, value } = await reader.read()
           if (done) break
@@ -371,11 +372,10 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
             }
             if (!dataLines.length) continue
             const rawData = dataLines.join('\n')
-            if (evName === expectedEvent) {
+            if (evName === 'view') {
               try {
                 const data = JSON.parse(rawData) as T
                 if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}`) continue
-                receivedAny = true
                 consecutiveErrors = 0
                 setResult({ path, data, epoch: refresh })
               } catch {}
@@ -394,16 +394,21 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           }
         }
         if (!controller.signal.aborted) {
-          timer = setTimeout(() => { void (receivedAny ? streamLoop() : load()) }, receivedAny ? 1200 : 500)
+          timer = setTimeout(() => { void streamViewLoop() }, 1500)
         }
       } catch {
-        if (!controller.signal.aborted) void load()
+        if (!controller.signal.aborted) timer = setTimeout(() => { void load(true) }, 2000)
       }
     }
 
-    const canStream = typeof EventSource !== 'undefined' && typeof ReadableStream !== 'undefined' && (path === 'index' || path.startsWith('view?id='))
-    if (canStream) void streamLoop()
-    else void load()
+    if (canStreamView) {
+      // Load initial view immediately over standard HTTP, then keep live via a single SSE stream.
+      void load(false).then(() => {
+        if (!controller.signal.aborted) void streamViewLoop()
+      })
+    } else {
+      void load(true)
+    }
 
     return () => {
       controller.abort()
@@ -1759,11 +1764,11 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
 
   if (index?.pairing && !indexError) return <section className="rh-federation"><style>{styles}</style><Pair url={index.url} zh={zh} done={reload} /></section>
 
-  return <section className="rh-federation" aria-label={zh ? '原生智能体协作空间' : 'Native agent federation'}>
+  return <section className="rh-federation" aria-label={zh ? '智能体协调中介' : 'Agent coordination broker'}>
     <style>{styles}</style>
     <div className="rf-topbar">
       <SegmentedControl<Section>
-        label={zh ? '协作中枢视图' : 'Federation view'}
+        label={zh ? '协调中介视图' : 'Broker view'}
         value={section}
         onChange={setSection}
         options={[

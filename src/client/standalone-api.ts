@@ -622,7 +622,7 @@ export interface SessionsPayload {
 }
 export async function standaloneFetch<R>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<R> {
   const res = await fetch(`/orchestrator/standalone/${path}`, {
-    method, signal,
+    method, signal, cache: 'no-store',
     headers: { 'x-orchestrator-request': '1', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
