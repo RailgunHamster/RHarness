@@ -368,6 +368,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private watched = new Set<string>()
   private sent = new Set<string>()
   private live = new Map<string, { running: boolean; live: string; lastEnd?: string }>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private rolloutCache = new Map<string, { mtimeMs: number; size: number; view: NativeView }>()
   private lastIndexCache?: { at: number; sessions: NativeSession[] }
   private closed = false
@@ -577,6 +578,12 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return view
   }
 
+  private applyModelOverride(id: string, view: NativeView): NativeView {
+    const ov = this.modelOverrides.get(id)
+    if (!ov) return view
+    return { ...view, model: ov.model, ...(ov.effort ? { effort: ov.effort } : {}) }
+  }
+
   async view(id: string): Promise<NativeView> {
     // 1. Fetch lightweight metadata (~1ms) to check rollout size before asking app-server to parse 100MB+ files.
     const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5_000).catch(() => undefined)
@@ -585,19 +592,24 @@ export class CodexConnector implements NativeRuntimeAdapter {
       const st = statSync(metaPath, { throwIfNoEntry: false })
       if (st?.isFile() && st.size > LARGE_ROLLOUT_BYTES) {
         const fast = this.readFromRolloutCached(meta.thread)
-        if (fast) return fast
+        if (fast) return this.applyModelOverride(id, fast)
       }
     }
     try {
       const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true }, 8_000)
-      return projectCodexThread(res.thread, this.live.get(id))
+      return this.applyModelOverride(id, projectCodexThread(res.thread, this.live.get(id)))
     } catch (err) {
       if (meta?.thread) {
         const fallback = this.readFromRolloutCached(meta.thread)
-        if (fallback) return fallback
+        if (fallback) return this.applyModelOverride(id, fallback)
       }
       throw err
     }
+  }
+
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    return { provider: opts.provider ?? 'codex', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
   }
 
   async create(options: NativeCreation): Promise<{ id: string }> {
@@ -637,7 +649,13 @@ export class CodexConnector implements NativeRuntimeAdapter {
         await this.rpc('turn/steer', { threadId: id, input: [{ type: 'text', text: payload }] }, 25_000)
       } else {
         this.live.set(id, { running: true, live: '' })
-        await this.rpc('turn/start', { threadId: id, input: [{ type: 'text', text: payload }] }, 25_000)
+        const ov = this.modelOverrides.get(id)
+        await this.rpc('turn/start', {
+          threadId: id,
+          input: [{ type: 'text', text: payload }],
+          ...(ov?.model ? { model: ov.model } : {}),
+          ...(ov?.effort ? { effort: ov.effort } : {}),
+        }, 25_000)
       }
     } catch (err) {
       this.sent.delete(dedup)

@@ -413,7 +413,21 @@ const GOAL_PHASE_LABELS: Record<NativeGoalInfo['phase'], [string, string, 'info'
   failed: ['失败', 'Failed', 'danger'],
 }
 
-function NativeGoalBanner({ goal, zh, basePath }: { goal: NativeGoalInfo; zh: boolean; basePath?: string }) {
+function NativeGoalBanner({
+  goal,
+  zh,
+  basePath,
+  canControl = false,
+  busy = false,
+  onGoalAction,
+}: {
+  goal: NativeGoalInfo
+  zh: boolean
+  basePath?: string
+  canControl?: boolean
+  busy?: boolean
+  onGoalAction?: (action: 'pause' | 'resume' | 'complete' | 'clear') => void
+}) {
   const [expanded, setExpanded] = useState(false)
   const meta = GOAL_PHASE_LABELS[goal.phase] ?? GOAL_PHASE_LABELS.active
   const roundLabel = goal.round
@@ -423,16 +437,31 @@ function NativeGoalBanner({ goal, zh, basePath }: { goal: NativeGoalInfo; zh: bo
   const totalSteps = goal.steps?.length ?? 0
   return (
     <div className="rf-goal-banner" data-phase={goal.phase} role="region" aria-label={zh ? '原生任务目标' : 'Native task goal'}>
-      <button type="button" className="rf-goal-banner-head" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
-        <span className="rf-goal-banner-title">
-          <strong>🎯 {goal.source ? `${goal.source} ` : ''}{zh ? '任务目标' : 'Goal'}</strong>
-          <Tag tone={meta[2]}>{meta[zh ? 0 : 1]}</Tag>
-          {roundLabel && <span className="rf-badge">{roundLabel}</span>}
-          {totalSteps > 0 && <span className="rf-badge">{doneSteps}/{totalSteps}</span>}
-        </span>
-        <span className="rf-goal-banner-summary">{goal.objective}</span>
-        <span className="rf-goal-banner-toggle" aria-hidden="true">{expanded ? '▴' : '▾'}</span>
-      </button>
+      <div className="rf-goal-banner-bar">
+        <button type="button" className="rf-goal-banner-head" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+          <span className="rf-goal-banner-title">
+            <strong>🎯 {goal.source ? `${goal.source} ` : ''}{zh ? '任务目标' : 'Goal'}</strong>
+            <Tag tone={meta[2]}>{meta[zh ? 0 : 1]}</Tag>
+            {roundLabel && <span className="rf-badge">{roundLabel}</span>}
+            {totalSteps > 0 && <span className="rf-badge">{doneSteps}/{totalSteps}</span>}
+          </span>
+          <span className="rf-goal-banner-summary">{goal.objective}</span>
+          <span className="rf-goal-banner-toggle" aria-hidden="true">{expanded ? '▴' : '▾'}</span>
+        </button>
+        {canControl && onGoalAction && (goal.phase === 'active' || goal.phase === 'paused' || goal.phase === 'failed') && (
+          <div className="rf-goal-banner-actions">
+            {goal.phase === 'active' ? (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('pause')}>
+                {zh ? '⏸ 暂停目标' : '⏸ Pause goal'}
+              </Button>
+            ) : (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('resume')}>
+                {zh ? '▶ 恢复目标' : '▶ Resume goal'}
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
       {expanded && (
         <div className="rf-goal-banner-body">
           <div className="rf-goal-md">
@@ -447,6 +476,18 @@ function NativeGoalBanner({ goal, zh, basePath }: { goal: NativeGoalInfo; zh: bo
                 </li>
               ))}
             </ul>
+          )}
+          {canControl && onGoalAction && (goal.phase === 'active' || goal.phase === 'paused' || goal.phase === 'failed') && (
+            <div className="rf-row">
+              <div className="rf-chips">
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('complete')}>
+                  {zh ? '✓ 标记完成' : '✓ Mark complete'}
+                </Button>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => onGoalAction('clear')}>
+                  {zh ? '✕ 清除目标' : '✕ Clear goal'}
+                </Button>
+              </div>
+            </div>
           )}
         </div>
       )}
@@ -4064,6 +4105,8 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [chatRefPickerOpen, setChatRefPickerOpen] = useState(false)
   const [chatResPickerOpen, setChatResPickerOpen] = useState(false)
   const [chatUploading, setChatUploading] = useState(false)
+  const [sessionControlBusy, setSessionControlBusy] = useState(false)
+  const [confirmDisableTeam, setConfirmDisableTeam] = useState(false)
   const [renaming, setRenaming] = useState<{ sessionRef: string; title: string } | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameBusy, setRenameBusy] = useState(false)
@@ -4183,6 +4226,50 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     return [s.title, s.cwd, s.id, s.model, s.deviceName, s.runtime].join(' ').toLowerCase().includes(query.trim().toLowerCase())
   })
   const active = view ?? sessions.find(s => s.id === id)
+  const activeRuntime = (active?.runtime ?? 'dsh') as RuntimeId
+  const activeDeviceId = active?.deviceId ?? index?.localDeviceId ?? ''
+  const hasModelMeta = Boolean(active?.model || view?.provider || active?.capabilities?.create)
+  const modelsQuery = section === 'chats' && id && !index?.pairing && activeRuntime !== 'chatgpt' && hasModelMeta
+    ? `models?${new URLSearchParams({ ...(activeDeviceId ? { deviceId: activeDeviceId } : {}), runtime: activeRuntime }).toString()}`
+    : ''
+  const { data: runtimeModels } = useSnapshot<Models>(modelsQuery, 0, paused)
+  const availableModels = runtimeModels?.models ?? []
+  const currentModelEntry = availableModels.find(m =>
+    m.id === active?.model && (!view?.provider || m.provider === view.provider),
+  ) ?? availableModels.find(m => m.id === active?.model)
+  const currentModelKey = currentModelEntry
+    ? `${currentModelEntry.provider}\0${currentModelEntry.id}`
+    : (active?.model ? `${view?.provider ?? ''}\0${active.model}` : '')
+  const modelOptions: SelectMenuOption[] = (() => {
+    const opts: SelectMenuOption[] = []
+    const multiProvider = new Set(availableModels.map(m => m.provider)).size > 1
+    if (active?.model && !currentModelEntry) {
+      opts.push({ value: currentModelKey, label: active.model })
+    }
+    for (const m of availableModels) {
+      opts.push({
+        value: `${m.provider}\0${m.id}`,
+        label: multiProvider ? `${m.name || m.id} (${m.provider})` : (m.name || m.id),
+      })
+    }
+    return opts
+  })()
+  const effortOptions: SelectMenuOption[] = currentModelEntry?.efforts?.length
+    ? [
+        { value: '', label: zh ? '默认推理' : 'Default effort' },
+        ...currentModelEntry.efforts.map(eff => ({ value: eff, label: eff })),
+      ]
+    : []
+  const runSessionControl = async (endpoint: string, body: object) => {
+    if (!id || sessionControlBusy) return false
+    setSessionControlBusy(true); setFailure('')
+    try {
+      await standaloneFetch(api + endpoint, 'POST', body, AbortSignal.timeout(30000))
+      reload()
+      return true
+    } catch (e) { setFailure(errorText(e)); return false }
+    finally { setSessionControlBusy(false) }
+  }
   const url = active?.url || (active?.runtime === 'dsh' || !active?.runtime ? index?.url : undefined)
   const error = indexError || viewError
   const disabled = busy || paused || !!error || !view || viewStale || indexStale
@@ -4499,7 +4586,16 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 </Button>
               </div>
             </header>
-            {view?.goal && <NativeGoalBanner goal={view.goal} zh={zh} basePath={view.cwd} />}
+            {view?.goal && (
+              <NativeGoalBanner
+                goal={view.goal}
+                zh={zh}
+                basePath={view.cwd}
+                canControl={activeRuntime === 'dsh'}
+                busy={sessionControlBusy || disabled}
+                onGoalAction={action => void runSessionControl('goal-action', { id, action })}
+              />
+            )}
             {view ? (
               <History
                 key={id}
@@ -4595,6 +4691,71 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void send() }
                 }}
               />
+              {(modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
+                <div className="rf-compose-controls">
+                  {modelOptions.length > 0 && (
+                    <SelectMenu
+                      ariaLabel={zh ? '切换模型' : 'Switch model'}
+                      className="rf-model-select"
+                      direction="up"
+                      value={currentModelKey}
+                      options={modelOptions}
+                      onChange={nextKey => {
+                        const [provider, model] = nextKey.split('\0')
+                        if (!model) return
+                        const entry = availableModels.find(m => m.id === model && (!provider || m.provider === provider))
+                        const keepEffort = view?.effort && entry?.efforts?.includes(view.effort) ? view.effort : undefined
+                        void runSessionControl('set-model', {
+                          id,
+                          ...(provider ? { provider } : {}),
+                          model,
+                          ...(keepEffort ? { effort: keepEffort } : {}),
+                        })
+                      }}
+                    />
+                  )}
+                  {effortOptions.length > 0 && (
+                    <SelectMenu
+                      ariaLabel={zh ? '推理等级' : 'Reasoning effort'}
+                      className="rf-effort-select"
+                      direction="up"
+                      value={view?.effort ?? ''}
+                      options={effortOptions}
+                      onChange={nextEffort => {
+                        const model = currentModelEntry?.id ?? active?.model
+                        const provider = currentModelEntry?.provider ?? view?.provider
+                        if (!model) return
+                        void runSessionControl('set-model', {
+                          id,
+                          ...(provider ? { provider } : {}),
+                          model,
+                          ...(nextEffort ? { effort: nextEffort } : {}),
+                        })
+                      }}
+                    />
+                  )}
+                  {activeRuntime === 'dsh' && (
+                    <button
+                      type="button"
+                      className="rf-team-toggle"
+                      data-active={view?.teamMode ? 'true' : 'false'}
+                      aria-pressed={Boolean(view?.teamMode)}
+                      disabled={sessionControlBusy || disabled}
+                      title={zh
+                        ? '通过共享任务板协调多个智能体的分工与进度，复杂任务表现更佳，token 开销也相应更高。'
+                        : 'Coordinate multiple agents on a shared task board (higher token usage).'}
+                      onClick={() => {
+                        if (view?.teamMode) setConfirmDisableTeam(true)
+                        else void runSessionControl('set-team-mode', { id, enabled: true })
+                      }}
+                    >
+                      <span aria-hidden="true">🤝</span>
+                      <span>{zh ? '智能体团队协作' : 'Agent Teams'}</span>
+                      <span className="rf-team-state">{view?.teamMode ? (zh ? '已开启' : 'On') : (zh ? '关闭' : 'Off')}</span>
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="rf-row">
                 <SegmentedControl<Mode> label={zh ? '发送方式' : 'Delivery'} value={active?.capabilities?.steer === false ? 'queue' : mode} onChange={setMode} options={[
                   { value: 'steer', label: zh ? '即时引导' : 'Steer' }, { value: 'queue', label: zh ? '排队' : 'Queue' },
@@ -4674,6 +4835,36 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       multiple
       onConfirm={setChatAttachments}
     />
+    <Modal
+      open={confirmDisableTeam}
+      title={zh ? '确认关闭智能体团队协作？' : 'Disable Agent Teams?'}
+      closeLabel={zh ? '关闭' : 'Close'}
+      className="rf-dialog"
+      onClose={() => { if (!sessionControlBusy) setConfirmDisableTeam(false) }}
+      footer={
+        <>
+          <Button disabled={sessionControlBusy} onClick={() => setConfirmDisableTeam(false)}>
+            {zh ? '取消' : 'Cancel'}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={sessionControlBusy}
+            onClick={() => {
+              setConfirmDisableTeam(false)
+              void runSessionControl('set-team-mode', { id, enabled: false })
+            }}
+          >
+            {zh ? '确认关闭' : 'Confirm disable'}
+          </Button>
+        </>
+      }
+    >
+      <p style={{ color: 'var(--ink)' }}>
+        {zh
+          ? '对话过程中关闭智能体团队协作，将停止共享任务工具和团队协调指令。关闭后可能影响缓存复用、增加后续 token 用量与开销，并影响当前任务的协作效果。'
+          : 'Disabling Agent Teams mid-conversation stops shared task tools and team coordination guidance, and may reduce prompt cache reuse.'}
+      </p>
+    </Modal>
     {renaming && (
       <Modal
         open

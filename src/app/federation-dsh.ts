@@ -26,18 +26,51 @@ function mapStepStatus(raw: unknown): NativeGoalStep['status'] {
   return 'pending'
 }
 
-/** Extracts the latest DSH session goal (`goal/change`, `<goal_round>`) and checklist steps (`todo_write`/`update_plan`) from a JSONL transcript. */
-export function parseDshGoalFromJsonl(jsonl: string): NativeGoalInfo | undefined {
+export interface DshLogMeta {
+  goal?: NativeGoalInfo
+  provider?: string
+  model?: string
+  effort?: string
+  teamMode?: boolean
+}
+
+/** Extracts the latest DSH session goal, model selection, team mode, and checklist steps from a JSONL transcript. */
+export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
   let goal: NativeGoalInfo | undefined
   let steps: NativeGoalStep[] | undefined
+  let provider: string | undefined
+  let model: string | undefined
+  let effort: string | undefined
+  let teamMode: boolean | undefined
   for (const line of jsonl.split(/\r?\n/)) {
     if (!line || line[0] !== '{') continue
-    if (!line.includes('goal') && !line.includes('todo_write') && !line.includes('update_plan') && !line.includes('update_steps')) continue
+    if (
+      !line.includes('goal') &&
+      !line.includes('todo_write') &&
+      !line.includes('update_plan') &&
+      !line.includes('update_steps') &&
+      !line.includes('model/selection') &&
+      !line.includes('team/mode')
+    ) continue
     let ev: Record<string, unknown>
     try { ev = JSON.parse(line) as Record<string, unknown> } catch { continue }
     const evType = typeof ev.type === 'string' ? ev.type : ''
     const data = ev.data && typeof ev.data === 'object' ? ev.data as Record<string, unknown> : undefined
     const at = typeof ev.time === 'number' ? ev.time : undefined
+
+    if (evType === 'model/selection' && data) {
+      const sel = (data.selection && typeof data.selection === 'object' ? data.selection : data) as Record<string, unknown>
+      if (typeof sel.provider === 'string' && sel.provider.trim()) provider = sel.provider.trim()
+      if (typeof sel.model === 'string' && sel.model.trim()) model = sel.model.trim()
+      if (typeof sel.reasoningEffort === 'string' && sel.reasoningEffort.trim()) effort = sel.reasoningEffort.trim()
+      else if (sel.reasoningEffort === null) effort = undefined
+      continue
+    }
+
+    if (evType === 'team/mode' && data) {
+      if (typeof data.enabled === 'boolean') teamMode = data.enabled
+      continue
+    }
 
     if (evType === 'goal/change' && data) {
       const op = String(data.operation ?? '').toLowerCase()
@@ -122,15 +155,28 @@ export function parseDshGoalFromJsonl(jsonl: string): NativeGoalInfo | undefined
       }
     }
   }
-  if (!goal && !steps) return undefined
-  if (goal) return steps ? { ...goal, steps } : goal
-  const active = steps!.find(s => s.status === 'in_progress') ?? steps![0]!
-  return {
-    objective: active.label,
-    phase: steps!.every(s => s.status === 'done' || s.status === 'skipped') ? 'completed' : 'active',
-    steps,
-    source: 'DSH',
+  let resolvedGoal: NativeGoalInfo | undefined
+  if (goal) resolvedGoal = steps ? { ...goal, steps } : goal
+  else if (steps) {
+    const active = steps.find(s => s.status === 'in_progress') ?? steps[0]!
+    resolvedGoal = {
+      objective: active.label,
+      phase: steps.every(s => s.status === 'done' || s.status === 'skipped') ? 'completed' : 'active',
+      steps,
+      source: 'DSH',
+    }
   }
+  return {
+    ...(resolvedGoal ? { goal: resolvedGoal } : {}),
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(teamMode !== undefined ? { teamMode } : {}),
+  }
+}
+
+export function parseDshGoalFromJsonl(jsonl: string): NativeGoalInfo | undefined {
+  return parseDshMetaFromJsonl(jsonl).goal
 }
 
 const descriptor = z.object({version:z.literal(1), port:z.number().int().min(1).max(65535), secret:z.string().regex(/^[a-f0-9]{64}$/)})
@@ -155,7 +201,7 @@ export class DshConnector implements NativeRuntimeAdapter {
   readonly capabilities = DSH_CAPABILITIES
   private owner = randomUUID()
   private tsCache?: { at: number; map: Map<string, { createdAt?: number; updatedAt?: number; logFile?: string }> }
-  private goalCache = new Map<string, { key: string; goal?: NativeGoalInfo }>()
+  private goalCache = new Map<string, { key: string; meta: DshLogMeta }>()
   constructor(private file = join(homedir(), '.rharness', 'links', 'dsh-web.json')) {}
 
   private async scanLocalSessionTimestamps(): Promise<Map<string, { createdAt?: number; updatedAt?: number; logFile?: string }>> {
@@ -204,27 +250,27 @@ export class DshConnector implements NativeRuntimeAdapter {
     return map
   }
 
-  private async readLocalSessionGoal(nativeId: string): Promise<NativeGoalInfo | undefined> {
+  private async readLocalSessionMeta(nativeId: string): Promise<DshLogMeta> {
     try {
       const tsMap = await this.scanLocalSessionTimestamps()
       const logFile = tsMap.get(nativeId)?.logFile
-      if (!logFile) return undefined
+      if (!logFile) return {}
       const st = await stat(logFile)
-      if (!st.isFile() || st.size === 0 || st.size > 32 * 1024 * 1024) return undefined
+      if (!st.isFile() || st.size === 0 || st.size > 32 * 1024 * 1024) return {}
       const key = `${st.size}:${Math.round(st.mtimeMs)}`
       const cached = this.goalCache.get(nativeId)
-      if (cached && cached.key === key) return cached.goal
+      if (cached && cached.key === key) return cached.meta
       const rawBuf = await readFile(logFile)
       const jsonl = /\.zstd?$/i.test(logFile) ? decodeZstdLog(rawBuf) : rawBuf.toString('utf8')
-      const goal = parseDshGoalFromJsonl(jsonl)
-      this.goalCache.set(nativeId, { key, goal })
+      const meta = parseDshMetaFromJsonl(jsonl)
+      this.goalCache.set(nativeId, { key, meta })
       if (this.goalCache.size > 200) {
         const oldest = this.goalCache.keys().next().value
         if (oldest) this.goalCache.delete(oldest)
       }
-      return goal
+      return meta
     } catch {
-      return undefined
+      return {}
     }
   }
 
@@ -293,8 +339,58 @@ export class DshConnector implements NativeRuntimeAdapter {
   models() { return this.call<{models:NativeModel[]}>('models') }
   async view(id:string) {
     const view = await this.call<NativeView>('view',{id})
-    const goal = await this.readLocalSessionGoal(view.nativeSessionId ?? id)
-    return goal ? { ...view, goal } : view
+    const meta = await this.readLocalSessionMeta(view.nativeSessionId ?? id)
+    const mergedGoal = view.goal
+      ? (meta.goal?.steps ? { ...view.goal, steps: meta.goal.steps } : view.goal)
+      : meta.goal
+    return {
+      ...view,
+      ...(view.provider ? {} : meta.provider ? { provider: meta.provider } : {}),
+      ...(view.model ? {} : meta.model ? { model: meta.model } : {}),
+      ...(view.effort ? {} : meta.effort ? { effort: meta.effort } : {}),
+      ...(view.teamMode !== undefined ? {} : meta.teamMode !== undefined ? { teamMode: meta.teamMode } : {}),
+      ...(mergedGoal ? { goal: mergedGoal } : {}),
+    }
+  }
+  async setModel(id:string, opts:{provider?:string; model:string; effort?:string}) {
+    try {
+      const res = await this.call<{ok:boolean; provider?:string; model:string; effort?:string}>('set_model', { id, ...opts })
+      this.goalCache.delete(id)
+      return { provider: res.provider, model: res.model, effort: res.effort }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('无效的会话操作')) {
+        throw new Error('本机 DSH 插件尚未重载最新桥接版本：请在 DSH (3080) 插件中心重载「RHarness 原生会话桥」或重启 DSH 后再切换模型')
+      }
+      throw err
+    }
+  }
+  async setTeamMode(id:string, enabled:boolean) {
+    try {
+      const res = await this.call<{ok:boolean; teamMode:boolean}>('set_team_mode', { id, enabled })
+      this.goalCache.delete(id)
+      return { teamMode: Boolean(res.teamMode) }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('无效的会话操作')) {
+        throw new Error('本机 DSH 插件尚未重载最新桥接版本：请在 DSH (3080) 插件中心重载「RHarness 原生会话桥」或重启 DSH 后再切换智能体团队协作')
+      }
+      throw err
+    }
+  }
+  async goalAction(id:string, action:'pause'|'resume'|'complete'|'clear') {
+    try {
+      const res = await this.call<{ok:true; goal?:NativeGoalInfo}>('goal_action', { id, action })
+      this.goalCache.delete(id)
+      return res
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('无效的会话操作')) {
+        if (action === 'pause') await this.cancel(id).catch(() => {})
+        throw new Error('本机 DSH 插件尚未重载最新桥接版本：请在 DSH (3080) 插件中心重载「RHarness 原生会话桥」或重启 DSH 后即可直接控制目标状态')
+      }
+      throw err
+    }
   }
   create(options:NativeCreation) { return this.call<{id:string}>('create',options) }
   async send(id:string,text:string,requestId:string,mode:'steer'|'queue'='queue') {

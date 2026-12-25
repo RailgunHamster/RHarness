@@ -214,6 +214,26 @@ export class LocalRuntimeRegistry {
     if (adapter.rename) await adapter.rename(nativeId, title)
   }
 
+  async setModel(runtime: RuntimeId, nativeId: string, opts: { provider?: string; model: string; effort?: string }) {
+    const adapter = this.adapter(runtime)
+    if (!adapter.setModel) throw new Error(`当前平台 ${adapter.label} 暂不支持会话内切换模型`)
+    const res = await adapter.setModel(nativeId, opts)
+    this.lastGoodIndex.delete(runtime)
+    return res
+  }
+
+  async setTeamMode(runtime: RuntimeId, nativeId: string, enabled: boolean) {
+    const adapter = this.adapter(runtime)
+    if (!adapter.setTeamMode) throw new Error(`当前平台 ${adapter.label} 不支持智能体团队协作开关`)
+    return adapter.setTeamMode(nativeId, enabled)
+  }
+
+  async goalAction(runtime: RuntimeId, nativeId: string, action: 'pause' | 'resume' | 'complete' | 'clear') {
+    const adapter = this.adapter(runtime)
+    if (!adapter.goalAction) throw new Error(`当前平台 ${adapter.label} 暂不支持直接控制原生目标`)
+    return adapter.goalAction(nativeId, action)
+  }
+
   async deleteEmpty(runtime: RuntimeId, nativeId: string): Promise<void> {
     const adapter = this.adapter(runtime)
     await adapter.deleteEmpty?.(nativeId)

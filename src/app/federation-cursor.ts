@@ -362,6 +362,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
   private watched = new Set<string>()
   private sent = new Set<string>()
   private fileMap = new Map<string, ScannedCursorTranscript>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private knownPathsCache?: { at: number; paths: string[] }
   private metaCache?: { at: number; map: Map<string, ComposerMeta> }
   private cachedIndex?: { at: number; sessions: NativeSession[] }
@@ -540,13 +541,16 @@ export class CursorConnector implements NativeRuntimeAdapter {
       ? last.seq
       : undefined
     const caps = this.capabilities
+    const ov = this.modelOverrides.get(id)
+    const effectiveModel = ov?.model ?? draft?.model ?? meta?.model
     return {
       id,
       nativeSessionId: id,
       runtime: 'cursor',
       title,
       ...(cwd ? { cwd } : {}),
-      ...(draft?.model || meta?.model ? { model: draft?.model ?? meta?.model } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(ov?.effort ? { effort: ov.effort } : {}),
       running: !!turn,
       nativeHint: caps.send ? 'Cursor Agent CLI' : 'Cursor Desktop（只读）',
       createdAt: draft?.createdAt ?? meta?.createdAt ?? scanned?.createdAt,
@@ -593,6 +597,17 @@ export class CursorConnector implements NativeRuntimeAdapter {
     this.persistDrafts()
     this.cachedIndex = undefined
     return { id }
+  }
+
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    const draft = this.drafts.get(id)
+    if (draft) {
+      draft.model = opts.model
+      draft.updatedAt = Date.now()
+      this.persistDrafts()
+    }
+    return { provider: opts.provider ?? 'cursor', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
   }
 
   async send(id: string, text: string, requestId: string): Promise<void> {
@@ -650,7 +665,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       '--resume', id,
       ...modeFlags,
       ...(draft.cwd ? ['--workspace', draft.cwd] : []),
-      ...(draft.model ? ['--model', draft.model] : []),
+      ...((this.modelOverrides.get(id)?.model ?? draft.model) ? ['--model', (this.modelOverrides.get(id)?.model ?? draft.model)!] : []),
       payload,
     ]
 

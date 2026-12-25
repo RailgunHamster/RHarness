@@ -327,6 +327,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   readonly label = 'Antigravity'
 
   private drafts = new Map<string, DraftConversation>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private active = new Map<string, ActiveTurn>()
   private watched = new Set<string>()
   private sent = new Set<string>()
@@ -500,6 +501,10 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const delivered = !running && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
+    const override = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
+    if (override) {
+      model = override.model
+    }
     const isPendingDraft = Boolean(draft && !draft.nativeId && !messages.length)
     return {
       id,
@@ -508,6 +513,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       title: title || `Antigravity · ${nativeId.slice(0, 8)}`,
       cwd: draft?.cwd,
       model,
+      ...((override?.effort ?? draft?.effort) ? { effort: override?.effort ?? draft?.effort } : {}),
       running,
       nativeHint: isPendingDraft
         ? '草稿 · 发送首条消息后由 agy 正式落盘'
@@ -546,6 +552,20 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     return { id }
   }
 
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    const draft = this.findDraft(id)
+    const activeKey = draft?.id ?? id
+    this.modelOverrides.set(activeKey, { model: opts.model, effort: opts.effort })
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    if (draft) {
+      draft.model = opts.model
+      draft.effort = opts.effort
+      draft.updatedAt = Date.now()
+      this.persistDrafts()
+    }
+    return { provider: opts.provider ?? 'antigravity', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
+  }
+
   async send(id: string, text: string, requestId: string): Promise<void> {
     const found = this.findDraft(id)
     const activeKey = found?.id ?? id
@@ -576,8 +596,11 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     if (draft.systemPrompt && !draft.systemPromptSent) draft.systemPromptSent = true
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
     if (draft.nativeId) args.push('--conversation', draft.nativeId)
-    if (draft.model) args.push('--model', draft.model)
-    if (draft.effort) args.push('--effort', draft.effort)
+    const ov = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
+    const effectiveModel = ov?.model ?? draft.model
+    const effectiveEffort = ov ? ov.effort : draft.effort
+    if (effectiveModel) args.push('--model', effectiveModel)
+    if (effectiveEffort) args.push('--effort', effectiveEffort)
 
     const abort = new AbortController()
     const turnState: ActiveTurn = { abort, live: '', userMessage }
