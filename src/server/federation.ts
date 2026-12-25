@@ -672,7 +672,11 @@ export class Federation {
       index: () => this.fetchLocalIndex(),
       models: runtime => this.registry!.models(runtime),
       view: (runtime, id) => this.registry!.view(runtime, id),
-      create: (runtime, options) => this.registry!.create(runtime, options),
+      create: async (runtime, options) => {
+        const res = await this.registry!.create(runtime, options)
+        this.localIndexCache = undefined
+        return res
+      },
       send: (runtime, id, text, requestId, mode) => this.registry!.send(runtime, id, text, requestId, mode),
       cancel: (runtime, id) => this.registry!.cancel(runtime, id),
       rename: (runtime, id, title) => this.registry!.rename(runtime, id, title),
