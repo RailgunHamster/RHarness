@@ -7,12 +7,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
-import { AntigravityConnector, parseAgyConversationsList, parseAgyTranscript, parsePbtxtTitle } from '../src/app/federation-antigravity.ts'
+import { AntigravityConnector, parseAgyConversationsList, parseAgyGoalFromTranscript, parseAgyTranscript, parsePbtxtTitle } from '../src/app/federation-antigravity.ts'
+import { FederationAudit } from '../src/app/federation-audit.ts'
 import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
-import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
+import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
+import { parseDshGoalFromJsonl } from '../src/app/federation-dsh.ts'
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
@@ -1273,6 +1275,162 @@ it('lists classified files across directories, saves uploaded resources safely, 
     })
     expect(sent[0]!.text).toContain('参考这张截图')
     expect(sent[0]!.text).toContain(`![mobile.png](<${savedDefault.path}>)`)
+  } finally {
+    await fed.close()
+  }
+})
+
+it('parses native goals/steps across DSH, Antigravity, and Claude, supports promoted alias audit binding, mid-run checkpoint steer review, stand-by protocol, and pause-cancels executor', async () => {
+  // 1. DSH goal/change + <goal_round> + todo_write extraction
+  const dshJsonl = [
+    JSON.stringify({
+      type: 'goal/change',
+      seq: 10,
+      time: 1000,
+      data: {
+        operation: 'create',
+        roundsStarted: 0,
+        goal: { id: 'g1', objective: '将 TS 迁移为 C#', phase: 'active', maxGoalRounds: 80 },
+      },
+    }),
+    JSON.stringify({
+      type: 'user/message',
+      seq: 20,
+      time: 2000,
+      data: {
+        source: { kind: 'goal', goalId: 'g1', round: 6 },
+        content: [{ type: 'text', text: '<goal_round>\nObjective: "将 TS 迁移为 C#"\nRound: 6/80\n</goal_round>' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'tool/call',
+      seq: 30,
+      time: 3000,
+      data: {
+        name: 'todo_write',
+        arguments: JSON.stringify({
+          todos: [
+            { content: '迁入核心模型', status: 'completed' },
+            { content: '迁入来源接口', status: 'in_progress' },
+          ],
+        }),
+      },
+    }),
+  ].join('\n')
+  const dshGoal = parseDshGoalFromJsonl(dshJsonl)
+  expect(dshGoal).toMatchObject({
+    id: 'g1',
+    objective: '将 TS 迁移为 C#',
+    phase: 'active',
+    round: 6,
+    maxRounds: 80,
+    source: 'DSH',
+  })
+  expect(dshGoal?.steps).toEqual([
+    { label: '迁入核心模型', status: 'done' },
+    { label: '迁入来源接口', status: 'in_progress' },
+  ])
+
+  // 2. Antigravity & Claude plan/step extraction
+  const agyGoal = parseAgyGoalFromTranscript(JSON.stringify({
+    tool_calls: [{ name: 'update_steps', args: { steps: [{ title: '检查接口', status: 'done' }, { title: '写测试', status: 'in_progress' }] } }],
+  }))
+  expect(agyGoal?.source).toBe('Antigravity')
+  expect(agyGoal?.steps?.[1]).toEqual({ label: '写测试', status: 'in_progress' })
+
+  const claudeGoal = parseClaudeGoalFromTranscript(JSON.stringify({
+    message: { content: [{ type: 'tool_use', name: 'TodoWrite', input: { todos: [{ content: 'Fix bug', status: 'completed' }] } }] },
+  }))
+  expect(claudeGoal).toMatchObject({ source: 'Claude Code', phase: 'completed' })
+
+  // 3. Stand-by protocol prevents auto-start
+  const dir = makeDir()
+  const spaces = new FederationSpaces(dir)
+  const sp = spaces.createSpace({ name: 'Proto', goal: 'Test stand-by', participants: [] })
+  const proto = buildBootstrapProtocolMessage({ space: sp, role: 'executor', recipientName: 'Exec' })
+  expect(proto).toContain('在用户明确下达开工指令前不要自行修改代码')
+  spaces.close()
+
+  // 4. Audit accepts promoted alias and supports mid-run checkpoint review with steer rework
+  const sentAudit: Array<{ id: string; text: string; requestId: string; mode?: 'steer' | 'queue' }> = []
+  let audMessages: NativeView['messages'] = []
+  let execRunning = true
+  const execMessages: NativeView['messages'] = [
+    { seq: 1, role: 'user', text: '迁移全部模块', at: 1000, turn: 1 },
+    { seq: 2, role: 'assistant', text: '已完成批次 1 并提交。', at: 2000, turn: 1, final: true },
+  ]
+  const audit = new FederationAudit(makeDir(), {
+    view: async id => {
+      if (id === 'exec-1') {
+        return { id: 'exec-1', title: 'Exec', running: execRunning, cursor: 2, live: '', pending: [], messages: execMessages }
+      }
+      return {
+        id: 'agy-real-uuid',
+        aliases: ['agy-draft-old'],
+        title: 'Auditor',
+        running: false,
+        cursor: audMessages.length,
+        live: '',
+        pending: [],
+        lastEnd: audMessages.length ? 'completed' : undefined,
+        messages: audMessages,
+      }
+    },
+    send: async (id, text, requestId, mode) => {
+      sentAudit.push({ id, text, requestId, mode })
+      if (id === 'agy-draft-old') {
+        audMessages = [
+          { seq: 1, role: 'user', text, at: 3000, turn: 1, requestId },
+          { seq: 2, role: 'assistant', text: JSON.stringify({ id: requestId, decision: 'rework', text: '请先补测边界条件' }), at: 4000, turn: 1, final: true },
+        ]
+      }
+    },
+  })
+  try {
+    await audit.bind({ executor: 'exec-1', auditor: 'agy-draft-old', prompt: '严格审查', auto: true, maxReworks: 3 })
+    await audit.action('exec-1', 'submit', undefined, 'agy-draft-old', { allowRunning: true })
+    expect(sentAudit[0]?.text).toContain('【阶段抽检】')
+
+    await audit.tick()
+    expect(sentAudit).toHaveLength(2)
+    expect(sentAudit[1]).toMatchObject({ id: 'exec-1', mode: 'steer' })
+    expect(sentAudit[1]!.text).toContain('请先补测边界条件')
+  } finally {
+    audit.close()
+  }
+
+  // 5. space-action pause stops running executor via cancel()
+  const cancelled: string[] = []
+  const fedDir = makeDir()
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({ url: 'http://127.0.0.1:3080', sessions: [{ id: 'exec-p', title: 'Exec P', running: true }] }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, running: id === 'exec-p', cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async id => { cancelled.push(id) },
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(fedDir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: fedDir, registry })
+  try {
+    await fed.call('GET', 'index', {})
+    const sp = await fed.call('POST', 'space-create', {
+      name: 'PauseSpace',
+      goal: 'Stop running executor on pause',
+      tracks: [{ name: 'T1', executor: { sessionRef: 'local:dsh:exec-p', name: 'Exec P' } }],
+    }) as { space: { id: string; tracks: Array<{ id: string }> } }
+    await fed.call('POST', 'space-action', { spaceId: sp.space.id, action: 'pause', trackId: sp.space.tracks[0]!.id })
+    expect(cancelled).toEqual(['exec-p'])
   } finally {
     await fed.close()
   }

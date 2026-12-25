@@ -5,6 +5,8 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type {
   NativeCreation,
+  NativeGoalInfo,
+  NativeGoalStep,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -82,6 +84,31 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>
 }
 
+function mapCodexPlanGoal(rawPlan: unknown, fallbackTitle?: string): NativeGoalInfo | undefined {
+  if (!Array.isArray(rawPlan) || !rawPlan.length) return undefined
+  const steps: NativeGoalStep[] = []
+  for (const item of rawPlan) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as Record<string, unknown>
+    const label = String(row.step ?? row.title ?? row.content ?? '').trim()
+    if (!label) continue
+    const stRaw = String(row.status ?? '').toLowerCase()
+    const status: NativeGoalStep['status'] =
+      stRaw === 'completed' || stRaw === 'done' ? 'done'
+        : stRaw === 'in_progress' || stRaw === 'inprogress' ? 'in_progress'
+          : 'pending'
+    steps.push({ label, status })
+  }
+  if (!steps.length) return undefined
+  const active = steps.find(s => s.status === 'in_progress') ?? steps[0]!
+  return {
+    objective: fallbackTitle?.trim() || active.label,
+    phase: steps.every(s => s.status === 'done') ? 'completed' : 'active',
+    steps,
+    source: 'Codex',
+  }
+}
+
 export function projectCodexThread(
   thread: CodexThreadRow,
   liveState?: { running: boolean; live: string; lastEnd?: string },
@@ -91,6 +118,7 @@ export function projectCodexThread(
   let turnIndex = 0
   let delivered: number | undefined
   let lastEnd = liveState?.lastEnd
+  let goal: NativeGoalInfo | undefined
 
   for (const turn of thread.turns ?? []) {
     turnIndex++
@@ -127,6 +155,13 @@ export function projectCodexThread(
         messages.push(msg)
         lastAssistant = msg
         candidateDelivery = DELIVERY_LINE.test(item.text) ? msg.seq : undefined
+      } else if ((item.type === 'plan' || item.type === 'functionCall') && (item as { name?: unknown }).name === 'update_plan') {
+        const rawArgs = (item as { arguments?: unknown; input?: unknown }).arguments ?? (item as { input?: unknown }).input
+        let parsed: Record<string, unknown> | undefined
+        if (typeof rawArgs === 'string') { try { parsed = JSON.parse(rawArgs) as Record<string, unknown> } catch {} }
+        else if (rawArgs && typeof rawArgs === 'object') parsed = rawArgs as Record<string, unknown>
+        const nextGoal = mapCodexPlanGoal(parsed?.plan, typeof parsed?.explanation === 'string' ? parsed.explanation : undefined)
+        if (nextGoal) goal = nextGoal
       }
     }
     const turnDone = !turn.status || turn.status === 'completed'
@@ -160,6 +195,7 @@ export function projectCodexThread(
     pending: [],
     delivered: running ? undefined : delivered,
     lastEnd,
+    ...(goal ? { goal } : {}),
   }
 }
 

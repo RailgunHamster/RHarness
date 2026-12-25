@@ -8,6 +8,8 @@ import { createInterface } from 'node:readline'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativeGoalInfo,
+  NativeGoalStep,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -48,6 +50,47 @@ function extractText(content: unknown): string {
     .filter(p => p && typeof p === 'object' && (p as { type?: string }).type === 'text' && typeof (p as { text?: string }).text === 'string')
     .map(p => (p as { text: string }).text)
     .join('\n')
+}
+
+export function parseClaudeGoalFromTranscript(raw: string): NativeGoalInfo | undefined {
+  let steps: NativeGoalStep[] | undefined
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.includes('TodoWrite')) continue
+    let row: Record<string, unknown>
+    try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+    const msg = row.message && typeof row.message === 'object' ? row.message as Record<string, unknown> : undefined
+    const content = Array.isArray(msg?.content) ? msg.content : []
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue
+      const p = part as Record<string, unknown>
+      if (p.type !== 'tool_use' || p.name !== 'TodoWrite') continue
+      const input = p.input && typeof p.input === 'object' ? p.input as Record<string, unknown> : undefined
+      const todos = input?.todos
+      if (!Array.isArray(todos) || !todos.length) continue
+      const mapped: NativeGoalStep[] = []
+      for (const item of todos) {
+        if (!item || typeof item !== 'object') continue
+        const t = item as Record<string, unknown>
+        const label = String(t.content ?? t.activeForm ?? '').trim()
+        if (!label) continue
+        const stRaw = String(t.status ?? '').toLowerCase()
+        const status: NativeGoalStep['status'] =
+          stRaw === 'completed' || stRaw === 'done' ? 'done'
+            : stRaw === 'in_progress' ? 'in_progress'
+              : 'pending'
+        mapped.push({ label, status })
+      }
+      if (mapped.length) steps = mapped
+    }
+  }
+  if (!steps) return undefined
+  const active = steps.find(s => s.status === 'in_progress') ?? steps[0]!
+  return {
+    objective: active.label,
+    phase: steps.every(s => s.status === 'done') ? 'completed' : 'active',
+    steps,
+    source: 'Claude Code',
+  }
 }
 
 export function parseClaudeTranscript(raw: string): NativeMessage[] {
@@ -208,11 +251,14 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
   async view(id: string): Promise<NativeView> {
     const draft = this.drafts.get(id)
     let messages: NativeMessage[] = draft ? [...draft.messages] : []
+    let goal: NativeGoalInfo | undefined
     const file = this.files.get(id)
     if (file) {
       try {
-        const parsed = parseClaudeTranscript(await readFile(file, 'utf8'))
+        const raw = await readFile(file, 'utf8')
+        const parsed = parseClaudeTranscript(raw)
         if (parsed.length >= messages.length) messages = parsed
+        goal = parseClaudeGoalFromTranscript(raw)
       } catch {}
     }
     const turn = this.active.get(id)
@@ -237,6 +283,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       pending: [],
       delivered,
       lastEnd: turn ? undefined : last ? 'completed' : undefined,
+      ...(goal ? { goal } : {}),
     }
   }
 

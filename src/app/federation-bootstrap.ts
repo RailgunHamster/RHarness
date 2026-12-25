@@ -457,9 +457,10 @@ export function buildBootstrapProtocolMessage(opts: {
   if (role === 'executor') {
     lines.push([
       '执行者协作协议：',
+      '0. 本消息仅为角色与红线协议卡：请先简短回复「就绪，已确认隔离目录与约束」，在用户明确下达开工指令前不要自行修改代码或持续执行任务。',
       '1. 仅在指定工作目录（或独立 worktree）内修改代码与跑测试，绝不直接覆盖或重启正在协调本次任务的线上端口（如 4318）。',
       `2. 提交交付前必须完成构建与测试（如 pnpm check）${requireVisual ? `，并调用 MCP 工具 rh_verify_preview（隔离预览端口 ${previewPort}）确保真实浏览器视觉与布局回归全部通过` : ''}。`,
-      '3. 确认满足所有标准后，调用 MCP rh_submit_delivery（带 space_id / track_id）或在最终回复末尾单独一行写 [RH:DELIVER] 触发独立验收。',
+      '3. 确认满足所有标准后，调用 MCP rh_submit_delivery（带 space_id / track_id）或在最终回复末尾单独一行写 [RH:DELIVER] 触发独立验收；对于分批多轮长任务，每完成一个里程碑/批次也可调用 rh_submit_delivery 或写 [RH:DELIVER] 邀请审计员阶段抽检。',
       '4. 遇到重大分歧、危险操作或需要拍板时，立即通过 rh_ask_user 请求人类决策。',
     ].join('\n'))
   } else if (role === 'auditor') {

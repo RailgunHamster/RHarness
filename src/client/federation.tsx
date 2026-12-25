@@ -5,6 +5,7 @@ import type {
   AuditState,
   CollaborationSpace,
   NativeCreation,
+  NativeGoalInfo,
   NativeIndex,
   NativeModel,
   NativeSession,
@@ -404,6 +405,55 @@ function matchMentionQuery(text: string, caret: number): { start: number; end: n
   return { start: caret - token.length, end: caret, query: m[2] ?? '' }
 }
 
+const GOAL_PHASE_LABELS: Record<NativeGoalInfo['phase'], [string, string, 'info' | 'success' | 'warning' | 'neutral' | 'danger']> = {
+  active: ['进行中', 'Active', 'info'],
+  completed: ['已完成', 'Completed', 'success'],
+  paused: ['已暂停', 'Paused', 'warning'],
+  cancelled: ['已取消', 'Cancelled', 'neutral'],
+  failed: ['失败', 'Failed', 'danger'],
+}
+
+function NativeGoalBanner({ goal, zh, basePath }: { goal: NativeGoalInfo; zh: boolean; basePath?: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const meta = GOAL_PHASE_LABELS[goal.phase] ?? GOAL_PHASE_LABELS.active
+  const roundLabel = goal.round
+    ? (goal.maxRounds ? (zh ? `第 ${goal.round} / ${goal.maxRounds} 轮` : `Round ${goal.round}/${goal.maxRounds}`) : (zh ? `第 ${goal.round} 轮` : `Round ${goal.round}`))
+    : ''
+  const doneSteps = goal.steps?.filter(s => s.status === 'done' || s.status === 'skipped').length ?? 0
+  const totalSteps = goal.steps?.length ?? 0
+  return (
+    <div className="rf-goal-banner" data-phase={goal.phase} role="region" aria-label={zh ? '原生任务目标' : 'Native task goal'}>
+      <button type="button" className="rf-goal-banner-head" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+        <span className="rf-goal-banner-title">
+          <strong>🎯 {goal.source ? `${goal.source} ` : ''}{zh ? '任务目标' : 'Goal'}</strong>
+          <Tag tone={meta[2]}>{meta[zh ? 0 : 1]}</Tag>
+          {roundLabel && <span className="rf-badge">{roundLabel}</span>}
+          {totalSteps > 0 && <span className="rf-badge">{doneSteps}/{totalSteps}</span>}
+        </span>
+        <span className="rf-goal-banner-summary">{goal.objective}</span>
+        <span className="rf-goal-banner-toggle" aria-hidden="true">{expanded ? '▴' : '▾'}</span>
+      </button>
+      {expanded && (
+        <div className="rf-goal-banner-body">
+          <div className="rf-goal-md">
+            <Markdown text={goal.objective} idPrefix="native-goal" basePath={basePath} />
+          </div>
+          {totalSteps > 0 && (
+            <ul className="rf-goal-steps">
+              {goal.steps!.map((st, idx) => (
+                <li key={idx} className="rf-goal-step" data-status={st.status}>
+                  <span>{st.status === 'done' ? '✓' : st.status === 'in_progress' ? '●' : st.status === 'failed' ? '✗' : st.status === 'skipped' ? '⊘' : '○'}</span>
+                  <span>{st.label}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ReferenceChips({
   refs,
   sessions,
@@ -716,7 +766,9 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
         const data = await standaloneFetch<T>(api + path, 'GET', undefined, signal)
         if (controller.signal.aborted) return
         if ('running' in data) {
-          if (path !== `view?id=${encodeURIComponent(data.id)}`) throw new Error('Session ID mismatch')
+          const matchesId = path === `view?id=${encodeURIComponent(data.id)}`
+          const matchesAlias = Boolean(data.aliases?.some(a => path === `view?id=${encodeURIComponent(a)}`))
+          if (!matchesId && !matchesAlias) throw new Error('Session ID mismatch')
           if (data.running) delay = 850
         }
         consecutiveErrors = 0
@@ -1170,7 +1222,7 @@ function TrackEditorModal({
   })
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
   const [creatingFor, setCreatingFor] = useState<{ kind: 'executor' | 'auditor'; index?: number } | null>(null)
-  const [injectProtocol, setInjectProtocol] = useState(savedTrack?.injectProtocol ?? (!track && Boolean(space.iterationConfig?.enabled)))
+  const [injectProtocol, setInjectProtocol] = useState(savedTrack?.injectProtocol ?? false)
   useEffect(() => {
     if (!draftKey) return
     writePersistedState(draftKey, { name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol })
@@ -1508,7 +1560,7 @@ function TrackEditorModal({
           <textarea rows={2} placeholder={zh ? '例如：单测全绿\n无新增编译警告' : 'All unit tests pass'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
         </label>}
         {!track && <div className="rf-row">
-          <strong>{zh ? '加入后自动向成员发送角色协议卡' : 'Auto-inject role protocol card'}</strong>
+          <strong>{zh ? '加入后发送待命协议卡（仅告知角色与红线，待命不自动开工）' : 'Send stand-by protocol card (no auto-start)'}</strong>
           <Switch label="inject-protocol" checked={injectProtocol} onChange={setInjectProtocol} />
         </div>}
         <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Auto review & rework'}</strong><Switch label="track-auto" checked={autoReview} onChange={setAutoReview} /></div>
@@ -1894,7 +1946,7 @@ function sessionCtxAttrs(
     ...(s.title ? { 'data-ctx-session-title': s.title } : {}),
     'data-ctx-native-id': nativeId,
     'data-ctx-runtime': RUNTIME_LABELS[rt],
-    ...(s.empty ? { 'data-ctx-empty': 'true' } : {}),
+    ...(s.empty === true ? { 'data-ctx-empty': 'true' } : s.empty === false ? { 'data-ctx-empty': 'false' } : {}),
     ...(deepLink ? { 'data-ctx-deep-link': deepLink } : {}),
     ...(rharnessLink ? { 'data-ctx-rharness-link': rharnessLink } : {}),
     ...(s.cwd ? { 'data-ctx-cwd': s.cwd } : {}),
@@ -2499,8 +2551,8 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     {execBindings.map(b => {
       const peer = index.sessions.find(s => s.id === b.auditor)
       const status = phases[b.phase]
-      const act = (action: 'submit' | 'pause' | 'resume' | 'unbind') =>
-        post('action', { executor: b.executor, ...(isMulti ? { auditor: b.auditor } : {}), action })
+      const act = (action: 'submit' | 'pause' | 'resume' | 'unbind', allowRunning?: boolean) =>
+        post('action', { executor: b.executor, ...(isMulti ? { auditor: b.auditor } : {}), action, ...(allowRunning ? { allowRunning: true } : {}) })
       return <div key={`${b.executor}:${b.auditor}`} className={isMulti ? 'rf-audit-card' : 'rf-form'}>
         <div className="rf-row">
           <Tag tone={status[2]}>{status[zh ? 0 : 1]}</Tag>
@@ -2515,10 +2567,16 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
         {b.phase === 'asked' && b.question && <Decision key={`${b.auditor}:${b.round}:${b.question}`} binding={b} includeAuditor={isMulti} zh={zh} disabled={disabled} post={post} />}
         <p>{b.auto ? (zh ? `自动审计 · ${formatReworkLimits(b, zh)}` : `Automatic review · ${formatReworkLimits(b, zh)}`)
           : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
-        {b.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发审计。' : 'Only a final [RH:DELIVER] line triggers review.'}</p>}
+        {b.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发自动审计；运行中也可点「阶段抽检」即时介入。' : 'Final [RH:DELIVER] triggers auto review; click Checkpoint Review while running.'}</p>}
         {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
-        <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(b.phase)} onClick={() => void act('submit')}>
-          {zh ? '提交验收' : 'Submit for review'}</Button>
+        <div className="rf-chips">
+          <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(b.phase)} onClick={() => void act('submit')}>
+            {zh ? '提交验收' : 'Submit for review'}</Button>
+          {!idle && !['paused', 'reviewing', 'asked'].includes(b.phase) && (
+            <Button variant="outline" disabled={disabled} title={zh ? '执行者运行中：抓取最新阶段汇报交由审计员抽检，发现问题立即 Steer 引导' : 'Checkpoint review while running'} onClick={() => void act('submit', true)}>
+              {zh ? '🔍 阶段抽检' : '🔍 Checkpoint'}</Button>
+          )}
+        </div>
         <div className="rf-audit-subactions">
           <Button variant="ghost" size="sm" disabled={disabled} icon={<Icon name="settings" />} onClick={() => {
             setPrompt(b.prompt)
@@ -3073,7 +3131,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           <small style={{ alignSelf: 'center', marginRight: 4 }}>{zh ? '空间公共角色：' : 'Shared roles:'}</small>
           {sharedRoles.map(p => {
             const consultLabel = ROLE_CONSULT_LABELS[p.role]
-            return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+            return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl, empty: false })}>
               <Button size="sm" variant="ghost" onClick={() => openChat(p.sessionRef)}>
                 {ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name} ({RUNTIME_LABELS[p.runtime]})
               </Button>
@@ -3298,7 +3356,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
                   {(() => {
                     const execName = liveMemberName(tr.executor.sessionRef, tr.executor.name)
-                    return <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: execName, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
+                    return <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: execName, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl, empty: false })}>
                       <div className="rf-track-role-info">
                         <span className="rf-badge">{zh ? '执行' : 'Exec'}</span>
                         <span className="rf-badge" data-rt={tr.executor.runtime}>{RUNTIME_LABELS[tr.executor.runtime]}</span>
@@ -3315,7 +3373,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                       const liveB = bindingByPair.get(`${tr.executor.sessionRef}\0${aud.sessionRef}`)
                       const aPhase = liveB ? phases[liveB.phase] : undefined
                       const audName = liveMemberName(aud.sessionRef, aud.name)
-                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, title: audName, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl })}>
+                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, title: audName, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl, empty: false })}>
                         <div className="rf-track-role-info">
                           <span className="rf-badge">{zh ? '审计' : 'Audit'}</span>
                           <span className="rf-badge" data-rt={aud.runtime}>{RUNTIME_LABELS[aud.runtime]}</span>
@@ -3368,9 +3426,22 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
                   <div className="rf-row" style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
                     <div className="rf-chips">
-                      <Button size="sm" variant={tr.phase === 'approved' ? 'outline' : 'primary'} disabled={busy || tr.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit', trackId: tr.id })}>
-                        {zh ? '提交验收' : 'Submit'}
-                      </Button>
+                      {(() => {
+                        const execRunning = Boolean(resolveLiveSession(tr.executor.sessionRef)?.running)
+                        return (
+                          <Button
+                            size="sm"
+                            variant={tr.phase === 'approved' ? 'outline' : 'primary'}
+                            disabled={busy || tr.phase === 'paused'}
+                            title={execRunning
+                              ? (zh ? '执行者运行中：抓取最新阶段汇报交由审计员抽检，发现问题立即 Steer 引导' : 'Checkpoint review while running')
+                              : undefined}
+                            onClick={() => void runAction({ spaceId: space.id, action: 'submit', trackId: tr.id })}
+                          >
+                            {execRunning ? (zh ? '🔍 阶段抽检' : '🔍 Checkpoint') : (zh ? '提交验收' : 'Submit')}
+                          </Button>
+                        )
+                      })()}
                       <Button size="sm" variant={tr.phase === 'approved' ? 'primary' : 'outline'} disabled={busy} title={zh ? '预检并把该任务线 Worktree 分支安全合入 main、跑校验并发布到集群 4318' : 'Merge worktree branch to main & publish'}
                         onClick={() => setMergingTrack(tr)}>
                         🚀 {zh ? '合入并发布' : 'Merge & Publish'}
@@ -3380,7 +3451,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                       label={zh ? '任务线操作' : 'Track actions'}
                       items={[
                         {
-                          label: tr.phase === 'paused' ? (zh ? '恢复任务线' : 'Resume track') : (zh ? '暂停任务线' : 'Pause track'),
+                          label: tr.phase === 'paused' ? (zh ? '恢复任务线' : 'Resume track') : (zh ? '暂停并停止执行者' : 'Pause & stop executor'),
                           disabled: busy,
                           onClick: () => void runAction({ spaceId: space.id, action: tr.phase === 'paused' ? 'resume' : 'pause', trackId: tr.id }),
                         },
@@ -3654,7 +3725,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           {!sharedRoles.length && <p>{zh ? '可添加架构师/设计师、协调员、顾问或助理，横跨空间内全部任务线协助把关。' : 'Add shared roles across all tracks in this space.'}</p>}
           {sharedRoles.map(p => {
             const consultLabel = ROLE_CONSULT_LABELS[p.role]
-            return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+            return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl, empty: false })}>
               <div className="rf-participant-meta">
                 <strong>{p.name}</strong>
                 <div className="rf-chips">
@@ -3853,7 +3924,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
       <h2><Icon name="user" />{zh ? '持久智能体身份' : 'Persistent Agent Identities'}</h2>
       <p>{zh ? '把任意设备与平台的真实原生会话登记为带固定名称与角色的持久身份（如「技术总监」「UI 设计师」），可被多个协作空间复用。' : 'Register native sessions as reusable named Agent identities.'}</p>
       <div className="rf-agent-cards">
-        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form" {...sessionCtxAttrs({ id: ag.sessionRef, title: ag.name, nativeSessionId: ag.nativeSessionId, runtime: ag.runtime, url: ag.nativeUrl, cwd: ag.cwd })}>
+        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form" {...sessionCtxAttrs({ id: ag.sessionRef, title: ag.name, nativeSessionId: ag.nativeSessionId, runtime: ag.runtime, url: ag.nativeUrl, cwd: ag.cwd, empty: false })}>
           <div className="rf-row">
             <strong>{ag.name}</strong>
             <span className="rf-badge" data-rt={ag.runtime}>{RUNTIME_LABELS[ag.runtime]}</span>
@@ -4294,7 +4365,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
             {visible.map(s => {
               const running = s.id === view?.id ? view.running : s.running
               const rt = s.runtime ?? 'dsh'
-              return <button type="button" key={s.id} aria-current={s.id === id} className="rf-session" title={`${nameOf(s)}\n${s.cwd ?? s.id}`} {...sessionCtxAttrs({ ...s, empty: Boolean(s.empty || (s.id === view?.id && isActiveEmpty)) }, index?.url)} onClick={() => open(s.id)}>
+              return <button type="button" key={s.id} aria-current={s.id === id} className="rf-session" title={`${nameOf(s)}\n${s.cwd ?? s.id}`} {...sessionCtxAttrs({ ...s, empty: running ? false : (s.id === view?.id ? isActiveEmpty : s.empty) }, index?.url)} onClick={() => open(s.id)}>
                 <StateDot state={running ? 'ongoing' : 'idle'} />
                 <span>{nameOf(s)}</span>
                 <small>{[RUNTIME_LABELS[rt], s.deviceName, s.model || s.cwd || s.id].filter(Boolean).join(' · ')}</small>
@@ -4313,7 +4384,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           </div>
         </aside>
 
-        <section className="rf-chat" {...(active ? sessionCtxAttrs({ ...active, empty: isActiveEmpty }, index?.url) : {})} onKeyDown={e => {
+        <section className="rf-chat" {...(active ? sessionCtxAttrs({ ...active, empty: view && view.id === id ? isActiveEmpty : (active.running ? false : active.empty) }, index?.url) : {})} onKeyDown={e => {
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && id && view) {
             e.preventDefault()
             setSearchOpen(true)
@@ -4428,6 +4499,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 </Button>
               </div>
             </header>
+            {view?.goal && <NativeGoalBanner goal={view.goal} zh={zh} basePath={view.cwd} />}
             {view ? (
               <History
                 key={id}

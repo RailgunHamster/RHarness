@@ -117,6 +117,7 @@ const auditAction = z.object({
   auditor: sessionRefSchema.optional(),
   action: z.enum(['submit', 'pause', 'resume', 'unbind', 'answer']),
   text: z.string().trim().max(12000).optional(),
+  allowRunning: z.boolean().optional(),
 }).strict()
 const agentUpsertSchema = z.object({
   id: z.string().trim().min(1).max(128).optional(),
@@ -356,7 +357,7 @@ export class Federation {
 
     const auditIo = {
       view: (ref: string) => this.viewSession(ref),
-      send: (ref: string, text: string, requestId: string) => this.sendSession(ref, text, requestId, 'queue'),
+      send: (ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') => this.sendSession(ref, text, requestId, mode),
     }
     this.audit = new FederationAudit(opts.stateDir, auditIo)
     this.mcp = new FederationMcpServer(opts.stateDir, {
@@ -379,7 +380,19 @@ export class Federation {
       this.schedulePeerSync()
     }
     void this.updateWatch().catch(() => {})
+    setTimeout(() => { void this.reconcileSpaceBindings().catch(() => {}) }, 1500).unref()
     this.schedule()
+  }
+
+  private async reconcileSpaceBindings(): Promise<void> {
+    if (this.closing) return
+    for (const sp of this.spaces.listSpaces()) {
+      if (this.closing) return
+      await this.syncSpaceAuditBinding(sp).catch(err => {
+        console.warn(`RHarness reconcile binding (${sp.name}):`, err instanceof Error ? err.message : String(err))
+      })
+    }
+    this.spaces.syncAuditStates(this.audit.list())
   }
 
   private localDevice(): { deviceId: string; deviceName: string } {
@@ -518,9 +531,14 @@ export class Federation {
   private async viewSession(ref: string): Promise<NativeView> {
     if (this.legacyConnector) return this.applyTitleOverride(await this.legacyConnector.view(ref))
     const target = this.resolveTarget(ref)
+    const requestedCanonical = encodeSessionRef(target.deviceId, target.runtime, target.nativeId)
     if (target.local) {
       const view = await this.registry!.view(target.runtime, target.nativeId)
-      return this.applyTitleOverride({ ...view, id: encodeSessionRef(target.deviceId, target.runtime, view.nativeSessionId ?? target.nativeId) })
+      const resolvedCanonical = encodeSessionRef(target.deviceId, target.runtime, view.nativeSessionId ?? target.nativeId)
+      const aliases = resolvedCanonical !== requestedCanonical
+        ? [...new Set([...(view.aliases ?? []), requestedCanonical])]
+        : view.aliases
+      return this.applyTitleOverride({ ...view, id: resolvedCanonical, ...(aliases?.length ? { aliases } : {}) })
     }
     const raw = await callFederationPeer<NativeView>(
       this.peers!.identity(),
@@ -530,9 +548,14 @@ export class Federation {
       undefined,
       ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
     )
+    const resolvedCanonical = encodeSessionRef(target.deviceId, target.runtime, raw.nativeSessionId ?? target.nativeId)
+    const aliases = resolvedCanonical !== requestedCanonical
+      ? [...new Set([...(raw.aliases ?? []), requestedCanonical])]
+      : raw.aliases
     return this.applyTitleOverride({
       ...raw,
-      id: encodeSessionRef(target.deviceId, target.runtime, raw.nativeSessionId ?? target.nativeId),
+      id: resolvedCanonical,
+      ...(aliases?.length ? { aliases } : {}),
       deviceId: target.deviceId,
       deviceName: target.peer!.deviceName,
       runtime: target.runtime,
@@ -1297,7 +1320,9 @@ export class Federation {
             ...(track.rules.maxDurationMinutes ? { maxDurationMinutes: track.rules.maxDurationMinutes } : {}),
             ...(track.rules.maxNoProgressRounds ? { maxNoProgressRounds: track.rules.maxNoProgressRounds } : {}),
             ...(track.rules.stopCondition ? { stopCondition: track.rules.stopCondition } : {}),
-          }).catch(() => {})
+          }).catch(err => {
+            console.warn(`RHarness syncSpaceAuditBinding (${space.name}/${track.name}):`, err instanceof Error ? err.message : String(err))
+          })
         }
       }
       await this.updateWatch().catch(() => {})
@@ -1325,7 +1350,9 @@ export class Federation {
         ...(space.rules.maxDurationMinutes ? { maxDurationMinutes: space.rules.maxDurationMinutes } : {}),
         ...(space.rules.maxNoProgressRounds ? { maxNoProgressRounds: space.rules.maxNoProgressRounds } : {}),
         ...(space.rules.stopCondition ? { stopCondition: space.rules.stopCondition } : {}),
-      }).catch(() => {})
+      }).catch(err => {
+        console.warn(`RHarness syncSpaceAuditBinding (${space.name}):`, err instanceof Error ? err.message : String(err))
+      })
     }
     await this.updateWatch().catch(() => {})
   }
@@ -1813,7 +1840,7 @@ export class Federation {
       }
       case 'action': {
         const a = auditAction.parse(data)
-        await this.audit.action(a.executor, a.action, a.text, a.auditor)
+        await this.audit.action(a.executor, a.action, a.text, a.auditor, { allowRunning: a.allowRunning })
         this.spaces.syncAuditStates(this.audit.list())
         await this.updateWatch().catch(() => { this.refreshedAt = 0 })
         break
@@ -2226,6 +2253,14 @@ export class Federation {
             ? (space.tracks ?? []).filter(t => t.id === a.trackId)
             : (space.tracks ?? [])
           if (targetTracks.length) {
+            const missingAnyBinding = targetTracks.some(tr =>
+              tr.auditors.some(aud =>
+                !this.audit.list().some(b => b.executor === tr.executor.sessionRef && b.auditor === aud.sessionRef),
+              ),
+            )
+            if (missingAnyBinding) {
+              await this.syncSpaceAuditBinding(space).catch(() => {})
+            }
             for (const tr of targetTracks) {
               const hasBinding = this.audit.list().some(b =>
                 b.executor === tr.executor.sessionRef &&
@@ -2233,19 +2268,34 @@ export class Federation {
                 tr.auditors.some(aud => aud.sessionRef === b.auditor),
               )
               if (hasBinding) {
-                await this.audit.action(tr.executor.sessionRef, 'submit', undefined, a.auditor)
+                await this.audit.action(tr.executor.sessionRef, 'submit', undefined, a.auditor, { allowRunning: true })
               } else {
-                await this.submitSpaceDelivery(a.spaceId, a.text?.trim() || '用户手动触发当前交付验收', '用户', tr.id)
+                let summary = a.text?.trim() ?? ''
+                if (!summary) {
+                  const ev = await this.getSpaceEvidence(a.spaceId, tr.id).catch(() => undefined)
+                  const latest = typeof ev?.latest_delivery === 'string' ? ev.latest_delivery.trim() : ''
+                  summary = latest ? latest.slice(0, 4000) : '用户手动触发当前交付验收'
+                }
+                await this.submitSpaceDelivery(a.spaceId, summary, '用户', tr.id)
               }
             }
             this.spaces.syncAuditStates(this.audit.list())
           } else {
             const exec = space.participants.find(p => p.role === 'executor')
+            if (exec && !this.audit.list().some(b => b.executor === exec.sessionRef)) {
+              await this.syncSpaceAuditBinding(space).catch(() => {})
+            }
             if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
-              await this.audit.action(exec.sessionRef, 'submit', undefined, a.auditor)
+              await this.audit.action(exec.sessionRef, 'submit', undefined, a.auditor, { allowRunning: true })
               this.spaces.syncAuditStates(this.audit.list())
             } else {
-              await this.submitSpaceDelivery(a.spaceId, a.text?.trim() || '用户手动触发当前交付验收', '用户')
+              let summary = a.text?.trim() ?? ''
+              if (!summary) {
+                const ev = await this.getSpaceEvidence(a.spaceId).catch(() => undefined)
+                const latest = typeof ev?.latest_delivery === 'string' ? ev.latest_delivery.trim() : ''
+                summary = latest ? latest.slice(0, 4000) : '用户手动触发当前交付验收'
+              }
+              await this.submitSpaceDelivery(a.spaceId, summary, '用户')
             }
           }
           this.schedulePeerSync()
@@ -2292,10 +2342,15 @@ export class Federation {
                 if (a.auditor && aud.sessionRef !== a.auditor) continue
                 await this.audit.action(tr.executor.sessionRef, a.action, undefined, aud.sessionRef).catch(() => {})
               }
+              if (a.action === 'pause' && !a.auditor) {
+                await this.cancelSession(tr.executor.sessionRef).catch(() => {})
+              }
               if (!a.auditor) {
                 this.spaces.updateTrack(a.spaceId, tr.id, { phase: a.action === 'pause' ? 'paused' : 'waiting' }, {
                   kind: 'status_changed', actor: '用户', role: 'user',
-                  text: a.action === 'pause' ? `已暂停任务线「${tr.name}」` : `已恢复任务线「${tr.name}」`,
+                  text: a.action === 'pause'
+                    ? `已暂停任务线「${tr.name}」（同时已向执行者发送停止当前轮次指令）`
+                    : `已恢复任务线「${tr.name}」`,
                 })
               }
             }
@@ -2307,8 +2362,12 @@ export class Federation {
           if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
             await this.audit.action(exec.sessionRef, a.action, undefined, a.auditor)
           }
+          if (exec && a.action === 'pause' && !a.auditor) {
+            await this.cancelSession(exec.sessionRef).catch(() => {})
+          }
           const updated = this.spaces.updateSpace(a.spaceId, { phase: a.action === 'pause' ? 'paused' : 'waiting' }, {
-            kind: 'status_changed', actor: '用户', role: 'user', text: a.action === 'pause' ? '已暂停协作空间' : '已恢复协作空间',
+            kind: 'status_changed', actor: '用户', role: 'user',
+            text: a.action === 'pause' ? '已暂停协作空间（同时已向执行者发送停止当前轮次指令）' : '已恢复协作空间',
           })
           this.schedulePeerSync()
           return { ok: true, space: updated }

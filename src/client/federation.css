@@ -290,6 +290,19 @@
 .rf-goal-md .dt-md { font-size: 12.5px; line-height: 1.55; }
 .rf-goal-md .dt-md-img { max-height: 160px; width: auto; max-width: 100%; border-radius: 8px; }
 .rf-goal-md .dt-md-media { margin: 4px 0; }
+.rf-goal-banner { flex: none; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--accent) 6%, var(--rail)); }
+.rf-goal-banner[data-phase='completed'] { background: color-mix(in srgb, #14b8a6 7%, var(--rail)); }
+.rf-goal-banner[data-phase='paused'] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, var(--rail)); }
+.rf-goal-banner-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 14px; border: 0; background: transparent; color: var(--ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; min-width: 0; }
+.rf-goal-banner-head:hover { background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.rf-goal-banner-title { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
+.rf-goal-banner-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.rf-goal-banner-toggle { flex-shrink: 0; color: var(--muted); font-size: 11px; }
+.rf-goal-banner-body { padding: 6px 14px 10px; border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent); max-height: 220px; overflow-y: auto; display: grid; gap: 8px; background: var(--dsw-alias-bg-layer-1); }
+.rf-goal-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 12px; }
+.rf-goal-step { display: flex; align-items: flex-start; gap: 6px; color: var(--ink); }
+.rf-goal-step[data-status='done'] { color: var(--muted); text-decoration: line-through; }
+.rf-goal-step[data-status='in_progress'] { color: var(--accent); font-weight: 600; }
 .rf-limits-box { display: grid; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--rail); border: 1px solid var(--line); }
 .rf-limits-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 .rf-preset-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
