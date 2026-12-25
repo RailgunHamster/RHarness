@@ -54,7 +54,7 @@ export function reportPreview(t: T, text: string): string {
           : block.kind === 'hr'
             ? []
             : [block.text],
-  ).map(item => inlines(item).map(part => part.text).join('')).join(' · ').replace(/\s+/g, ' ').trim()
+  ).map(item => inlines(item).map(part => (part.kind === 'image' ? part.alt : part.text)).join('')).join(' · ').replace(/\s+/g, ' ').trim()
 }
 const timeLocale = (lang: string) => lang === 'en' ? 'en' : 'zh-CN'
 export function when(value: string | undefined, lang: string): string {

@@ -450,7 +450,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/standalone-composer.tsx` | Inline local conversation, per-topic draft restoration, image selection, clipboard/drop input, previews and reply targets |
 | `src/client/panel-draft.ts` | Browser-local conversation drafts and preferences, synchronous text storage and ordered IndexedDB image storage; generic refresh-safe field drafts (`useTextDraft`) plus the global input-draft safety net (`useGlobalInputDrafts`, testid/name-keyed, empty-fields-only refill, password/file excluded) |
 | `src/client/image-composer.tsx` | Shared image attachment limits, MIME validation and standalone composer controls |
-| `src/client/markdown-view.tsx` | Context-free safe Markdown rendering, shared by the management panel and standalone workspace |
+| `src/client/markdown-view.tsx` | Context-free safe Markdown rendering (documents, images, video/audio, lightbox), shared by the management panel and standalone workspace |
+| `src/client/context-menu.tsx` | Full-page custom right-click context menu unifying session ID, native deep-link, RHarness link, file path, message, and clipboard actions |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |

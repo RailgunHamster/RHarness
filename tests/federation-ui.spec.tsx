@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { NativeIndex, NativeView } from '../src/app/federation-types.ts'
+import { GlobalContextMenu } from '../src/client/context-menu.tsx'
 import { FederationView } from '../src/client/federation.tsx'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -185,4 +186,123 @@ it('pairs distinct free main sessions, switches to the auditor and back, answers
   expect(bodies('action')).toEqual(['submit', 'answer', 'pause', 'resume', 'unbind'].map(action => ({
     executor: first.id, action, ...(action === 'answer' ? { text: 'main' } : {}),
   })))
+})
+
+it('deduplicates repeated session IDs so switching filters clears all non-matching rows cleanly', async () => {
+  const dupCodex = {
+    id: 'dev1:codex:10000000-0000-7000-8000-000000000004',
+    nativeSessionId: '10000000-0000-7000-8000-000000000004',
+    runtime: 'codex' as const,
+    deviceId: 'dev1',
+    deviceName: 'Desktop-A',
+    title: 'Demo Workspace',
+    cwd: 'D:\example\RHarness',
+    model: 'gpt-6.3-astra',
+    running: false,
+  }
+  index = {
+    url: 'http://localhost:3080',
+    devices: [
+      { deviceId: 'dev1', deviceName: 'Desktop-A', online: true, local: true },
+      { deviceId: 'dev2', deviceName: 'hub', online: true, local: false },
+    ],
+    runtimes: [{
+      runtime: 'codex',
+      label: 'Codex',
+      available: true,
+      deviceId: 'dev1',
+      deviceName: 'Desktop-A',
+      sessionCount: 1,
+      capabilities: {
+        list: true, history: true, streaming: true, send: true, steer: true,
+        queue: false, cancel: true, create: true, nativeOpen: true, concurrentControl: true,
+      },
+    }],
+    sessions: [dupCodex, { ...dupCodex }, { ...second, runtime: 'dsh', deviceId: 'dev2', deviceName: 'hub' }],
+    bindings: [],
+  }
+  await mount()
+  expect(host.querySelectorAll('.rf-session')).toHaveLength(2)
+  await fill('select[aria-label=runtime]', 'dsh')
+  expect(host.querySelectorAll('.rf-session')).toHaveLength(1)
+  expect(host.querySelector('.rf-list')?.textContent).not.toContain('Demo Workspace')
+  await fill('select[aria-label=device]', 'dev1')
+  expect(host.querySelectorAll('.rf-session')).toHaveLength(0)
+  expect(host.querySelector('.rf-list')?.textContent).toContain('没有匹配的会话')
+})
+
+it('intercepts right-click globally for session ID / deep-link copy and yields to Shift+Right-click', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+  const codexSession = {
+    id: 'dev1:codex:thread-abc',
+    nativeSessionId: 'thread-abc',
+    runtime: 'codex' as const,
+    deviceId: 'dev1',
+    deviceName: 'Desktop-A',
+    title: 'Codex Session',
+    cwd: 'D:\example\RHarness',
+    running: false,
+  }
+  index = { url: 'http://localhost:3080', sessions: [codexSession], bindings: [] }
+  await act(async () => {
+    root.render(<>
+      <FederationView lang="zh" />
+      <GlobalContextMenu lang="zh" />
+    </>)
+  })
+  const row = host.querySelector<HTMLButtonElement>('.rf-session')!
+  const shiftEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, shiftKey: true, clientX: 20, clientY: 20 })
+  await act(async () => { row.dispatchEvent(shiftEv) })
+  expect(shiftEv.defaultPrevented).toBe(false)
+  expect(document.querySelector('.dt-ctx-menu')).toBeNull()
+
+  const ctxEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 50 })
+  await act(async () => { row.dispatchEvent(ctxEv) })
+  expect(ctxEv.defaultPrevented).toBe(true)
+  const menuText = document.querySelector('.dt-ctx-menu')?.textContent ?? ''
+  expect(menuText).toContain('复制对话 ID')
+  expect(menuText).toContain('复制官方深度链接')
+  expect(menuText).toContain('复制 RHarness 直达链接')
+  expect(menuText).toContain('复制工作目录')
+
+  const copyLinkBtn = [...document.querySelectorAll<HTMLButtonElement>('.dt-ctx-item')]
+    .find(b => b.textContent?.includes('复制官方深度链接'))!
+  await act(async () => { copyLinkBtn.click() })
+  expect(writeText).toHaveBeenCalledWith('codex://threads/thread-abc')
+})
+
+it('renders angle-bracketed paths with spaces, inline images, videos, and PDF links cleanly in chat markdown', async () => {
+  await mount()
+  const richMsg = [
+    '文档：[p0-report.md](<C:/Users/demo/Documents/Unreal Projects/DemoProject/rh/output/ecs/p0-report.md>)',
+    '图片：![架构图](<C:/Users/demo/Documents/Unreal Projects/DemoProject/diagram.png>)',
+    '视频：![演示](demo.mp4)',
+    '规格：[spec.pdf](docs/spec.pdf)',
+  ].join('\n\n')
+  transport.mockResolvedValueOnce(Response.json({
+    ...view(),
+    cwd: 'C:/Users/demo/Documents/Unreal Projects/DemoProject',
+    deviceName: 'Desktop-A',
+    messages: [{ seq: 1, role: 'assistant', text: richMsg, at: 1000, turn: 1 }],
+  }))
+  await selectSession('Implementation')
+  const md = host.querySelector('.rf-history .dt-md')!
+  const docBtn = md.querySelector<HTMLButtonElement>('button.dt-textlink')!
+  expect(docBtn.textContent).toContain('p0-report.md')
+  expect(docBtn.getAttribute('data-ctx-file-path')).toBe('C:/Users/demo/Documents/Unreal Projects/DemoProject/rh/output/ecs/p0-report.md')
+  expect(md.textContent).not.toContain('Unreal 📄 Projects')
+
+  const img = md.querySelector<HTMLImageElement>('img.dt-md-img')!
+  expect(img.getAttribute('src')).toContain('/orchestrator/standalone/markdown/asset?')
+  expect(img.getAttribute('src')).toContain('diagram.png')
+
+  const video = md.querySelector<HTMLVideoElement>('video.dt-md-video')!
+  expect(video.getAttribute('src')).toContain('/orchestrator/standalone/markdown/asset?')
+  expect(video.getAttribute('src')).toContain('demo.mp4')
+
+  const pdfLink = [...md.querySelectorAll<HTMLAnchorElement>('a.dt-inline-link')]
+    .find(a => a.textContent?.includes('spec.pdf'))!
+  expect(pdfLink.getAttribute('href')).toContain('/orchestrator/standalone/markdown/asset?')
+  expect(pdfLink.getAttribute('href')).toContain('spec.pdf')
 })

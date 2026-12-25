@@ -13,6 +13,7 @@ import {
 } from './settings-kit.tsx'
 import { PanelConversation } from './standalone-composer.tsx'
 import { FederationView, type FederationMemory } from './federation.tsx'
+import { GlobalContextMenu } from './context-menu.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
@@ -2576,10 +2577,10 @@ function MarkdownReaderModal({
   onSelectPath,
 }: {
   open: boolean
-  target: { path: string; line?: number } | undefined
+  target: { path: string; line?: number; basePath?: string; sourceNode?: string } | undefined
   lang: Lang
   onClose: () => void
-  onSelectPath: (path: string, line?: number) => void
+  onSelectPath: (path: string, line?: number, basePath?: string, sourceNode?: string) => void
 }) {
   const [catalog, setCatalog] = useState<MarkdownCatalogItem[]>([])
   const [doc, setDoc] = useState<MarkdownDocPayload>()
@@ -2613,7 +2614,10 @@ function MarkdownReaderModal({
     setError('')
     setCustomPath(target.path)
     const qPath = target.line ? `${target.path}:${target.line}` : target.path
-    standaloneFetch<MarkdownDocPayload>(`markdown/read?path=${encodeURIComponent(qPath)}`, 'GET')
+    const qs = new URLSearchParams({ path: qPath })
+    if (target.basePath) qs.set('base', target.basePath)
+    if (target.sourceNode) qs.set('node', target.sourceNode)
+    standaloneFetch<MarkdownDocPayload & { ext?: string }>(`markdown/read?${qs.toString()}`, 'GET')
       .then(res => {
         if (cancelled) return
         setDoc(res)
@@ -2625,7 +2629,7 @@ function MarkdownReaderModal({
         if (!cancelled) setLoading(false)
       })
     return () => { cancelled = true }
-  }, [open, target?.path, target?.line])
+  }, [open, target?.path, target?.line, target?.basePath, target?.sourceNode])
 
   const headings = useMemo(() => {
     if (!doc?.content) return []
@@ -2798,13 +2802,13 @@ function MarkdownReaderModal({
             </aside>
 
             <div className="dt-chat-stage">
-              {mode === 'raw' ? (
+              {mode === 'raw' || (doc.path && !/\.(?:md|markdown)$/i.test(doc.path)) ? (
                 <pre className="dt-raw-events" style={{ maxHeight: '66vh', fontSize: 13, lineHeight: '21px' }}>
                   {doc.content}
                 </pre>
               ) : (
                 <article className="dt-md-doc-sheet">
-                  <MarkdownLite text={doc.content} idPrefix="md-reader" />
+                  <MarkdownLite text={doc.content} idPrefix="md-reader" basePath={doc.resolvedPath} sourceNode={doc.sourceNode} />
                 </article>
               )}
             </div>
@@ -2824,7 +2828,7 @@ export function StandaloneRoot() {
   const [inspectedSession, setInspectedSession] = useState<string>()
   const [nodesModalOpen, setNodesModalOpen] = useState(false)
   const [profilesModalOpen, setProfilesModalOpen] = useState(false)
-  const [mdReaderTarget, setMdReaderTarget] = useState<{ path: string; line?: number }>()
+  const [mdReaderTarget, setMdReaderTarget] = useState<{ path: string; line?: number; basePath?: string; sourceNode?: string }>()
   const [workspaceSelection, setWorkspaceSelection] = useState<string | null>(null)
   const inbox = useWorkspaceInbox(workspaceSelection !== null)
   const pendingApprovals = useMemo(() => inbox.items.filter(item => item.state === 'review'), [inbox.items])
@@ -3006,7 +3010,7 @@ export function StandaloneRoot() {
   }, [viewMode, hasActiveAssistantOrHandoffRun, refreshAssistantMessages])
 
   const enabledSlots = useMemo(() => getEnabledUIViewSlots(plugins), [plugins])
-  const openFederation = useRef(/^#(?:federation|spaces|agents)(?:\/|$)/i.test(window.location.hash))
+  const openFederation = useRef(/^#(?:federation|spaces|agents)(?:[/?]|$)/i.test(window.location.hash))
   const federationMemory = useRef<FederationMemory>({})
   const tabBarGroups = useMemo(() => groupUIViewSlotsIntoTabBars(enabledSlots), [enabledSlots])
   const [tabBarSelection, setTabBarSelection] = useState<Partial<Record<string, MainViewSlotId>>>({})
@@ -3037,7 +3041,7 @@ export function StandaloneRoot() {
 
   useEffect(() => {
     const onHash = () => {
-      if (/^#(?:federation|spaces|agents)(?:\/|$)/i.test(window.location.hash) && enabledSlots.some(s => s.id === 'federation')) {
+      if (/^#(?:federation|spaces|agents)(?:[/?]|$)/i.test(window.location.hash) && enabledSlots.some(s => s.id === 'federation')) {
         setViewMode('federation')
       }
     }
@@ -3049,7 +3053,12 @@ export function StandaloneRoot() {
     const onOpenMd = (event: Event) => {
       const detail = (event as CustomEvent<OpenMarkdownEventDetail>).detail
       if (detail?.path) {
-        setMdReaderTarget({ path: detail.path, ...(detail.line !== undefined ? { line: detail.line } : {}) })
+        setMdReaderTarget({
+          path: detail.path,
+          ...(detail.line !== undefined ? { line: detail.line } : {}),
+          ...(detail.basePath ? { basePath: detail.basePath } : {}),
+          ...(detail.sourceNode ? { sourceNode: detail.sourceNode } : {}),
+        })
         setMdReaderOpen(true)
       }
     }
@@ -3428,11 +3437,17 @@ export function StandaloneRoot() {
       target={mdReaderTarget}
       lang={lang}
       onClose={() => setMdReaderOpen(false)}
-      onSelectPath={(path, line) => {
-        setMdReaderTarget({ path, ...(line !== undefined ? { line } : {}) })
+      onSelectPath={(path, line, basePath, sourceNode) => {
+        setMdReaderTarget({
+          path,
+          ...(line !== undefined ? { line } : {}),
+          ...(basePath ? { basePath } : {}),
+          ...(sourceNode ? { sourceNode } : {}),
+        })
         setMdReaderOpen(true)
       }}
     />
+    <GlobalContextMenu lang={lang} onOpenDocuments={() => setMdReaderOpen(true)} />
     <style>{workspaceStyles}</style>
   </div></WorkspaceApprovals.Provider>
 }

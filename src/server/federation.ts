@@ -499,16 +499,28 @@ export class Federation {
       )
     }
 
-    for (const s of sessions) this.lastKnownSessions.set(s.id, s)
-    sessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    const uniqueDevices = new Map<string, NativeDeviceInfo>()
+    for (const d of devices) uniqueDevices.set(d.deviceId, d)
+    const uniqueRuntimes = new Map<string, RuntimeStatus>()
+    for (const r of runtimes) uniqueRuntimes.set(`${r.deviceId}:${r.runtime}`, r)
+    const uniqueSessions = new Map<string, NativeSession>()
+    for (const s of sessions) {
+      const prev = uniqueSessions.get(s.id)
+      if (!prev || (s.updatedAt ?? 0) > (prev.updatedAt ?? 0) || (s.running && !prev.running)) {
+        uniqueSessions.set(s.id, s)
+      }
+    }
+    const dedupedSessions = [...uniqueSessions.values()]
+    for (const s of dedupedSessions) this.lastKnownSessions.set(s.id, s)
+    dedupedSessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
 
     return {
       url: localRes.url,
       localDeviceId: self.deviceId,
       localDeviceName: self.deviceName,
-      devices,
-      runtimes,
-      sessions,
+      devices: [...uniqueDevices.values()],
+      runtimes: [...uniqueRuntimes.values()],
+      sessions: dedupedSessions,
       bindings: this.audit.list(),
       spaces: this.spaces.listSpaces(),
       agents: this.spaces.listAgents(),
