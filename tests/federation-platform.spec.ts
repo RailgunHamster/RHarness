@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
 import { AntigravityConnector, parseAgyConversationsList, parseAgyTranscript, parsePbtxtTitle } from '../src/app/federation-antigravity.ts'
-import { buildBootstrapProtocolMessage, createTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
+import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
@@ -250,6 +250,8 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
       cancel: async () => {},
       watch: async () => {},
       syncSpaces: incoming => { spacesB.mergeSnapshot(incoming); return spacesB.exportSnapshot() },
+      worktreeCreate: async (repoDir, trackName, branch) => createTrackWorktree(repoDir, trackName, branch),
+      worktreeEnsure: async (spaceCwd, trackName, requestedCwd, branch) => ensureBootstrapTrackWorktree(spaceCwd, trackName, requestedCwd, branch),
     }, body)
     res.writeHead(reply ? 200 : 403, { 'content-type': 'application/json' })
     res.end(JSON.stringify(reply ?? { error: 'forbidden' }))
@@ -268,6 +270,39 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
     const synced = await callFederationPeer(root, claimB, [endpoint], { kind: 'spaces_sync', snapshot: spacesA.exportSnapshot() })
     expect((synced as { spaces: Array<{ id: string }> }).spaces.map(x => x.id)).toEqual([s.id])
     expect(spacesB.listSpaces().map(x => x.name)).toEqual(['SyncSpace'])
+
+    const remoteRepo = makeDir()
+    execFileSync('git', ['-C', remoteRepo, 'init'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', remoteRepo, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', remoteRepo, 'config', 'user.name', 'Test'], { stdio: 'ignore' })
+    writeFileSync(join(remoteRepo, 'README.md'), '# Remote\n', 'utf8')
+    execFileSync('git', ['-C', remoteRepo, 'add', '.'], { stdio: 'ignore' })
+    execFileSync('git', ['-C', remoteRepo, 'commit', '-m', 'init'], { stdio: 'ignore' })
+
+    const remoteWt = await callFederationPeer<{ worktreePath: string; branch: string }>(root, claimB, [endpoint], {
+      kind: 'worktree_create',
+      repoDir: remoteRepo,
+      trackName: 'peer-track',
+    })
+    expect(remoteWt.worktreePath).toContain('.rharness-worktrees')
+    expect(remoteWt.branch).toBe('rh/peer-track')
+
+    const ensuredWt = await callFederationPeer<{ cwd: string; created?: { worktreePath: string } }>(root, claimB, [endpoint], {
+      kind: 'worktree_ensure',
+      spaceCwd: remoteRepo,
+      trackName: 'peer-ensure',
+      requestedCwd: remoteRepo,
+    })
+    expect(ensuredWt.created).toBeDefined()
+    expect(ensuredWt.cwd).toContain('.rharness-worktrees')
+    const reusedWt = await callFederationPeer<{ cwd: string; created?: { worktreePath: string } }>(root, claimB, [endpoint], {
+      kind: 'worktree_ensure',
+      spaceCwd: remoteRepo,
+      trackName: 'peer-ensure',
+      requestedCwd: ensuredWt.cwd,
+    })
+    expect(reusedWt.created).toBeUndefined()
+    expect(reusedWt.cwd).toBe(ensuredWt.cwd)
   } finally {
     spacesA.close()
     spacesB.close()
@@ -612,6 +647,15 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
     }) as { track: { id: string; cwd?: string }; worktree?: { worktreePath: string } }
     expect(autoOmitted.worktree).toBeDefined()
     expect(autoOmitted.track.cwd).toContain('.rharness-worktrees')
+
+    // Mandatory isolated worktree: missing directory gives clear device-aware message
+    const missingDir = join(repoDir, 'does-not-exist-xyz')
+    await expect(fed.call('POST', 'space-action', {
+      spaceId,
+      action: 'create_worktree',
+      cwd: missingDir,
+      name: 'missing-track',
+    })).rejects.toThrow('目标设备')
 
     // Mandatory isolated worktree: non-git cwd is rejected
     const nonGitDir = makeDir()

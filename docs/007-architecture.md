@@ -438,6 +438,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/federation.tsx` | Unified Coordination Broker (协调中介) UI: Native Chats (1:1 / 1:N review panel, search, prompt navigator & SSE live stream), Project/Group Collaboration Spaces (multi-track dashboard) and Agents/Runtimes/MCP |
+| `src/client/select-menu.tsx` | Shared custom themed dropdown (`SelectMenu`) replacing native `<select>` elements across broker modals/filters with reliable re-click toggle, outside/Escape dismissal, viewport-clamped `fixed` positioning, and auto-flip |
 | `src/client/session-picker.tsx` | Dedicated searchable, filterable, timestamp-rich conversation picker modal & form field (single/multi-select with created/updated timestamps, device/runtime/folder/time filters and sorting) |
 | `src/client/federation.css` | Responsive styles for the Coordination Broker (Native Chats, Collaboration Spaces and Runtime Capability Matrix) |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |

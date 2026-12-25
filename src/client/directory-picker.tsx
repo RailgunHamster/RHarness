@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import type { DirectoryListing } from '../app/federation-fs.ts'
 import type { NativeDeviceInfo } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
+import { SelectMenu } from './select-menu.tsx'
 import { standaloneFetch } from './standalone-api.ts'
 
 interface RemoteDirectoryListing extends DirectoryListing {
@@ -165,24 +166,21 @@ export function DirectoryPickerModal({
       <div className="rf-dir-browser">
         <div className="rf-row" style={{ flexWrap: 'wrap' }}>
           {onlineDevices.length > 1 && (
-            <select
-              aria-label={zh ? '目标设备' : 'Target device'}
+            <SelectMenu
+              ariaLabel={zh ? '目标设备' : 'Target device'}
               className="rf-dir-device-select"
               value={selectedDevice}
-              onChange={e => {
-                const nextDev = e.target.value
+              options={onlineDevices.map(d => ({
+                value: d.deviceId,
+                label: `🖥 ${d.deviceName}${d.local ? (zh ? '（本机）' : ' (Local)') : ''}`,
+              }))}
+              onChange={nextDev => {
                 setSelectedDevice(nextDev)
                 setCurrentPath('')
                 setPathInput('')
                 setFilter('')
               }}
-            >
-              {onlineDevices.map(d => (
-                <option key={d.deviceId} value={d.deviceId}>
-                  🖥 {d.deviceName}{d.local ? (zh ? '（本机）' : ' (Local)') : ''}
-                </option>
-              ))}
-            </select>
+            />
           )}
           <div className="rf-dir-pathbar">
             <Input

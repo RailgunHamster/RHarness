@@ -16,6 +16,7 @@ import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } f
 import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { readPersistedState, usePersistedState, useTextDraft, writePersistedState } from './panel-draft.ts'
+import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
 import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
 import styles from './federation.css?raw'
@@ -379,105 +380,6 @@ function ActionMenu({ label, items }: { label: string; items: ActionMenuItem[] }
                 {item.label}
               </button>
             </div>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-type SelectMenuOption = { value: string; label: string }
-
-function SelectMenu({
-  value,
-  options,
-  onChange,
-  ariaLabel,
-  className,
-  direction = 'down',
-  title,
-}: {
-  value: string
-  options: SelectMenuOption[]
-  onChange: (next: string) => void
-  ariaLabel: string
-  className?: string
-  direction?: 'down' | 'up'
-  title?: string
-}) {
-  const [open, setOpen] = useState(false)
-  const [activeIdx, setActiveIdx] = useState(0)
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const selected = options.find(o => o.value === value) ?? options[0]
-
-  useEffect(() => {
-    if (!open) return
-    const idx = options.findIndex(o => o.value === value)
-    setActiveIdx(idx >= 0 ? idx : 0)
-    const onDown = (e: PointerEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('pointerdown', onDown)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('pointerdown', onDown)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [open, value, options.length])
-
-  return (
-    <div className={`rf-select-wrap${className ? ` ${className}` : ''}`} ref={wrapRef}>
-      <button
-        type="button"
-        role="combobox"
-        className="rf-select-trigger"
-        aria-label={ariaLabel}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        data-value={value}
-        title={title ?? selected?.label}
-        onClick={() => setOpen(v => !v)}
-        onKeyDown={e => {
-          if (e.key === 'ArrowDown') {
-            e.preventDefault()
-            if (!open) setOpen(true)
-            else setActiveIdx(i => (i + 1) % Math.max(1, options.length))
-          } else if (e.key === 'ArrowUp') {
-            e.preventDefault()
-            if (!open) setOpen(true)
-            else setActiveIdx(i => (i - 1 + Math.max(1, options.length)) % Math.max(1, options.length))
-          } else if (e.key === 'Enter' && open) {
-            e.preventDefault()
-            const opt = options[activeIdx]
-            if (opt) { onChange(opt.value); setOpen(false) }
-          } else if (e.key === 'Escape' && open) {
-            e.preventDefault()
-            setOpen(false)
-          }
-        }}
-      >
-        <span>{selected?.label ?? ''}</span>
-        <Icon name="chevron-down" size={12} />
-      </button>
-      {open && (
-        <div className="rf-select-popover" data-dir={direction} role="listbox" aria-label={ariaLabel}>
-          {options.map((opt, idx) => (
-            <button
-              key={opt.value || '__empty__'}
-              type="button"
-              role="option"
-              aria-selected={opt.value === value}
-              data-active={idx === activeIdx ? 'true' : undefined}
-              className="rf-select-option"
-              onMouseEnter={() => setActiveIdx(idx)}
-              onClick={() => { onChange(opt.value); setOpen(false) }}
-            >
-              <span>{opt.label}</span>
-              {opt.value === value && <span aria-hidden="true">✓</span>}
-            </button>
           ))}
         </div>
       )}
@@ -998,19 +900,28 @@ function CreateSession({
   return <Modal open title={zh ? `新建原生会话${initialRole ? `（${ROLE_LABELS[initialRole][0]}）` : ''}` : `New native session${initialRole ? ` (${ROLE_LABELS[initialRole][1]})` : ''}`} closeLabel={zh ? '关闭' : 'Close'}
     onClose={() => { if (!busy) close() }} className="rf-dialog">
     <form className="rf-form" onSubmit={e => { e.preventDefault(); void create() }}>
-      {devices.length > 1 && <label>{zh ? '目标设备' : 'Device'}
-        <select value={deviceId} onChange={e => { setDeviceId(e.target.value); setChoice(''); setEffort('') }}>
-          {devices.map(d => <option key={d.deviceId} value={d.deviceId}>{d.deviceName}{d.local ? (zh ? '（本机）' : ' (Local)') : ''}</option>)}
-        </select>
-      </label>}
-      {!!index?.runtimes?.length && <label>{zh ? '智能体平台 (Harness)' : 'Runtime'}
-        <select value={runtime} onChange={e => { setRuntime(e.target.value as RuntimeId); setChoice(''); setEffort('') }}>
-          {(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => {
+      {devices.length > 1 && <div className="rf-field"><span>{zh ? '目标设备' : 'Device'}</span>
+        <SelectMenu
+          ariaLabel={zh ? '目标设备' : 'Device'}
+          value={deviceId}
+          options={devices.map(d => ({
+            value: d.deviceId,
+            label: `${d.deviceName}${d.local ? (zh ? '（本机）' : ' (Local)') : ''}`,
+          }))}
+          onChange={v => { setDeviceId(v); setChoice(''); setEffort('') }}
+        />
+      </div>}
+      {!!index?.runtimes?.length && <div className="rf-field"><span>{zh ? '智能体平台 (Harness)' : 'Runtime'}</span>
+        <SelectMenu
+          ariaLabel={zh ? '智能体平台 (Harness)' : 'Runtime'}
+          value={runtime}
+          options={(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => {
             const st = index.runtimes?.find(r => r.runtime === rt && (!deviceId || r.deviceId === deviceId))
-            return <option key={rt} value={rt}>{RUNTIME_LABELS[rt]}{st ? (st.available ? '' : (zh ? '（未连接）' : ' (offline)')) : ''}</option>
+            return { value: rt, label: `${RUNTIME_LABELS[rt]}${st ? (st.available ? '' : (zh ? '（未连接）' : ' (offline)')) : ''}` }
           })}
-        </select>
-      </label>}
+          onChange={v => { setRuntime(v as RuntimeId); setChoice(''); setEffort('') }}
+        />
+      </div>}
       <div className="rf-role-hint">
         <strong>{spec.protocol}</strong>
         <div>{zh ? spec.zhSummary : spec.enSummary}</div>
@@ -1035,57 +946,92 @@ function CreateSession({
             onDeviceChange={nextDev => { setDeviceId(nextDev); setChoice(''); setEffort('') }}
           />
         </label>
-        <label>{zh ? '模型' : 'Model'}<select value={choice} onChange={e => { setChoice(e.target.value); setEffort('') }}>
-          <option value="">{defaults}</option>
-          {data?.models.map((model, i) => <option key={i} value={i}>{model.name || model.id} · {model.provider}</option>)}
-        </select></label>
-        {!!selected?.efforts.length && <label>{zh ? '推理强度' : 'Reasoning effort'}<select value={effort} onChange={e => setEffort(e.target.value)}>
-          <option value="">{defaults}</option>{selected.efforts.map(value => <option key={value}>{value}</option>)}
-        </select></label>}
+        <div className="rf-field"><span>{zh ? '模型' : 'Model'}</span>
+          <SelectMenu
+            ariaLabel={zh ? '模型' : 'Model'}
+            value={choice}
+            options={[
+              { value: '', label: defaults },
+              ...(data?.models ?? []).map((model, i) => ({ value: String(i), label: `${model.name || model.id} · ${model.provider}` })),
+            ]}
+            onChange={v => { setChoice(v); setEffort('') }}
+          />
+        </div>
+        {!!selected?.efforts.length && <div className="rf-field"><span>{zh ? '推理强度' : 'Reasoning effort'}</span>
+          <SelectMenu
+            ariaLabel={zh ? '推理强度' : 'Reasoning effort'}
+            value={effort}
+            options={[
+              { value: '', label: defaults },
+              ...selected.efforts.map(value => ({ value, label: value })),
+            ]}
+            onChange={setEffort}
+          />
+        </div>}
 
         {runtime === 'codex' && (
           <div className="rf-limits-grid">
-            <label>{zh ? 'Codex 审批策略 (approvalPolicy)' : 'Codex approvalPolicy'}
-              <select aria-label="codex-approval-policy" value={approvalPolicy} onChange={e => setApprovalPolicy(e.target.value as typeof approvalPolicy)}>
-                <option value="">{zh ? '沿用 ~/.codex/config.toml 默认' : 'Inherit ~/.codex/config.toml'}</option>
-                <option value="on-request">on-request（按需确认）</option>
-                <option value="on-failure">on-failure（失败时确认）</option>
-                <option value="untrusted">untrusted（非信任命令确认）</option>
-                <option value="never">never（全自动不询问）</option>
-              </select>
-            </label>
-            <label>{zh ? 'Codex 沙箱权限 (sandbox)' : 'Codex sandbox'}
-              <select aria-label="codex-sandbox" value={sandbox} onChange={e => setSandbox(e.target.value as typeof sandbox)}>
-                <option value="">{zh ? '沿用 Codex 默认沙箱' : 'Inherit Codex default'}</option>
-                <option value="read-only">read-only（只读）</option>
-                <option value="workspace-write">workspace-write（工作区可写）</option>
-                <option value="danger-full-access">danger-full-access（完全访问）</option>
-              </select>
-            </label>
+            <div className="rf-field"><span>{zh ? 'Codex 审批策略 (approvalPolicy)' : 'Codex approvalPolicy'}</span>
+              <SelectMenu
+                ariaLabel="codex-approval-policy"
+                value={approvalPolicy}
+                options={[
+                  { value: '', label: zh ? '沿用 ~/.codex/config.toml 默认' : 'Inherit ~/.codex/config.toml' },
+                  { value: 'on-request', label: 'on-request（按需确认）' },
+                  { value: 'on-failure', label: 'on-failure（失败时确认）' },
+                  { value: 'untrusted', label: 'untrusted（非信任命令确认）' },
+                  { value: 'never', label: 'never（全自动不询问）' },
+                ]}
+                onChange={v => setApprovalPolicy(v as typeof approvalPolicy)}
+              />
+            </div>
+            <div className="rf-field"><span>{zh ? 'Codex 沙箱权限 (sandbox)' : 'Codex sandbox'}</span>
+              <SelectMenu
+                ariaLabel="codex-sandbox"
+                value={sandbox}
+                options={[
+                  { value: '', label: zh ? '沿用 Codex 默认沙箱' : 'Inherit Codex default' },
+                  { value: 'read-only', label: 'read-only（只读）' },
+                  { value: 'workspace-write', label: 'workspace-write（工作区可写）' },
+                  { value: 'danger-full-access', label: 'danger-full-access（完全访问）' },
+                ]}
+                onChange={v => setSandbox(v as typeof sandbox)}
+              />
+            </div>
           </div>
         )}
 
         {runtime === 'claude' && (
-          <label>{zh ? 'Claude Code 权限模式 (--permission-mode)' : 'Claude permissionMode'}
-            <select aria-label="claude-permission-mode" value={permissionMode} onChange={e => setPermissionMode(e.target.value as typeof permissionMode)}>
-              <option value="">{zh ? '沿用本机 Claude Code 默认' : 'Inherit local default'}</option>
-              <option value="default">default（标准交互）</option>
-              <option value="acceptEdits">acceptEdits（自动允许文件编辑）</option>
-              <option value="plan">plan（只读规划模式）</option>
-              <option value="dontAsk">dontAsk（无询问自动拒绝未授权）</option>
-              <option value="bypassPermissions">bypassPermissions（跳过权限检查）</option>
-            </select>
-          </label>
+          <div className="rf-field"><span>{zh ? 'Claude Code 权限模式 (--permission-mode)' : 'Claude permissionMode'}</span>
+            <SelectMenu
+              ariaLabel="claude-permission-mode"
+              value={permissionMode}
+              options={[
+                { value: '', label: zh ? '沿用本机 Claude Code 默认' : 'Inherit local default' },
+                { value: 'default', label: 'default（标准交互）' },
+                { value: 'acceptEdits', label: 'acceptEdits（自动允许文件编辑）' },
+                { value: 'plan', label: 'plan（只读规划模式）' },
+                { value: 'dontAsk', label: 'dontAsk（无询问自动拒绝未授权）' },
+                { value: 'bypassPermissions', label: 'bypassPermissions（跳过权限检查）' },
+              ]}
+              onChange={v => setPermissionMode(v as typeof permissionMode)}
+            />
+          </div>
         )}
 
         {runtime === 'cursor' && (
-          <label>{zh ? 'Cursor 执行模式 (--mode)' : 'Cursor mode'}
-            <select aria-label="cursor-mode" value={cursorMode} onChange={e => setCursorMode(e.target.value as typeof cursorMode)}>
-              <option value="">{zh ? 'agent（默认执行，--force --trust）' : 'agent (default)'}</option>
-              <option value="plan">plan（只读规划模式）</option>
-              <option value="ask">ask（只读问答模式）</option>
-            </select>
-          </label>
+          <div className="rf-field"><span>{zh ? 'Cursor 执行模式 (--mode)' : 'Cursor mode'}</span>
+            <SelectMenu
+              ariaLabel="cursor-mode"
+              value={cursorMode}
+              options={[
+                { value: '', label: zh ? 'agent（默认执行，--force --trust）' : 'agent (default)' },
+                { value: 'plan', label: 'plan（只读规划模式）' },
+                { value: 'ask', label: 'ask（只读问答模式）' },
+              ]}
+              onChange={v => setCursorMode(v as typeof cursorMode)}
+            />
+          </div>
         )}
 
         {(runtime === 'codex' || runtime === 'claude' || runtime === 'antigravity' || runtime === 'cursor') && (
@@ -1223,25 +1169,37 @@ function TrackEditorModal({
   })()
   const existingExecutors = new Set(index.bindings.map(b => b.executor))
   const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
+  const [worktreeDeviceId, setWorktreeDeviceId] = useState(execDeviceId || index.localDeviceId || '')
+  const [worktreeError, setWorktreeError] = useState('')
   const isBootstrap = Boolean(space.iterationConfig?.enabled)
-  const normPath = (p: string) => p.trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
   const hasIsolatedWorktree = Boolean(
     worktreeBranch ||
-    /[\\/]\.rharness-worktrees(?:[\\/]|$)/i.test(cwd.trim()) ||
-    (space.cwd && cwd.trim() && normPath(cwd) !== normPath(space.cwd)),
+    /[\\/]\.rharness-worktrees(?:[\\/]|$)/i.test(cwd.trim()),
   )
+  useEffect(() => {
+    if (!hasIsolatedWorktree) {
+      const nextExecDev = allSessions.find(s => s.id === executor)?.deviceId
+      if (nextExecDev && nextExecDev !== worktreeDeviceId) {
+        setWorktreeDeviceId(nextExecDev)
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [executor])
+  const onlineDevices = (index.devices ?? []).filter(d => d.online)
   const createWorktreeNow = async () => {
-    setBusyWorktree(true); setError('')
+    setBusyWorktree(true); setWorktreeError(''); setError('')
     try {
-      const res = await standaloneFetch<{ ok: boolean; worktreePath: string; branch: string }>(api + 'space-action', 'POST', {
+      const res = await standaloneFetch<{ ok: boolean; worktreePath: string; branch: string; deviceId?: string }>(api + 'space-action', 'POST', {
         spaceId: space.id,
         action: 'create_worktree',
-        cwd: (space.cwd?.trim() || cwd.trim()),
+        ...(worktreeDeviceId ? { deviceId: worktreeDeviceId } : {}),
+        cwd: (cwd.trim() || space.cwd?.trim()),
         name: name.trim() || 'track',
       }, AbortSignal.timeout(20000))
       setCwd(res.worktreePath)
       setWorktreeBranch(res.branch)
-    } catch (e) { setError(errorText(e)) }
+      if (res.deviceId) setWorktreeDeviceId(res.deviceId)
+    } catch (e) { setWorktreeError(errorText(e)) }
     finally { setBusyWorktree(false) }
   }
 
@@ -1280,6 +1238,7 @@ function TrackEditorModal({
         spaceId: space.id,
         action: 'update_track',
         trackId: track.id,
+        ...(worktreeDeviceId ? { deviceId: worktreeDeviceId } : {}),
         name: name.trim(),
         goal: goal.trim() || space.goal,
         cwd: cwd.trim(),
@@ -1289,6 +1248,7 @@ function TrackEditorModal({
       } : {
         spaceId: space.id,
         action: 'add_track',
+        ...(worktreeDeviceId ? { deviceId: worktreeDeviceId } : {}),
         name: name.trim(),
         ...(goal.trim() ? { goal: goal.trim() } : {}),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
@@ -1326,25 +1286,49 @@ function TrackEditorModal({
               <>
                 <small>
                   {zh
-                    ? '自举模式禁止任务线直接修改主目录（保护线上 4318 进程）。建议先点下方按钮创建隔离 Worktree，之后点「＋ 新建」会话将自动落入该目录；若直接保存，系统也会强制自动创建。'
-                    : 'Self-bootstrap forbids editing the main repo directly (protects live 4318). Create an isolated worktree first, or save to auto-create one.'}
+                    ? '自举模式禁止任务线直接修改主目录（保护线上 4318 进程）。建议先选好目标设备与主仓库目录并点下方按钮创建隔离 Worktree；若直接保存，系统也会强制自动创建。'
+                    : 'Self-bootstrap forbids editing the main repo directly (protects live 4318). Pick the target device and repo directory to create an isolated worktree, or save to auto-create one.'}
                 </small>
-                {space.cwd ? (
-                  <small><strong>{zh ? '主仓库：' : 'Main repo: '}</strong><code>{space.cwd}</code></small>
-                ) : (
-                  <DirectoryInput value={cwd} onChange={setCwd} placeholder="D:\\git\\..." zh={zh} deviceId={execDeviceId} devices={index.devices} />
+                {onlineDevices.length > 1 && (
+                  <div className="rf-field">
+                    <span>{zh ? '目标设备（创建 Worktree 所在机器）' : 'Target device (where repo lives)'}</span>
+                    <SelectMenu
+                      ariaLabel={zh ? 'Worktree 目标设备' : 'Worktree target device'}
+                      value={worktreeDeviceId}
+                      options={onlineDevices.map(d => ({
+                        value: d.deviceId,
+                        label: `🖥 ${d.deviceName}${d.local ? (zh ? '（本机）' : ' (Local)') : ''}`,
+                      }))}
+                      onChange={nextDev => { setWorktreeDeviceId(nextDev); setWorktreeError('') }}
+                    />
+                  </div>
                 )}
+                <DirectoryInput
+                  value={cwd}
+                  onChange={next => { setCwd(next); setWorktreeError('') }}
+                  placeholder={space.cwd || 'D:\\git\\...'}
+                  zh={zh}
+                  deviceId={worktreeDeviceId || execDeviceId}
+                  devices={index.devices}
+                  onDeviceChange={nextDev => { setWorktreeDeviceId(nextDev); setWorktreeError('') }}
+                />
                 <div className="rf-row" style={{ flexWrap: 'wrap' }}>
                   <Button
                     type="button"
                     size="sm"
                     variant="primary"
-                    disabled={busyWorktree || busy || !(space.cwd?.trim() || cwd.trim())}
+                    disabled={busyWorktree || busy || !(cwd.trim() || space.cwd?.trim())}
                     onClick={() => void createWorktreeNow()}
                   >
                     {busyWorktree ? (zh ? '创建 Worktree 中…' : 'Creating worktree…') : (zh ? '🌿 立即创建隔离 Worktree' : '🌿 Create isolated worktree now')}
                   </Button>
                 </div>
+                {worktreeError && (
+                  <div className="rf-banner" role="alert">
+                    <span>{worktreeError}</span>
+                    <Button type="button" size="sm" onClick={() => setWorktreeError('')}>{zh ? '关闭' : 'Dismiss'}</Button>
+                  </div>
+                )}
               </>
             ) : (
               <>
@@ -1361,37 +1345,36 @@ function TrackEditorModal({
                     {busyWorktree ? (zh ? '创建 Worktree 中…' : 'Creating worktree…') : (zh ? '🌿 另建新 Worktree' : '🌿 Create another worktree')}
                   </Button>
                 </div>
+                {worktreeError && (
+                  <div className="rf-banner" role="alert">
+                    <span>{worktreeError}</span>
+                    <Button type="button" size="sm" onClick={() => setWorktreeError('')}>{zh ? '关闭' : 'Dismiss'}</Button>
+                  </div>
+                )}
               </>
             )}
           </div>
         ) : (
           <label>{zh ? '工作目录（可选，默认继承空间目录；并行改代码建议建独立 Worktree）' : 'Working directory (optional)'}
-            <DirectoryInput value={cwd} onChange={setCwd} placeholder={space.cwd || 'D:\\git\\...'} zh={zh} deviceId={execDeviceId} devices={index.devices} />
+            <DirectoryInput value={cwd} onChange={next => { setCwd(next); setWorktreeError('') }} placeholder={space.cwd || 'D:\\git\\...'} zh={zh} deviceId={worktreeDeviceId || execDeviceId} devices={index.devices} onDeviceChange={nextDev => { setWorktreeDeviceId(nextDev); setWorktreeError('') }} />
             <div className="rf-row" style={{ marginTop: 4 }}>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
                 disabled={busyWorktree || busy || !(cwd.trim() || space.cwd)}
-                onClick={async () => {
-                  setBusyWorktree(true); setError('')
-                  try {
-                    const res = await standaloneFetch<{ ok: boolean; worktreePath: string; branch: string }>(api + 'space-action', 'POST', {
-                      spaceId: space.id,
-                      action: 'create_worktree',
-                      cwd: (cwd.trim() || space.cwd),
-                      name: name.trim() || 'track',
-                    }, AbortSignal.timeout(20000))
-                    setCwd(res.worktreePath)
-                    setWorktreeBranch(res.branch)
-                  } catch (e) { setError(errorText(e)) }
-                  finally { setBusyWorktree(false) }
-                }}
+                onClick={() => void createWorktreeNow()}
               >
                 {busyWorktree ? (zh ? '创建 Worktree 中…' : 'Creating worktree…') : (zh ? '🌿 一键创建隔离 Git Worktree' : '🌿 Create isolated Git worktree')}
               </Button>
               {worktreeBranch && <span className="rf-badge">branch: {worktreeBranch}</span>}
             </div>
+            {worktreeError && (
+              <div className="rf-banner" role="alert">
+                <span>{worktreeError}</span>
+                <Button type="button" size="sm" onClick={() => setWorktreeError('')}>{zh ? '关闭' : 'Dismiss'}</Button>
+              </div>
+            )}
           </label>
         )}
         <label>{zh ? '执行者会话' : 'Executor session'}
@@ -1476,7 +1459,7 @@ function TrackEditorModal({
         index={index}
         zh={zh}
         initialCwd={cwd || space.cwd}
-        initialDeviceId={execDeviceId}
+        initialDeviceId={worktreeDeviceId || execDeviceId}
         initialRole={creatingFor.kind === 'executor' ? 'executor' : 'auditor'}
         initialTitle={`${space.name} · ${name.trim()} · ${creatingFor.kind === 'executor' ? (zh ? '执行者' : 'Executor') : (zh ? '审计员' : 'Auditor')}`}
         close={() => setCreatingFor(null)}
@@ -1740,9 +1723,12 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
 
         {extras.map((item, idx) => <div key={idx} className="rf-form" style={{ gap: 4 }}>
           <div className="rf-row">
-            <select value={item.role} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: e.target.value as AgentRole } : x))}>
-              {(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
-            </select>
+            <SelectMenu
+              ariaLabel={zh ? '空间公共角色' : 'Shared role'}
+              value={item.role}
+              options={(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => ({ value: r, label: ROLE_LABELS[r][zh ? 0 : 1] }))}
+              onChange={v => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: v as AgentRole } : x))}
+            />
             <SessionPickerField
               ariaLabel={`new-space-role-${idx}`}
               sessions={allSessions}
@@ -3124,16 +3110,26 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                 </ul>}
                 <div className="rf-row" style={{ flexWrap: 'wrap' }}>
                   <Input placeholder={zh ? '新增自举迭代待办标题（如：优化移动端任务线卡片排版）' : 'Add iteration backlog item…'} value={backlogTitle} onChange={e => setBacklogTitle(e.target.value)} />
-                  <select aria-label="backlog-priority" style={{ width: 'auto' }} value={backlogPriority} onChange={e => setBacklogPriority(e.target.value as 'high' | 'normal' | 'low')}>
-                    <option value="high">{zh ? '高优' : 'High'}</option>
-                    <option value="normal">{zh ? '常规' : 'Normal'}</option>
-                    <option value="low">{zh ? '低优' : 'Low'}</option>
-                  </select>
+                  <SelectMenu
+                    ariaLabel="backlog-priority"
+                    value={backlogPriority}
+                    options={[
+                      { value: 'high', label: zh ? '高优' : 'High' },
+                      { value: 'normal', label: zh ? '常规' : 'Normal' },
+                      { value: 'low', label: zh ? '低优' : 'Low' },
+                    ]}
+                    onChange={v => setBacklogPriority(v as 'high' | 'normal' | 'low')}
+                  />
                   {tracks.length > 0 && (
-                    <select aria-label="backlog-track" style={{ width: 'auto' }} value={backlogTrackId} onChange={e => setBacklogTrackId(e.target.value)}>
-                      <option value="">{zh ? '任意空闲任务线' : 'Any track'}</option>
-                      {tracks.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-                    </select>
+                    <SelectMenu
+                      ariaLabel="backlog-track"
+                      value={backlogTrackId}
+                      options={[
+                        { value: '', label: zh ? '任意空闲任务线' : 'Any track' },
+                        ...tracks.map(t => ({ value: t.id, label: t.name })),
+                      ]}
+                      onChange={setBacklogTrackId}
+                    />
                   )}
                   <Button size="sm" variant="primary" disabled={busy || !backlogTitle.trim()} onClick={async () => {
                     const ok = await runAction({
@@ -3509,9 +3505,12 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             </div>
           })}
           <div className="rf-form">
-            <select value={addRole} onChange={e => setAddRole(e.target.value as AgentRole)}>
-              {(['designer', 'coordinator', 'advisor', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
-            </select>
+            <SelectMenu
+              ariaLabel={zh ? '新增成员角色' : 'Member role'}
+              value={addRole}
+              options={(['designer', 'coordinator', 'advisor', 'assistant'] as AgentRole[]).map(r => ({ value: r, label: ROLE_LABELS[r][zh ? 0 : 1] }))}
+              onChange={v => setAddRole(v as AgentRole)}
+            />
             <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
             <SessionPickerField
               ariaLabel="space-add-session"
@@ -3696,9 +3695,12 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
       }}>
         <div className="rf-row" style={{ flexWrap: 'wrap' }}>
           <Input placeholder={zh ? '智能体名称（如：技术总监）' : 'Agent name'} value={agentName} onChange={e => setAgentName(e.target.value)} />
-          <select value={agentRole} onChange={e => setAgentRole(e.target.value as AgentRole)}>
-            {(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
-          </select>
+          <SelectMenu
+            ariaLabel={zh ? '智能体角色' : 'Agent role'}
+            value={agentRole}
+            options={(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => ({ value: r, label: ROLE_LABELS[r][zh ? 0 : 1] }))}
+            onChange={v => setAgentRole(v as AgentRole)}
+          />
           <SessionPickerField
             ariaLabel="agent-bind-session"
             sessions={index.sessions}

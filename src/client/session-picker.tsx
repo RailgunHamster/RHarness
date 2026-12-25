@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { NativeDeviceInfo, NativeSession, RuntimeId } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal, StateDot } from './controls.tsx'
 import { usePersistedState } from './panel-draft.ts'
+import { SelectMenu } from './select-menu.tsx'
 import { formatSmartTimestamp, type Lang } from './standalone-api.ts'
 
 const RUNTIME_LABELS: Record<RuntimeId, string> = {
@@ -264,27 +265,38 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
 
         <div className="rf-sp-filters">
           {deviceOptions.length > 1 && (
-            <select aria-label={zh ? '按设备筛选' : 'Filter by device'} value={deviceFilter} onChange={e => setDeviceFilter(e.target.value)}>
-              <option value="">{zh ? '全部设备' : 'All devices'}</option>
-              {deviceOptions.map(d => (
-                <option key={d.deviceId} value={d.deviceId}>{d.deviceName}</option>
-              ))}
-            </select>
+            <SelectMenu
+              ariaLabel={zh ? '按设备筛选' : 'Filter by device'}
+              value={deviceFilter}
+              onChange={setDeviceFilter}
+              options={[
+                { value: '', label: zh ? '全部设备' : 'All devices' },
+                ...deviceOptions.map(d => ({ value: d.deviceId, label: d.deviceName })),
+              ]}
+            />
           )}
           {folderOptions.length > 0 && (
-            <select aria-label={zh ? '按目录筛选' : 'Filter by folder'} value={folderFilter} onChange={e => setFolderFilter(e.target.value)}>
-              <option value="">{zh ? '全部目录' : 'All folders'}</option>
-              {folderOptions.map(([cwd, count]) => (
-                <option key={cwd} value={cwd} title={cwd}>{folderBasename(cwd)} ({count})</option>
-              ))}
-            </select>
+            <SelectMenu
+              ariaLabel={zh ? '按目录筛选' : 'Filter by folder'}
+              value={folderFilter}
+              onChange={setFolderFilter}
+              options={[
+                { value: '', label: zh ? '全部目录' : 'All folders' },
+                ...folderOptions.map(([cwd, count]) => ({ value: cwd, label: `${folderBasename(cwd)} (${count})`, title: cwd })),
+              ]}
+            />
           )}
-          <select aria-label={zh ? '排序方式' : 'Sort order'} value={sortBy} onChange={e => setSortBy(e.target.value as SortKey)}>
-            <option value="updatedDesc">{zh ? '最近修改（最新优先）' : 'Recently modified'}</option>
-            <option value="createdDesc">{zh ? '创建时间（最新优先）' : 'Newest created'}</option>
-            <option value="createdAsc">{zh ? '创建时间（最早优先）' : 'Oldest created'}</option>
-            <option value="titleAsc">{zh ? '标题 A → Z' : 'Title A → Z'}</option>
-          </select>
+          <SelectMenu
+            ariaLabel={zh ? '排序方式' : 'Sort order'}
+            value={sortBy}
+            onChange={v => setSortBy(v as SortKey)}
+            options={[
+              { value: 'updatedDesc', label: zh ? '最近修改（最新优先）' : 'Recently modified' },
+              { value: 'createdDesc', label: zh ? '创建时间（最新优先）' : 'Newest created' },
+              { value: 'createdAsc', label: zh ? '创建时间（最早优先）' : 'Oldest created' },
+              { value: 'titleAsc', label: zh ? '标题 A → Z' : 'Title A → Z' },
+            ]}
+          />
         </div>
 
         <div className="rf-sp-pills">
