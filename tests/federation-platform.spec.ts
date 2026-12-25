@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
 import { parseAgyConversationsList, parseAgyTranscript } from '../src/app/federation-antigravity.ts'
-import { buildBootstrapProtocolMessage, createTrackWorktree } from '../src/app/federation-bootstrap.ts'
+import { buildBootstrapProtocolMessage, createTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
@@ -501,6 +501,28 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
   const wt = createTrackWorktree(repoDir, 'ui-polish')
   expect(wt.branch).toBe('rh/ui-polish')
   expect(wt.worktreePath).toContain('.rharness-worktrees')
+
+  // Inspect before committing -> blocked (0 ahead); commit a change -> canMerge = true -> safe merge into main!
+  const beforeCommit = inspectTrackWorktree(wt.worktreePath, repoDir)
+  expect(beforeCommit.canMerge).toBe(false)
+  writeFileSync(join(wt.worktreePath, 'feature.txt'), 'bootstrap polish\n', 'utf8')
+  execFileSync('git', ['-C', wt.worktreePath, 'add', 'feature.txt'], { stdio: 'ignore' })
+  execFileSync('git', ['-C', wt.worktreePath, 'commit', '-m', 'feat: ui polish'], { stdio: 'ignore' })
+  const readyToMerge = inspectTrackWorktree(wt.worktreePath, repoDir)
+  expect(readyToMerge.canMerge).toBe(true)
+  expect(readyToMerge.aheadCount).toBe(1)
+  const merged = await mergeTrackWorktree({
+    trackName: 'UI 优化',
+    trackCwd: wt.worktreePath,
+    fallbackMainDir: repoDir,
+    runCheck: false,
+    pushOrigin: false,
+    publishCluster: false,
+    cleanupWorktree: false,
+  })
+  expect(merged.ok).toBe(true)
+  expect(merged.merged).toBe(true)
+  expect(merged.steps.some(s => s.id === 'conflict_check' && s.ok)).toBe(true)
 
   const sent: Array<{ id: string; text: string }> = []
   const fakeDsh: NativeRuntimeAdapter = {

@@ -6,9 +6,10 @@
  *    modal widths, double input borders, timeline dot overlaps, horizontal overflow, and console errors).
  * 4. Concise role protocol card generation for zero-copy-paste agent onboarding.
  */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -52,6 +53,18 @@ export function createTrackWorktree(repoDir: string, trackName: string, branchNa
   }
   const baseSlug = safeSlug(trackName)
   const suffix = randomUUID().slice(0, 6)
+  // Ensure .rharness-worktrees/ is locally excluded in .git/info/exclude so ANY repo stays git-clean without touching tracked .gitignore
+  try {
+    const gitCommonDir = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--git-common-dir'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    }).trim()
+    const excludeFile = resolve(repoRoot, gitCommonDir, 'info', 'exclude')
+    mkdirSync(resolve(repoRoot, gitCommonDir, 'info'), { recursive: true })
+    const existing = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : ''
+    if (!existing.split(/\r?\n/).some(line => line.trim() === '.rharness-worktrees/')) {
+      appendFileSync(excludeFile, `${existing && !existing.endsWith('\n') ? '\n' : ''}.rharness-worktrees/\n`, 'utf8')
+    }
+  } catch {}
   const worktreeBase = join(repoRoot, '.rharness-worktrees')
   mkdirSync(worktreeBase, { recursive: true })
   const dirName = existsSync(join(worktreeBase, baseSlug)) ? `${baseSlug}-${suffix}` : baseSlug
@@ -81,6 +94,312 @@ export function createTrackWorktree(repoDir: string, trackName: string, branchNa
     throw new Error(`创建 Git Worktree 失败：${stderr || (err instanceof Error ? err.message : String(err))}`)
   }
   return { repoRoot, worktreePath, branch: finalBranch }
+}
+
+const execFileAsync = promisify(execFile)
+
+export interface TrackWorktreeInspection {
+  isGitRepo: boolean
+  isSeparateWorktree: boolean
+  trackCwd: string
+  mainRepoDir: string
+  trackBranch: string
+  mainBranch: string
+  aheadCount: number
+  commits: string[]
+  trackDirtyCount: number
+  mainDirtyCount: number
+  canMerge: boolean
+  blockReason?: string
+}
+
+export interface MergePublishStep {
+  id: string
+  label: string
+  ok: boolean
+  detail?: string
+}
+
+export interface MergePublishResult {
+  ok: boolean
+  merged: boolean
+  pushed: boolean
+  published: boolean
+  cleanedUp: boolean
+  trackBranch: string
+  mainBranch: string
+  headCommit?: string
+  buildId?: string
+  steps: MergePublishStep[]
+  error?: string
+  markdown: string
+}
+
+function gitSync(cwd: string, args: string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  }).trim()
+}
+
+export function inspectTrackWorktree(trackCwd: string, fallbackMainDir?: string): TrackWorktreeInspection {
+  const absTrack = resolve(trackCwd.trim())
+  const base: TrackWorktreeInspection = {
+    isGitRepo: false,
+    isSeparateWorktree: false,
+    trackCwd: absTrack,
+    mainRepoDir: fallbackMainDir ? resolve(fallbackMainDir.trim()) : absTrack,
+    trackBranch: '',
+    mainBranch: 'main',
+    aheadCount: 0,
+    commits: [],
+    trackDirtyCount: 0,
+    mainDirtyCount: 0,
+    canMerge: false,
+  }
+  if (!existsSync(absTrack)) {
+    return { ...base, blockReason: `任务线工作目录不存在：${absTrack}` }
+  }
+  let topLevel: string
+  try {
+    topLevel = gitSync(absTrack, ['rev-parse', '--show-toplevel'])
+  } catch {
+    return { ...base, blockReason: '任务线目录不是 Git 仓库，无法自动合入' }
+  }
+
+  let mainRepoDir = fallbackMainDir ? resolve(fallbackMainDir.trim()) : topLevel
+  try {
+    const wtRaw = gitSync(topLevel, ['worktree', 'list', '--porcelain'])
+    const firstWt = /^worktree\s+(.+)$/m.exec(wtRaw)?.[1]?.trim()
+    if (firstWt) mainRepoDir = resolve(firstWt)
+  } catch {}
+
+  const isSeparateWorktree = resolve(topLevel).toLowerCase() !== resolve(mainRepoDir).toLowerCase()
+  let trackBranch = ''
+  let mainBranch = 'main'
+  try { trackBranch = gitSync(topLevel, ['branch', '--show-current']) } catch {}
+  try { mainBranch = gitSync(mainRepoDir, ['branch', '--show-current']) || 'main' } catch {}
+
+  const trackDirtyLines = (() => {
+    try { return gitSync(topLevel, ['status', '--porcelain']).split(/\r?\n/).filter(Boolean) } catch { return [] }
+  })()
+  const mainDirtyLines = (() => {
+    try {
+      return gitSync(mainRepoDir, ['status', '--porcelain'])
+        .split(/\r?\n/)
+        .filter(line => line && !/^\?\?\s+\.rharness-worktrees\/?/.test(line))
+    } catch { return [] }
+  })()
+
+  let commits: string[] = []
+  if (trackBranch && mainBranch && trackBranch !== mainBranch) {
+    try {
+      const log = gitSync(mainRepoDir, ['log', '--oneline', `${mainBranch}..${trackBranch}`, '-n', '20'])
+      commits = log ? log.split(/\r?\n/).filter(Boolean) : []
+    } catch {}
+  }
+
+  let blockReason: string | undefined
+  if (!trackBranch) blockReason = '任务线目录处于游离 HEAD 状态，请先切换到独立分支'
+  else if (!isSeparateWorktree && trackBranch === mainBranch) blockReason = `当前任务线直接在主分支 ${mainBranch} 上工作，无需合入（请直接验证与发布）`
+  else if (trackBranch === mainBranch) blockReason = `任务线分支与目标分支均为 ${mainBranch}`
+  else if (trackDirtyLines.length > 0) blockReason = `任务线目录存在 ${trackDirtyLines.length} 处未提交改动，请先让执行者提交后再合入`
+  else if (mainDirtyLines.length > 0) blockReason = `主仓库 (${mainRepoDir}) 存在 ${mainDirtyLines.length} 处未提交改动，为保护现场已阻止自动合入`
+  else if (commits.length === 0) blockReason = `分支 ${trackBranch} 相对 ${mainBranch} 没有新增提交`
+
+  return {
+    isGitRepo: true,
+    isSeparateWorktree,
+    trackCwd: topLevel,
+    mainRepoDir,
+    trackBranch,
+    mainBranch,
+    aheadCount: commits.length,
+    commits,
+    trackDirtyCount: trackDirtyLines.length,
+    mainDirtyCount: mainDirtyLines.length,
+    canMerge: !blockReason,
+    ...(blockReason ? { blockReason } : {}),
+  }
+}
+
+export async function mergeTrackWorktree(opts: {
+  trackName: string
+  trackCwd: string
+  fallbackMainDir?: string
+  runCheck?: boolean
+  pushOrigin?: boolean
+  publishCluster?: boolean
+  cleanupWorktree?: boolean
+  publishEndpoint?: string
+}): Promise<MergePublishResult> {
+  const info = inspectTrackWorktree(opts.trackCwd, opts.fallbackMainDir)
+  const steps: MergePublishStep[] = []
+  let merged = false
+  let pushed = false
+  let published = false
+  let cleanedUp = false
+  let headCommit: string | undefined
+  let buildId: string | undefined
+
+  const buildResult = (ok: boolean, error?: string): MergePublishResult => {
+    const lines = [
+      `${ok ? '🚀' : '⚠️'} **任务线「${opts.trackName}」合入与发布${ok ? '完成' : '中断'}**（\`${info.trackBranch || '?'}\` → \`${info.mainBranch}\`）`,
+      '',
+      ...steps.map(s => `- ${s.ok ? '✓' : '✗'} ${s.label}${s.detail ? `（${s.detail}）` : ''}`),
+      ...(error ? ['', `> 错误详情：${error}`] : []),
+    ]
+    return {
+      ok,
+      merged,
+      pushed,
+      published,
+      cleanedUp,
+      trackBranch: info.trackBranch,
+      mainBranch: info.mainBranch,
+      ...(headCommit ? { headCommit } : {}),
+      ...(buildId ? { buildId } : {}),
+      steps,
+      ...(error ? { error } : {}),
+      markdown: lines.join('\n'),
+    }
+  }
+
+  if (!info.canMerge) {
+    steps.push({ id: 'preflight', label: '合入前安全预检', ok: false, detail: info.blockReason })
+    return buildResult(false, info.blockReason)
+  }
+  steps.push({ id: 'preflight', label: '合入前安全预检', ok: true, detail: `${info.aheadCount} 个新提交，主仓库干净` })
+
+  // Dry-run conflict check with git merge-tree (never touches working tree if conflicted!)
+  try {
+    await execFileAsync('git', ['-C', info.mainRepoDir, 'merge-tree', '--write-tree', info.mainBranch, info.trackBranch], {
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+    })
+    steps.push({ id: 'conflict_check', label: '无冲突预演检查 (merge-tree)', ok: true })
+  } catch (err) {
+    const detail = ((err as { stdout?: string; stderr?: string })?.stdout || (err as { stderr?: string })?.stderr || String(err)).trim().slice(0, 300)
+    steps.push({ id: 'conflict_check', label: '无冲突预演检查 (merge-tree)', ok: false, detail: '检测到合并冲突，未修改主分支' })
+    return buildResult(false, `分支 ${info.trackBranch} 与 ${info.mainBranch} 存在冲突，已保护主仓库未改动：${detail}`)
+  }
+
+  // Merge into mainBranch (try fast-forward first, then clean --no-ff merge commit)
+  try {
+    try {
+      await execFileAsync('git', ['-C', info.mainRepoDir, 'merge', '--ff-only', info.trackBranch], { windowsHide: true })
+    } catch {
+      await execFileAsync('git', [
+        '-C', info.mainRepoDir, 'merge', '--no-ff', info.trackBranch,
+        '-m', `merge(track): ${opts.trackName} (${info.trackBranch})`,
+      ], { windowsHide: true })
+    }
+    headCommit = gitSync(info.mainRepoDir, ['rev-parse', '--short', 'HEAD'])
+    merged = true
+    steps.push({ id: 'merge', label: `合入到 ${info.mainBranch}`, ok: true, detail: `HEAD ${headCommit}` })
+  } catch (err) {
+    try { await execFileAsync('git', ['-C', info.mainRepoDir, 'merge', '--abort'], { windowsHide: true }) } catch {}
+    const msg = err instanceof Error ? err.message : String(err)
+    steps.push({ id: 'merge', label: `合入到 ${info.mainBranch}`, ok: false, detail: msg })
+    return buildResult(false, msg)
+  }
+
+  // Run pnpm check (typecheck + full test suite + build) in mainRepoDir
+  if (opts.runCheck !== false) {
+    try {
+      const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
+      await execFileAsync(pnpmCmd, ['check'], {
+        cwd: info.mainRepoDir,
+        windowsHide: true,
+        shell: process.platform === 'win32',
+        maxBuffer: 20 * 1024 * 1024,
+        timeout: 300_000,
+      })
+      steps.push({ id: 'check', label: '主仓库全量验证与构建 (pnpm check)', ok: true })
+    } catch (err) {
+      const stderr = String((err as { stderr?: string; stdout?: string })?.stderr || (err as { stdout?: string })?.stdout || (err instanceof Error ? err.message : err)).trim().slice(-400)
+      steps.push({ id: 'check', label: '主仓库全量验证与构建 (pnpm check)', ok: false, detail: '校验未通过，已停止推送与发布' })
+      return buildResult(false, `pnpm check 失败（未推送远端、未发布集群）：${stderr}`)
+    }
+  }
+
+  // Push to origin
+  if (opts.pushOrigin) {
+    try {
+      await execFileAsync('git', ['-C', info.mainRepoDir, 'push', 'origin', info.mainBranch], {
+        windowsHide: true,
+        timeout: 60_000,
+      })
+      pushed = true
+      steps.push({ id: 'push', label: `推送至 origin/${info.mainBranch}`, ok: true, detail: headCommit })
+    } catch (err) {
+      const msg = String((err as { stderr?: string })?.stderr || (err instanceof Error ? err.message : err)).trim().slice(0, 300)
+      steps.push({ id: 'push', label: `推送至 origin/${info.mainBranch}`, ok: false, detail: msg })
+      return buildResult(false, `git push 失败：${msg}`)
+    }
+  }
+
+  // Trigger cluster update publish via local standalone server endpoint
+  if (opts.publishCluster && opts.publishEndpoint) {
+    try {
+      const base = opts.publishEndpoint.replace(/\/+$/, '')
+      const res = await fetch(`${base}/orchestrator/standalone/cluster-update/publish`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-orchestrator-request': '1',
+          origin: base,
+        },
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(60_000),
+      })
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        error?: string
+        storedOn?: string
+        notifiedPeers?: number
+        manifest?: { buildId?: string }
+      }
+      if (!res.ok || !json.ok) {
+        const reason = json.error || `HTTP ${res.status}`
+        steps.push({
+          id: 'publish',
+          label: '发布签名更新至集群与 4318',
+          ok: false,
+          detail: `${reason}（若当前节点非签名发布节点，请在数据中心节点执行 node lib/standalone.js --publish-update）`,
+        })
+        return buildResult(false, `集群发布未完成：${reason}`)
+      }
+      published = true
+      buildId = json.manifest?.buildId
+      steps.push({
+        id: 'publish',
+        label: '发布签名更新至集群与 4318',
+        ok: true,
+        detail: `${buildId ?? 'ok'} · 已存入 ${json.storedOn ?? 'datacenter'}，通知 ${json.notifiedPeers ?? 0} 个节点（本机 4318 将在空闲时自动热更新）`,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      steps.push({ id: 'publish', label: '发布签名更新至集群与 4318', ok: false, detail: msg })
+      return buildResult(false, `集群发布请求失败：${msg}`)
+    }
+  }
+
+  // Optional worktree cleanup after successful merge
+  if (opts.cleanupWorktree && info.isSeparateWorktree) {
+    try {
+      await execFileAsync('git', ['-C', info.mainRepoDir, 'worktree', 'remove', info.trackCwd], { windowsHide: true })
+      await execFileAsync('git', ['-C', info.mainRepoDir, 'branch', '-d', info.trackBranch], { windowsHide: true })
+      cleanedUp = true
+      steps.push({ id: 'cleanup', label: '清理隔离 Worktree 与已合入分支', ok: true, detail: info.trackBranch })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      steps.push({ id: 'cleanup', label: '清理隔离 Worktree 与已合入分支', ok: false, detail: msg })
+    }
+  }
+
+  return buildResult(true)
 }
 
 // ---- 2. Role Protocol Auto-Injection ----
