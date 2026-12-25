@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace RHarness.Core;
 
@@ -99,7 +100,7 @@ public interface IExecutor
 }
 
 /// <summary>A message for a Channel; ticketId names the Ticket it is for, when there is one.</summary>
-public sealed class OutboundMessage
+public class OutboundMessage
 {
     public string Id { get; set; } = "";
     public ChannelRef Channel { get; set; } = new();
@@ -109,6 +110,7 @@ public sealed class OutboundMessage
     public string? TicketId { get; set; }
 }
 
+[JsonConverter(typeof(ReplyStatusJsonConverter))]
 public enum ReplyStatus
 {
     Pending,
