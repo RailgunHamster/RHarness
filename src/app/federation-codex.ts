@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { statSync } from 'node:fs'
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -49,6 +49,7 @@ interface CodexThreadRow {
   name?: string | null
   preview?: string | null
   cwd?: string | null
+  path?: string | null
   model?: string | null
   modelProvider?: string | null
   parentThreadId?: string | null
@@ -161,6 +162,160 @@ export function projectCodexThread(
   }
 }
 
+const LARGE_ROLLOUT_BYTES = 4 * 1024 * 1024
+
+function extractRolloutText(item: Record<string, unknown>): string {
+  if (typeof item.text === 'string') return item.text.trim()
+  if (typeof item.message === 'string') return item.message.trim()
+  if (Array.isArray(item.content)) {
+    return item.content
+      .map(part => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string' ? (part as { text: string }).text : ''))
+      .join('\n')
+      .trim()
+  }
+  return ''
+}
+
+/**
+ * Fast tail reader for large Codex rollout `.jsonl` files (tens to hundreds of MB).
+ * Avoids asking `codex app-server` to serialize hundreds of MB over a single stdio JSON-RPC line.
+ */
+export function projectCodexRolloutTail(
+  thread: CodexThreadRow,
+  filePath: string,
+  liveState?: { running: boolean; live: string; lastEnd?: string },
+): NativeView {
+  const st = statSync(filePath)
+  const windows = [8 * 1024 * 1024, 24 * 1024 * 1024]
+  let messages: NativeMessage[] = []
+  let hasMore = false
+  let lastEnd = liveState?.lastEnd
+  let delivered: number | undefined
+
+  for (const winBytes of windows) {
+    const readSize = Math.min(st.size, winBytes)
+    hasMore = st.size > readSize
+    const buf = Buffer.alloc(readSize)
+    const fd = openSync(filePath, 'r')
+    try {
+      readSync(fd, buf, 0, readSize, st.size - readSize)
+    } finally {
+      closeSync(fd)
+    }
+    const rawLines = buf.toString('utf8').split(/\r?\n/)
+    const lines = hasMore ? rawLines.slice(1) : rawLines
+
+    const itemMsgs: NativeMessage[] = []
+    const legacyMsgs: NativeMessage[] = []
+    const turnIds = new Map<string, number>()
+    let turnCounter = 0
+    let seqItem = 1
+    let seqLegacy = 1
+    let lastItemAssistant: NativeMessage | undefined
+    let lastLegacyAssistant: NativeMessage | undefined
+    let localLastEnd = liveState?.lastEnd
+    let itemDelivered: number | undefined
+    let legacyDelivered: number | undefined
+
+    const turnNoOf = (turnId?: string): number => {
+      if (!turnId) return Math.max(1, turnCounter)
+      let num = turnIds.get(turnId)
+      if (!num) {
+        num = ++turnCounter
+        turnIds.set(turnId, num)
+      }
+      return num
+    }
+
+    for (const line of lines) {
+      if (!line || (!line.includes('item_completed') && !line.includes('user_message') && !line.includes('agent_message') && !line.includes('task_complete') && !line.includes('turn_aborted'))) {
+        continue
+      }
+      let row: Record<string, unknown>
+      try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+      if (row.type !== 'event_msg' || !row.payload || typeof row.payload !== 'object') continue
+      const payload = row.payload as Record<string, unknown>
+      const pType = String(payload.type ?? '')
+      const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
+      const at = Number.isFinite(ts) ? ts : (thread.updatedAt ?? thread.createdAt ?? Math.floor(Date.now() / 1000)) * 1000
+
+      if (pType === 'item_completed' && payload.item && typeof payload.item === 'object') {
+        const item = payload.item as Record<string, unknown>
+        const iType = String(item.type ?? '')
+        const turn = turnNoOf(typeof payload.turn_id === 'string' ? payload.turn_id : undefined)
+        if (iType === 'UserMessage') {
+          const text = extractRolloutText(item)
+          if (!text) continue
+          const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
+          itemMsgs.push({ seq: seqItem++, role: 'user', text, at, turn, requestId: rhId })
+          lastItemAssistant = undefined
+          itemDelivered = undefined
+        } else if (iType === 'AgentMessage') {
+          const text = extractRolloutText(item)
+          if (!text) continue
+          const msg: NativeMessage = { seq: seqItem++, role: 'assistant', text, at, turn, final: false }
+          itemMsgs.push(msg)
+          lastItemAssistant = msg
+          itemDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
+        }
+      } else if (pType === 'user_message' || pType === 'agent_message') {
+        const text = typeof payload.message === 'string' ? payload.message.trim() : ''
+        if (!text) continue
+        if (pType === 'user_message') {
+          turnCounter++
+          const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
+          legacyMsgs.push({ seq: seqLegacy++, role: 'user', text, at, turn: turnCounter, requestId: rhId })
+          lastLegacyAssistant = undefined
+          legacyDelivered = undefined
+        } else {
+          const msg: NativeMessage = { seq: seqLegacy++, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false }
+          legacyMsgs.push(msg)
+          lastLegacyAssistant = msg
+          legacyDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
+        }
+      } else if (pType === 'task_complete') {
+        localLastEnd = 'completed'
+        if (lastItemAssistant) lastItemAssistant.final = true
+        if (lastLegacyAssistant) lastLegacyAssistant.final = true
+      } else if (pType === 'turn_aborted') {
+        localLastEnd = 'aborted'
+      }
+    }
+
+    const chosen = itemMsgs.length ? itemMsgs : legacyMsgs
+    const chosenLast = itemMsgs.length ? lastItemAssistant : lastLegacyAssistant
+    if (chosenLast && localLastEnd === 'completed') chosenLast.final = true
+    messages = chosen.slice(-160)
+    lastEnd = localLastEnd
+    delivered = itemMsgs.length ? itemDelivered : legacyDelivered
+    if (messages.length >= 6 || !hasMore) break
+  }
+
+  const running = liveState?.running || thread.status?.type === 'active'
+  const title = (thread.name?.trim() || thread.preview?.trim() || `Codex · ${thread.id.slice(0, 8)}`).slice(0, 120)
+  const lastSeq = messages.at(-1)?.seq ?? 0
+  return {
+    id: thread.id,
+    nativeSessionId: thread.id,
+    runtime: 'codex',
+    title,
+    cwd: thread.cwd ?? undefined,
+    model: thread.model ?? undefined,
+    running,
+    url: `codex://threads/${thread.id}`,
+    nativeHint: 'Codex Desktop / CLI',
+    updatedAt: (thread.updatedAt ?? thread.createdAt ?? 0) * 1000,
+    capabilities: CODEX_CAPABILITIES,
+    messages,
+    cursor: lastSeq + 1,
+    live: running ? (liveState?.live ?? '') : '',
+    pending: [],
+    delivered: running ? undefined : delivered,
+    lastEnd,
+    hasMore,
+  }
+}
+
 /** Persistent JSON-RPC stdio client for `codex app-server`. Starts lazily and recovers on crash. */
 export class CodexConnector implements NativeRuntimeAdapter {
   readonly runtime = 'codex' as const
@@ -175,6 +330,8 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private watched = new Set<string>()
   private sent = new Set<string>()
   private live = new Map<string, { running: boolean; live: string; lastEnd?: string }>()
+  private rolloutCache = new Map<string, { mtimeMs: number; size: number; view: NativeView }>()
+  private lastIndexCache?: { at: number; sessions: NativeSession[] }
   private closed = false
 
   constructor(private readonly findBinary: () => string | undefined = findCodexBinary) {}
@@ -306,7 +463,15 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   async index() {
-    const res = await this.rpc<{ data?: CodexThreadRow[] }>('thread/list', { limit: 60 })
+    let res: { data?: CodexThreadRow[] }
+    try {
+      res = await this.rpc<{ data?: CodexThreadRow[] }>('thread/list', { limit: 60 }, 6_000)
+    } catch (err) {
+      if (this.lastIndexCache && Date.now() - this.lastIndexCache.at < 60_000) {
+        return { url: 'codex://', sessions: this.lastIndexCache.sessions }
+      }
+      throw err
+    }
     const byId = new Map<string, NativeSession>()
     for (const t of res.data ?? []) {
       if (!t.id || t.parentThreadId) continue
@@ -329,7 +494,9 @@ export class CodexConnector implements NativeRuntimeAdapter {
         })
       }
     }
-    return { url: 'codex://', sessions: [...byId.values()] }
+    const sessions = [...byId.values()]
+    this.lastIndexCache = { at: Date.now(), sessions }
+    return { url: 'codex://', sessions }
   }
 
   async models() {
@@ -339,7 +506,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
         displayName?: string
         supportedReasoningEfforts?: Array<{ reasoningEffort: string }>
       }>
-    }>('model/list', {})
+    }>('model/list', {}, 8_000)
     const models: NativeModel[] = (res.data ?? []).map(m => ({
       provider: 'codex',
       runtime: 'codex',
@@ -350,9 +517,48 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { models }
   }
 
+  private readFromRolloutCached(thread: CodexThreadRow): NativeView | undefined {
+    const filePath = thread.path?.trim()
+    if (!filePath) return undefined
+    const st = statSync(filePath, { throwIfNoEntry: false })
+    if (!st?.isFile()) return undefined
+    const liveState = this.live.get(thread.id)
+    const cached = this.rolloutCache.get(thread.id)
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      const running = liveState?.running || thread.status?.type === 'active'
+      return {
+        ...cached.view,
+        running,
+        live: running ? (liveState?.live ?? '') : '',
+        delivered: running ? undefined : cached.view.delivered,
+      }
+    }
+    const view = projectCodexRolloutTail(thread, filePath, liveState)
+    this.rolloutCache.set(thread.id, { mtimeMs: st.mtimeMs, size: st.size, view })
+    return view
+  }
+
   async view(id: string): Promise<NativeView> {
-    const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true })
-    return projectCodexThread(res.thread, this.live.get(id))
+    // 1. Fetch lightweight metadata (~1ms) to check rollout size before asking app-server to parse 100MB+ files.
+    const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5_000).catch(() => undefined)
+    const metaPath = meta?.thread?.path?.trim()
+    if (meta?.thread && metaPath) {
+      const st = statSync(metaPath, { throwIfNoEntry: false })
+      if (st?.isFile() && st.size > LARGE_ROLLOUT_BYTES) {
+        const fast = this.readFromRolloutCached(meta.thread)
+        if (fast) return fast
+      }
+    }
+    try {
+      const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true }, 8_000)
+      return projectCodexThread(res.thread, this.live.get(id))
+    } catch (err) {
+      if (meta?.thread) {
+        const fallback = this.readFromRolloutCached(meta.thread)
+        if (fallback) return fallback
+      }
+      throw err
+    }
   }
 
   async create(options: NativeCreation): Promise<{ id: string }> {

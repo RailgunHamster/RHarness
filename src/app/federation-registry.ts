@@ -27,6 +27,7 @@ export class LocalRuntimeRegistry {
   readonly claude: ClaudeConnector
   readonly chatgpt: ChatGptWorkspaceConnector
   private readonly adapters: Map<RuntimeId, NativeRuntimeAdapter>
+  private readonly lastGoodIndex = new Map<RuntimeId, { url: string; sessions: NativeSession[]; at: number }>()
 
   constructor(
     stateDir: string,
@@ -76,9 +77,16 @@ export class LocalRuntimeRegistry {
     await Promise.all(
       [...this.adapters.entries()].map(async ([runtime, adapter]) => {
         try {
-          const res = await adapter.index()
+          const res = await Promise.race([
+            adapter.index(),
+            new Promise<never>((_, reject) => {
+              const t = setTimeout(() => reject(new Error(`${adapter.label} 列表响应超时`)), 5_000)
+              t.unref()
+            }),
+          ])
           if (runtime === 'dsh' && res.url) dshUrl = res.url
           const tagged = res.sessions.map(s => this.tagSession(runtime, s))
+          this.lastGoodIndex.set(runtime, { url: res.url ?? '', sessions: tagged, at: Date.now() })
           sessions.push(...tagged)
           runtimes.push({
             runtime,
@@ -94,6 +102,23 @@ export class LocalRuntimeRegistry {
             sessionCount: tagged.length,
           })
         } catch (err) {
+          const cached = this.lastGoodIndex.get(runtime)
+          if (cached && Date.now() - cached.at < 60_000) {
+            if (runtime === 'dsh' && cached.url) dshUrl = cached.url
+            sessions.push(...cached.sessions)
+            runtimes.push({
+              runtime,
+              label: adapter.label,
+              deviceId: dev.deviceId,
+              deviceName: dev.deviceName,
+              available: true,
+              url: cached.url || undefined,
+              detail: `在线（缓存）· ${cached.sessions.length} 个主会话`,
+              capabilities: adapter.capabilities,
+              sessionCount: cached.sessions.length,
+            })
+            return
+          }
           const probe = await adapter.probe?.().catch(() => undefined)
           runtimes.push({
             runtime,

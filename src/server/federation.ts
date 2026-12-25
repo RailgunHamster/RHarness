@@ -485,7 +485,18 @@ export class Federation {
 
   private fetchLocalIndex(force = false): Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }> {
     const now = Date.now()
-    if (!force && this.localIndexCache && now - this.localIndexCache.at < 2500) {
+    if (!force && this.localIndexCache) {
+      if (now - this.localIndexCache.at < 5000) {
+        return Promise.resolve(this.localIndexCache.data)
+      }
+      // Stale-while-revalidate: return warm snapshot immediately and refresh in background.
+      if (!this.localIndexInFlight) {
+        const bg = this.registry!.index()
+          .then(data => { this.localIndexCache = { data, at: Date.now() }; return data })
+          .catch(() => this.localIndexCache!.data)
+          .finally(() => { if (this.localIndexInFlight === bg) this.localIndexInFlight = undefined })
+        this.localIndexInFlight = bg
+      }
       return Promise.resolve(this.localIndexCache.data)
     }
     if (this.localIndexInFlight) return this.localIndexInFlight

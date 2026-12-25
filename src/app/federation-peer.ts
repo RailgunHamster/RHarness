@@ -146,9 +146,10 @@ export async function callFederationPeer<T = unknown>(
   onEndpoint?: (endpoint: string) => void,
 ): Promise<T> {
   const parsed = peerCommandSchema.parse(command)
+  const readTimeoutMs = parsed.kind === 'view' ? 12_000 : 4_000
   const sendOnce = async (endpoint: string, request: WireRequest, cancel: AbortSignal) => {
     const proof = signOperation(identity, randomUUID(), DOMAIN, [peer.deviceId, request])
-    const signals = [cancel, AbortSignal.timeout('nonce' in request ? 30_000 : 4_000)]
+    const signals = [cancel, AbortSignal.timeout('nonce' in request ? 30_000 : readTimeoutMs)]
     if (signal) signals.push(signal)
     const response = await fetch(`${endpoint.replace(/\/+$/, '')}/orchestrator/standalone/federation/peer`, {
       method: 'POST',
