@@ -35,7 +35,7 @@ import {
   type StickerInfo,
 } from './standalone-api.ts'
 
-export type MainViewSlotId = 'workbench' | 'bridge-team' | 'federation' | 'assistant' | 'clawfeed' | 'rhtoolkit' | 'memory-library' | 'siyuan-kb' | 'persona-ambient' | 'plugin-center' | 'live-inspector' | 'pipeline' | 'management'
+export type MainViewSlotId = 'workbench' | 'federation' | 'assistant' | 'clawfeed' | 'rhtoolkit' | 'memory-library' | 'siyuan-kb' | 'persona-ambient' | 'plugin-center' | 'live-inspector' | 'pipeline' | 'management'
 
 export interface UIViewSlotCounts {
   assistantCount: number
@@ -114,8 +114,7 @@ export const BUILTIN_UI_VIEW_SLOTS: UIViewSlotPlugin[] = [
     order: 20,
     label: lang => (lang === 'zh' ? '工程对话' : 'Engineering Chat'),
   },
-  { id: 'bridge-team', pluginId: 'ui-workbench', order: 21, label: lang => lang === 'zh' ? '工作组' : 'Teamwork' },
-  { id: 'federation', pluginId: 'ui-workbench', order: 19, label: lang => lang === 'zh' ? '原生会话' : 'Native sessions' },
+  { id: 'federation', pluginId: 'dsh-federation', order: 19, label: lang => lang === 'zh' ? '协作空间' : 'Spaces' },
   {
     id: 'clawfeed',
     pluginId: 'dsh-clawfeed',

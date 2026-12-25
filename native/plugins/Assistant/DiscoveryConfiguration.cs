@@ -50,7 +50,7 @@ internal sealed class DiscoveryConfiguration(string directory)
                     if (format == "notes") throw new InputError("Expected a transcript format");
                     array.Add(new JsonObject { ["kind"] = kind, ["provider"] = provider, ["path"] = LocalPath(item.Text("path")), ["format"] = format });
                 }
-                else if (kind == "rharness" && id.Length <= 512 && Regex.IsMatch(id, @"\A(?:session|panel|teamwork):[A-Za-z0-9:._@ -]+\z") ||
+                else if (kind == "rharness" && id.Length <= 512 && Regex.IsMatch(id, @"\A(?:session|panel):[A-Za-z0-9:._@ -]+\z") ||
                     kind == "codex" && Guid.TryParseExact(Regex.Replace(id, "^codex://threads/", "", RegexOptions.IgnoreCase), "D", out _))
                     array.Add(new JsonObject { ["kind"] = kind, ["id"] = id });
                 else throw new InputError("Invalid selected conversation");

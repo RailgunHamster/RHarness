@@ -1,0 +1,176 @@
+import type {
+  NativeCreation,
+  NativeModel,
+  NativeRuntimeAdapter,
+  NativeSession,
+  NativeView,
+  RuntimeId,
+  RuntimeStatus,
+} from './federation-types.ts'
+import { encodeSessionRef } from './federation-types.ts'
+import { DshConnector } from './federation-dsh.ts'
+import { CodexConnector } from './federation-codex.ts'
+import { AntigravityConnector } from './federation-antigravity.ts'
+import { ClaudeConnector } from './federation-claude.ts'
+import { ChatGptWorkspaceConnector } from './federation-chatgpt.ts'
+
+export interface LocalDeviceIdentity {
+  deviceId: string
+  deviceName: string
+}
+
+/** Coordinates every native runtime installed on this single device. */
+export class LocalRuntimeRegistry {
+  readonly dsh: DshConnector
+  readonly codex: CodexConnector
+  readonly antigravity: AntigravityConnector
+  readonly claude: ClaudeConnector
+  readonly chatgpt: ChatGptWorkspaceConnector
+  private readonly adapters: Map<RuntimeId, NativeRuntimeAdapter>
+
+  constructor(
+    stateDir: string,
+    private readonly device: () => LocalDeviceIdentity,
+    overrides: Partial<Record<RuntimeId, NativeRuntimeAdapter>> = {},
+  ) {
+    this.dsh = (overrides.dsh as DshConnector | undefined) ?? new DshConnector()
+    this.codex = (overrides.codex as CodexConnector | undefined) ?? new CodexConnector()
+    this.antigravity = (overrides.antigravity as AntigravityConnector | undefined) ?? new AntigravityConnector()
+    this.claude = (overrides.claude as ClaudeConnector | undefined) ?? new ClaudeConnector()
+    this.chatgpt = (overrides.chatgpt as ChatGptWorkspaceConnector | undefined) ?? new ChatGptWorkspaceConnector(stateDir)
+    this.adapters = new Map<RuntimeId, NativeRuntimeAdapter>([
+      ['dsh', this.dsh],
+      ['codex', this.codex],
+      ['antigravity', this.antigravity],
+      ['claude', this.claude],
+      ['chatgpt', this.chatgpt],
+    ])
+  }
+
+  adapter(runtime: RuntimeId): NativeRuntimeAdapter {
+    const found = this.adapters.get(runtime)
+    if (!found) throw new Error(`不支持的运行时：${runtime}`)
+    return found
+  }
+
+  private tagSession(runtime: RuntimeId, session: NativeSession): NativeSession {
+    const dev = this.device()
+    const nativeSessionId = session.nativeSessionId ?? session.id
+    return {
+      ...session,
+      id: encodeSessionRef(dev.deviceId, runtime, nativeSessionId),
+      nativeSessionId,
+      runtime,
+      deviceId: dev.deviceId,
+      deviceName: dev.deviceName,
+      capabilities: session.capabilities ?? this.adapter(runtime).capabilities,
+    }
+  }
+
+  async index(): Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }> {
+    const dev = this.device()
+    const runtimes: RuntimeStatus[] = []
+    const sessions: NativeSession[] = []
+    let dshUrl = ''
+
+    await Promise.all(
+      [...this.adapters.entries()].map(async ([runtime, adapter]) => {
+        try {
+          const res = await adapter.index()
+          if (runtime === 'dsh' && res.url) dshUrl = res.url
+          const tagged = res.sessions.map(s => this.tagSession(runtime, s))
+          sessions.push(...tagged)
+          runtimes.push({
+            runtime,
+            label: adapter.label,
+            deviceId: dev.deviceId,
+            deviceName: dev.deviceName,
+            available: true,
+            url: res.url || undefined,
+            detail: runtime === 'chatgpt' && !this.chatgpt.summary().configured
+              ? '已登记代理（未配置 Token）'
+              : `在线 · ${tagged.length} 个主会话`,
+            capabilities: adapter.capabilities,
+            sessionCount: tagged.length,
+          })
+        } catch (err) {
+          const probe = await adapter.probe?.().catch(() => undefined)
+          runtimes.push({
+            runtime,
+            label: adapter.label,
+            deviceId: dev.deviceId,
+            deviceName: dev.deviceName,
+            available: probe?.available ?? false,
+            url: probe?.url,
+            detail: probe?.detail ?? (err instanceof Error ? err.message : String(err)),
+            capabilities: adapter.capabilities,
+            sessionCount: 0,
+          })
+        }
+      }),
+    )
+
+    const order: Record<RuntimeId, number> = { dsh: 1, codex: 2, antigravity: 3, claude: 4, chatgpt: 5 }
+    runtimes.sort((a, b) => order[a.runtime] - order[b.runtime])
+    sessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    return { url: dshUrl, runtimes, sessions }
+  }
+
+  async models(runtime?: RuntimeId): Promise<{ models: NativeModel[] }> {
+    const dev = this.device()
+    const list = runtime ? [[runtime, this.adapter(runtime)] as const] : [...this.adapters.entries()]
+    const models: NativeModel[] = []
+    await Promise.all(
+      list.map(async ([rt, adapter]) => {
+        try {
+          const res = await adapter.models()
+          for (const m of res.models) {
+            models.push({ ...m, runtime: rt, deviceId: dev.deviceId })
+          }
+        } catch {}
+      }),
+    )
+    return { models }
+  }
+
+  async view(runtime: RuntimeId, nativeId: string): Promise<NativeView> {
+    const dev = this.device()
+    const raw = await this.adapter(runtime).view(nativeId)
+    const nativeSessionId = raw.nativeSessionId ?? raw.id ?? nativeId
+    return {
+      ...raw,
+      id: encodeSessionRef(dev.deviceId, runtime, nativeSessionId),
+      nativeSessionId,
+      runtime,
+      deviceId: dev.deviceId,
+      deviceName: dev.deviceName,
+      capabilities: raw.capabilities ?? this.adapter(runtime).capabilities,
+    }
+  }
+
+  async create(runtime: RuntimeId, options: NativeCreation): Promise<{ id: string }> {
+    const dev = this.device()
+    const created = await this.adapter(runtime).create(options)
+    return { id: encodeSessionRef(dev.deviceId, runtime, created.id) }
+  }
+
+  async send(runtime: RuntimeId, nativeId: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') {
+    await this.adapter(runtime).send(nativeId, text, requestId, mode)
+  }
+
+  async cancel(runtime: RuntimeId, nativeId: string) {
+    await this.adapter(runtime).cancel(nativeId)
+  }
+
+  async watch(byRuntime: Map<RuntimeId, string[]>) {
+    await Promise.all(
+      [...this.adapters.entries()].map(([rt, adapter]) =>
+        adapter.watch(byRuntime.get(rt) ?? []).catch(() => {}),
+      ),
+    )
+  }
+
+  async close() {
+    await Promise.all([...this.adapters.values()].map(a => Promise.resolve(a.close?.())))
+  }
+}

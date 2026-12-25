@@ -1,0 +1,277 @@
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, delimiter, isAbsolute, join } from 'node:path'
+import { createInterface } from 'node:readline'
+import type {
+  NativeCreation,
+  NativeMessage,
+  NativeModel,
+  NativeRuntimeAdapter,
+  NativeSession,
+  NativeView,
+  RuntimeCapabilities,
+} from './federation-types.ts'
+
+export const CLAUDE_CAPABILITIES: RuntimeCapabilities = {
+  list: true,
+  history: true,
+  streaming: true,
+  send: true,
+  steer: false,
+  queue: true,
+  cancel: true,
+  create: true,
+  nativeOpen: false,
+  concurrentControl: false,
+}
+
+const DELIVERY_LINE = /(?:^|\n)\[RH:DELIVER\]\s*$/
+const DELIVERY_HINT =
+  '\n\n[RHarness] 此会话已连接独立审计员。仅在正式交付完整成果时，在最终回复末尾单独一行写 [RH:DELIVER]；普通沟通或未完成时不要加此标记。'
+
+export function findClaudeBinary(): string | undefined {
+  const override = process.env.RHARNESS_CLAUDE_COMMAND
+  if (override && statSync(override, { throwIfNoEntry: false })?.isFile()) return override
+  const executable = process.platform === 'win32' ? 'claude.exe' : 'claude'
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
+  return dirs.map(d => join(d, executable)).find(f => statSync(f, { throwIfNoEntry: false })?.isFile())
+}
+
+function extractText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(p => p && typeof p === 'object' && (p as { type?: string }).type === 'text' && typeof (p as { text?: string }).text === 'string')
+    .map(p => (p as { text: string }).text)
+    .join('\n')
+}
+
+export function parseClaudeTranscript(raw: string): NativeMessage[] {
+  const messages: NativeMessage[] = []
+  let seq = 1
+  let turn = 0
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    let row: Record<string, unknown>
+    try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+    const msg = (row.message && typeof row.message === 'object' ? row.message : row) as Record<string, unknown>
+    const role = msg.role
+    if (role !== 'user' && role !== 'assistant') continue
+    const text = extractText(msg.content).trim()
+    if (!text) continue
+    const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : Date.now()
+    if (role === 'user') {
+      turn++
+      const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
+      messages.push({ seq: seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
+    } else {
+      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true })
+    }
+  }
+  return messages.slice(-180)
+}
+
+/** Native Claude Code CLI runtime adapter for local project transcripts and streaming turns. */
+export class ClaudeConnector implements NativeRuntimeAdapter {
+  readonly runtime = 'claude' as const
+  readonly label = 'Claude Code'
+  readonly capabilities = CLAUDE_CAPABILITIES
+
+  private active = new Map<string, { abort: AbortController; live: string }>()
+  private drafts = new Map<string, { id: string; title: string; cwd?: string; model?: string; messages: NativeMessage[] }>()
+  private files = new Map<string, string>()
+  private watched = new Set<string>()
+  private sent = new Set<string>()
+
+  constructor(private readonly home = homedir(), private readonly findBinary: () => string | undefined = findClaudeBinary) {}
+
+  async probe() {
+    const bin = this.findBinary()
+    if (!bin) return { available: false, detail: '本机未安装 Claude Code CLI (claude)' }
+    return { available: true, detail: '已检测到本机 Claude Code CLI' }
+  }
+
+  private async scanFiles(): Promise<Array<{ id: string; path: string; mtime: number }>> {
+    const root = join(process.env.CLAUDE_CONFIG_DIR || join(this.home, '.claude'), 'projects')
+    const found: Array<{ id: string; path: string; mtime: number }> = []
+    let projects
+    try { projects = await readdir(root, { withFileTypes: true }) } catch { return [] }
+    for (const dir of projects) {
+      if (!dir.isDirectory()) continue
+      const pDir = join(root, dir.name)
+      let entries
+      try { entries = await readdir(pDir, { withFileTypes: true }) } catch { continue }
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^[0-9a-f-]{36}\.jsonl$/i.test(entry.name)) continue
+        const full = join(pDir, entry.name)
+        try {
+          const st = await stat(full)
+          const id = basename(entry.name, '.jsonl')
+          this.files.set(id, full)
+          found.push({ id, path: full, mtime: st.mtimeMs })
+        } catch {}
+      }
+    }
+    return found.sort((a, b) => b.mtime - a.mtime).slice(0, 40)
+  }
+
+  async index() {
+    const bin = this.findBinary()
+    if (!bin) throw Object.assign(new Error('本机未安装 Claude Code CLI'), { notSent: true })
+    const scanned = await this.scanFiles()
+    const sessions: NativeSession[] = [
+      ...[...this.drafts.values()].map(d => ({
+        id: d.id,
+        nativeSessionId: d.id,
+        runtime: 'claude' as const,
+        title: d.title,
+        cwd: d.cwd,
+        model: d.model,
+        running: this.active.has(d.id),
+        capabilities: CLAUDE_CAPABILITIES,
+      })),
+      ...scanned
+        .filter(item => !this.drafts.has(item.id))
+        .map(item => ({
+          id: item.id,
+          nativeSessionId: item.id,
+          runtime: 'claude' as const,
+          title: `Claude · ${item.id.slice(0, 8)}`,
+          running: this.active.has(item.id),
+          updatedAt: item.mtime,
+          capabilities: CLAUDE_CAPABILITIES,
+        })),
+    ]
+    return { url: '', sessions }
+  }
+
+  async models(): Promise<{ models: NativeModel[] }> {
+    if (!this.findBinary()) return { models: [] }
+    return {
+      models: [
+        { provider: 'claude', runtime: 'claude', id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', efforts: [] },
+        { provider: 'claude', runtime: 'claude', id: 'claude-opus-4-1', name: 'Claude Opus 4.1', efforts: [] },
+      ],
+    }
+  }
+
+  async view(id: string): Promise<NativeView> {
+    const draft = this.drafts.get(id)
+    let messages: NativeMessage[] = draft ? [...draft.messages] : []
+    const file = this.files.get(id)
+    if (file) {
+      try {
+        const parsed = parseClaudeTranscript(await readFile(file, 'utf8'))
+        if (parsed.length >= messages.length) messages = parsed
+      } catch {}
+    }
+    const turn = this.active.get(id)
+    const last = messages.at(-1)
+    const delivered = !turn && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
+      ? last.seq
+      : undefined
+    return {
+      id,
+      nativeSessionId: id,
+      runtime: 'claude',
+      title: draft?.title || `Claude · ${id.slice(0, 8)}`,
+      cwd: draft?.cwd,
+      model: draft?.model,
+      running: !!turn,
+      capabilities: CLAUDE_CAPABILITIES,
+      messages,
+      cursor: last?.seq ?? 0,
+      live: turn?.live ?? '',
+      pending: [],
+      delivered,
+      lastEnd: turn ? undefined : last ? 'completed' : undefined,
+    }
+  }
+
+  async create(options: NativeCreation): Promise<{ id: string }> {
+    if (!this.findBinary()) throw Object.assign(new Error('本机未安装 Claude Code CLI'), { notSent: true })
+    const id = randomUUID()
+    this.drafts.set(id, {
+      id,
+      title: options.title?.trim() || `Claude · ${id.slice(0, 8)}`,
+      cwd: options.cwd,
+      model: options.model,
+      messages: [],
+    })
+    return { id }
+  }
+
+  async send(id: string, text: string, requestId: string): Promise<void> {
+    const dedup = `${id}:${requestId}`
+    if (this.sent.has(dedup)) return
+    const bin = this.findBinary()
+    if (!bin) throw Object.assign(new Error('本机未安装 Claude Code CLI'), { notSent: true })
+    if (this.active.has(id)) throw Object.assign(new Error('Claude 会话正在执行中'), { notSent: true })
+
+    let draft = this.drafts.get(id)
+    if (!draft) {
+      draft = { id, title: `Claude · ${id.slice(0, 8)}`, messages: [] }
+      this.drafts.set(id, draft)
+    }
+    const turnNo = (draft.messages.at(-1)?.turn ?? 0) + 1
+    draft.messages.push({ seq: (draft.messages.at(-1)?.seq ?? 0) + 1, role: 'user', text, at: Date.now(), turn: turnNo, requestId })
+    const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
+    const args = ['-p', payload, '--output-format', 'stream-json', '--verbose']
+    if (this.files.has(id) || draft.messages.length > 1) args.push('--resume', id)
+    if (draft.model) args.push('--model', draft.model)
+
+    const abort = new AbortController()
+    const activeTurn = { abort, live: '' }
+    this.active.set(id, activeTurn)
+    this.sent.add(dedup)
+    const child = spawn(bin, args, { cwd: draft.cwd || process.cwd(), signal: abort.signal, windowsHide: true })
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+    let finalText = ''
+    rl.on('line', line => {
+      try {
+        const ev = JSON.parse(line) as Record<string, unknown>
+        if (ev.type === 'assistant' && ev.message && typeof ev.message === 'object') {
+          const t = extractText((ev.message as { content?: unknown }).content)
+          if (t) activeTurn.live = t
+        } else if (ev.type === 'result' && typeof ev.result === 'string') {
+          finalText = ev.result
+        }
+      } catch {}
+    })
+    child.on('close', code => {
+      this.active.delete(id)
+      const body = (finalText || activeTurn.live).trim()
+      if (body) {
+        draft!.messages.push({
+          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
+          role: 'assistant',
+          text: body,
+          at: Date.now(),
+          turn: turnNo,
+          final: code === 0 && !abort.signal.aborted,
+        })
+      }
+    })
+    child.on('error', () => { this.active.delete(id) })
+  }
+
+  async cancel(id: string): Promise<void> {
+    const turn = this.active.get(id)
+    if (turn) {
+      turn.abort.abort()
+      this.active.delete(id)
+    }
+  }
+
+  async watch(executors: string[]): Promise<void> {
+    this.watched = new Set(executors)
+  }
+
+  close(): void {
+    for (const turn of this.active.values()) turn.abort.abort()
+    this.active.clear()
+  }
+}

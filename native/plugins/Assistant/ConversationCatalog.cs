@@ -11,7 +11,7 @@ using static ConversationProjection;
 internal sealed class ConversationCatalog(string stateDir)
 {
     private readonly ConversationStore records = new(stateDir);
-    private static readonly string[] Sources = ["assistant", "panel", "session", "teamwork"];
+    private static readonly string[] Sources = ["assistant", "panel", "session"];
     private static string Scope(string source) => source == "assistant" ? "personal" : "engineering";
     private static HashSet<string> Scopes(JsonElement request)
     {

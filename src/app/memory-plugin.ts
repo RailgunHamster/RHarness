@@ -1207,6 +1207,29 @@ export function buildPluginCatalog(input: {
         ]
       : []),
     {
+      id: 'dsh-federation',
+      packageName: '@rharness/plugin-agent-federation',
+      title: { zh: '原生智能体协作中枢与 MCP Server (Agent Federation)', en: 'Native Agent Federation Hub & MCP Server' },
+      description: {
+        zh: '跨设备、跨运行时的原生 AI 会话管理与协作空间插件（替代旧工作组）：连接 DSH、Codex App Server、Antigravity CLI、Claude Code 与 ChatGPT Workspace Agents，提供持久智能体身份、多角色协作空间、有界返工验收、设备组签名同步及内置 13 项协作工具的 RHarness MCP Server。',
+        en: 'Cross-device, multi-runtime native AI session manager, collaboration spaces, persistent agent identities, bounded review loop, and built-in 13-tool RHarness MCP Server.',
+      },
+      category: 'ui-slot',
+      enabled: isEnabled('dsh-federation'),
+      canToggle: true,
+      roles: ['orchestrator', 'worker', 'ui-slot'],
+      tools: [
+        'rh_get_task', 'rh_get_requirements', 'rh_get_participants', 'rh_get_progress',
+        'rh_send_message', 'rh_read_messages', 'rh_request_help', 'rh_ask_user',
+        'rh_submit_delivery', 'rh_get_evidence', 'rh_update_criteria', 'rh_request_rework', 'rh_submit_verdict',
+      ],
+      uiSlot: 'topbar.tab#2: 协作空间',
+      stats: {
+        zh: 'DSH / Codex / AGY / Claude / ChatGPT + MCP',
+        en: 'DSH / Codex / AGY / Claude / ChatGPT + MCP',
+      },
+    },
+    {
       id: 'ui-workbench',
       packageName: '@rharness/ui-engineering-workbench',
       title: { zh: 'UI 视图插件：工程对话与实时检视台 (Engineering Chat Slot)', en: 'UI Slot Plugin: Engineering Chat & Live Inspector' },

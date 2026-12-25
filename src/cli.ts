@@ -16,7 +16,9 @@
  *   rharness backup now [--no-secrets] [--json]
  *   rharness backup prune [--dry-run] [--json]
  */
-import { resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
@@ -61,6 +63,8 @@ Commands:
   backup status                        Show Data-Center backup directory, snapshots, disk budget, and active policy
   backup now [--no-secrets]            Trigger an immediate manual snapshot on the Data Center
   backup prune [--dry-run]             Apply (or preview with --dry-run) retention pruning rules
+
+  mcp [--token <hex>]                  Run stdio-to-HTTP JSON-RPC bridge for the RHarness Federation MCP Server
 
 Common options:
   --scope <local|global|cluster|runtime>  Target layer for set/unset/reset (default: local)
@@ -177,6 +181,7 @@ export async function runRHarnessCli(
         'global-config': { type: 'string' },
         'local-config': { type: 'string' },
         limit: { type: 'string' },
+        token: { type: 'string' },
       },
       strict: false,
     })
@@ -602,6 +607,38 @@ export async function runRHarnessCli(
 
     io.stderr(`Unknown backup subcommand: ${action}`)
     return 1
+  }
+
+  if (group === 'mcp') {
+    const tokenArg = typeof v.token === 'string' && v.token.trim() ? v.token.trim() : env.RHARNESS_MCP_TOKEN?.trim()
+    const tokenPath = join(stateDir, 'federation-mcp.token')
+    const token = tokenArg || (existsSync(tokenPath) ? readFileSync(tokenPath, 'utf8').trim() : '')
+    if (!token) {
+      io.stderr(`Error: MCP token not found. Pass --token, set RHARNESS_MCP_TOKEN, or start RHarness at ${stateDir}.`)
+      return 1
+    }
+    const endpoint = `${baseUrl}/orchestrator/standalone/mcp`
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+    for await (const line of rl) {
+      if (!line.trim()) continue
+      let reqBody: unknown
+      try { reqBody = JSON.parse(line) } catch { continue }
+      try {
+        const res = await fetchFn(endpoint, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify(reqBody),
+          signal: AbortSignal.timeout(30_000),
+        })
+        if (res.status === 202) continue
+        const text = await res.text()
+        if (text.trim()) io.stdout(text.trim())
+      } catch (err) {
+        const id = (reqBody && typeof reqBody === 'object' && 'id' in reqBody) ? (reqBody as { id: unknown }).id : null
+        io.stdout(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } }))
+      }
+    }
+    return 0
   }
 
   io.stderr(`Unknown command: ${group}. Run "rharness --help" for usage.`)

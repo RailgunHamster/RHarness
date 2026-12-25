@@ -1,127 +1,936 @@
-import { z } from 'zod'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Context } from '@deepseek-ai/cordis'
+import { z } from 'zod'
+import type { DeviceIdentityRecord, GroupClaim } from '../app/device-group.ts'
 import { sameOrigin } from '../app/http.ts'
 import { FederationAudit } from '../app/federation-audit.ts'
-import type { SessionConnector } from '../app/federation-types.ts'
+import {
+  callFederationPeer,
+  FederationPeerReceiver,
+  type FederationPeerExecutor,
+} from '../app/federation-peer.ts'
+import { LocalRuntimeRegistry } from '../app/federation-registry.ts'
+import { FederationSpaces, type SpacesSyncSnapshot } from '../app/federation-spaces.ts'
+import {
+  decodeSessionRef,
+  encodeSessionRef,
+  type AgentRole,
+  type CollaborationSpace,
+  type NativeCreation,
+  type NativeDeviceInfo,
+  type NativeIndex,
+  type NativeModel,
+  type NativeSession,
+  type NativeView,
+  type RuntimeId,
+  type RuntimeStatus,
+  type SessionConnector,
+  type SpaceParticipant,
+} from '../app/federation-types.ts'
+import { FederationMcpServer } from './federation-mcp.ts'
 
-const id = z.string().regex(/^[\w-]{1,128}$/)
+const sessionRefSchema = z.string().trim().min(1).max(260)
 const label = z.string().trim().min(1).max(250)
-const creation = z.object({title:label.optional(),cwd:z.string().trim().min(1).max(4096).optional(),
-  provider:label.optional(),model:label.optional(),effort:label.optional()}).strict()
-const message = z.object({id, text:z.string().trim().min(1).max(100000), requestId:z.uuid(), mode:z.enum(['steer','queue'])}).strict()
-const binding = z.object({executor:id,auditor:id,prompt:z.string().trim().max(12000),auto:z.boolean(),maxReworks:z.int().min(0).max(5)}).strict()
-const action = z.object({executor:id,action:z.enum(['submit','pause','resume','unbind','answer']),text:z.string().trim().max(12000).optional()}).strict()
+const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'])
+const roleSchema = z.enum(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'])
+const creation = z.object({
+  title: label.optional(),
+  cwd: z.string().trim().min(1).max(4096).optional(),
+  provider: label.optional(),
+  model: label.optional(),
+  effort: label.optional(),
+  runtime: runtimeSchema.optional(),
+  deviceId: z.string().trim().min(1).max(128).optional(),
+}).strict()
+const message = z.object({
+  id: sessionRefSchema,
+  text: z.string().trim().min(1).max(100000),
+  requestId: z.uuid(),
+  mode: z.enum(['steer', 'queue']),
+}).strict()
+const binding = z.object({
+  executor: sessionRefSchema,
+  auditor: sessionRefSchema,
+  prompt: z.string().trim().max(12000),
+  auto: z.boolean(),
+  maxReworks: z.int().min(0).max(5),
+}).strict()
+const auditAction = z.object({
+  executor: sessionRefSchema,
+  action: z.enum(['submit', 'pause', 'resume', 'unbind', 'answer']),
+  text: z.string().trim().max(12000).optional(),
+}).strict()
+const agentUpsertSchema = z.object({
+  id: z.string().trim().min(1).max(128).optional(),
+  name: z.string().trim().min(1).max(120),
+  role: roleSchema,
+  sessionRef: sessionRefSchema,
+  notes: z.string().trim().max(2000).optional(),
+}).strict()
+const participantInputSchema = z.object({
+  sessionRef: sessionRefSchema,
+  role: roleSchema,
+  name: z.string().trim().min(1).max(120).optional(),
+}).strict()
+const spaceCreateSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  goal: z.string().trim().min(1).max(8000),
+  cwd: z.string().trim().max(4096).optional(),
+  participants: z.array(participantInputSchema).min(1).max(16),
+  criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
+  rules: z.object({
+    autoReview: z.boolean().optional(),
+    maxReworks: z.int().min(0).max(5).optional(),
+    syncRequirements: z.boolean().optional(),
+    askOnConflict: z.boolean().optional(),
+  }).optional(),
+}).strict()
+const spaceActionSchema = z.object({
+  spaceId: z.string().trim().min(1).max(128),
+  action: z.enum([
+    'relay',
+    'add_criterion',
+    'update_criterion',
+    'remove_criterion',
+    'add_participant',
+    'remove_participant',
+    'update_rules',
+    'submit',
+    'answer',
+    'pause',
+    'resume',
+    'delete',
+  ]),
+  target: z.string().trim().max(260).optional(),
+  text: z.string().trim().max(20000).optional(),
+  criterionId: z.string().trim().max(64).optional(),
+  status: z.enum(['pending', 'met', 'waived']).optional(),
+  role: roleSchema.optional(),
+  sessionRef: sessionRefSchema.optional(),
+  name: z.string().trim().max(120).optional(),
+  rules: z.object({
+    autoReview: z.boolean().optional(),
+    maxReworks: z.int().min(0).max(5).optional(),
+    syncRequirements: z.boolean().optional(),
+    askOnConflict: z.boolean().optional(),
+  }).optional(),
+}).strict()
+const chatgptConfigSchema = z.object({
+  action: z.enum(['configure', 'register', 'remove']),
+  apiToken: z.string().max(1024).optional(),
+  apiBase: z.string().max(512).optional(),
+  id: z.string().trim().max(128).optional(),
+  name: z.string().trim().max(120).optional(),
+  workspaceAgentId: z.string().trim().max(256).optional(),
+  conversationKey: z.string().trim().max(256).optional(),
+  conversationUrl: z.string().trim().max(1024).optional(),
+  notes: z.string().trim().max(2000).optional(),
+}).strict()
 
 // Evaluate BEFORE the standalone LAN handler normalizes the Host and Origin headers.
-export function nativeOperator(req:IncomingMessage,port:number) {
-  return ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '') && sameOrigin(req,port) &&
-    !Object.keys(req.headers).some(h=>h==='forwarded'||h.startsWith('x-forwarded-')||h==='x-real-ip')
+export function nativeOperator(req: IncomingMessage, port: number) {
+  return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '') && sameOrigin(req, port) &&
+    !Object.keys(req.headers).some(h => h === 'forwarded' || h.startsWith('x-forwarded-') || h === 'x-real-ip')
 }
 
 /** One-time proof from an authenticated DSH owner. Pairing never transports DSH cookies. */
 export class NativeBrowserSessions {
   private readonly sessions = new Map<string, number>()
-  constructor(private readonly dsh:{location():Promise<{url:string}>;redeem(code:string):Promise<{ok:boolean}>}) {}
-  async admit(req:IncomingMessage, res:ServerResponse, op:string, data:unknown) {
+  constructor(private readonly dsh: { location(): Promise<{ url: string }>; redeem(code: string): Promise<{ ok: boolean }> }) {}
+  async admit(req: IncomingMessage, res: ServerResponse, op: string, data: unknown) {
     const cookie = req.headers.cookie?.match(/(?:^|;\s*)rh_native=([a-f0-9]{64})(?:;|$)/)?.[1]
     const path = 'HttpOnly; SameSite=Strict; Path=/orchestrator/standalone/federation/'
-    for (const [key,until] of this.sessions) if (until <= Date.now()) this.sessions.delete(key)
+    for (const [key, until] of this.sessions) if (until <= Date.now()) this.sessions.delete(key)
     if (req.method === 'POST' && op === 'pair') {
-      const {code} = z.object({code:z.string().trim().toLowerCase().regex(/^[0-9a-f]{16}$/)}).strict().parse(data)
+      const { code } = z.object({ code: z.string().trim().toLowerCase().regex(/^[0-9a-f]{16}$/) }).strict().parse(data)
       if (!(await this.dsh.redeem(code)).ok) throw new Error('配对码无效或已过期，请重新获取')
       const token = randomBytes(32).toString('hex')
-      this.sessions.set(token,Date.now()+86400000)
-      res.setHeader('Set-Cookie',`rh_native=${token}; Max-Age=86400; ${path}`)
-      return {ok:true}
+      this.sessions.set(token, Date.now() + 86400000)
+      res.setHeader('Set-Cookie', `rh_native=${token}; Max-Age=86400; ${path}`)
+      return { ok: true }
     }
     if (!cookie || !this.sessions.has(cookie)) {
-      if (op === 'index' && req.method === 'GET') return {...await this.dsh.location(),pairing:true,sessions:[],bindings:[]}
+      if (op === 'index' && req.method === 'GET') return { ...await this.dsh.location(), pairing: true, sessions: [], bindings: [] }
       throw new Error('请先配对本机 DSH')
     }
     if (req.method === 'POST' && op === 'unpair') {
       this.sessions.delete(cookie)
-      res.setHeader('Set-Cookie',`rh_native=; Max-Age=0; ${path}`)
-      return {ok:true}
+      res.setHeader('Set-Cookie', `rh_native=; Max-Age=0; ${path}`)
+      return { ok: true }
     }
     return undefined
   }
 }
 
-/** Native session coordinator. Its lifetime is independent of the selected Web view. */
+export interface FederationPeerContext {
+  identity: () => DeviceIdentityRecord
+  members: () => GroupClaim[]
+  endpoints: (member: GroupClaim) => string[]
+  baseUrl: () => string
+}
+
+export interface FederationOptions {
+  stateDir: string
+  connector?: SessionConnector
+  registry?: LocalRuntimeRegistry
+  peers?: FederationPeerContext
+}
+
+/**
+ * First-class Cordis service & coordinator for cross-runtime, cross-device native Agent Federation.
+ * Lifetime is independent of open browser tabs.
+ */
 export class Federation {
+  readonly registry?: LocalRuntimeRegistry
+  readonly spaces: FederationSpaces
+  readonly mcp: FederationMcpServer
   private readonly audit: FederationAudit
+  private readonly peerReceiver = new FederationPeerReceiver()
+  private readonly workingEndpoints = new Map<string, string>()
   private readonly timer: ReturnType<typeof setInterval>
   private readonly heartbeat: ReturnType<typeof setInterval>
+  private readonly syncTimer?: ReturnType<typeof setInterval>
+  private readonly legacyConnector?: SessionConnector
+  private readonly peers?: FederationPeerContext
   private renewal: Promise<void> = Promise.resolve()
   private pending?: Promise<void>
+  private syncing?: Promise<void>
   private watching = ''
   private refreshedAt = 0
   private closing = false
-  constructor(dir:string, private connector:SessionConnector) {
-    this.audit = new FederationAudit(dir,connector)
-    this.timer = setInterval(() => this.schedule(),2000)
-    this.heartbeat = setInterval(() => {void this.updateWatch().catch(() => {})},10000)
-    this.heartbeat.unref()
+  private lastKnownSessions = new Map<string, NativeSession>()
+
+  constructor(dirOrOptions: string | FederationOptions, legacyConnector?: SessionConnector) {
+    const opts: FederationOptions = typeof dirOrOptions === 'string'
+      ? { stateDir: dirOrOptions, connector: legacyConnector }
+      : dirOrOptions
+    this.peers = opts.peers
+    this.legacyConnector = opts.connector
+    this.registry = opts.registry ?? (opts.connector ? undefined : new LocalRuntimeRegistry(opts.stateDir, () => this.localDevice()))
+    this.spaces = new FederationSpaces(opts.stateDir)
+
+    const auditIo = {
+      view: (ref: string) => this.viewSession(ref),
+      send: (ref: string, text: string, requestId: string) => this.sendSession(ref, text, requestId, 'queue'),
+    }
+    this.audit = new FederationAudit(opts.stateDir, auditIo)
+    this.mcp = new FederationMcpServer(opts.stateDir, {
+      spaces: this.spaces,
+      viewSession: ref => this.viewSession(ref),
+      sendToSession: (ref, text, requestId, mode) => this.sendSession(ref, text, requestId, mode),
+      submitSpaceDelivery: (spaceId, summary, actor) => this.submitSpaceDelivery(spaceId, summary, actor),
+      submitSpaceVerdict: (spaceId, decision, text, actor) => this.submitSpaceVerdict(spaceId, decision, text, actor),
+      getEvidence: spaceId => this.getSpaceEvidence(spaceId),
+    })
+
+    this.timer = setInterval(() => this.schedule(), 2000)
+    this.heartbeat = setInterval(() => { void this.updateWatch().catch(() => {}) }, 10000)
     this.timer.unref()
+    this.heartbeat.unref()
+    if (this.peers) {
+      this.syncTimer = setInterval(() => this.schedulePeerSync(), 12000)
+      this.syncTimer.unref()
+      this.schedulePeerSync()
+    }
     void this.updateWatch().catch(() => {})
     this.schedule()
   }
 
+  private localDevice(): { deviceId: string; deviceName: string } {
+    if (this.peers) {
+      const id = this.peers.identity()
+      return { deviceId: id.deviceId, deviceName: id.deviceName }
+    }
+    return { deviceId: 'local', deviceName: '本机' }
+  }
+
+  private resolveTarget(ref: string): { local: boolean; deviceId: string; runtime: RuntimeId; nativeId: string; peer?: GroupClaim } {
+    const self = this.localDevice()
+    const decoded = decodeSessionRef(ref, self.deviceId, 'dsh')
+    if (!decoded) throw new Error('无效的会话标识')
+    if (decoded.deviceId === self.deviceId || !this.peers) {
+      return { local: true, deviceId: self.deviceId, runtime: decoded.runtime, nativeId: decoded.nativeSessionId }
+    }
+    const peer = this.peers.members().find(m => m.deviceId === decoded.deviceId)
+    if (!peer) throw new Error(`未找到所属设备：${decoded.deviceId.slice(0, 8)}`)
+    return { local: false, deviceId: peer.deviceId, runtime: decoded.runtime, nativeId: decoded.nativeSessionId, peer }
+  }
+
+  private endpointsFor(peer: GroupClaim): string[] {
+    if (!this.peers) return []
+    const eps = [...this.peers.endpoints(peer)]
+    const working = this.workingEndpoints.get(peer.deviceId)
+    if (working && eps.includes(working)) eps.unshift(working)
+    return eps
+  }
+
+  private async viewSession(ref: string): Promise<NativeView> {
+    if (this.legacyConnector) return this.legacyConnector.view(ref)
+    const target = this.resolveTarget(ref)
+    if (target.local) {
+      const view = await this.registry!.view(target.runtime, target.nativeId)
+      return { ...view, id: encodeSessionRef(target.deviceId, target.runtime, view.nativeSessionId ?? target.nativeId) }
+    }
+    const raw = await callFederationPeer<NativeView>(
+      this.peers!.identity(),
+      target.peer!,
+      this.endpointsFor(target.peer!),
+      { kind: 'view', runtime: target.runtime, id: target.nativeId },
+      undefined,
+      ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+    )
+    return {
+      ...raw,
+      id: encodeSessionRef(target.deviceId, target.runtime, raw.nativeSessionId ?? target.nativeId),
+      deviceId: target.deviceId,
+      deviceName: target.peer!.deviceName,
+      runtime: target.runtime,
+    }
+  }
+
+  private async sendSession(ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue'): Promise<void> {
+    if (this.legacyConnector) return this.legacyConnector.send(ref, text, requestId, mode)
+    const target = this.resolveTarget(ref)
+    if (target.local) {
+      await this.registry!.send(target.runtime, target.nativeId, text, requestId, mode)
+      return
+    }
+    await callFederationPeer(
+      this.peers!.identity(),
+      target.peer!,
+      this.endpointsFor(target.peer!),
+      { kind: 'send', runtime: target.runtime, id: target.nativeId, text, requestId, mode },
+      undefined,
+      ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+    )
+  }
+
+  private async cancelSession(ref: string): Promise<void> {
+    if (this.legacyConnector) return this.legacyConnector.cancel(ref)
+    const target = this.resolveTarget(ref)
+    if (target.local) {
+      await this.registry!.cancel(target.runtime, target.nativeId)
+      return
+    }
+    await callFederationPeer(
+      this.peers!.identity(),
+      target.peer!,
+      this.endpointsFor(target.peer!),
+      { kind: 'cancel', runtime: target.runtime, id: target.nativeId },
+      undefined,
+      ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+    )
+  }
+
+  private async createSession(opts: NativeCreation): Promise<{ id: string }> {
+    if (this.legacyConnector) return this.legacyConnector.create(opts)
+    const self = this.localDevice()
+    const runtime: RuntimeId = opts.runtime ?? 'dsh'
+    const deviceId = opts.deviceId || self.deviceId
+    const cleanOpts: NativeCreation = {
+      ...(opts.title ? { title: opts.title } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.provider ? { provider: opts.provider } : {}),
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.effort ? { effort: opts.effort } : {}),
+    }
+    if (deviceId === self.deviceId || !this.peers) {
+      return this.registry!.create(runtime, cleanOpts)
+    }
+    const peer = this.peers.members().find(m => m.deviceId === deviceId)
+    if (!peer) throw new Error('目标设备不存在或未配对')
+    const created = await callFederationPeer<{ id: string }>(
+      this.peers.identity(),
+      peer,
+      this.endpointsFor(peer),
+      { kind: 'create', runtime, options: cleanOpts },
+      undefined,
+      ep => this.workingEndpoints.set(peer.deviceId, ep),
+    )
+    const decoded = decodeSessionRef(created.id, peer.deviceId, runtime)
+    return { id: encodeSessionRef(peer.deviceId, runtime, decoded?.nativeSessionId ?? created.id) }
+  }
+
   private updateWatch() {
     const next = this.renewal.then(() => this.lease())
-    this.renewal = next.catch(() => {this.refreshedAt = 0})
+    this.renewal = next.catch(() => { this.refreshedAt = 0 })
     return next
   }
 
   private async lease() {
-    const ids = this.audit.list().filter(b => b.auto && b.phase !== 'paused').map(b => b.executor)
-    const next = ids.join(',')
-    if (next === this.watching && (!next || Date.now()-this.refreshedAt < 10000)) return
-    await this.connector.watch(ids)
-    this.watching = next; this.refreshedAt = Date.now()
+    const activeExecutors = this.audit.list().filter(b => b.auto && b.phase !== 'paused').map(b => b.executor)
+    const nextKey = activeExecutors.join(',')
+    if (nextKey === this.watching && (!nextKey || Date.now() - this.refreshedAt < 10000)) return
+    if (this.legacyConnector) {
+      await this.legacyConnector.watch(activeExecutors)
+    } else if (this.registry) {
+      const self = this.localDevice()
+      const localByRuntime = new Map<RuntimeId, string[]>()
+      const remoteByPeer = new Map<string, Map<RuntimeId, string[]>>()
+      for (const ref of activeExecutors) {
+        const d = decodeSessionRef(ref, self.deviceId, 'dsh')
+        if (!d) continue
+        if (d.deviceId === self.deviceId) {
+          localByRuntime.set(d.runtime, [...(localByRuntime.get(d.runtime) ?? []), d.nativeSessionId])
+        } else {
+          const map = remoteByPeer.get(d.deviceId) ?? new Map<RuntimeId, string[]>()
+          map.set(d.runtime, [...(map.get(d.runtime) ?? []), d.nativeSessionId])
+          remoteByPeer.set(d.deviceId, map)
+        }
+      }
+      await this.registry.watch(localByRuntime)
+      if (this.peers) {
+        for (const peer of this.peers.members()) {
+          const map = remoteByPeer.get(peer.deviceId)
+          if (!map) continue
+          for (const [rt, ids] of map) {
+            await callFederationPeer(
+              this.peers.identity(),
+              peer,
+              this.endpointsFor(peer),
+              { kind: 'watch', runtime: rt, ids },
+              undefined,
+              ep => this.workingEndpoints.set(peer.deviceId, ep),
+            ).catch(() => {})
+          }
+        }
+      }
+    }
+    this.watching = nextKey
+    this.refreshedAt = Date.now()
   }
 
   private schedule() {
     if (this.pending || this.closing) return
-    this.pending = this.audit.tick().catch(e => console.warn('RHarness review tick:',e.message))
-      .finally(() => {this.pending = undefined})
+    this.pending = this.audit.tick()
+      .then(() => {
+        for (const b of this.audit.list()) this.spaces.syncAuditState(b)
+      })
+      .catch(e => console.warn('RHarness review tick:', e instanceof Error ? e.message : String(e)))
+      .finally(() => { this.pending = undefined })
   }
 
-  async call(method:string, op:string, data:unknown):Promise<unknown> {
+  private schedulePeerSync() {
+    if (this.syncing || this.closing || !this.peers) return
+    this.syncing = (async () => {
+      const snapshot = this.spaces.exportSnapshot()
+      for (const peer of this.peers!.members()) {
+        if (this.closing) return
+        try {
+          const remote = await callFederationPeer<SpacesSyncSnapshot>(
+            this.peers!.identity(),
+            peer,
+            this.endpointsFor(peer),
+            { kind: 'spaces_sync', snapshot },
+            undefined,
+            ep => this.workingEndpoints.set(peer.deviceId, ep),
+          )
+          if (remote) this.spaces.mergeSnapshot(remote)
+        } catch {}
+      }
+    })().finally(() => { this.syncing = undefined })
+  }
+
+  private peerExecutor(): FederationPeerExecutor {
+    return {
+      index: () => this.registry!.index(),
+      models: runtime => this.registry!.models(runtime),
+      view: (runtime, id) => this.registry!.view(runtime, id),
+      create: (runtime, options) => this.registry!.create(runtime, options),
+      send: (runtime, id, text, requestId, mode) => this.registry!.send(runtime, id, text, requestId, mode),
+      cancel: (runtime, id) => this.registry!.cancel(runtime, id),
+      watch: (runtime, ids) => this.registry!.adapter(runtime).watch(ids),
+      syncSpaces: incoming => {
+        this.spaces.mergeSnapshot(incoming)
+        return this.spaces.exportSnapshot()
+      },
+    }
+  }
+
+  receivePeer(envelope: Record<string, unknown>) {
+    if (!this.peers || !this.registry) return Promise.resolve(undefined)
+    return this.peerReceiver.receive(this.peers.identity(), this.peers.members(), this.peerExecutor(), envelope)
+  }
+
+  private async aggregatedIndex(): Promise<NativeIndex> {
+    if (this.legacyConnector) {
+      return { ...await this.legacyConnector.index(), bindings: this.audit.list(), spaces: this.spaces.listSpaces(), agents: this.spaces.listAgents() }
+    }
+    const self = this.localDevice()
+    const localRes = await this.registry!.index()
+    const devices: NativeDeviceInfo[] = [{ deviceId: self.deviceId, deviceName: self.deviceName, online: true, local: true }]
+    const runtimes: RuntimeStatus[] = [...localRes.runtimes]
+    const sessions: NativeSession[] = [...localRes.sessions]
+
+    if (this.peers) {
+      await Promise.all(
+        this.peers.members().map(async peer => {
+          try {
+            const remote = await callFederationPeer<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }>(
+              this.peers!.identity(),
+              peer,
+              this.endpointsFor(peer),
+              { kind: 'index' },
+              undefined,
+              ep => this.workingEndpoints.set(peer.deviceId, ep),
+            )
+            devices.push({ deviceId: peer.deviceId, deviceName: peer.deviceName, online: true, local: false })
+            for (const rt of remote.runtimes ?? []) {
+              runtimes.push({ ...rt, deviceId: peer.deviceId, deviceName: peer.deviceName })
+            }
+            for (const s of remote.sessions ?? []) {
+              const decoded = decodeSessionRef(s.id, peer.deviceId, s.runtime ?? 'dsh')
+              const nativeId = s.nativeSessionId ?? decoded?.nativeSessionId ?? s.id
+              const rt = s.runtime ?? decoded?.runtime ?? 'dsh'
+              sessions.push({
+                ...s,
+                id: encodeSessionRef(peer.deviceId, rt, nativeId),
+                nativeSessionId: nativeId,
+                runtime: rt,
+                deviceId: peer.deviceId,
+                deviceName: peer.deviceName,
+              })
+            }
+          } catch {
+            devices.push({ deviceId: peer.deviceId, deviceName: peer.deviceName, online: false, local: false })
+          }
+        }),
+      )
+    }
+
+    for (const s of sessions) this.lastKnownSessions.set(s.id, s)
+    sessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+
+    return {
+      url: localRes.url,
+      localDeviceId: self.deviceId,
+      localDeviceName: self.deviceName,
+      devices,
+      runtimes,
+      sessions,
+      bindings: this.audit.list(),
+      spaces: this.spaces.listSpaces(),
+      agents: this.spaces.listAgents(),
+      mcp: this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318'),
+      chatgpt: this.registry!.chatgpt.summary(),
+    }
+  }
+
+  private async aggregatedModels(deviceId?: string, runtime?: RuntimeId): Promise<{ models: NativeModel[] }> {
+    if (this.legacyConnector) return this.legacyConnector.models()
+    const self = this.localDevice()
+    if (!deviceId || deviceId === self.deviceId || !this.peers) {
+      return this.registry!.models(runtime)
+    }
+    const peer = this.peers.members().find(m => m.deviceId === deviceId)
+    if (!peer) throw new Error('目标设备不存在或未配对')
+    return callFederationPeer<{ models: NativeModel[] }>(
+      this.peers.identity(),
+      peer,
+      this.endpointsFor(peer),
+      { kind: 'models', ...(runtime ? { runtime } : {}) },
+      undefined,
+      ep => this.workingEndpoints.set(peer.deviceId, ep),
+    )
+  }
+
+  private buildParticipant(input: { sessionRef: string; role: AgentRole; name?: string }): SpaceParticipant {
+    const self = this.localDevice()
+    const decoded = decodeSessionRef(input.sessionRef, self.deviceId, 'dsh')
+    if (!decoded) throw new Error('无效的参与者会话标识')
+    const canonicalRef = encodeSessionRef(decoded.deviceId, decoded.runtime, decoded.nativeSessionId)
+    const known = this.lastKnownSessions.get(canonicalRef) ?? this.lastKnownSessions.get(input.sessionRef)
+    const peer = this.peers?.members().find(m => m.deviceId === decoded.deviceId)
+    const deviceName = known?.deviceName ?? (decoded.deviceId === self.deviceId ? self.deviceName : peer?.deviceName ?? decoded.deviceId.slice(0, 8))
+    return {
+      sessionRef: canonicalRef,
+      deviceId: decoded.deviceId,
+      deviceName,
+      runtime: decoded.runtime,
+      nativeSessionId: decoded.nativeSessionId,
+      name: input.name?.trim() || known?.title || `${decoded.runtime.toUpperCase()} · ${decoded.nativeSessionId.slice(0, 8)}`,
+      role: input.role,
+      model: known?.model,
+      nativeUrl: known?.url,
+    }
+  }
+
+  private async syncSpaceAuditBinding(space: CollaborationSpace): Promise<void> {
+    const executor = space.participants.find(p => p.role === 'executor')
+    const auditor = space.participants.find(p => p.role === 'auditor')
+    if (!executor || !auditor) return
+    const promptLines = [
+      `协作空间：${space.name}`,
+      `原始目标：${space.goal}`,
+      ...(space.criteria.length
+        ? ['验收标准：', ...space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`)]
+        : []),
+    ]
+    await this.audit.bind({
+      executor: executor.sessionRef,
+      auditor: auditor.sessionRef,
+      prompt: promptLines.join('\n'),
+      auto: space.rules.autoReview,
+      maxReworks: space.rules.maxReworks,
+    })
+    await this.updateWatch().catch(() => {})
+  }
+
+  private async submitSpaceDelivery(spaceId: string, summary: string, actor = '执行者'): Promise<CollaborationSpace> {
+    const space = this.spaces.getSpace(spaceId)
+    if (!space) throw new Error('未找到协作空间')
+    this.spaces.addEvent(spaceId, 'delivery_submitted', actor, summary, { role: 'executor' })
+    const auditor = space.participants.find(p => p.role === 'auditor')
+    if (!auditor) {
+      return this.spaces.updateSpace(spaceId, { phase: 'approved' }, {
+        kind: 'approved', actor: 'RHarness', role: 'system', text: '无绑定审计员，交付已记录完成',
+      })
+    }
+    this.spaces.updateSpace(spaceId, { phase: 'reviewing' }, {
+      kind: 'review_started', actor: 'RHarness', role: 'system', text: `已提交交付给审计员 ${auditor.name}`,
+    })
+    const criteriaText = space.criteria.length
+      ? space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')
+      : '检查目标是否达成、证据是否充分、有无遗漏或回归。'
+    const reqId = randomUUID()
+    await this.sendSession(
+      auditor.sessionRef,
+      [
+        `[RH:AUDIT:${reqId}]`,
+        `协作空间「${space.name}」（space_id: ${space.id}）提交了新交付，请独立验收。`,
+        `原始目标：${space.goal}`,
+        `当前验收标准：\n${criteriaText}`,
+        `执行者提交摘要：\n${summary}`,
+        '请通过 RHarness MCP 工具 rh_submit_verdict 提交结论，或直接回复 JSON {"id":"' + reqId + '","decision":"approve|rework|ask_user","text":"..."}。',
+      ].join('\n\n'),
+      reqId,
+      'queue',
+    ).catch(() => {})
+    return this.spaces.getSpace(spaceId)!
+  }
+
+  private async submitSpaceVerdict(
+    spaceId: string,
+    decision: 'approve' | 'rework' | 'ask_user',
+    text: string,
+    actor = '审计员',
+  ): Promise<CollaborationSpace> {
+    const space = this.spaces.getSpace(spaceId)
+    if (!space) throw new Error('未找到协作空间')
+    const executor = space.participants.find(p => p.role === 'executor')
+    const auditor = space.participants.find(p => p.role === 'auditor')
+    if (auditor?.runtime === 'chatgpt' && this.registry) {
+      this.registry.chatgpt.recordReply(auditor.nativeSessionId, `[${decision}] ${text}`)
+    }
+    if (decision === 'approve') {
+      return this.spaces.updateSpace(spaceId, { phase: 'approved', question: null }, {
+        kind: 'approved', actor, role: 'auditor', text: `已通过：${text}`,
+      })
+    }
+    if (decision === 'ask_user') {
+      return this.spaces.updateSpace(spaceId, { phase: 'asked', question: text }, {
+        kind: 'question_asked', actor, role: 'auditor', text: `请用户确认：${text}`,
+      })
+    }
+    if (space.round >= space.rules.maxReworks) {
+      return this.spaces.updateSpace(spaceId, { phase: 'waiting', question: null }, {
+        kind: 'status_changed', actor, role: 'auditor', text: `已达最大返工上限（${space.rules.maxReworks} 次），修改建议：${text}`,
+      })
+    }
+    const nextRound = space.round + 1
+    const updated = this.spaces.updateSpace(spaceId, { phase: 'reworking', round: nextRound, question: null }, {
+      kind: 'rework_requested', actor, role: 'auditor', text: `第 ${nextRound} 次返工：${text}`,
+    })
+    if (executor) {
+      const reqId = randomUUID()
+      await this.sendSession(
+        executor.sessionRef,
+        [
+          `[RH:REWORK:${reqId}]`,
+          `协作空间「${space.name}」审计员（${actor}）要求第 ${nextRound} 次返工：`,
+          text,
+          '完成后请通过 rh_submit_delivery 或在最终回复末尾单独一行写 [RH:DELIVER] 重新提交验收。',
+        ].join('\n\n'),
+        reqId,
+        'queue',
+      ).catch(() => {})
+    }
+    return updated
+  }
+
+  private async getSpaceEvidence(spaceId: string): Promise<Record<string, unknown>> {
+    const space = this.spaces.getSpace(spaceId)
+    if (!space) throw new Error('未找到协作空间')
+    const executor = space.participants.find(p => p.role === 'executor')
+    let latestDelivery = ''
+    if (executor) {
+      try {
+        const view = await this.viewSession(executor.sessionRef)
+        const lastAssistant = view.messages.findLast(m => m.role === 'assistant')
+        latestDelivery = lastAssistant?.text ?? ''
+      } catch {}
+    }
+    return {
+      space_id: space.id,
+      name: space.name,
+      goal: space.goal,
+      cwd: space.cwd,
+      criteria: space.criteria,
+      phase: space.phase,
+      round: space.round,
+      latest_delivery: latestDelivery,
+      recent_events: space.events.slice(-15),
+    }
+  }
+
+  async call(method: string, op: string, data: unknown): Promise<unknown> {
     if (this.closing) throw new Error('服务正在停止')
     if (method === 'GET') {
-      if (op === 'index') return {...await this.connector.index(), bindings:this.audit.list()}
-      if (op === 'view') return this.connector.view(z.object({id}).parse(data).id)
-      if (op === 'models') return this.connector.models()
+      if (op === 'index') return this.aggregatedIndex()
+      if (op === 'view') return this.viewSession(z.object({ id: sessionRefSchema }).parse(data).id)
+      if (op === 'models') {
+        const q = z.object({ deviceId: z.string().optional(), runtime: runtimeSchema.optional() }).parse(data)
+        return this.aggregatedModels(q.deviceId || undefined, q.runtime)
+      }
+      if (op === 'mcp-config') {
+        return {
+          ...this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318'),
+          token: this.mcp.revealToken(),
+        }
+      }
     }
     if (method !== 'POST') throw new Error('不支持的请求方式')
     switch (op) {
-      case 'create': return this.connector.create(creation.parse(data))
+      case 'create': return this.createSession(creation.parse(data))
       case 'send': {
         const m = message.parse(data)
-        await this.connector.send(m.id,m.text,m.requestId,m.mode)
+        await this.sendSession(m.id, m.text, m.requestId, m.mode)
         break
       }
-      case 'cancel': await this.connector.cancel(z.object({id}).strict().parse(data).id); break
-      case 'bind': await this.audit.bind(binding.parse(data)); await this.updateWatch(); break
+      case 'cancel': await this.cancelSession(z.object({ id: sessionRefSchema }).strict().parse(data).id); break
+      case 'bind': {
+        const cfg = binding.parse(data)
+        await this.audit.bind(cfg)
+        await this.updateWatch()
+        break
+      }
       case 'action': {
-        const a = action.parse(data)
-        await this.audit.action(a.executor,a.action,a.text)
+        const a = auditAction.parse(data)
+        await this.audit.action(a.executor, a.action, a.text)
         await this.updateWatch().catch(() => { this.refreshedAt = 0 })
+        break
+      }
+      case 'agent-upsert': {
+        const a = agentUpsertSchema.parse(data)
+        const p = this.buildParticipant({ sessionRef: a.sessionRef, role: a.role, name: a.name })
+        const known = this.lastKnownSessions.get(p.sessionRef)
+        const saved = this.spaces.upsertAgent({
+          id: a.id,
+          name: a.name,
+          role: a.role,
+          deviceId: p.deviceId,
+          deviceName: p.deviceName,
+          runtime: p.runtime,
+          nativeSessionId: p.nativeSessionId,
+          sessionRef: p.sessionRef,
+          model: p.model,
+          cwd: known?.cwd,
+          nativeUrl: p.nativeUrl,
+          notes: a.notes,
+          capabilities: known?.capabilities,
+        })
+        this.schedulePeerSync()
+        return { ok: true, agent: saved }
+      }
+      case 'agent-delete': {
+        const { id } = z.object({ id: z.string().trim().min(1).max(128) }).strict().parse(data)
+        this.spaces.deleteAgent(id)
+        this.schedulePeerSync()
+        break
+      }
+      case 'space-create': {
+        const input = spaceCreateSchema.parse(data)
+        const participants = input.participants.map(p => this.buildParticipant(p))
+        const space = this.spaces.createSpace({
+          name: input.name,
+          goal: input.goal,
+          cwd: input.cwd,
+          participants,
+          criteria: input.criteria,
+          rules: input.rules,
+        })
+        await this.syncSpaceAuditBinding(space).catch(() => {})
+        this.schedulePeerSync()
+        return { ok: true, space }
+      }
+      case 'space-action': {
+        const a = spaceActionSchema.parse(data)
+        const space = this.spaces.getSpace(a.spaceId)
+        if (!space) throw new Error('未找到对应的协作空间')
+        if (a.action === 'delete') {
+          const exec = space.participants.find(p => p.role === 'executor')
+          if (exec) await this.audit.action(exec.sessionRef, 'unbind').catch(() => {})
+          this.spaces.deleteSpace(a.spaceId)
+          this.schedulePeerSync()
+          return { ok: true }
+        }
+        if (a.action === 'add_criterion') {
+          const updated = this.spaces.upsertCriterion(a.spaceId, { text: a.text, status: a.status ?? 'pending', source: '用户' })
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'update_criterion') {
+          const updated = this.spaces.upsertCriterion(a.spaceId, { id: a.criterionId, text: a.text, status: a.status, source: '用户' })
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'remove_criterion') {
+          const updated = this.spaces.removeCriterion(a.spaceId, a.criterionId ?? '')
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'add_participant') {
+          if (!a.sessionRef || !a.role) throw new Error('请选择参与者会话和角色')
+          const p = this.buildParticipant({ sessionRef: a.sessionRef, role: a.role, name: a.name })
+          const updated = this.spaces.addParticipant(a.spaceId, p)
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'remove_participant') {
+          if (!a.sessionRef) throw new Error('缺少参与者会话标识')
+          const updated = this.spaces.removeParticipant(a.spaceId, a.sessionRef)
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'update_rules') {
+          const updated = this.spaces.updateSpace(a.spaceId, { rules: a.rules }, {
+            kind: 'status_changed', actor: '用户', role: 'user', text: '更新了协作空间规则',
+          })
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'relay') {
+          const text = a.text?.trim()
+          if (!text) throw new Error('消息内容不能为空')
+          const target = a.target || 'all'
+          const recipients = target === 'all'
+            ? space.participants
+            : space.participants.filter(p => p.role === target || p.sessionRef === target)
+          if (!recipients.length) throw new Error('空间内没有匹配的目标参与者')
+          this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: target, text })
+          this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${target}：${text}`, { role: 'user' })
+          await Promise.all(
+            recipients.map(r =>
+              this.sendSession(r.sessionRef, text, randomUUID(), 'queue'),
+            ),
+          )
+          this.schedulePeerSync()
+          return { ok: true, space: this.spaces.getSpace(a.spaceId) }
+        }
+        if (a.action === 'submit') {
+          const exec = space.participants.find(p => p.role === 'executor')
+          if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
+            await this.audit.action(exec.sessionRef, 'submit')
+            const updated = this.audit.list().find(b => b.executor === exec.sessionRef)
+            if (updated) this.spaces.syncAuditState(updated)
+          } else {
+            await this.submitSpaceDelivery(a.spaceId, a.text?.trim() || '用户手动触发当前交付验收', '用户')
+          }
+          this.schedulePeerSync()
+          return { ok: true, space: this.spaces.getSpace(a.spaceId) }
+        }
+        if (a.action === 'answer') {
+          const answer = a.text?.trim()
+          if (!answer) throw new Error('请输入答复内容')
+          const exec = space.participants.find(p => p.role === 'executor')
+          if (exec && this.audit.list().some(b => b.executor === exec.sessionRef && b.phase === 'asked')) {
+            await this.audit.action(exec.sessionRef, 'answer', answer)
+            const updated = this.audit.list().find(b => b.executor === exec.sessionRef)
+            if (updated) this.spaces.syncAuditState(updated)
+          } else {
+            this.spaces.updateSpace(a.spaceId, { phase: 'reviewing', question: null }, {
+              kind: 'user_answered', actor: '用户', role: 'user', text: `用户答复：${answer}`,
+            })
+            const auditor = space.participants.find(p => p.role === 'auditor')
+            if (auditor) {
+              await this.sendSession(auditor.sessionRef, `用户针对你的问题答复如下：\n${answer}\n请继续验收并给出结论。`, randomUUID(), 'queue').catch(() => {})
+            }
+          }
+          this.schedulePeerSync()
+          return { ok: true, space: this.spaces.getSpace(a.spaceId) }
+        }
+        if (a.action === 'pause' || a.action === 'resume') {
+          const exec = space.participants.find(p => p.role === 'executor')
+          if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
+            await this.audit.action(exec.sessionRef, a.action)
+          }
+          const updated = this.spaces.updateSpace(a.spaceId, { phase: a.action === 'pause' ? 'paused' : 'waiting' }, {
+            kind: 'status_changed', actor: '用户', role: 'user', text: a.action === 'pause' ? '已暂停协作空间' : '已恢复协作空间',
+          })
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        throw new Error('未知协作空间操作')
+      }
+      case 'mcp-rotate': {
+        return { ok: true, ...this.mcp.rotateToken(), url: this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318').url }
+      }
+      case 'chatgpt': {
+        if (!this.registry) throw new Error('当前模式不支持 ChatGPT Workspace 配置')
+        const cfg = chatgptConfigSchema.parse(data)
+        if (cfg.action === 'configure') return { ok: true, chatgpt: this.registry.chatgpt.configure({ apiToken: cfg.apiToken, apiBase: cfg.apiBase }) }
+        if (cfg.action === 'register') {
+          if (!cfg.name || !cfg.workspaceAgentId) throw new Error('请填写代理名称和 Workspace Agent ID')
+          const agent = this.registry.chatgpt.registerAgent({
+            id: cfg.id,
+            name: cfg.name,
+            workspaceAgentId: cfg.workspaceAgentId,
+            conversationKey: cfg.conversationKey,
+            conversationUrl: cfg.conversationUrl,
+            notes: cfg.notes,
+          })
+          return { ok: true, agent, chatgpt: this.registry.chatgpt.summary() }
+        }
+        if (cfg.action === 'remove') {
+          if (!cfg.id) throw new Error('缺少代理 ID')
+          this.registry.chatgpt.removeAgent(cfg.id)
+          return { ok: true, chatgpt: this.registry.chatgpt.summary() }
+        }
         break
       }
       default: throw new Error('未知会话操作')
     }
-    return {ok:true}
+    return { ok: true }
   }
 
   async close() {
     this.closing = true
     clearInterval(this.timer)
     clearInterval(this.heartbeat)
-    await Promise.all([this.pending,this.renewal])
-    if (this.watching) await this.connector.watch([]).catch(() => {})
+    if (this.syncTimer) clearInterval(this.syncTimer)
+    await Promise.all([this.pending, this.renewal, this.syncing])
+    if (this.watching) {
+      if (this.legacyConnector) await this.legacyConnector.watch([]).catch(() => {})
+      else if (this.registry) await this.registry.watch(new Map()).catch(() => {})
+    }
+    await this.registry?.close()
     this.audit.close()
+    this.spaces.close()
   }
+}
+
+/** First-class Cordis plugin mounting `Federation` onto a Cordis `Context` with automatic disposal. */
+export const federationPlugin = {
+  name: 'dsh-federation',
+  apply(ctx: Context, config: FederationOptions) {
+    const service = new Federation(config)
+    ctx.reflect.provide('federation', service)
+    ctx.effect(() => async () => { await service.close() })
+  },
 }
