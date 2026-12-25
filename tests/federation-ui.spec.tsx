@@ -1175,3 +1175,149 @@ it('resolves promoted Antigravity draft aliases and live DSH titles in track car
   expect(audField.textContent).toContain('RHarness · C#改造 · 审计员')
   expect(audField.textContent).not.toContain('agy-60b38ad1')
 })
+
+it('supports cross-node ResourcePickerModal thumbnails/upload, RichGoalEditor toolbar/preview, and chat composer attachments', async () => {
+  const shotPath = 'D:\\media\\shot.png'
+  const clipPath = 'D:\\media\\clip.mp4'
+  const sentPayloads: Array<Record<string, unknown>> = []
+  let uploadedCount = 0
+
+  index = {
+    url: 'http://localhost:3080',
+    localDeviceId: 'dev1',
+    devices: [
+      { deviceId: 'dev1', deviceName: 'RailgunHamster', online: true, local: true },
+      { deviceId: 'dev2', deviceName: 'claw', online: true, local: false },
+    ],
+    sessions: [first, second],
+    bindings: [],
+    spaces: [{
+      id: 'sp-rich',
+      name: 'RichSpace',
+      goal: 'Rich Markdown goal',
+      cwd: 'D:\\media',
+      participants: [],
+      tracks: [{
+        id: 'tr-rich',
+        name: 'MediaTrack',
+        goal: 'Check ![shot.png](<D:\\media\\shot.png>)',
+        cwd: 'D:\\media',
+        executor: {
+          sessionRef: first.id,
+          deviceId: 'dev1',
+          deviceName: 'RailgunHamster',
+          runtime: 'dsh',
+          nativeSessionId: first.id,
+          name: first.title,
+          role: 'executor',
+        },
+        auditors: [],
+        criteria: [],
+        rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+        phase: 'waiting',
+        round: 0,
+        createdAt: 1000,
+        updatedAt: 1000,
+      }],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      events: [],
+    }],
+  }
+
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?id=')) return Response.json(view())
+    if (url.startsWith(server + 'fs/list')) {
+      return Response.json({
+        deviceId: 'dev1',
+        deviceName: 'RailgunHamster',
+        platform: 'win32',
+        path: 'D:\\media',
+        parent: 'D:\\',
+        roots: ['D:\\'],
+        quickPaths: [],
+        entries: [{ name: 'sub', path: 'D:\\media\\sub' }],
+        files: [
+          { name: 'shot.png', path: shotPath, kind: 'image', size: 2048, mtimeMs: Date.now(), ext: '.png' },
+          { name: 'clip.mp4', path: clipPath, kind: 'video', size: 40960, mtimeMs: Date.now(), ext: '.mp4' },
+        ],
+      })
+    }
+    if (url.startsWith(server + 'fs/upload')) {
+      uploadedCount++
+      return Response.json({
+        ok: true,
+        path: 'D:\\uploads\\phone.jpg',
+        name: 'phone.jpg',
+        kind: 'image',
+        size: 1024,
+        deviceId: 'dev1',
+        deviceName: 'RailgunHamster',
+      })
+    }
+    if (url === server + 'send') {
+      sentPayloads.push(JSON.parse(String(req?.body ?? '{}')) as Record<string, unknown>)
+      return Response.json({ ok: true })
+    }
+    return Response.json({ ok: true })
+  })
+
+  await mount('zh')
+  // 1. Chat composer attaches image/video via ResourcePickerModal and sends with attachments
+  await selectSession('Implementation')
+  const filesBtn = host.querySelector<HTMLButtonElement>('button[aria-label="添加图片/视频/文件资源"]')!
+  await act(async () => { filesBtn.click() })
+  const resModal = document.querySelector('.rf-res-modal')!
+  expect(resModal).toBeTruthy()
+  expect(resModal.querySelectorAll('.rf-res-card')).toHaveLength(2)
+  expect(resModal.querySelector('.rf-res-thumb img')?.getAttribute('src')).toContain('/orchestrator/standalone/markdown/asset')
+  expect(resModal.querySelector('.rf-res-thumb video')).toBeTruthy()
+
+  // Filter videos only
+  const videoTab = [...resModal.querySelectorAll<HTMLButtonElement>('.rf-sp-pill')].find(b => b.textContent?.includes('视频'))!
+  await act(async () => { videoTab.click() })
+  expect(resModal.querySelectorAll('.rf-res-card')).toHaveLength(1)
+  await act(async () => { resModal.querySelector<HTMLButtonElement>('.rf-res-card')!.click() })
+
+  // Upload a simulated Android/mobile file
+  const uploadInput = resModal.querySelector<HTMLInputElement>('input[type="file"]')!
+  const mobileFile = new File([new Uint8Array([1, 2, 3])], 'phone.jpg', { type: 'image/jpeg' })
+  await act(async () => {
+    Object.defineProperty(uploadInput, 'files', { value: [mobileFile], configurable: true })
+    uploadInput.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(uploadedCount).toBe(1)
+
+  // Confirm 2 selected attachments
+  const attachBtn = [...resModal.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认添加 (2)'))!
+  await act(async () => { attachBtn.click() })
+  expect(host.querySelectorAll('.rf-attach-chip')).toHaveLength(2)
+
+  // Send with attachments only (empty text allowed)
+  const sendBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-compose button[type="submit"]')][0]!
+  expect(sendBtn.disabled).toBe(false)
+  await act(async () => { sendBtn.click() })
+  expect(sentPayloads).toHaveLength(1)
+  expect((sentPayloads[0]!.attachments as Array<{ name: string }>).map(a => a.name)).toEqual(['clip.mp4', 'phone.jpg'])
+
+  // 2. Track card renders Markdown images inside sub-goal, and TrackEditorModal provides RichGoalEditor
+  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
+  await act(async () => { spacesTab.click() })
+  const trackCard = host.querySelector('.rf-track-card')!
+  expect(trackCard.querySelector('.rf-goal-md img')).toBeTruthy()
+
+  await act(async () => { trackCard.querySelector<HTMLButtonElement>('.rf-menu-trigger')!.click() })
+  const editItem = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].find(b => b.textContent?.includes('编辑任务线'))!
+  await act(async () => { editItem.click() })
+  const editDlg = document.querySelector('.rf-dialog')!
+  expect(editDlg.querySelector('.rf-rich-toolbar')?.textContent).toContain('@ 引用对话')
+  expect(editDlg.querySelector('.rf-rich-toolbar')?.textContent).toContain('节点资源')
+  const previewBtn = [...editDlg.querySelectorAll<HTMLButtonElement>('.rf-rich-toolbar button')].find(b => b.textContent?.includes('预览'))!
+  await act(async () => { previewBtn.click() })
+  expect(editDlg.querySelector('.rf-rich-preview img')).toBeTruthy()
+})

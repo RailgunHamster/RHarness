@@ -16,7 +16,13 @@ import {
   verifyCandidatePreview,
   type TrackWorktreeResult,
 } from '../app/federation-bootstrap.ts'
-import { createDeviceDirectory, listDeviceDirectories, type DirectoryListing } from '../app/federation-fs.ts'
+import {
+  createDeviceDirectory,
+  listDeviceDirectories,
+  saveUploadedDeviceFile,
+  type DirectoryListing,
+  type SavedUploadedFile,
+} from '../app/federation-fs.ts'
 import {
   callFederationPeer,
   FederationPeerReceiver,
@@ -64,12 +70,31 @@ const creation = z.object({
   cursorMode: z.enum(['agent', 'plan', 'ask']).optional(),
   systemPrompt: z.string().trim().min(1).max(8000).optional(),
 }).strict()
+const attachmentSchema = z.object({
+  path: z.string().trim().min(1).max(4096),
+  name: z.string().trim().min(1).max(255),
+  kind: z.enum(['image', 'video', 'audio', 'doc', 'file']).optional(),
+  deviceId: z.string().trim().max(128).optional(),
+  deviceName: z.string().trim().max(120).optional(),
+}).strict()
+type AttachmentInput = z.infer<typeof attachmentSchema>
+function formatResourceAttachments(attachments: AttachmentInput[]): string {
+  if (!attachments.length) return ''
+  const lines = attachments.map(att => {
+    const label = att.name.replace(/[\[\]\r\n]/g, '') || 'file'
+    const link = att.kind === 'image' ? `![${label}](<${att.path}>)` : `[${label}](<${att.path}>)`
+    const meta = [att.deviceName ? `节点：${att.deviceName}` : '', `路径：\`${att.path}\``].filter(Boolean).join('，')
+    return `- ${link}（${meta}）`
+  })
+  return `[参考资源附件]\n${lines.join('\n')}`
+}
 const message = z.object({
   id: sessionRefSchema,
-  text: z.string().trim().min(1).max(100000),
+  text: z.string().trim().max(100000),
   requestId: z.uuid(),
   mode: z.enum(['steer', 'queue']),
   references: z.array(sessionRefSchema).max(5).optional(),
+  attachments: z.array(attachmentSchema).max(12).optional(),
 }).strict()
 const renameSchema = z.object({
   id: sessionRefSchema,
@@ -197,6 +222,7 @@ const spaceActionSchema = z.object({
   target: z.string().trim().max(260).optional(),
   text: z.string().trim().max(20000).optional(),
   references: z.array(sessionRefSchema).max(5).optional(),
+  attachments: z.array(attachmentSchema).max(12).optional(),
   criterionId: z.string().trim().max(64).optional(),
   status: z.enum(['pending', 'met', 'waived']).optional(),
   backlogId: z.string().trim().max(64).optional(),
@@ -721,14 +747,16 @@ export class Federation {
         this.spaces.mergeSnapshot(incoming)
         return this.spaces.exportSnapshot()
       },
-      fsList: async (dirPath, showHidden) => {
+      fsList: async (dirPath, showHidden, includeFiles) => {
         const self = this.localDevice()
         const knownCwds = [...this.lastKnownSessions.values()]
           .filter(s => s.deviceId === self.deviceId && s.cwd)
           .map(s => s.cwd!)
-        return listDeviceDirectories(dirPath, { showHidden, extraQuickPaths: knownCwds })
+        return listDeviceDirectories(dirPath, { showHidden, includeFiles, extraQuickPaths: knownCwds })
       },
       fsMkdir: async (parent, name) => createDeviceDirectory(parent, name),
+      fsUpload: async (name, dataBase64, targetDir) =>
+        saveUploadedDeviceFile(this.stateDir, name, Buffer.from(dataBase64, 'base64'), targetDir),
       worktreeCreate: async (repoDir, trackName, branch) => createTrackWorktree(repoDir, trackName, branch),
       worktreeEnsure: async (spaceCwd, trackName, requestedCwd, branch) => ensureBootstrapTrackWorktree(spaceCwd, trackName, requestedCwd, branch),
     }
@@ -958,14 +986,19 @@ export class Federation {
     }
   }
 
-  private async listDirectories(deviceId?: string, dirPath?: string, showHidden = false): Promise<DirectoryListing & { deviceId: string; deviceName: string }> {
+  private async listDirectories(
+    deviceId?: string,
+    dirPath?: string,
+    showHidden = false,
+    includeFiles = false,
+  ): Promise<DirectoryListing & { deviceId: string; deviceName: string }> {
     const self = this.localDevice()
     const targetId = deviceId?.trim() || self.deviceId
     if (targetId === self.deviceId || !this.peers) {
       const knownCwds = [...this.lastKnownSessions.values()]
         .filter(s => (!s.deviceId || s.deviceId === self.deviceId) && s.cwd)
         .map(s => s.cwd!)
-      const listing = listDeviceDirectories(dirPath, { showHidden, extraQuickPaths: knownCwds })
+      const listing = listDeviceDirectories(dirPath, { showHidden, includeFiles, extraQuickPaths: knownCwds })
       return { ...listing, deviceId: self.deviceId, deviceName: self.deviceName }
     }
     const peer = this.peers.members().find(m => m.deviceId === targetId)
@@ -974,11 +1007,46 @@ export class Federation {
       this.peers.identity(),
       peer,
       this.endpointsFor(peer),
-      { kind: 'fs_list', ...(dirPath ? { path: dirPath } : {}), ...(showHidden ? { showHidden: true } : {}) },
+      {
+        kind: 'fs_list',
+        ...(dirPath ? { path: dirPath } : {}),
+        ...(showHidden ? { showHidden: true } : {}),
+        ...(includeFiles ? { includeFiles: true } : {}),
+      },
       undefined,
       ep => this.workingEndpoints.set(peer.deviceId, ep),
     )
     return { ...listing, deviceId: peer.deviceId, deviceName: peer.deviceName }
+  }
+
+  async uploadDeviceFile(
+    deviceId: string | undefined,
+    name: string,
+    bytes: Buffer,
+    targetDir?: string,
+  ): Promise<{ ok: true; deviceId: string; deviceName: string } & SavedUploadedFile> {
+    const self = this.localDevice()
+    const targetId = deviceId?.trim() || self.deviceId
+    if (targetId === self.deviceId || !this.peers) {
+      const saved = saveUploadedDeviceFile(this.stateDir, name, bytes, targetDir)
+      return { ok: true, ...saved, deviceId: self.deviceId, deviceName: self.deviceName }
+    }
+    const peer = this.peers.members().find(m => m.deviceId === targetId)
+    if (!peer) throw new Error('目标设备不存在或未配对')
+    const saved = await callFederationPeer<SavedUploadedFile>(
+      this.peers.identity(),
+      peer,
+      this.endpointsFor(peer),
+      {
+        kind: 'fs_upload',
+        name,
+        dataBase64: bytes.toString('base64'),
+        ...(targetDir?.trim() ? { targetDir: targetDir.trim() } : {}),
+      },
+      undefined,
+      ep => this.workingEndpoints.set(peer.deviceId, ep),
+    )
+    return { ok: true, ...saved, deviceId: peer.deviceId, deviceName: peer.deviceName }
   }
 
   private async makeDirectory(deviceId: string | undefined, parent: string, name: string): Promise<{ path: string; deviceId: string }> {
@@ -1691,8 +1759,14 @@ export class Federation {
           deviceId: z.string().optional(),
           path: z.string().max(4096).optional(),
           showHidden: z.string().optional(),
+          includeFiles: z.string().optional(),
         }).parse(data)
-        return this.listDirectories(q.deviceId || undefined, q.path || undefined, q.showHidden === '1' || q.showHidden === 'true')
+        return this.listDirectories(
+          q.deviceId || undefined,
+          q.path || undefined,
+          q.showHidden === '1' || q.showHidden === 'true',
+          q.includeFiles === '1' || q.includeFiles === 'true',
+        )
       }
       if (op === 'mcp-config') {
         return {
@@ -1714,10 +1788,15 @@ export class Federation {
       }
       case 'send': {
         const m = message.parse(data)
+        if (!m.text.length && !(m.attachments?.length ?? 0)) {
+          throw new Error('消息内容或附件不能为空')
+        }
         const { block } = m.references?.length
           ? await this.formatReferencedSessions(m.references, m.id)
           : { block: '' }
-        await this.sendSession(m.id, block ? `${m.text}\n\n${block}` : m.text, m.requestId, m.mode)
+        const attBlock = m.attachments?.length ? formatResourceAttachments(m.attachments) : ''
+        const parts = [m.text, attBlock, block].filter(Boolean)
+        await this.sendSession(m.id, parts.join('\n\n'), m.requestId, m.mode)
         break
       }
       case 'rename': {
@@ -2095,8 +2174,10 @@ export class Federation {
           return { ok: true, space: latestSpace }
         }
         if (a.action === 'relay') {
-          const text = a.text?.trim()
-          if (!text) throw new Error('消息内容不能为空')
+          const rawText = a.text?.trim() ?? ''
+          const attList = a.attachments ?? []
+          if (!rawText && !attList.length) throw new Error('消息内容或附件不能为空')
+          const text = rawText || `发送了 ${attList.length} 个参考资源附件`
           const target = a.target || 'all'
           const allMembers = collectSpaceParticipants(space)
           let recipients: SpaceParticipant[]
@@ -2126,10 +2207,12 @@ export class Federation {
           const { block, titles } = a.references?.length
             ? await this.formatReferencedSessions(a.references)
             : { block: '', titles: [] }
-          const delivered = block ? `${text}\n\n${block}` : text
+          const attBlock = attList.length ? formatResourceAttachments(attList) : ''
+          const delivered = [text, attBlock, block].filter(Boolean).join('\n\n')
           const eventSuffix = titles.length ? `（附参考对话：${titles.join('、')}）` : ''
-          this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: target, text: `${text}${eventSuffix}` })
-          this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${displayTarget}：${text}${eventSuffix}`, { role: 'user' })
+          const timelineText = attBlock ? `${text}${eventSuffix}\n\n${attBlock}` : `${text}${eventSuffix}`
+          this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: target, text: timelineText })
+          this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${displayTarget}：${timelineText}`, { role: 'user' })
           await Promise.all(
             recipients.map(r =>
               this.sendSession(r.sessionRef, delivered, randomUUID(), 'queue'),

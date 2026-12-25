@@ -51,8 +51,19 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     ids: z.array(nativeIdSchema).max(64),
   }),
   z.object({ kind: z.literal('spaces_sync'), snapshot: z.unknown() }),
-  z.object({ kind: z.literal('fs_list'), path: z.string().max(4096).optional(), showHidden: z.boolean().optional() }),
+  z.object({
+    kind: z.literal('fs_list'),
+    path: z.string().max(4096).optional(),
+    showHidden: z.boolean().optional(),
+    includeFiles: z.boolean().optional(),
+  }),
   z.object({ kind: z.literal('fs_mkdir'), parent: z.string().trim().min(1).max(4096), name: z.string().trim().min(1).max(255) }),
+  z.object({
+    kind: z.literal('fs_upload'),
+    name: z.string().trim().min(1).max(255),
+    dataBase64: z.string().min(1).max(46 * 1024 * 1024),
+    targetDir: z.string().trim().max(4096).optional(),
+  }),
   z.object({
     kind: z.literal('worktree_create'),
     repoDir: z.string().trim().min(1).max(4096),
@@ -82,6 +93,7 @@ const isWrite = (cmd: FederationPeerCommand) =>
   cmd.kind === 'rename' ||
   cmd.kind === 'watch' ||
   cmd.kind === 'fs_mkdir' ||
+  cmd.kind === 'fs_upload' ||
   cmd.kind === 'worktree_create' ||
   cmd.kind === 'worktree_ensure'
 const digestOf = (cmd: FederationPeerCommand) => sha256Hex(JSON.stringify(cmd))
@@ -97,8 +109,9 @@ export interface FederationPeerExecutor {
   rename?(runtime: RuntimeId, id: string, title: string): Promise<void>
   watch(runtime: RuntimeId, ids: string[]): Promise<void>
   syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
-  fsList?(path?: string, showHidden?: boolean): Promise<unknown>
+  fsList?(path?: string, showHidden?: boolean, includeFiles?: boolean): Promise<unknown>
   fsMkdir?(parent: string, name: string): Promise<unknown>
+  fsUpload?(name: string, dataBase64: string, targetDir?: string): Promise<unknown>
   worktreeCreate?(repoDir: string, trackName: string, branch?: string): Promise<unknown>
   worktreeEnsure?(spaceCwd: string | undefined, trackName: string, requestedCwd?: string, branch?: string): Promise<unknown>
 }
@@ -152,11 +165,15 @@ export class FederationPeerReceiver {
           case 'spaces_sync': result = { value: executor.syncSpaces(command.snapshot as SpacesSyncSnapshot) }; break
           case 'fs_list':
             if (!executor.fsList) throw new Error('远程设备不支持目录浏览')
-            result = { value: await executor.fsList(command.path, command.showHidden) }
+            result = { value: await executor.fsList(command.path, command.showHidden, command.includeFiles) }
             break
           case 'fs_mkdir':
             if (!executor.fsMkdir) throw new Error('远程设备不支持新建目录')
             result = { value: await executor.fsMkdir(command.parent, command.name) }
+            break
+          case 'fs_upload':
+            if (!executor.fsUpload) throw new Error('远程设备不支持上传文件')
+            result = { value: await executor.fsUpload(command.name, command.dataBase64, command.targetDir) }
             break
           case 'worktree_create':
             if (!executor.worktreeCreate) throw new Error('远程设备不支持创建隔离 Worktree')
@@ -224,8 +241,9 @@ export async function callFederationPeer<T = unknown>(
   if (!write) return accepted.result.value as T
   const nonce = z.uuid().parse(accepted.result.value)
   let reply: Reply
+  const writeTimeoutMs = parsed.kind === 'fs_upload' ? 60_000 : 30_000
   try {
-    reply = (await sendOnce(accepted.endpoint, { command: parsed, nonce }, AbortSignal.timeout(30_000))).result
+    reply = (await sendOnce(accepted.endpoint, { command: parsed, nonce }, AbortSignal.timeout(writeTimeoutMs))).result
   } catch {
     throw new FederationPeerUnavailable(`尚未收到设备 ${peer.deviceName} 的投递回执，请先核对状态`)
   }

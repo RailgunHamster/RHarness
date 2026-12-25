@@ -16,6 +16,13 @@ import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } f
 import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { readPersistedState, usePersistedState, useTextDraft, writePersistedState } from './panel-draft.ts'
+import {
+  AttachmentChips,
+  ResourcePickerModal,
+  RichGoalEditor,
+  uploadResourceFile,
+  type ResourceAttachment,
+} from './resource-picker.tsx'
 import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
 import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
@@ -446,6 +453,7 @@ function MentionPopover({
   setActiveIdx,
   onPick,
   onOpenPicker,
+  onOpenResourcePicker,
   lang,
   zh,
 }: {
@@ -458,6 +466,7 @@ function MentionPopover({
   setActiveIdx: (i: number) => void
   onPick: (session: NativeSession) => void
   onOpenPicker?: () => void
+  onOpenResourcePicker?: () => void
   lang: Lang
   zh: boolean
 }) {
@@ -514,12 +523,21 @@ function MentionPopover({
           )
         })}
       </div>
-      {onOpenPicker && (
+      {(onOpenPicker || onOpenResourcePicker) && (
         <div className="rf-mention-foot">
           <small>{zh ? `显示前 ${Math.min(30, sessions.length)} 条` : `Top ${Math.min(30, sessions.length)}`}</small>
-          <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenPicker}>
-            {zh ? '🔍 高级筛选与按时间选择…' : '🔍 Browse & filter all…'}
-          </button>
+          <div className="rf-actions">
+            {onOpenResourcePicker && (
+              <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenResourcePicker}>
+                {zh ? '🖼 文件 / 图片 / 视频…' : '🖼 Files / Media…'}
+              </button>
+            )}
+            {onOpenPicker && (
+              <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenPicker}>
+                {zh ? '🔍 筛选对话…' : '🔍 Browse chats…'}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -1311,7 +1329,22 @@ function TrackEditorModal({
       closeLabel={zh ? '关闭' : 'Close'} onClose={() => { if (!busy) close() }} className="rf-dialog">
       <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
         <label>{zh ? '任务线名称' : 'Track name'}<Input required placeholder={zh ? '例如：ECS 核心 / 渲染管线 / 编辑器 UI' : 'e.g. ECS Core'} value={name} onChange={e => setName(e.target.value)} /></label>
-        <label>{zh ? '子目标（可选，留空继承空间总目标）' : 'Sub-goal (optional)'}<textarea rows={2} placeholder={space.goal} value={goal} onChange={e => setGoal(e.target.value)} /></label>
+        <div className="rf-field">
+          <span>{zh ? '子目标（可选，支持引用对话、图片、视频与文件，留空继承空间总目标）' : 'Sub-goal (optional, rich Markdown)'}</span>
+          <RichGoalEditor
+            ariaLabel={zh ? '子目标' : 'Sub-goal'}
+            value={goal}
+            onChange={setGoal}
+            rows={3}
+            placeholder={space.goal}
+            zh={zh}
+            lang={zh ? 'zh' : 'en'}
+            sessions={allSessions}
+            devices={index.devices}
+            defaultDeviceId={worktreeDeviceId || execDeviceId}
+            defaultCwd={cwd || space.cwd}
+          />
+        </div>
         {isBootstrap ? (
           <div className="rf-bootstrap-guard">
             <div className="rf-row" style={{ flexWrap: 'wrap' }}>
@@ -1682,7 +1715,23 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           </Button>
         </div>
         <label>{zh ? '空间名称（项目或自定义分组）' : 'Space name (project / group)'}<Input required placeholder={zh ? '例如：rhengine / 渲染管线重构' : 'Example: rhengine'} value={name} onChange={e => setName(e.target.value)} /></label>
-        <label>{zh ? '空间总目标' : 'Overall goal'}<textarea required rows={2} placeholder={zh ? '描述该项目或专题的整体目标，下属任务线自动继承' : 'Describe the shared project goal'} value={goal} onChange={e => setGoal(e.target.value)} /></label>
+        <div className="rf-field">
+          <span>{zh ? '空间总目标（支持引用对话、图片、视频与文件）' : 'Overall goal (rich Markdown)'}</span>
+          <RichGoalEditor
+            ariaLabel={zh ? '空间总目标' : 'Overall goal'}
+            value={goal}
+            onChange={setGoal}
+            rows={3}
+            required
+            placeholder={zh ? '描述该项目或专题的整体目标，下属任务线自动继承' : 'Describe the shared project goal'}
+            zh={zh}
+            lang={zh ? 'zh' : 'en'}
+            sessions={allSessions}
+            devices={index.devices}
+            defaultDeviceId={execDeviceId}
+            defaultCwd={cwd}
+          />
+        </div>
         <label>{zh ? '默认工作目录（可选）' : 'Default working directory (optional)'}
           <DirectoryInput value={cwd} onChange={setCwd} placeholder="D:\git\..." zh={zh} deviceId={execDeviceId} devices={index.devices} />
         </label>
@@ -2719,6 +2768,9 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const [mergingTrack, setMergingTrack] = useState<SpaceTrack | null>(null)
   const [relayText, setRelayText] = useTextDraft(`fed:space-relay:${spaceKey}`)
   const [relayRefs, setRelayRefs] = usePersistedState<string[]>(`fed:space-refs:${spaceKey}`, [])
+  const [relayAttachments, setRelayAttachments] = usePersistedState<ResourceAttachment[]>(`fed:space-attachments-v1:${spaceKey}`, [])
+  const [spaceResPickerOpen, setSpaceResPickerOpen] = useState(false)
+  const [spaceUploading, setSpaceUploading] = useState(false)
   const [newCriterion, setNewCriterion] = useTextDraft(`fed:space-criterion:${spaceKey}`)
   const [trackCriteriaInputs, setTrackCriteriaInputs] = usePersistedState<Record<string, string>>(`fed:space-track-crit:${spaceKey}`, {})
   const [trackAnswers, setTrackAnswers] = usePersistedState<Record<string, string>>(`fed:space-track-ans:${spaceKey}`, {})
@@ -3237,7 +3289,11 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                     <Tag tone={tPhase[2]}>{tPhase[zh ? 0 : 1]}</Tag>
                   </div>
 
-                  {tr.goal && tr.goal !== space.goal && <p style={{ color: 'var(--ink)' }}>{tr.goal}</p>}
+                  {tr.goal && tr.goal !== space.goal && (
+                    <div className="rf-goal-md">
+                      <Markdown text={tr.goal} idPrefix={`tr-goal-${tr.id}`} basePath={tr.cwd || space.cwd} sourceNode={tr.executor.deviceName} />
+                    </div>
+                  )}
                   {tr.cwd && tr.cwd !== space.cwd && <small title={tr.cwd}>{/[\\/]\.rharness-worktrees[\\/]/i.test(tr.cwd) ? '🌿 ' : '📁 '}{tr.cwd}</small>}
 
                   {(() => {
@@ -3372,8 +3428,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                   {ev.sourceRuntime && <span className="rf-badge" data-rt={ev.sourceRuntime}>{RUNTIME_LABELS[ev.sourceRuntime]}</span>}
                   <time>{timestamp(ev.at, lang)}</time>
                 </div>
-                {ev.kind === 'visual_qa' || ev.actor === '合入发布'
-                  ? <Markdown text={ev.text} idPrefix={`ev-qa-${ev.id}`} basePath={space.cwd} />
+                {ev.kind === 'visual_qa' || ev.actor === '合入发布' || ev.kind === 'message_relayed' || /\[[^\]]+\]\([^)]+\)/.test(ev.text)
+                  ? <div className="rf-goal-md"><Markdown text={ev.text} idPrefix={`ev-qa-${ev.id}`} basePath={space.cwd} /></div>
                   : <div>{ev.text}</div>}
               </li>)}
             </ol>
@@ -3382,17 +3438,19 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
         <form ref={spaceMention.wrapRef} className="rf-compose" onSubmit={async e => {
           e.preventDefault()
-          if (!relayText.trim() || busy) return
+          if ((!relayText.trim() && !relayAttachments.length) || busy) return
           const payload = {
             spaceId: space.id,
             action: 'relay',
             target: effectiveRelayTarget,
             text: relayText.trim(),
             ...(relayRefs.length ? { references: relayRefs } : {}),
+            ...(relayAttachments.length ? { attachments: relayAttachments.map(({ path, name, kind, deviceId, deviceName }) => ({ path, name, kind, ...(deviceId ? { deviceId } : {}), ...(deviceName ? { deviceName } : {}) })) } : {}),
           }
           if (await runAction(payload)) {
             setRelayText('')
             setRelayRefs([])
+            setRelayAttachments([])
             spaceMention.closeAll()
           }
         }}>
@@ -3407,6 +3465,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               setActiveIdx={spaceMention.setActiveIdx}
               onPick={spaceMention.pick}
               onOpenPicker={() => { spaceMention.closeAll(); setSpaceRefPickerOpen(true) }}
+              onOpenResourcePicker={() => { spaceMention.closeAll(); setSpaceResPickerOpen(true) }}
               lang={lang}
               zh={zh}
             />
@@ -3417,13 +3476,51 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             onRemove={ref => setRelayRefs(prev => prev.filter(r => r !== ref))}
             zh={zh}
           />
+          <AttachmentChips
+            attachments={relayAttachments}
+            onRemove={path => setRelayAttachments(prev => prev.filter(a => a.path !== path))}
+            zh={zh}
+          />
           <textarea
             ref={spaceMention.textareaRef}
             rows={2}
-            placeholder={zh ? '发送正式协作指令（输入 @ 可引用其他对话，发送前选择下方目标成员）' : 'Send formal collaboration instruction (type @ to reference another conversation)'}
+            placeholder={zh ? '发送正式协作指令（输入 @ 可引用对话，可粘贴或拖入图片/视频/文件）' : 'Send formal collaboration instruction (type @ to reference, paste/drop files)'}
             value={relayText}
             onChange={e => { setRelayText(e.target.value); spaceMention.syncInline(e.target.value, e.target.selectionStart) }}
             onClick={e => spaceMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)}
+            onPaste={async e => {
+              const files = Array.from(e.clipboardData?.files ?? [])
+              if (!files.length) return
+              e.preventDefault()
+              setSpaceUploading(true)
+              try {
+                const targetDev = tracks[0]?.executor.deviceId ?? index.localDeviceId
+                const uploaded: ResourceAttachment[] = []
+                for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: targetDev }))
+                setRelayAttachments(prev => [...prev, ...uploaded.filter(u => !prev.some(p => p.path === u.path))].slice(0, 12))
+              } catch (err) {
+                setQaNotice(errorText(err))
+              } finally {
+                setSpaceUploading(false)
+              }
+            }}
+            onDragOver={e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault() }}
+            onDrop={async e => {
+              const files = Array.from(e.dataTransfer?.files ?? [])
+              if (!files.length) return
+              e.preventDefault()
+              setSpaceUploading(true)
+              try {
+                const targetDev = tracks[0]?.executor.deviceId ?? index.localDeviceId
+                const uploaded: ResourceAttachment[] = []
+                for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: targetDev }))
+                setRelayAttachments(prev => [...prev, ...uploaded.filter(u => !prev.some(p => p.path === u.path))].slice(0, 12))
+              } catch (err) {
+                setQaNotice(errorText(err))
+              } finally {
+                setSpaceUploading(false)
+              }
+            }}
             onKeyUp={e => {
               if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
                 spaceMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
@@ -3452,8 +3549,21 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             >
               {zh ? '@ 引用' : '@ Ref'}
             </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="rf-mention-btn"
+              aria-expanded={spaceResPickerOpen}
+              aria-label={zh ? '添加图片/视频/文件资源' : 'Attach media or files'}
+              title={zh ? '从任意节点浏览缩略图或上传本机/手机图片视频' : 'Browse node files or upload from device'}
+              disabled={spaceUploading}
+              onClick={() => { spaceMention.closeAll(); setSpaceResPickerOpen(v => !v) }}
+            >
+              {spaceUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
+            </Button>
             <div className="rf-actions">
-              <Button type="submit" variant="primary" disabled={busy || !relayText.trim()} icon={<Icon name="send" />}>{zh ? '发送协作指令' : 'Send'}</Button>
+              <Button type="submit" variant="primary" disabled={busy || spaceUploading || (!relayText.trim() && !relayAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送协作指令' : 'Send'}</Button>
             </div>
           </div>
         </form>
@@ -3479,7 +3589,9 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
         {drawerTab === 'rules' ? <>
           <div className="rf-card">
             <small>{zh ? '空间总目标' : 'Space goal'}</small>
-            <p style={{ color: 'var(--ink)', marginTop: 4 }}>{space.goal}</p>
+            <div className="rf-goal-md" style={{ marginTop: 4 }}>
+              <Markdown text={space.goal} idPrefix={`sp-goal-${space.id}`} basePath={space.cwd} />
+            </div>
           </div>
           <div>
             <strong style={{ fontSize: 13 }}>{zh ? '空间全局约束（全部任务线继承）' : 'Global criteria (all tracks inherit)'}</strong>
@@ -3609,6 +3721,18 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
       zh={zh}
       lang={lang}
       onConfirm={setRelayRefs}
+    />
+    <ResourcePickerModal
+      open={spaceResPickerOpen}
+      onClose={() => setSpaceResPickerOpen(false)}
+      zh={zh}
+      lang={lang}
+      devices={index.devices}
+      initialDeviceId={tracks[0]?.executor.deviceId ?? index.localDeviceId}
+      initialPath={space?.cwd}
+      selected={relayAttachments}
+      multiple
+      onConfirm={setRelayAttachments}
     />
     {addingTrack && space && <TrackEditorModal index={index} space={space} zh={zh} close={() => setAddingTrack(false)} saved={() => { setAddingTrack(false); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {editingTrack && space && <TrackEditorModal index={index} space={space} track={editingTrack} zh={zh} close={() => setEditingTrack(null)} saved={() => { setEditingTrack(null); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
@@ -3867,6 +3991,8 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const navRef = useRef<HTMLDivElement>(null)
   const [creating, setCreating] = useState(false)
   const [chatRefPickerOpen, setChatRefPickerOpen] = useState(false)
+  const [chatResPickerOpen, setChatResPickerOpen] = useState(false)
+  const [chatUploading, setChatUploading] = useState(false)
   const [renaming, setRenaming] = useState<{ sessionRef: string; title: string } | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameBusy, setRenameBusy] = useState(false)
@@ -3878,6 +4004,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     return saved && typeof saved === 'object' ? new Map(Object.entries(saved)) : new Map<string, string>()
   })
   const [chatRefsById, setChatRefsById] = usePersistedState<Record<string, string[]>>('fed:chat-refs-v1', {})
+  const [chatAttachmentsById, setChatAttachmentsById] = usePersistedState<Record<string, ResourceAttachment[]>>('fed:chat-attachments-v1', {})
   const [chatModesById, setChatModesById] = usePersistedState<Record<string, Mode>>('fed:chat-modes-v1', {})
   useEffect(() => {
     if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId })
@@ -3964,6 +4091,15 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const chatRefs = chatRefsById[id] ?? []
   const setChatRefs = (next: string[]) => {
     setChatRefsById(prev => {
+      const copy = { ...prev }
+      if (next.length) copy[id] = next
+      else delete copy[id]
+      return copy
+    })
+  }
+  const chatAttachments = chatAttachmentsById[id] ?? []
+  const setChatAttachments = (next: ResourceAttachment[]) => {
+    setChatAttachmentsById(prev => {
       const copy = { ...prev }
       if (next.length) copy[id] = next
       else delete copy[id]
@@ -4064,7 +4200,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   }
 
   async function send() {
-    if (disabled || !draft.trim()) return
+    if (disabled || (!draft.trim() && !chatAttachments.length)) return
     const sendMode: Mode = active?.capabilities?.steer === false ? 'queue' : mode
     const payload = {
       id,
@@ -4072,10 +4208,12 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       mode: sendMode,
       requestId: crypto.randomUUID(),
       ...(chatRefs.length ? { references: chatRefs } : {}),
+      ...(chatAttachments.length ? { attachments: chatAttachments.map(({ path, name, kind, deviceId, deviceName }) => ({ path, name, kind, ...(deviceId ? { deviceId } : {}), ...(deviceName ? { deviceName } : {}) })) } : {}),
     }
     if (await post('send', payload)) {
       setDraft('')
       setChatRefs([])
+      setChatAttachments([])
       chatMention.closeAll()
     }
   }
@@ -4319,6 +4457,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   setActiveIdx={chatMention.setActiveIdx}
                   onPick={chatMention.pick}
                   onOpenPicker={() => { chatMention.closeAll(); setChatRefPickerOpen(true) }}
+                  onOpenResourcePicker={() => { chatMention.closeAll(); setChatResPickerOpen(true) }}
                   lang={lang}
                   zh={zh}
                 />
@@ -4329,15 +4468,51 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 onRemove={ref => setChatRefs(chatRefs.filter(r => r !== ref))}
                 zh={zh}
               />
+              <AttachmentChips
+                attachments={chatAttachments}
+                onRemove={path => setChatAttachments(chatAttachments.filter(a => a.path !== path))}
+                zh={zh}
+              />
               <textarea
                 ref={chatMention.textareaRef}
                 rows={2}
                 aria-label={zh ? '回复' : 'Reply'}
-                placeholder={zh ? '发送消息（输入 @ 可引用其他对话，Shift + Enter 换行）' : 'Message · type @ to reference a chat · Shift + Enter for newline'}
+                placeholder={zh ? '发送消息（输入 @ 可引用对话，可粘贴或拖入图片/视频/文件）' : 'Message · type @ to reference · paste/drop files'}
                 value={draft}
                 readOnly={busy}
                 onChange={e => { setDraft(e.target.value); chatMention.syncInline(e.target.value, e.target.selectionStart) }}
                 onClick={e => chatMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)}
+                onPaste={async e => {
+                  const files = Array.from(e.clipboardData?.files ?? [])
+                  if (!files.length) return
+                  e.preventDefault()
+                  setChatUploading(true)
+                  try {
+                    const uploaded: ResourceAttachment[] = []
+                    for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: active?.deviceId ?? index?.localDeviceId }))
+                    setChatAttachments([...chatAttachments, ...uploaded.filter(u => !chatAttachments.some(p => p.path === u.path))].slice(0, 12))
+                  } catch (err) {
+                    setFailure(errorText(err))
+                  } finally {
+                    setChatUploading(false)
+                  }
+                }}
+                onDragOver={e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault() }}
+                onDrop={async e => {
+                  const files = Array.from(e.dataTransfer?.files ?? [])
+                  if (!files.length) return
+                  e.preventDefault()
+                  setChatUploading(true)
+                  try {
+                    const uploaded: ResourceAttachment[] = []
+                    for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: active?.deviceId ?? index?.localDeviceId }))
+                    setChatAttachments([...chatAttachments, ...uploaded.filter(u => !chatAttachments.some(p => p.path === u.path))].slice(0, 12))
+                  } catch (err) {
+                    setFailure(errorText(err))
+                  } finally {
+                    setChatUploading(false)
+                  }
+                }}
                 onKeyUp={e => {
                   if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
                     chatMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
@@ -4364,10 +4539,23 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 >
                   {zh ? '@ 引用' : '@ Ref'}
                 </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="rf-mention-btn"
+                  aria-expanded={chatResPickerOpen}
+                  aria-label={zh ? '添加图片/视频/文件资源' : 'Attach media or files'}
+                  title={zh ? '从任意节点浏览缩略图或上传本机/手机图片视频' : 'Browse node files or upload from device'}
+                  disabled={chatUploading}
+                  onClick={() => { chatMention.closeAll(); setChatResPickerOpen(v => !v) }}
+                >
+                  {chatUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
+                </Button>
                 {!!view?.pending.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
                   {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id })}>{zh ? '停止' : 'Stop'}</Button>}
-                  <Button type="submit" size="sm" variant="primary" disabled={disabled || !draft.trim()} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
+                  <Button type="submit" size="sm" variant="primary" disabled={disabled || chatUploading || (!draft.trim() && !chatAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
                 </div>
               </div>
             </form>
@@ -4401,6 +4589,18 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       zh={zh}
       lang={lang}
       onConfirm={setChatRefs}
+    />
+    <ResourcePickerModal
+      open={chatResPickerOpen}
+      onClose={() => setChatResPickerOpen(false)}
+      zh={zh}
+      lang={lang}
+      devices={index?.devices}
+      initialDeviceId={active?.deviceId ?? index?.localDeviceId}
+      initialPath={active?.cwd}
+      selected={chatAttachments}
+      multiple
+      onConfirm={setChatAttachments}
     />
     {renaming && (
       <Modal
