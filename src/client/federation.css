@@ -129,6 +129,12 @@
 .rf-preset-btn { border: 1px solid var(--line); background: var(--dsw-alias-bg-layer-1); color: var(--muted); border-radius: 6px; padding: 2px 7px; font-size: 11px; cursor: pointer; font-family: inherit; }
 .rf-preset-btn:hover, .rf-preset-btn[data-active='true'] { border-color: var(--accent); color: var(--accent); background: var(--wash); font-weight: 600; }
 .rf-role-hint { font-size: 12px; color: var(--muted); line-height: 1.45; padding: 6px 8px; border-radius: 8px; background: var(--rail); border: 1px dashed var(--line); }
+.rf-select-with-new { display: flex; align-items: center; gap: 6px; }
+.rf-select-with-new > select { flex: 1; min-width: 0; }
+.rf-create-spec { display: grid; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--rail); border: 1px solid var(--line); font-size: 12px; }
+.rf-create-spec-grid { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; align-items: baseline; }
+.rf-create-spec-grid dt { color: var(--muted); white-space: nowrap; }
+.rf-create-spec-grid dd { margin: 0; color: var(--ink); word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
 @container federation (max-width: 860px) {
   .rf-tabs { display: block; }
   .rf-grid { grid-template-columns: minmax(0, 1fr); }

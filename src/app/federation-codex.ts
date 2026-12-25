@@ -360,6 +360,9 @@ export class CodexConnector implements NativeRuntimeAdapter {
     if (options.cwd) params.cwd = options.cwd
     if (options.model) params.model = options.model
     if (options.effort) params.reasoningEffort = options.effort
+    if (options.approvalPolicy) params.approvalPolicy = options.approvalPolicy
+    if (options.sandbox) params.sandbox = options.sandbox
+    if (options.systemPrompt?.trim()) params.developerInstructions = options.systemPrompt.trim()
     const res = await this.rpc<{ thread?: { id: string }; threadId?: string }>('thread/start', params, 25_000)
     const threadId = res.thread?.id ?? res.threadId
     if (!threadId) throw new Error('Codex 未返回新线程标识')

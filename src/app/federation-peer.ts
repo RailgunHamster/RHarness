@@ -27,6 +27,10 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
       provider: z.string().trim().min(1).max(250).optional(),
       model: z.string().trim().min(1).max(250).optional(),
       effort: z.string().trim().min(1).max(250).optional(),
+      approvalPolicy: z.enum(['untrusted', 'on-failure', 'on-request', 'never']).optional(),
+      sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+      permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']).optional(),
+      systemPrompt: z.string().trim().min(1).max(8000).optional(),
     }).strict(),
   }),
   z.object({

@@ -81,7 +81,15 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
   readonly capabilities = CLAUDE_CAPABILITIES
 
   private active = new Map<string, { abort: AbortController; live: string }>()
-  private drafts = new Map<string, { id: string; title: string; cwd?: string; model?: string; messages: NativeMessage[] }>()
+  private drafts = new Map<string, {
+    id: string
+    title: string
+    cwd?: string
+    model?: string
+    permissionMode?: NativeCreation['permissionMode']
+    systemPrompt?: string
+    messages: NativeMessage[]
+  }>()
   private files = new Map<string, string>()
   private watched = new Set<string>()
   private sent = new Set<string>()
@@ -199,6 +207,8 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       title: options.title?.trim() || `Claude · ${id.slice(0, 8)}`,
       cwd: options.cwd,
       model: options.model,
+      permissionMode: options.permissionMode,
+      systemPrompt: options.systemPrompt?.trim() || undefined,
       messages: [],
     })
     return { id }
@@ -222,6 +232,8 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     const args = ['-p', payload, '--output-format', 'stream-json', '--verbose']
     if (this.files.has(id) || draft.messages.length > 1) args.push('--resume', id)
     if (draft.model) args.push('--model', draft.model)
+    if (draft.permissionMode) args.push('--permission-mode', draft.permissionMode)
+    if (draft.systemPrompt) args.push('--append-system-prompt', draft.systemPrompt)
 
     const abort = new AbortController()
     const activeTurn = { abort, live: '' }
