@@ -1157,8 +1157,11 @@ function parseSpaceFromHash(): string {
 function History({ view, lang }: { view: NativeView; lang: Lang }) {
   const zh = lang === 'zh', feed = useRef<HTMLDivElement>(null), navRef = useRef<HTMLDivElement>(null)
   const [follow, setFollow] = useState(true)
+  const followRef = useRef(true)
+  const ignoreScrollUntil = useRef(0)
   const [searchText, setSearchText] = useState('')
   const [matchCursor, setMatchCursor] = useState(0)
+  const [searchJumpTick, setSearchJumpTick] = useState(0)
   const [navOpen, setNavOpen] = useState(false)
   const [flashSeq, setFlashSeq] = useState<number | null>(null)
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -1173,30 +1176,57 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
   const activeMatchSeq = activeMatchIdx >= 0 ? matchedSeqs[activeMatchIdx] : undefined
 
   const userTurns = view.messages.filter(m => m.role === 'user')
+  const lastMsg = view.messages.at(-1)
+  const lastMsgLen = lastMsg?.text.length ?? 0
 
-  const jumpToSeq = (seq: number) => {
+  const pinToBottom = (cancelSmooth = false) => {
+    const el = feed.current
+    if (!el) return
+    ignoreScrollUntil.current = Date.now() + 260
+    if (cancelSmooth && typeof el.scrollTo === 'function') {
+      try { el.scrollTo({ top: el.scrollHeight, behavior: 'auto' }) } catch {}
+    }
+    el.scrollTop = el.scrollHeight
+  }
+
+  const jumpToLatest = () => {
+    followRef.current = true
+    setFollow(true)
+    setNavOpen(false)
+    setFlashSeq(null)
+    if (flashTimer.current) clearTimeout(flashTimer.current)
+    // Blur any focused element inside history so Chromium focus-anchoring never snaps back to a middle node
+    const activeEl = document.activeElement
+    if (activeEl instanceof HTMLElement && feed.current?.contains(activeEl) && activeEl !== feed.current) {
+      activeEl.blur()
+    }
+    pinToBottom(true)
+    requestAnimationFrame(() => {
+      if (followRef.current) pinToBottom(true)
+    })
+  }
+
+  const jumpToSeq = (seq: number, block: ScrollLogicalPosition = 'start') => {
+    followRef.current = false
     setFollow(false)
     setNavOpen(false)
+    ignoreScrollUntil.current = Date.now() + 400
     const node = feed.current?.querySelector<HTMLElement>(`article[data-seq="${seq}"]`)
     if (node) {
-      node.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+      node.scrollIntoView?.({ behavior: 'auto', block })
       setFlashSeq(seq)
       if (flashTimer.current) clearTimeout(flashTimer.current)
       flashTimer.current = setTimeout(() => setFlashSeq(null), 1800)
     }
   }
 
+  // Only jump to a search match when the user explicitly edits the search query or clicks next/prev,
+  // never on background SSE/poll refreshes after the user clicked "Jump to latest".
   useEffect(() => {
-    setMatchCursor(0)
-  }, [trimmedSearch, view.id])
-
-  useEffect(() => {
-    if (activeMatchSeq !== undefined) {
-      setFollow(false)
-      const node = feed.current?.querySelector<HTMLElement>(`article[data-seq="${activeMatchSeq}"]`)
-      node?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-    }
-  }, [activeMatchSeq])
+    if (searchJumpTick === 0 || activeMatchSeq === undefined) return
+    jumpToSeq(activeMatchSeq, 'center')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchJumpTick])
 
   useEffect(() => {
     if (!navOpen) return
@@ -1208,8 +1238,11 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
   }, [navOpen])
 
   useLayoutEffect(() => {
-    if (follow && feed.current) feed.current.scrollTop = feed.current.scrollHeight
-  }, [view.cursor, view.live, view.messages.length, follow])
+    followRef.current = follow
+    if (follow && feed.current) {
+      pinToBottom(false)
+    }
+  }, [view.cursor, view.live, view.messages.length, lastMsg?.seq, lastMsgLen, follow])
 
   return <div className="rf-thread">
     {view.messages.length > 0 && (
@@ -1220,11 +1253,17 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
             aria-label={zh ? '搜索对话内容' : 'Search conversation'}
             placeholder={zh ? '🔍 搜索当前对话…' : '🔍 Search in chat…'}
             value={searchText}
-            onChange={e => setSearchText(e.target.value)}
+            onChange={e => {
+              const next = e.target.value
+              setSearchText(next)
+              setMatchCursor(0)
+              if (next.trim()) setSearchJumpTick(t => t + 1)
+            }}
             onKeyDown={e => {
               if (e.key === 'Enter' && matchedSeqs.length) {
                 e.preventDefault()
                 setMatchCursor(c => c + (e.shiftKey ? -1 : 1))
+                setSearchJumpTick(t => t + 1)
               } else if (e.key === 'Escape') {
                 setSearchText('')
               }
@@ -1233,8 +1272,8 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
           {trimmedSearch && (
             <>
               <small aria-live="polite">{matchedSeqs.length ? `${activeMatchIdx + 1}/${matchedSeqs.length}` : '0/0'}</small>
-              <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '上一条匹配' : 'Previous match'} onClick={() => setMatchCursor(c => c - 1)}>↑</Button>
-              <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '下一条匹配' : 'Next match'} onClick={() => setMatchCursor(c => c + 1)}>↓</Button>
+              <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '上一条匹配' : 'Previous match'} onClick={() => { setMatchCursor(c => c - 1); setSearchJumpTick(t => t + 1) }}>↑</Button>
+              <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '下一条匹配' : 'Next match'} onClick={() => { setMatchCursor(c => c + 1); setSearchJumpTick(t => t + 1) }}>↓</Button>
               <Button size="sm" variant="ghost" title={zh ? '清除搜索' : 'Clear search'} onClick={() => setSearchText('')}>×</Button>
             </>
           )}
@@ -1254,10 +1293,10 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
               <div className="rf-turn-popover-head">
                 <strong>{zh ? `共 ${userTurns.length} 条提问（点击跳转）` : `${userTurns.length} prompts`}</strong>
                 <div className="rf-actions">
-                  <Button size="sm" variant="ghost" onClick={() => { setFollow(false); setNavOpen(false); if (feed.current) feed.current.scrollTop = 0 }}>
+                  <Button size="sm" variant="ghost" onClick={() => { followRef.current = false; setFollow(false); setNavOpen(false); ignoreScrollUntil.current = Date.now() + 260; if (feed.current) feed.current.scrollTop = 0 }}>
                     {zh ? '顶部' : 'Top'}
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={() => { setFollow(true); setNavOpen(false); if (feed.current) feed.current.scrollTop = feed.current.scrollHeight }}>
+                  <Button size="sm" variant="ghost" onClick={jumpToLatest}>
                     {zh ? '最新' : 'Bottom'}
                   </Button>
                 </div>
@@ -1281,7 +1320,13 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
       </div>
     )}
     <div className="rf-history" ref={feed} aria-label={zh ? '会话历史' : 'Message history'} tabIndex={0}
-      onScroll={({ currentTarget: el }) => setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48)}>
+      onLoadCapture={() => { if (followRef.current) pinToBottom(false) }}
+      onScroll={({ currentTarget: el }) => {
+        if (Date.now() < ignoreScrollUntil.current) return
+        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+        followRef.current = atBottom
+        setFollow(atBottom)
+      }}>
       {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
       {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
         {zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.'}</div>}
@@ -1298,7 +1343,7 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
         {view.live && <Markdown text={view.live} idPrefix="rf-live" basePath={view.cwd} sourceNode={view.deviceName} />}
       </article>}
     </div>
-    {!follow && <Button size="sm" className="rf-latest" variant="outline" icon={<Icon name="chevron-down" />} onClick={() => setFollow(true)}>
+    {!follow && <Button size="sm" className="rf-latest" variant="outline" icon={<Icon name="chevron-down" />} onClick={jumpToLatest}>
       {zh ? '回到最新' : 'Jump to latest'}</Button>}
   </div>
 }

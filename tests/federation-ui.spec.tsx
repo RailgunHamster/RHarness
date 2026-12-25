@@ -489,6 +489,42 @@ it('collapses the right collaboration panel by default, supports in-chat search 
   expect(host.querySelector('.rf-history')?.textContent).toContain('第一个问题：修复滚动条')
 })
 
+it('does not yank scroll back to an earlier search match after the user clicks Jump to latest', async () => {
+  let messages = [
+    { seq: 1, role: 'user' as const, text: '历史问题 alpha', at: 1000, turn: 1 },
+    { seq: 2, role: 'assistant' as const, text: '历史回复 alpha', at: 1100, turn: 1 },
+  ]
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?')) {
+      return Response.json({ ...view(first.id), cursor: messages.length, messages })
+    }
+    if (req.method === 'POST') return Response.json({ ok: true })
+    throw new Error(url)
+  })
+  const scrollIntoView = vi.fn()
+  HTMLElement.prototype.scrollIntoView = scrollIntoView
+
+  await mount()
+  await selectSession('Implementation')
+
+  // Search triggers one explicit jump to match #1 and pauses follow
+  await fill('input[aria-label="搜索对话内容"]', 'alpha')
+  expect(scrollIntoView).toHaveBeenCalledTimes(1)
+  expect(button('回到最新')).toBeTruthy()
+
+  // User clicks Jump to latest -> immediately resumes follow & hides button
+  scrollIntoView.mockClear()
+  await click('回到最新')
+  expect(host.querySelector('.rf-latest')).toBeNull()
+
+  // New message arrives matching the old search word -> must NOT yank scroll back via scrollIntoView!
+  messages = [...messages, { seq: 3, role: 'assistant' as const, text: '最新回复 alpha', at: 2000, turn: 1 }]
+  await tick(2100)
+  expect(scrollIntoView).not.toHaveBeenCalled()
+  expect(host.querySelector('.rf-latest')).toBeNull()
+})
+
 it('renders 1:N auditors in native chat panel and multi-track project spaces in Spaces view', async () => {
   const third = { id: 'perf-auditor', title: 'Perf Auditor', cwd: '/work/c', running: false }
   index.sessions.push(third)
