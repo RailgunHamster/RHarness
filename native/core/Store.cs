@@ -477,6 +477,29 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
         });
     }
 
+    /// <summary>
+    /// Updates human-facing thread metadata (label, url, facts, where a null fact removes it by ID); no-op if the thread
+    /// does not exist. Always records a facts object, like the TypeScript store.
+    /// </summary>
+    public void DescribeThread(string key, ThreadDescription patch)
+    {
+        var thread = Threads.Get(key);
+        if (thread is null) return;
+        var meta = JsonTools.Clone(thread.Meta);
+        var facts = meta["facts"] is JsonObject existing ? (JsonObject)existing.DeepClone() : new JsonObject();
+        foreach (var (id, fact) in patch.Facts ?? new Dictionary<string, JsonNode?>())
+        {
+            if (fact is not null) facts[id] = fact.DeepClone();
+            else facts.Remove(id);
+        }
+        if (patch.Label is not null) meta["label"] = patch.Label;
+        if (patch.Url is not null) meta["url"] = patch.Url;
+        meta["facts"] = facts;
+        if (StoreJson.Serialize(meta) == StoreJson.Serialize(thread.Meta)) return;
+        thread.Meta = meta;
+        Threads.Save(thread);
+    }
+
     // Settings
 
     public Settings Settings()
