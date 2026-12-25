@@ -42,6 +42,8 @@ interface DraftConversation {
   cwd?: string
   model?: string
   effort?: string
+  systemPrompt?: string
+  systemPromptSent?: boolean
   createdAt: number
   messages: NativeMessage[]
 }
@@ -253,6 +255,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       cwd: options.cwd,
       model: options.model,
       effort: options.effort,
+      systemPrompt: options.systemPrompt?.trim() || undefined,
       createdAt: Date.now(),
       messages: [],
     })
@@ -276,7 +279,11 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const userMessage: NativeMessage = { seq: nextSeq, role: 'user', text, at: Date.now(), turn: nextTurn, requestId }
     draft.messages.push(userMessage)
 
-    const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
+    const basePayload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
+    const payload = draft.systemPrompt && !draft.systemPromptSent
+      ? `[会话初始角色/规则要求]\n${draft.systemPrompt}\n\n[消息正文]\n${basePayload}`
+      : basePayload
+    if (draft.systemPrompt && !draft.systemPromptSent) draft.systemPromptSent = true
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
     if (draft.nativeId) args.push('--conversation', draft.nativeId)
     if (draft.model) args.push('--model', draft.model)

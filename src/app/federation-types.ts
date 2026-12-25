@@ -206,6 +206,14 @@ export interface NativeCreation {
   effort?: string
   runtime?: RuntimeId
   deviceId?: string
+  /** Codex `thread/start.approvalPolicy` (e.g. untrusted, on-failure, on-request, never). */
+  approvalPolicy?: 'untrusted' | 'on-failure' | 'on-request' | 'never'
+  /** Codex `thread/start.sandbox` (read-only, workspace-write, danger-full-access). */
+  sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access'
+  /** Claude Code `--permission-mode`. */
+  permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'dontAsk' | 'bypassPermissions'
+  /** Optional role/system instructions forwarded to Codex (`developerInstructions`), Claude (`--append-system-prompt`), or Antigravity first turn. */
+  systemPrompt?: string
 }
 
 export interface NativeDeviceInfo {

@@ -43,6 +43,10 @@ const creation = z.object({
   effort: label.optional(),
   runtime: runtimeSchema.optional(),
   deviceId: z.string().trim().min(1).max(128).optional(),
+  approvalPolicy: z.enum(['untrusted', 'on-failure', 'on-request', 'never']).optional(),
+  sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
+  permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']).optional(),
+  systemPrompt: z.string().trim().min(1).max(8000).optional(),
 }).strict()
 const message = z.object({
   id: sessionRefSchema,
@@ -345,9 +349,15 @@ export class Federation {
       ...(opts.provider ? { provider: opts.provider } : {}),
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.effort ? { effort: opts.effort } : {}),
+      ...(opts.approvalPolicy ? { approvalPolicy: opts.approvalPolicy } : {}),
+      ...(opts.sandbox ? { sandbox: opts.sandbox } : {}),
+      ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
+      ...(opts.systemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
     }
     if (deviceId === self.deviceId || !this.peers) {
-      return this.registry!.create(runtime, cleanOpts)
+      const created = await this.registry!.create(runtime, cleanOpts)
+      this.localIndexCache = undefined
+      return created
     }
     const peer = this.peers.members().find(m => m.deviceId === deviceId)
     if (!peer) throw new Error('目标设备不存在或未配对')
@@ -359,6 +369,7 @@ export class Federation {
       undefined,
       ep => this.workingEndpoints.set(peer.deviceId, ep),
     )
+    this.peerIndexCache.delete(peer.deviceId)
     const decoded = decodeSessionRef(created.id, peer.deviceId, runtime)
     return { id: encodeSessionRef(peer.deviceId, runtime, decoded?.nativeSessionId ?? created.id) }
   }

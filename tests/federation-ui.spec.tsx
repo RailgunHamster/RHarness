@@ -384,3 +384,54 @@ it('supports flexible rework budgets (>5, unlimited, time limit, stop condition)
   await act(async () => { consultBtn.click() })
   expect(bodies('space-action')).toEqual([{ spaceId: 'space-1', action: 'consult_role', sessionRef: second.id }])
 })
+
+it('shows exact per-Harness creation details (Codex approval/sandbox/instructions) and supports inline session creation in New Space', async () => {
+  index = {
+    url: 'http://localhost:3080',
+    localDeviceId: 'dev1',
+    devices: [{ deviceId: 'dev1', deviceName: 'RailgunHamster', online: true, local: true }],
+    runtimes: [
+      {
+        runtime: 'dsh', label: 'DSH', available: true, deviceId: 'dev1', deviceName: 'RailgunHamster', sessionCount: 1,
+        capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+      },
+      {
+        runtime: 'codex', label: 'Codex', available: true, deviceId: 'dev1', deviceName: 'RailgunHamster', sessionCount: 1,
+        capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+      },
+    ],
+    sessions: [first],
+    bindings: [],
+    spaces: [],
+  }
+  await mount()
+  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
+  await act(async () => { spacesTab.click() })
+  await click('新建协作空间')
+
+  // Click inline "+ 新建" beside Executor inside CreateSpaceModal
+  const inlineNewBtn = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(b => b.textContent?.includes('＋ 新建'))!
+  await act(async () => { inlineNewBtn.click() })
+
+  const dialogs = [...document.querySelectorAll('[role=dialog]')]
+  const createDialog = dialogs.at(-1)!
+  const runtimeSelect = createDialog.querySelector<HTMLSelectElement>('select')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(runtimeSelect), 'value')!.set!.call(runtimeSelect, 'codex')
+    runtimeSelect.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(createDialog.textContent).toContain('codex app-server JSON-RPC (thread/start)')
+  expect(createDialog.textContent).toContain('创建参数透明确认')
+
+  await fill('select[aria-label="codex-approval-policy"]', 'on-request')
+  await fill('select[aria-label="codex-sandbox"]', 'workspace-write')
+  await fill('textarea[aria-label="session-system-prompt"]', '只修改前端组件')
+  await click('创建会话')
+
+  expect(bodies('create').at(-1)).toMatchObject({
+    runtime: 'codex',
+    approvalPolicy: 'on-request',
+    sandbox: 'workspace-write',
+    systemPrompt: '只修改前端组件',
+  })
+})

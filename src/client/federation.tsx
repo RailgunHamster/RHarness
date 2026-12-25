@@ -35,6 +35,56 @@ const RUNTIME_LABELS: Record<RuntimeId, string> = {
   chatgpt: 'ChatGPT',
 }
 
+const RUNTIME_CREATION_SPECS: Record<RuntimeId, {
+  protocol: string
+  zhSummary: string
+  enSummary: string
+  zhDefaults: string
+  enDefaults: string
+  canCreate: boolean
+}> = {
+  dsh: {
+    protocol: 'DSH Native Session Bridge (POST /create)',
+    zhSummary: '立即在本机 DSH 创建真实主会话，可在 DSH 网页端同步打开和继续对话。',
+    enSummary: 'Creates a real DSH main session immediately; openable in DSH Web.',
+    zhDefaults: '未指定的项继承本机 DSH 当前默认工作区、已启用插件/工具、记忆与权限策略。',
+    enDefaults: 'Unspecified fields inherit local DSH workspace, enabled plugins/tools, and policies.',
+    canCreate: true,
+  },
+  codex: {
+    protocol: 'codex app-server JSON-RPC (thread/start)',
+    zhSummary: '立即调用本地 codex app-server 创建真实线程，生成 codex://threads/<id> 深度链接。',
+    enSummary: 'Calls codex app-server thread/start immediately and yields a codex:// deep link.',
+    zhDefaults: '未显式选择的审批策略、沙箱与模型会沿用目标机 ~/.codex/config.toml 默认值。',
+    enDefaults: 'Unspecified approval policy, sandbox, and model inherit ~/.codex/config.toml defaults.',
+    canCreate: true,
+  },
+  antigravity: {
+    protocol: 'Antigravity CLI (agy --input-format stream-json)',
+    zhSummary: '以草稿会话登记，首次发消息时按此处目录、模型与强度启动 agy CLI 并绑定 conversation_id。',
+    enSummary: 'Registers a session draft; first message spawns agy CLI with these exact flags and binds its conversation_id.',
+    zhDefaults: '未指定模型/强度时使用本机 agy CLI 默认设置；之后可在 agy agentview 查看。',
+    enDefaults: 'Unspecified model/effort uses local agy CLI defaults; visible later in agy agentview.',
+    canCreate: true,
+  },
+  claude: {
+    protocol: 'Claude Code CLI (claude -p --output-format stream-json)',
+    zhSummary: '分配独立会话 UUID，发送消息时按指定工作目录、模型、权限模式与系统指令执行 --resume 续聊。',
+    enSummary: 'Allocates a dedicated session UUID; runs claude -p --resume with the chosen flags.',
+    zhDefaults: '未指定权限模式或模型时沿用目标机 Claude Code CLI 本地配置。',
+    enDefaults: 'Unspecified permission mode or model inherits local Claude Code CLI settings.',
+    canCreate: true,
+  },
+  chatgpt: {
+    protocol: 'ChatGPT Workspace Agents API (trigger only)',
+    zhSummary: 'ChatGPT 官方 API 不支持直接新建空白个人会话，请先在 ChatGPT 后台创建 Workspace Agent 并在「智能体与连接」页登记。',
+    enSummary: 'ChatGPT Workspace Agents API does not create blank chats; register an existing Workspace Agent in Agents & Runtimes.',
+    zhDefaults: '仅关联已存在的 Workspace Agent，不以普通 Completion API 冒充个人网页对话。',
+    enDefaults: 'Only links existing Workspace Agents; never fakes personal web chats.',
+    canCreate: false,
+  },
+}
+
 const ROLE_LABELS: Record<AgentRole, [string, string]> = {
   executor: ['执行者', 'Executor'],
   auditor: ['审计员', 'Auditor'],
@@ -249,22 +299,50 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
   return result.path === path ? { ...result, stale: paused || result.epoch !== refresh } : { path, stale: true }
 }
 
-function CreateSession({ index, zh, close, created }: { index?: NativeIndex; zh: boolean; close: () => void; created: (id: string) => void }) {
+function CreateSession({
+  index,
+  zh,
+  close,
+  created,
+  initialCwd,
+  initialTitle,
+  initialDeviceId,
+  initialRole,
+  onOpenAgents,
+}: {
+  index?: NativeIndex
+  zh: boolean
+  close: () => void
+  created: (id: string, meta?: { title: string; runtime: RuntimeId; deviceId?: string; deviceName?: string; cwd?: string; model?: string }) => void
+  initialCwd?: string
+  initialTitle?: string
+  initialDeviceId?: string
+  initialRole?: AgentRole
+  onOpenAgents?: () => void
+}) {
   const devices = index?.devices?.filter(d => d.online) ?? []
-  const [deviceId, setDeviceId] = useState(index?.localDeviceId ?? '')
+  const [deviceId, setDeviceId] = useState(initialDeviceId || index?.localDeviceId || '')
   const [runtime, setRuntime] = useState<RuntimeId>('dsh')
   const modelQuery = deviceId || runtime !== 'dsh'
     ? `models?${new URLSearchParams({ ...(deviceId ? { deviceId } : {}), runtime }).toString()}`
     : 'models'
   const { data, error: modelError } = useSnapshot<Models>(modelQuery)
-  const [title, setTitle] = useState(''), [cwd, setCwd] = useState('')
+  const [title, setTitle] = useState(initialTitle ?? '')
+  const [cwd, setCwd] = useState(initialCwd ?? '')
   const [choice, setChoice] = useState(''), [effort, setEffort] = useState('')
+  const [approvalPolicy, setApprovalPolicy] = useState<NonNullable<NativeCreation['approvalPolicy']> | ''>('')
+  const [sandbox, setSandbox] = useState<NonNullable<NativeCreation['sandbox']> | ''>('')
+  const [permissionMode, setPermissionMode] = useState<NonNullable<NativeCreation['permissionMode']> | ''>('')
+  const [systemPrompt, setSystemPrompt] = useState('')
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const selected = choice ? data?.models[Number(choice)] : undefined
   const defaults = zh ? '跟随默认设置' : 'Use runtime defaults'
+  const spec = RUNTIME_CREATION_SPECS[runtime]
+  const currentDevice = devices.find(d => d.deviceId === deviceId) ?? devices.find(d => d.local)
+  const runtimeStatus = index?.runtimes?.find(r => r.runtime === runtime && (!deviceId || r.deviceId === deviceId))
 
   async function create() {
-    if (busy) return
+    if (busy || !spec.canCreate) return
     setBusy(true); setError('')
     try {
       const payload: NativeCreation = {
@@ -275,13 +353,24 @@ function CreateSession({ index, zh, close, created }: { index?: NativeIndex; zh:
         effort: effort || undefined,
         ...(deviceId ? { deviceId } : {}),
         ...(runtime !== 'dsh' || index?.runtimes?.length ? { runtime } : {}),
+        ...(runtime === 'codex' && approvalPolicy ? { approvalPolicy } : {}),
+        ...(runtime === 'codex' && sandbox ? { sandbox } : {}),
+        ...(runtime === 'claude' && permissionMode ? { permissionMode } : {}),
+        ...(runtime !== 'dsh' && systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
       }
       const { id } = await standaloneFetch<{ id: string }>(api + 'create', 'POST', payload, AbortSignal.timeout(30000))
-      created(id)
+      created(id, {
+        title: title.trim() || `${RUNTIME_LABELS[runtime]} · ${id.slice(-8)}`,
+        runtime,
+        deviceId: currentDevice?.deviceId || deviceId || undefined,
+        deviceName: currentDevice?.deviceName,
+        cwd: cwd.trim() || undefined,
+        model: selected?.id,
+      })
     } catch (e) { setError(errorText(e)); setBusy(false) }
   }
 
-  return <Modal open title={zh ? '新建原生会话' : 'New native session'} closeLabel={zh ? '关闭' : 'Close'}
+  return <Modal open title={zh ? `新建原生会话${initialRole ? `（${ROLE_LABELS[initialRole][0]}）` : ''}` : `New native session${initialRole ? ` (${ROLE_LABELS[initialRole][1]})` : ''}`} closeLabel={zh ? '关闭' : 'Close'}
     onClose={() => { if (!busy) close() }} className="rf-dialog">
     <form className="rf-form" onSubmit={e => { e.preventDefault(); void create() }}>
       {devices.length > 1 && <label>{zh ? '目标设备' : 'Device'}
@@ -289,7 +378,7 @@ function CreateSession({ index, zh, close, created }: { index?: NativeIndex; zh:
           {devices.map(d => <option key={d.deviceId} value={d.deviceId}>{d.deviceName}{d.local ? (zh ? '（本机）' : ' (Local)') : ''}</option>)}
         </select>
       </label>}
-      {!!index?.runtimes?.length && <label>{zh ? '智能体平台' : 'Runtime'}
+      {!!index?.runtimes?.length && <label>{zh ? '智能体平台 (Harness)' : 'Runtime'}
         <select value={runtime} onChange={e => { setRuntime(e.target.value as RuntimeId); setChoice(''); setEffort('') }}>
           {(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => {
             const st = index.runtimes?.find(r => r.runtime === rt && (!deviceId || r.deviceId === deviceId))
@@ -297,39 +386,137 @@ function CreateSession({ index, zh, close, created }: { index?: NativeIndex; zh:
           })}
         </select>
       </label>}
-      <label>{zh ? '标题（可选）' : 'Title (optional)'}<Input value={title} onChange={e => setTitle(e.target.value)} /></label>
-      <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}
-        <DirectoryInput
-          value={cwd}
-          onChange={setCwd}
-          placeholder={defaults}
-          zh={zh}
-          deviceId={deviceId || index?.localDeviceId}
-          devices={index?.devices}
-          onDeviceChange={nextDev => { setDeviceId(nextDev); setChoice(''); setEffort('') }}
-        />
-      </label>
-      <label>{zh ? '模型' : 'Model'}<select value={choice} onChange={e => { setChoice(e.target.value); setEffort('') }}>
-        <option value="">{defaults}</option>
-        {data?.models.map((model, i) => <option key={i} value={i}>{model.name || model.id} · {model.provider}</option>)}
-      </select></label>
-      {!!selected?.efforts.length && <label>{zh ? '推理强度' : 'Reasoning effort'}<select value={effort} onChange={e => setEffort(e.target.value)}>
-        <option value="">{defaults}</option>{selected.efforts.map(value => <option key={value}>{value}</option>)}
-      </select></label>}
-      {modelError && <p role="alert">{zh ? '模型列表不可用，可使用默认设置。' : 'Model list unavailable. Defaults are still available.'} {modelError}</p>}
-      {error && <p role="alert">{error}</p>}
-      <Button type="submit" variant="primary" disabled={busy}>{busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '创建会话' : 'Create session')}</Button>
+      <div className="rf-role-hint">
+        <strong>{spec.protocol}</strong>
+        <div>{zh ? spec.zhSummary : spec.enSummary}</div>
+        <div>{zh ? spec.zhDefaults : spec.enDefaults}</div>
+        {runtimeStatus && !runtimeStatus.available && <div style={{ color: 'var(--dsw-alias-state-error-primary)' }}>{zh ? `当前状态：未连接（${runtimeStatus.detail ?? '不可用'}）` : `Offline: ${runtimeStatus.detail ?? 'unavailable'}`}</div>}
+      </div>
+      {!spec.canCreate ? (
+        <div className="rf-row">
+          {onOpenAgents && <Button variant="primary" onClick={() => { close(); onOpenAgents() }}>{zh ? '前往「智能体与连接」登记 ChatGPT 代理' : 'Go to Agents & Runtimes'}</Button>}
+          <Button onClick={close}>{zh ? '关闭' : 'Close'}</Button>
+        </div>
+      ) : <>
+        <label>{zh ? '标题（可选）' : 'Title (optional)'}<Input value={title} onChange={e => setTitle(e.target.value)} /></label>
+        <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}
+          <DirectoryInput
+            value={cwd}
+            onChange={setCwd}
+            placeholder={defaults}
+            zh={zh}
+            deviceId={deviceId || index?.localDeviceId}
+            devices={index?.devices}
+            onDeviceChange={nextDev => { setDeviceId(nextDev); setChoice(''); setEffort('') }}
+          />
+        </label>
+        <label>{zh ? '模型' : 'Model'}<select value={choice} onChange={e => { setChoice(e.target.value); setEffort('') }}>
+          <option value="">{defaults}</option>
+          {data?.models.map((model, i) => <option key={i} value={i}>{model.name || model.id} · {model.provider}</option>)}
+        </select></label>
+        {!!selected?.efforts.length && <label>{zh ? '推理强度' : 'Reasoning effort'}<select value={effort} onChange={e => setEffort(e.target.value)}>
+          <option value="">{defaults}</option>{selected.efforts.map(value => <option key={value}>{value}</option>)}
+        </select></label>}
+
+        {runtime === 'codex' && (
+          <div className="rf-limits-grid">
+            <label>{zh ? 'Codex 审批策略 (approvalPolicy)' : 'Codex approvalPolicy'}
+              <select aria-label="codex-approval-policy" value={approvalPolicy} onChange={e => setApprovalPolicy(e.target.value as typeof approvalPolicy)}>
+                <option value="">{zh ? '沿用 ~/.codex/config.toml 默认' : 'Inherit ~/.codex/config.toml'}</option>
+                <option value="on-request">on-request（按需确认）</option>
+                <option value="on-failure">on-failure（失败时确认）</option>
+                <option value="untrusted">untrusted（非信任命令确认）</option>
+                <option value="never">never（全自动不询问）</option>
+              </select>
+            </label>
+            <label>{zh ? 'Codex 沙箱权限 (sandbox)' : 'Codex sandbox'}
+              <select aria-label="codex-sandbox" value={sandbox} onChange={e => setSandbox(e.target.value as typeof sandbox)}>
+                <option value="">{zh ? '沿用 Codex 默认沙箱' : 'Inherit Codex default'}</option>
+                <option value="read-only">read-only（只读）</option>
+                <option value="workspace-write">workspace-write（工作区可写）</option>
+                <option value="danger-full-access">danger-full-access（完全访问）</option>
+              </select>
+            </label>
+          </div>
+        )}
+
+        {runtime === 'claude' && (
+          <label>{zh ? 'Claude Code 权限模式 (--permission-mode)' : 'Claude permissionMode'}
+            <select aria-label="claude-permission-mode" value={permissionMode} onChange={e => setPermissionMode(e.target.value as typeof permissionMode)}>
+              <option value="">{zh ? '沿用本机 Claude Code 默认' : 'Inherit local default'}</option>
+              <option value="default">default（标准交互）</option>
+              <option value="acceptEdits">acceptEdits（自动允许文件编辑）</option>
+              <option value="plan">plan（只读规划模式）</option>
+              <option value="dontAsk">dontAsk（无询问自动拒绝未授权）</option>
+              <option value="bypassPermissions">bypassPermissions（跳过权限检查）</option>
+            </select>
+          </label>
+        )}
+
+        {(runtime === 'codex' || runtime === 'claude' || runtime === 'antigravity') && (
+          <label>{zh ? '附加角色 / 系统指令（可选，直传底层 Harness）' : 'Additional role / system instructions (optional)'}
+            <textarea
+              rows={2}
+              aria-label="session-system-prompt"
+              value={systemPrompt}
+              placeholder={runtime === 'codex'
+                ? (zh ? '作为 developerInstructions 写入 thread/start…' : 'Passed as developerInstructions to thread/start…')
+                : runtime === 'claude'
+                  ? (zh ? '作为 --append-system-prompt 传入 Claude Code…' : 'Passed as --append-system-prompt…')
+                  : (zh ? '首轮发送消息时自动前置注入角色要求…' : 'Prepended on first turn…')}
+              onChange={e => setSystemPrompt(e.target.value)}
+            />
+          </label>
+        )}
+
+        <div className="rf-create-spec">
+          <strong>{zh ? '创建参数透明确认' : 'Exact creation parameters'}</strong>
+          <dl className="rf-create-spec-grid">
+            <dt>{zh ? '目标节点 / 平台' : 'Target'}</dt>
+            <dd>{`${currentDevice?.deviceName || (zh ? '本机' : 'Local')} · ${RUNTIME_LABELS[runtime]} (${spec.protocol})`}</dd>
+            <dt>{zh ? '工作目录' : 'CWD'}</dt>
+            <dd>{cwd.trim() || (zh ? '跟随该平台默认目录' : 'Runtime default')}</dd>
+            <dt>{zh ? '模型 / 强度' : 'Model'}</dt>
+            <dd>{selected ? `${selected.provider}/${selected.id}${effort ? ` · effort=${effort}` : ''}` : (zh ? '跟随该平台默认模型' : 'Runtime default')}</dd>
+            {runtime === 'codex' && <>
+              <dt>{zh ? '审批 / 沙箱' : 'Policy'}</dt>
+              <dd>{`approval=${approvalPolicy || 'config.toml 默认'} · sandbox=${sandbox || 'config.toml 默认'}`}</dd>
+            </>}
+            {runtime === 'claude' && <>
+              <dt>{zh ? '权限模式' : 'Permission'}</dt>
+              <dd>{permissionMode || 'CLI 默认'}</dd>
+            </>}
+            {runtime !== 'dsh' && systemPrompt.trim() && <>
+              <dt>{zh ? '附加指令' : 'Instructions'}</dt>
+              <dd>{systemPrompt.trim().slice(0, 120)}{systemPrompt.trim().length > 120 ? '…' : ''}</dd>
+            </>}
+          </dl>
+        </div>
+
+        {modelError && <p role="alert">{zh ? '模型列表不可用，可使用默认设置。' : 'Model list unavailable. Defaults are still available.'} {modelError}</p>}
+        {error && <p role="alert">{error}</p>}
+        <Button type="submit" variant="primary" disabled={busy}>{busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '创建会话' : 'Create session')}</Button>
+      </>}
     </form>
   </Modal>
 }
 
-function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; zh: boolean; close: () => void; created: (spaceId: string) => void }) {
+function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
+  index: NativeIndex
+  zh: boolean
+  close: () => void
+  created: (spaceId: string) => void
+  reload: () => void
+  onOpenAgents?: () => void
+}) {
   const [name, setName] = useState('')
   const [goal, setGoal] = useState('')
   const [cwd, setCwd] = useState('')
   const [executor, setExecutor] = useState('')
   const [auditor, setAuditor] = useState('')
   const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>([])
+  const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
+  const [creatingFor, setCreatingFor] = useState<{ kind: 'executor' | 'auditor' | 'extra'; index?: number; role: AgentRole } | null>(null)
   const [criteriaText, setCriteriaText] = useState('')
   const [autoReview, setAutoReview] = useState(true)
   const [limits, setLimits] = useState<ReworkLimitsValue>({
@@ -342,9 +529,36 @@ function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; z
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
+  const allSessions = (() => {
+    const map = new Map<string, NativeSession>()
+    for (const s of [...createdLocally, ...index.sessions]) if (!map.has(s.id)) map.set(s.id, s)
+    return [...map.values()]
+  })()
   const optionLabel = (s: NativeSession) =>
     `${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}${s.model ? ` (${s.model})` : ''}`
-  const execDeviceId = index.sessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
+  const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
+
+  const handleCreatedInline = (newId: string, meta?: { title: string; runtime: RuntimeId; deviceId?: string; deviceName?: string; cwd?: string; model?: string }) => {
+    const synthetic: NativeSession = {
+      id: newId,
+      title: meta?.title || newId,
+      runtime: meta?.runtime ?? 'dsh',
+      deviceId: meta?.deviceId,
+      deviceName: meta?.deviceName,
+      cwd: meta?.cwd,
+      model: meta?.model,
+      running: false,
+    }
+    setCreatedLocally(prev => [synthetic, ...prev.filter(x => x.id !== newId)])
+    if (creatingFor?.kind === 'executor') setExecutor(newId)
+    else if (creatingFor?.kind === 'auditor') setAuditor(newId)
+    else if (creatingFor?.kind === 'extra' && creatingFor.index !== undefined) {
+      const targetIdx = creatingFor.index
+      setExtras(list => list.map((x, i) => i === targetIdx ? { ...x, sessionRef: newId } : x))
+    }
+    setCreatingFor(null)
+    reload()
+  }
 
   async function submit() {
     if (busy || !name.trim() || !goal.trim() || !executor) return
@@ -377,60 +591,88 @@ function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; z
     } catch (e) { setError(errorText(e)); setBusy(false) }
   }
 
-  return <Modal open title={zh ? '新建协作空间' : 'New collaboration space'} closeLabel={zh ? '关闭' : 'Close'}
-    onClose={() => { if (!busy) close() }} className="rf-dialog">
-    <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
-      <label>{zh ? '空间名称' : 'Space name'}<Input required placeholder={zh ? '例如：RHarness 前端重构' : 'Example: Frontend redesign'} value={name} onChange={e => setName(e.target.value)} /></label>
-      <label>{zh ? '任务目标' : 'Goal'}<textarea required rows={3} placeholder={zh ? '描述本次需要交付的完整目标' : 'Describe the full deliverable'} value={goal} onChange={e => setGoal(e.target.value)} /></label>
-      <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}
-        <DirectoryInput
-          value={cwd}
-          onChange={setCwd}
-          placeholder="D:\git\..."
-          zh={zh}
-          deviceId={execDeviceId}
-          devices={index.devices}
-        />
-      </label>
-      <label>{zh ? '执行者（任意设备与平台的真实会话）' : 'Executor session'}
-        <select required value={executor} onChange={e => setExecutor(e.target.value)}>
-          <option value="">{zh ? '选择执行会话' : 'Select executor session'}</option>
-          {index.sessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-        </select>
-      </label>
-      <label>{zh ? '独立审计员（可选，交付时自动验收）' : 'Independent auditor (optional)'}
-        <select value={auditor} onChange={e => setAuditor(e.target.value)}>
-          <option value="">{zh ? '暂不绑定审计员' : 'None'}</option>
-          {index.sessions.filter(s => s.id !== executor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-        </select>
-      </label>
-      {extras.map((item, idx) => <div key={idx} className="rf-form" style={{ gap: 4 }}>
-        <div className="rf-row">
-          <select value={item.role} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: e.target.value as AgentRole } : x))}>
-            {(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
-          </select>
-          <select value={item.sessionRef} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
-            <option value="">{zh ? '选择会话' : 'Select session'}</option>
-            {index.sessions.filter(s => s.id !== executor && s.id !== auditor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-          </select>
-          <Button size="sm" onClick={() => setExtras(list => list.filter((_, i) => i !== idx))}>{zh ? '移除' : 'Remove'}</Button>
-        </div>
-        <small>{ROLE_DESCRIPTIONS[item.role][zh ? 0 : 1]}</small>
-      </div>)}
-      <Button size="sm" variant="outline" onClick={() => setExtras(list => [...list, { sessionRef: '', role: 'designer' }])}>
-        {zh ? '＋ 添加其他角色（设计师 / 顾问 / 协调员 / 助理）' : '+ Add participant role'}
-      </Button>
-      <label>{zh ? '初始验收标准（每行一条，可随时增删或由审计员通过 MCP 更新）' : 'Acceptance criteria (one per line)'}
-        <textarea rows={3} placeholder={zh ? '核对测试全部通过\n保留已有配置与历史数据' : 'All tests pass\nPreserve existing data'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
-      </label>
-      <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Automatic review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
-      {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
-      {error && <p role="alert">{error}</p>}
-      <Button type="submit" variant="primary" disabled={busy || !name.trim() || !goal.trim() || !executor}>
-        {busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '开始协作' : 'Create space')}
-      </Button>
-    </form>
-  </Modal>
+  return <>
+    <Modal open title={zh ? '新建协作空间' : 'New collaboration space'} closeLabel={zh ? '关闭' : 'Close'}
+      onClose={() => { if (!busy) close() }} className="rf-dialog">
+      <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
+        <label>{zh ? '空间名称' : 'Space name'}<Input required placeholder={zh ? '例如：RHarness 前端重构' : 'Example: Frontend redesign'} value={name} onChange={e => setName(e.target.value)} /></label>
+        <label>{zh ? '任务目标' : 'Goal'}<textarea required rows={3} placeholder={zh ? '描述本次需要交付的完整目标' : 'Describe the full deliverable'} value={goal} onChange={e => setGoal(e.target.value)} /></label>
+        <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}
+          <DirectoryInput
+            value={cwd}
+            onChange={setCwd}
+            placeholder="D:\git\..."
+            zh={zh}
+            deviceId={execDeviceId}
+            devices={index.devices}
+          />
+        </label>
+        <label>{zh ? '执行者（选择已有会话，或直接新建）' : 'Executor session'}
+          <div className="rf-select-with-new">
+            <select required value={executor} onChange={e => setExecutor(e.target.value)}>
+              <option value="">{zh ? '选择执行会话' : 'Select executor session'}</option>
+              {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+            </select>
+            <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'executor', role: 'executor' })}>
+              {zh ? '＋ 新建' : '+ New'}
+            </Button>
+          </div>
+        </label>
+        <label>{zh ? '独立审计员（可选，交付时自动验收）' : 'Independent auditor (optional)'}
+          <div className="rf-select-with-new">
+            <select value={auditor} onChange={e => setAuditor(e.target.value)}>
+              <option value="">{zh ? '暂不绑定审计员' : 'None'}</option>
+              {allSessions.filter(s => s.id !== executor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+            </select>
+            <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'auditor', role: 'auditor' })}>
+              {zh ? '＋ 新建' : '+ New'}
+            </Button>
+          </div>
+        </label>
+        {extras.map((item, idx) => <div key={idx} className="rf-form" style={{ gap: 4 }}>
+          <div className="rf-row">
+            <select value={item.role} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: e.target.value as AgentRole } : x))}>
+              {(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
+            </select>
+            <select value={item.sessionRef} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
+              <option value="">{zh ? '选择会话' : 'Select session'}</option>
+              {allSessions.filter(s => s.id !== executor && s.id !== auditor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+            </select>
+            <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'extra', index: idx, role: item.role })}>
+              {zh ? '＋ 新建' : '+ New'}
+            </Button>
+            <Button size="sm" onClick={() => setExtras(list => list.filter((_, i) => i !== idx))}>{zh ? '移除' : 'Remove'}</Button>
+          </div>
+          <small>{ROLE_DESCRIPTIONS[item.role][zh ? 0 : 1]}</small>
+        </div>)}
+        <Button size="sm" variant="outline" onClick={() => setExtras(list => [...list, { sessionRef: '', role: 'designer' }])}>
+          {zh ? '＋ 添加其他角色（设计师 / 顾问 / 协调员 / 助理）' : '+ Add participant role'}
+        </Button>
+        <label>{zh ? '初始验收标准（每行一条，可随时增删或由审计员通过 MCP 更新）' : 'Acceptance criteria (one per line)'}
+          <textarea rows={3} placeholder={zh ? '核对测试全部通过\n保留已有配置与历史数据' : 'All tests pass\nPreserve existing data'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
+        </label>
+        <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Automatic review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
+        {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
+        {error && <p role="alert">{error}</p>}
+        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !goal.trim() || !executor}>
+          {busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '开始协作' : 'Create space')}
+        </Button>
+      </form>
+    </Modal>
+    {creatingFor && (
+      <CreateSession
+        index={index}
+        zh={zh}
+        initialCwd={cwd}
+        initialDeviceId={execDeviceId}
+        initialRole={creatingFor.role}
+        initialTitle={name.trim() ? `${name.trim()} · ${ROLE_LABELS[creatingFor.role][zh ? 0 : 1]}` : ''}
+        close={() => setCreatingFor(null)}
+        created={handleCreatedInline}
+        onOpenAgents={onOpenAgents}
+      />
+    )}
+  </>
 }
 
 function nativeSessionIdOf(s: { id: string; nativeSessionId?: string }): string {
@@ -509,11 +751,13 @@ function Decision({ binding, zh, disabled, post }: { binding: AuditState; zh: bo
   </div>
 }
 
-function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, post }: {
-  id: string; index: NativeIndex; lang: Lang; disabled: boolean; idle: boolean; open: (id: string) => void; openSpace: (spaceId: string) => void; post: Post
+function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgents, reload, post }: {
+  id: string; index: NativeIndex; lang: Lang; disabled: boolean; idle: boolean; open: (id: string) => void; openSpace: (spaceId: string) => void; openAgents?: () => void; reload?: () => void; post: Post
 }) {
   const zh = lang === 'zh'
   const [auditor, setAuditor] = useState(''), [prompt, setPrompt] = useState('')
+  const [creatingAuditor, setCreatingAuditor] = useState(false)
+  const [createdAuditors, setCreatedAuditors] = useState<NativeSession[]>([])
   const [auto, setAuto] = useState(false)
   const [limits, setLimits] = useState<ReworkLimitsValue>({
     maxReworks: 2,
@@ -525,50 +769,92 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, post }: 
   const [confirm, setConfirm] = useState(false), [editing, setEditing] = useState('')
   const binding = index.bindings.find(b => b.executor === id || b.auditor === id)
   const linkedSpace = index.spaces?.find(s => s.participants.some(p => p.sessionRef === id))
+  const currentSession = index.sessions.find(s => s.id === id)
 
   if (!binding || (binding.executor === id && editing === binding.auditor)) {
     const occupied = new Set(index.bindings.flatMap(b => [b.executor, b.auditor]))
-    const options = index.sessions.filter(s => s.id !== id && !occupied.has(s.id))
+    const mergedSessions = (() => {
+      const m = new Map<string, NativeSession>()
+      for (const s of [...createdAuditors, ...index.sessions]) if (!m.has(s.id)) m.set(s.id, s)
+      return [...m.values()]
+    })()
+    const options = mergedSessions.filter(s => s.id !== id && !occupied.has(s.id))
     const target = binding?.auditor ?? options.find(s => s.id === auditor)?.id
     const autoLabel = zh ? '自动审计与返工' : 'Automatic review & rework'
-    return <form className="rf-form" onSubmit={async e => {
-      e.preventDefault()
-      const payload: AuditConfig = {
-        executor: id,
-        auditor: target!,
-        prompt: prompt.trim(),
-        auto,
-        maxReworks: auto ? limits.maxReworks : 0,
-        ...(auto && limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
-        ...(auto && limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
-        ...(auto && limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
-        ...(auto && limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
-      }
-      if (target && !disabled && await post('bind', payload)) setEditing('')
-    }}>
-      {linkedSpace && <div className="rf-peer">
-        <small>{zh ? '所属协作空间' : 'Space'}</small>
-        <strong>{linkedSpace.name}</strong>
-        <Button size="sm" variant="outline" onClick={() => openSpace(linkedSpace.id)}>{zh ? '打开协作空间' : 'Open space'}</Button>
-      </div>}
-      {binding ? <p>{zh ? '保存后将作废上次审计结论。' : 'Saving will invalidate the previous review.'}</p> : <>
-        <p>{zh ? '当前会话负责执行。可跨平台、跨设备选择另一个主会话作为独立审计员。' : 'This session does the work. Choose another main session across any runtime or device as auditor.'}</p>
-        <label>{zh ? '审计员' : 'Auditor'}<select value={target ?? ''} onChange={e => setAuditor(e.target.value)}>
-          <option value="">{zh ? '选择会话' : 'Choose a session'}</option>
-          {options.map(s => <option key={s.id} value={s.id}>{`${s.runtime ? RUNTIME_LABELS[s.runtime] + ' · ' : ''}${nameOf(s)} · ${s.id.slice(-6)}`}</option>)}
-        </select></label>
-        {!options.length && <p>{zh ? '暂无其他未绑定的会话。请先新建一个会话。' : 'No other unbound session. Create another session first.'}</p>}
-      </>}
-      <label>{zh ? '补充审核要求' : 'Extra review criteria'}<textarea rows={4} placeholder={zh ? '例如：核对测试结果与回滚步骤' : 'Example: check tests and rollback steps'}
-        value={prompt} onChange={e => setPrompt(e.target.value)} /></label>
-      <p>{zh ? '送审会把本轮用户原文（含中途引导）、交付答复和审核要求发往所选会话及其模型服务。' : 'Review shares this turn’s user messages, delivery and criteria with the selected session and its model provider.'}</p>
-      <div className="rf-row"><strong>{autoLabel}</strong><Switch label={autoLabel} checked={auto} onChange={setAuto} /></div>
-      <p>{auto ? (zh ? '执行者在交付末尾单独写一行 [RH:DELIVER]（或调用 MCP rh_submit_delivery）才会触发审计。' : 'Only a final line of [RH:DELIVER] triggers review, not ordinary chat.')
-        : (zh ? '仅手动提交验收，不自动返工。' : 'Submit for review manually. No automatic rework.')}</p>
-      {auto && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
-      <Button variant="primary" type="submit" disabled={!target || disabled}>{binding ? (zh ? '保存设置' : 'Save changes') : (zh ? '绑定审计员' : 'Bind auditor')}</Button>
-      {binding && <Button onClick={() => setEditing('')}>{zh ? '取消' : 'Cancel'}</Button>}
-    </form>
+    return <>
+      <form className="rf-form" onSubmit={async e => {
+        e.preventDefault()
+        const payload: AuditConfig = {
+          executor: id,
+          auditor: target!,
+          prompt: prompt.trim(),
+          auto,
+          maxReworks: auto ? limits.maxReworks : 0,
+          ...(auto && limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
+          ...(auto && limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
+          ...(auto && limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
+          ...(auto && limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
+        }
+        if (target && !disabled && await post('bind', payload)) setEditing('')
+      }}>
+        {linkedSpace && <div className="rf-peer">
+          <small>{zh ? '所属协作空间' : 'Space'}</small>
+          <strong>{linkedSpace.name}</strong>
+          <Button size="sm" variant="outline" onClick={() => openSpace(linkedSpace.id)}>{zh ? '打开协作空间' : 'Open space'}</Button>
+        </div>}
+        {binding ? <p>{zh ? '保存后将作废上次审计结论。' : 'Saving will invalidate the previous review.'}</p> : <>
+          <p>{zh ? '当前会话负责执行。可跨平台、跨设备选择或直接新建一个主会话作为独立审计员。' : 'This session does the work. Choose or create another main session across any runtime or device as auditor.'}</p>
+          <label>{zh ? '审计员' : 'Auditor'}
+            <div className="rf-select-with-new">
+              <select value={target ?? ''} onChange={e => setAuditor(e.target.value)}>
+                <option value="">{zh ? '选择会话' : 'Choose a session'}</option>
+                {options.map(s => <option key={s.id} value={s.id}>{`${s.runtime ? RUNTIME_LABELS[s.runtime] + ' · ' : ''}${nameOf(s)} · ${s.id.slice(-6)}`}</option>)}
+              </select>
+              <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setCreatingAuditor(true)}>
+                {zh ? '＋ 新建' : '+ New'}
+              </Button>
+            </div>
+          </label>
+          {!options.length && <p>{zh ? '暂无其他未绑定的会话，可点击右侧「＋ 新建」直接创建。' : 'No other unbound session. Click "+ New" to create one.'}</p>}
+        </>}
+        <label>{zh ? '补充审核要求' : 'Extra review criteria'}<textarea rows={4} placeholder={zh ? '例如：核对测试结果与回滚步骤' : 'Example: check tests and rollback steps'}
+          value={prompt} onChange={e => setPrompt(e.target.value)} /></label>
+        <p>{zh ? '送审会把本轮用户原文（含中途引导）、交付答复和审核要求发往所选会话及其模型服务。' : 'Review shares this turn’s user messages, delivery and criteria with the selected session and its model provider.'}</p>
+        <div className="rf-row"><strong>{autoLabel}</strong><Switch label={autoLabel} checked={auto} onChange={setAuto} /></div>
+        <p>{auto ? (zh ? '执行者在交付末尾单独写一行 [RH:DELIVER]（或调用 MCP rh_submit_delivery）才会触发审计。' : 'Only a final line of [RH:DELIVER] triggers review, not ordinary chat.')
+          : (zh ? '仅手动提交验收，不自动返工。' : 'Submit for review manually. No automatic rework.')}</p>
+        {auto && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
+        <Button variant="primary" type="submit" disabled={!target || disabled}>{binding ? (zh ? '保存设置' : 'Save changes') : (zh ? '绑定审计员' : 'Bind auditor')}</Button>
+        {binding && <Button onClick={() => setEditing('')}>{zh ? '取消' : 'Cancel'}</Button>}
+      </form>
+      {creatingAuditor && (
+        <CreateSession
+          index={index}
+          zh={zh}
+          initialCwd={currentSession?.cwd}
+          initialDeviceId={currentSession?.deviceId}
+          initialRole="auditor"
+          initialTitle={currentSession ? `${nameOf(currentSession)} · ${zh ? '审计员' : 'Auditor'}` : ''}
+          close={() => setCreatingAuditor(false)}
+          onOpenAgents={openAgents}
+          created={(newId, meta) => {
+            setCreatedAuditors(prev => [{
+              id: newId,
+              title: meta?.title || newId,
+              runtime: meta?.runtime ?? 'dsh',
+              deviceId: meta?.deviceId,
+              deviceName: meta?.deviceName,
+              cwd: meta?.cwd,
+              model: meta?.model,
+              running: false,
+            }, ...prev.filter(x => x.id !== newId)])
+            setAuditor(newId)
+            setCreatingAuditor(false)
+            reload?.()
+          }}
+        />
+      )}
+    </>
   }
   const { executor, phase, question, round, log } = binding
   const reviewing = id === binding.auditor, other = reviewing ? executor : binding.auditor
@@ -639,12 +925,13 @@ function Pair({ url, zh, done }: { url: string; zh: boolean; done: () => void })
   </form>
 }
 
-function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openChat, reload, post }: {
+function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openChat, openAgents, reload, post }: {
   index: NativeIndex
   lang: Lang
   activeSpaceId: string
   setActiveSpaceId: (id: string) => void
   openChat: (sessionRef: string) => void
+  openAgents: () => void
   reload: () => void
   post: Post
 }) {
@@ -652,6 +939,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
   const spaces = index.spaces ?? []
   const space = spaces.find(s => s.id === activeSpaceId) ?? spaces[0]
   const [creating, setCreating] = useState(false)
+  const [creatingMember, setCreatingMember] = useState(false)
   const [relayTarget, setRelayTarget] = useState('all')
   const [relayText, setRelayText] = useState('')
   const [newCriterion, setNewCriterion] = useState('')
@@ -894,11 +1182,16 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
             {(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
           </select>
           <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
-          <select value={addRef} onChange={e => setAddRef(e.target.value)}>
-            <option value="">{zh ? '添加已有会话到空间…' : 'Add existing session…'}</option>
-            {index.sessions.filter(s => !space.participants.some(p => p.sessionRef === s.id)).map(s =>
-              <option key={s.id} value={s.id}>{`${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}`}</option>)}
-          </select>
+          <div className="rf-select-with-new">
+            <select value={addRef} onChange={e => setAddRef(e.target.value)}>
+              <option value="">{zh ? '添加已有会话到空间…' : 'Add existing session…'}</option>
+              {index.sessions.filter(s => !space.participants.some(p => p.sessionRef === s.id)).map(s =>
+                <option key={s.id} value={s.id}>{`${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}`}</option>)}
+            </select>
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setCreatingMember(true)}>
+              {zh ? '＋ 新建并加入' : '+ New'}
+            </Button>
+          </div>
           <Button size="sm" disabled={busy || !addRef} onClick={async () => {
             if (await runAction({ spaceId: space.id, action: 'add_participant', sessionRef: addRef, role: addRole })) setAddRef('')
           }}>{zh ? '加入空间' : 'Add to space'}</Button>
@@ -906,7 +1199,23 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
       </div>}
     </aside>
 
-    {creating && <CreateSpaceModal index={index} zh={zh} close={() => setCreating(false)} created={id => { setCreating(false); setActiveSpaceId(id); reload() }} />}
+    {creating && <CreateSpaceModal index={index} zh={zh} close={() => setCreating(false)} created={id => { setCreating(false); setActiveSpaceId(id); reload() }} reload={reload} onOpenAgents={openAgents} />}
+    {creatingMember && space && (
+      <CreateSession
+        index={index}
+        zh={zh}
+        initialCwd={space.cwd}
+        initialRole={addRole}
+        initialTitle={`${space.name} · ${ROLE_LABELS[addRole][zh ? 0 : 1]}`}
+        close={() => setCreatingMember(false)}
+        onOpenAgents={openAgents}
+        created={async (newId, meta) => {
+          setCreatingMember(false)
+          await runAction({ spaceId: space.id, action: 'add_participant', sessionRef: newId, role: addRole, ...(meta?.title ? { name: meta.title } : {}) })
+          reload()
+        }}
+      />
+    )}
   </div>
 }
 
@@ -1200,7 +1509,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     </div>}
     {failure && <div className="rf-banner" role="alert">{failure}<Button size="sm" onClick={() => setFailure('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
 
-    {section === 'spaces' && index && <SpacesWorkspace index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} openChat={open} reload={reload} post={post} />}
+    {section === 'spaces' && index && <SpacesWorkspace index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
 
     {section === 'agents' && index && <AgentsAndRuntimesView index={index} lang={lang} openChat={open} reload={reload} post={post} />}
 
@@ -1288,12 +1597,12 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
         <aside className="rf-audit">
           <h2><Icon name="shield" />{audit}</h2>
           {id && index ? <AuditPanel key={id} id={id} index={index} lang={lang} disabled={disabled}
-            idle={!!view && !view.running && !view.pending.length} open={open} openSpace={openSpace} post={post} />
+            idle={!!view && !view.running && !view.pending.length} open={open} openSpace={openSpace} openAgents={() => setSection('agents')} reload={reload} post={post} />
             : <p>{zh ? '选择执行会话后，可绑定另一个会话独立审计，或在顶部切换到「协作空间」组建多角色团队。' : 'Choose an executor to pair it with an independent auditor, or open Spaces for multi-role teams.'}</p>}
         </aside>
       </div>
     </>}
 
-    {creating && <CreateSession index={index} zh={zh} close={() => setCreating(false)} created={next => { setCreating(false); setQuery(''); open(next); reload() }} />}
+    {creating && <CreateSession index={index} zh={zh} close={() => setCreating(false)} onOpenAgents={() => setSection('agents')} created={next => { setCreating(false); setQuery(''); open(next); reload() }} />}
   </section>
 }
