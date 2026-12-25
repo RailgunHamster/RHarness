@@ -96,6 +96,27 @@ export function createTrackWorktree(repoDir: string, trackName: string, branchNa
   return { repoRoot, worktreePath, branch: finalBranch }
 }
 
+export function ensureBootstrapTrackWorktree(
+  spaceCwd: string | undefined,
+  trackName: string,
+  requestedCwd?: string,
+  branchName?: string,
+): { cwd: string; created?: TrackWorktreeResult } {
+  const candidate = (requestedCwd?.trim() || spaceCwd?.trim() || '').trim()
+  if (!candidate) {
+    throw new Error('自举模式强制要求任务线使用隔离 Git Worktree，请先在空间或任务线中指定主 Git 仓库目录。')
+  }
+  const info = inspectTrackWorktree(candidate, spaceCwd)
+  if (!info.isGitRepo) {
+    throw new Error(`自举模式强制要求隔离 Git Worktree，但目标目录不是有效 Git 仓库：${candidate}`)
+  }
+  if (info.isSeparateWorktree) {
+    return { cwd: resolve(info.trackCwd) }
+  }
+  const created = createTrackWorktree(info.mainRepoDir, trackName, branchName)
+  return { cwd: created.worktreePath, created }
+}
+
 const execFileAsync = promisify(execFile)
 
 export interface TrackWorktreeInspection {

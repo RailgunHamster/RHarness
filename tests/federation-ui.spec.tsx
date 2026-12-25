@@ -876,3 +876,81 @@ it('opens dedicated SessionPickerModal with filtering, sorting by created/update
   expect(document.querySelector('.rf-sp-modal')).toBeNull()
   expect(host.querySelector('.rf-ref-chip')?.textContent).toContain('Zeta New')
 })
+
+it('highlights self-bootstrap spaces in list/header/top of body and enforces isolated worktree copy in Add Track modal', async () => {
+  window.localStorage.setItem('rharness:federation:nav-v1', JSON.stringify({
+    section: 'spaces',
+    spaceId: 'sp-bs',
+  }))
+  index.spaces = [
+    {
+      id: 'sp-bs',
+      name: 'RHarness',
+      goal: 'Self-bootstrap C# migration',
+      cwd: 'D:\\git\\RHarness',
+      participants: [],
+      tracks: [],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+      iterationConfig: {
+        enabled: true,
+        autoDispatchNext: true,
+        maxIterations: 5,
+        completedIterations: 0,
+        previewPort: 4319,
+        requireVisualQa: true,
+      },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      events: [],
+    },
+    {
+      id: 'sp-normal',
+      name: 'NormalSpace',
+      goal: 'Regular work',
+      cwd: 'D:\\git\\Other',
+      participants: [],
+      tracks: [],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      events: [],
+    },
+  ]
+  await mount('zh')
+
+  // Left space list badge & space header tag
+  const bsRow = host.querySelector<HTMLElement>('.rf-session[data-ctx-space-id="sp-bs"]')!
+  expect(bsRow.textContent).toContain('自举 4319')
+  const normalRow = host.querySelector<HTMLElement>('.rf-session[data-ctx-space-id="sp-normal"]')!
+  expect(normalRow.textContent).not.toContain('自举')
+  expect(host.querySelector('.rf-chat > header')?.textContent).toContain('自举 · 4319')
+
+  // Bootstrap box sits above Parallel task tracks heading
+  const bsBox = host.querySelector('.rf-bootstrap-box')!
+  const tracksHead = host.querySelector('.rf-tracks-head')!
+  expect(Boolean(bsBox.compareDocumentPosition(tracksHead) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
+  expect(bsBox.textContent).toContain('任务线强制隔离 Worktree')
+
+  // Open Add Track modal inside self-bootstrap space
+  const addBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-chat > header button')].find(b => b.textContent?.includes('新增任务线'))!
+  await act(async () => { addBtn.click() })
+  const bsModal = document.querySelector('.rf-dialog')!
+  expect(bsModal.textContent).toContain('🔒 隔离 Git Worktree（自举模式强制）')
+  expect(bsModal.textContent).toContain('🌿 自动建 Worktree 并加入任务线')
+  const closeBtn = bsModal.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!
+  await act(async () => { closeBtn.click() })
+
+  // Switch to normal space and verify Add Track keeps optional directory UX
+  await act(async () => { normalRow.click() })
+  const addBtnNormal = [...host.querySelectorAll<HTMLButtonElement>('.rf-chat > header button')].find(b => b.textContent?.includes('新增任务线'))!
+  await act(async () => { addBtnNormal.click() })
+  const normalModal = document.querySelector('.rf-dialog')!
+  expect(normalModal.textContent).not.toContain('自举模式强制')
+  expect(normalModal.textContent).toContain('工作目录（可选')
+})
