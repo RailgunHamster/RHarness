@@ -45,7 +45,7 @@ import { FederationMcpServer } from './federation-mcp.ts'
 
 const sessionRefSchema = z.string().trim().min(1).max(260)
 const label = z.string().trim().min(1).max(250)
-const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'])
+const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])
 const roleSchema = z.enum(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'])
 const creation = z.object({
   title: label.optional(),
@@ -58,6 +58,7 @@ const creation = z.object({
   approvalPolicy: z.enum(['untrusted', 'on-failure', 'on-request', 'never']).optional(),
   sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
   permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']).optional(),
+  cursorMode: z.enum(['agent', 'plan', 'ask']).optional(),
   systemPrompt: z.string().trim().min(1).max(8000).optional(),
 }).strict()
 const message = z.object({
@@ -556,6 +557,7 @@ export class Federation {
       ...(opts.approvalPolicy ? { approvalPolicy: opts.approvalPolicy } : {}),
       ...(opts.sandbox ? { sandbox: opts.sandbox } : {}),
       ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
+      ...(opts.cursorMode ? { cursorMode: opts.cursorMode } : {}),
       ...(opts.systemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
     }
     if (deviceId === self.deviceId || !this.peers) {

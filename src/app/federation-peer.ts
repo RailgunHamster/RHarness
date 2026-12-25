@@ -11,7 +11,7 @@ import {
 import type { NativeCreation, RuntimeId } from './federation-types.ts'
 import type { SpacesSyncSnapshot } from './federation-spaces.ts'
 
-const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'])
+const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])
 const nativeIdSchema = z.string().min(1).max(200)
 
 export const peerCommandSchema = z.discriminatedUnion('kind', [
@@ -30,6 +30,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
       approvalPolicy: z.enum(['untrusted', 'on-failure', 'on-request', 'never']).optional(),
       sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
       permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']).optional(),
+      cursorMode: z.enum(['agent', 'plan', 'ask']).optional(),
       systemPrompt: z.string().trim().min(1).max(8000).optional(),
     }).strict(),
   }),

@@ -1,6 +1,6 @@
 /** A runtime owns its conversations. RHarness connects only their public, top-level surface. */
 
-export type RuntimeId = 'dsh' | 'codex' | 'antigravity' | 'claude' | 'chatgpt'
+export type RuntimeId = 'dsh' | 'codex' | 'antigravity' | 'cursor' | 'claude' | 'chatgpt'
 export type AgentRole = 'executor' | 'auditor' | 'designer' | 'advisor' | 'coordinator' | 'assistant'
 
 export interface RuntimeCapabilities {
@@ -300,6 +300,8 @@ export interface NativeCreation {
   sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access'
   /** Claude Code `--permission-mode`. */
   permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'dontAsk' | 'bypassPermissions'
+  /** Cursor Agent CLI execution mode (`agent` default, `plan` read-only planning, `ask` read-only Q&A). */
+  cursorMode?: 'agent' | 'plan' | 'ask'
   /** Optional role/system instructions forwarded to Codex (`developerInstructions`), Claude (`--append-system-prompt`), or Antigravity first turn. */
   systemPrompt?: string
 }
@@ -345,7 +347,7 @@ export interface NativeRuntimeAdapter extends SessionConnector {
   rename?(id: string, title: string): Promise<void>
 }
 
-const VALID_RUNTIMES = new Set<string>(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'])
+const VALID_RUNTIMES = new Set<string>(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])
 
 export function isRuntimeId(value: string): value is RuntimeId {
   return VALID_RUNTIMES.has(value)

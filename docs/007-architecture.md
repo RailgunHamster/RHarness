@@ -343,6 +343,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-codex.ts` | Persistent JSON-RPC stdio adapter for native Codex App Server threads |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
+| `src/app/federation-cursor.ts` | Native Cursor Desktop transcript discovery (`state.vscdb` titles/timestamps) and Cursor Agent CLI (`--resume --output-format stream-json`) streaming adapter |
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |

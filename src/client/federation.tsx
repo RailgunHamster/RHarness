@@ -34,6 +34,7 @@ const RUNTIME_LABELS: Record<RuntimeId, string> = {
   dsh: 'DSH',
   codex: 'Codex',
   antigravity: 'Antigravity',
+  cursor: 'Cursor',
   claude: 'Claude Code',
   chatgpt: 'ChatGPT',
 }
@@ -68,6 +69,14 @@ const RUNTIME_CREATION_SPECS: Record<RuntimeId, {
     enSummary: 'Registers a session draft; first message spawns agy CLI with these exact flags and binds its conversation_id.',
     zhDefaults: '未指定模型/强度时使用本机 agy CLI 默认设置；之后可在 agy agentview 查看。',
     enDefaults: 'Unspecified model/effort uses local agy CLI defaults; visible later in agy agentview.',
+    canCreate: true,
+  },
+  cursor: {
+    protocol: 'Cursor Agent CLI (cursor-agent --resume --output-format stream-json)',
+    zhSummary: '调用本机 Cursor Agent CLI 创建真实对话线程，通过 --resume 双向续聊并支持流式输出；无 CLI/登录态时自动降级为桌面端会话库只读。',
+    enSummary: 'Creates a real Cursor chat thread via cursor-agent CLI and resumes it with streaming output; falls back to Desktop transcript read-only when unavailable.',
+    zhDefaults: '自动复用 Cursor Desktop 登录态（或 CURSOR_API_KEY）；未指定模型时使用 Cursor 默认 auto 模型。',
+    enDefaults: 'Reuses Cursor Desktop auth (or CURSOR_API_KEY); defaults to auto model when unspecified.',
     canCreate: true,
   },
   claude: {
@@ -920,6 +929,7 @@ function CreateSession({
     approvalPolicy?: NonNullable<NativeCreation['approvalPolicy']> | ''
     sandbox?: NonNullable<NativeCreation['sandbox']> | ''
     permissionMode?: NonNullable<NativeCreation['permissionMode']> | ''
+    cursorMode?: NonNullable<NativeCreation['cursorMode']> | ''
     systemPrompt?: string
   }>('fed:create-session-draft') : undefined).current
   const devices = index?.devices?.filter(d => d.online) ?? []
@@ -935,13 +945,14 @@ function CreateSession({
   const [approvalPolicy, setApprovalPolicy] = useState<NonNullable<NativeCreation['approvalPolicy']> | ''>(savedDraft?.approvalPolicy ?? '')
   const [sandbox, setSandbox] = useState<NonNullable<NativeCreation['sandbox']> | ''>(savedDraft?.sandbox ?? '')
   const [permissionMode, setPermissionMode] = useState<NonNullable<NativeCreation['permissionMode']> | ''>(savedDraft?.permissionMode ?? '')
+  const [cursorMode, setCursorMode] = useState<NonNullable<NativeCreation['cursorMode']> | ''>(savedDraft?.cursorMode ?? '')
   const [systemPrompt, setSystemPrompt] = useState(savedDraft?.systemPrompt ?? '')
   useEffect(() => {
     if (!standalone) return
     writePersistedState('fed:create-session-draft', {
-      deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, systemPrompt,
+      deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt,
     })
-  }, [standalone, deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, systemPrompt])
+  }, [standalone, deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt])
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const selected = choice ? data?.models[Number(choice)] : undefined
   const defaults = zh ? '跟随默认设置' : 'Use runtime defaults'
@@ -964,12 +975,13 @@ function CreateSession({
         ...(runtime === 'codex' && approvalPolicy ? { approvalPolicy } : {}),
         ...(runtime === 'codex' && sandbox ? { sandbox } : {}),
         ...(runtime === 'claude' && permissionMode ? { permissionMode } : {}),
+        ...(runtime === 'cursor' && cursorMode ? { cursorMode } : {}),
         ...(runtime !== 'dsh' && systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
       }
       const { id } = await standaloneFetch<{ id: string }>(api + 'create', 'POST', payload, AbortSignal.timeout(30000))
       if (standalone) {
         writePersistedState('fed:create-session-draft', {
-          deviceId, runtime, title: '', cwd, choice, effort, approvalPolicy, sandbox, permissionMode, systemPrompt: '',
+          deviceId, runtime, title: '', cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt: '',
         })
       }
       created(id, {
@@ -993,7 +1005,7 @@ function CreateSession({
       </label>}
       {!!index?.runtimes?.length && <label>{zh ? '智能体平台 (Harness)' : 'Runtime'}
         <select value={runtime} onChange={e => { setRuntime(e.target.value as RuntimeId); setChoice(''); setEffort('') }}>
-          {(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => {
+          {(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => {
             const st = index.runtimes?.find(r => r.runtime === rt && (!deviceId || r.deviceId === deviceId))
             return <option key={rt} value={rt}>{RUNTIME_LABELS[rt]}{st ? (st.available ? '' : (zh ? '（未连接）' : ' (offline)')) : ''}</option>
           })}
@@ -1066,7 +1078,17 @@ function CreateSession({
           </label>
         )}
 
-        {(runtime === 'codex' || runtime === 'claude' || runtime === 'antigravity') && (
+        {runtime === 'cursor' && (
+          <label>{zh ? 'Cursor 执行模式 (--mode)' : 'Cursor mode'}
+            <select aria-label="cursor-mode" value={cursorMode} onChange={e => setCursorMode(e.target.value as typeof cursorMode)}>
+              <option value="">{zh ? 'agent（默认执行，--force --trust）' : 'agent (default)'}</option>
+              <option value="plan">plan（只读规划模式）</option>
+              <option value="ask">ask（只读问答模式）</option>
+            </select>
+          </label>
+        )}
+
+        {(runtime === 'codex' || runtime === 'claude' || runtime === 'antigravity' || runtime === 'cursor') && (
           <label>{zh ? '附加角色 / 系统指令（可选，直传底层 Harness）' : 'Additional role / system instructions (optional)'}
             <textarea
               rows={2}
@@ -1098,6 +1120,10 @@ function CreateSession({
             {runtime === 'claude' && <>
               <dt>{zh ? '权限模式' : 'Permission'}</dt>
               <dd>{permissionMode || 'CLI 默认'}</dd>
+            </>}
+            {runtime === 'cursor' && <>
+              <dt>{zh ? 'Cursor 模式' : 'Cursor mode'}</dt>
+              <dd>{cursorMode || 'agent (--force --trust)'}</dd>
             </>}
             {runtime !== 'dsh' && systemPrompt.trim() && <>
               <dt>{zh ? '附加指令' : 'Instructions'}</dt>
@@ -3899,7 +3925,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
               onChange={setRuntimeFilter}
               options={[
                 { value: '', label: zh ? '全部平台' : 'All runtimes' },
-                ...(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => ({ value: rt, label: RUNTIME_LABELS[rt] })),
+                ...(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => ({ value: rt, label: RUNTIME_LABELS[rt] })),
               ]}
             />
           </div>}
@@ -3936,7 +3962,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           }
         }}>
           {!id ? <div className="rf-empty"><Icon name="session" size={32} /><h2>{zh ? '跨平台原生会话' : 'Native AI Sessions'}</h2>
-            <p>{zh ? '选择任意设备上的 DSH、Codex、Antigravity、Claude 或 ChatGPT 会话，在这里双向聊天，或将其编入协作空间。' : 'Select any native session across your devices to chat or form a collaboration space.'}</p></div> : <>
+            <p>{zh ? '选择任意设备上的 DSH、Codex、Antigravity、Cursor、Claude 或 ChatGPT 会话，在这里双向聊天，或将其编入协作空间。' : 'Select any native session across your devices to chat or form a collaboration space.'}</p></div> : <>
             <header className="rf-row">
               <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={() => setPane('sessions')} />
               <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="queue" size={15} />} onClick={() => setSessionsOpen(v => !v)} />

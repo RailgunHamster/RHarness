@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,7 @@ import { buildBootstrapProtocolMessage, createTrackWorktree, inspectTrackWorktre
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
+import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
 import { createDeviceDirectory, listDeviceDirectories } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
@@ -138,7 +140,7 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
     cancel: async () => {},
     watch: async () => {},
   }
-  const offline = (runtime: 'codex' | 'antigravity' | 'claude'): NativeRuntimeAdapter => ({
+  const offline = (runtime: 'codex' | 'antigravity' | 'cursor' | 'claude'): NativeRuntimeAdapter => ({
     runtime,
     label: runtime,
     capabilities: { list: false, history: false, streaming: false, send: false, steer: false, queue: false, cancel: false, create: false, nativeOpen: false, concurrentControl: false },
@@ -155,6 +157,7 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
     dsh: fakeDsh,
     codex: offline('codex'),
     antigravity: offline('antigravity'),
+    cursor: offline('cursor'),
     claude: offline('claude'),
   })
 
@@ -306,6 +309,7 @@ it('browses and creates directories via fs/list and fs/mkdir, enforces multi-dim
   const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
     dsh: fakeDsh, codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
     antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
     claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
   })
   const fed = new Federation({ stateDir: dir, registry })
@@ -416,6 +420,7 @@ it('supports project-level spaces with N parallel tracks (1:1 and 1:N with share
     dsh: fakeDsh,
     codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
     antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
     claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
   })
   const fed = new Federation({ stateDir: dir, registry })
@@ -548,6 +553,7 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
     dsh: fakeDsh,
     codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
     antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
     claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
   })
   const fed = new Federation({ stateDir: dir, registry })
@@ -694,6 +700,7 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
     dsh: fakeDsh,
     codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
     antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
     claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
   })
   const fedA = new Federation({ stateDir: dirA, registry: registryA })
@@ -766,4 +773,80 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
     spacesB.close()
     await fedA.close()
   }
+})
+
+it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd, and detects CLI vs read-only mode', async () => {
+  expect(decodeCursorProjectCwd('d-git-RHarness', ['d:\\git\\RHarness @ RailgunHamster'])).toBe('d:\\git\\RHarness')
+  const parsedMsgs = parseCursorTranscript([
+    JSON.stringify({
+      role: 'user',
+      message: { content: [{ type: 'text', text: '<timestamp>Friday, Nov 6, 2026, 7:23 PM (UTC+8)</timestamp>\n<user_query>\n检查一下 Cursor 支持\n</user_query>' }] },
+    }),
+    JSON.stringify({
+      role: 'assistant',
+      message: { content: [{ type: 'text', text: '已完成检查。\n[RH:DELIVER]' }] },
+    }),
+  ].join('\n'))
+  expect(parsedMsgs.map(m => `${m.role}:${m.text}`)).toEqual([
+    'user:检查一下 Cursor 支持',
+    'assistant:已完成检查。\n[RH:DELIVER]',
+  ])
+
+  const fakeHome = makeDir()
+  const fakeAppData = makeDir()
+  const chatId = 'e4d2f26b-20df-42a7-a583-490c765824e8'
+  const trDir = join(fakeHome, '.cursor', 'projects', 'd-git-RHarness', 'agent-transcripts', chatId)
+  mkdirSync(trDir, { recursive: true })
+  writeFileSync(join(fakeHome, '.cursor', 'agent-cli-state.json'), JSON.stringify({
+    workerIdsByDisplayName: { 'd:\\git\\RHarness @ RailgunHamster': 'worker-1' },
+  }))
+  writeFileSync(join(trDir, `${chatId}.jsonl`), [
+    JSON.stringify({ role: 'user', message: { content: [{ type: 'text', text: '<user_query>\n设计讨论\n</user_query>' }] } }),
+    JSON.stringify({ role: 'assistant', message: { content: [{ type: 'text', text: '这是方案回复。\n[RH:DELIVER]' }] } }),
+  ].join('\n'))
+
+  const globalStorage = join(fakeAppData, 'Cursor', 'User', 'globalStorage')
+  mkdirSync(globalStorage, { recursive: true })
+  const db = new DatabaseSync(join(globalStorage, 'state.vscdb'))
+  db.exec('CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)')
+  db.prepare('INSERT INTO cursorDiskKV VALUES (?, ?)').run(
+    `composerData:${chatId}`,
+    JSON.stringify({
+      name: 'New design discussion',
+      createdAt: 1793964189994,
+      lastUpdatedAt: 1795025454278,
+      modelConfig: { modelName: 'gemini-4-carbon' },
+    }),
+  )
+  db.close()
+
+  // Read-only fallback when CLI/token is missing
+  const ro = new CursorConnector(fakeHome, fakeAppData, () => undefined, () => undefined, async () => undefined)
+  expect(ro.capabilities.send).toBe(false)
+  const idx = await ro.index()
+  expect(idx.sessions).toHaveLength(1)
+  expect(idx.sessions[0]).toMatchObject({
+    id: chatId,
+    title: 'New design discussion',
+    cwd: 'd:\\git\\RHarness',
+    model: 'gemini-4-carbon',
+    createdAt: 1793964189994,
+  })
+  expect(idx.sessions[0]!.updatedAt).toBeGreaterThanOrEqual(1795025454278)
+  const view = await ro.view(chatId)
+  expect(view.delivered).toBe(2)
+  await expect(ro.send(chatId, 'hi', 'req-1')).rejects.toThrow('只读')
+
+  // Interactive capabilities when CLI bundle + token are present
+  const rw = new CursorConnector(
+    fakeHome,
+    fakeAppData,
+    () => ({ nodeExe: process.execPath, indexJs: 'index.js', version: '2026.11.22' }),
+    () => 'tok-123',
+    async () => ({ id: 'cursor', name: 'Cursor', models: [{ id: 'auto', name: 'Auto' }] }),
+  )
+  expect(rw.capabilities.send).toBe(true)
+  expect(rw.capabilities.create).toBe(true)
+  expect((await rw.probe()).available).toBe(true)
+  expect((await rw.models()).models).toEqual([{ provider: 'cursor', runtime: 'cursor', id: 'auto', name: 'Auto', efforts: [] }])
 })

@@ -8,6 +8,7 @@ const RUNTIME_LABELS: Record<RuntimeId, string> = {
   dsh: 'DSH',
   codex: 'Codex',
   antigravity: 'Antigravity',
+  cursor: 'Cursor',
   claude: 'Claude Code',
   chatgpt: 'ChatGPT',
 }
@@ -136,7 +137,7 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
       const rt = s.runtime ?? 'dsh'
       counts.set(rt, (counts.get(rt) ?? 0) + 1)
     }
-    return (['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'] as RuntimeId[])
+    return (['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'] as RuntimeId[])
       .filter(rt => counts.has(rt))
       .map(rt => ({ rt, count: counts.get(rt) ?? 0 }))
   }, [pool])

@@ -11,6 +11,7 @@ import { encodeSessionRef } from './federation-types.ts'
 import { DshConnector } from './federation-dsh.ts'
 import { CodexConnector } from './federation-codex.ts'
 import { AntigravityConnector } from './federation-antigravity.ts'
+import { CursorConnector } from './federation-cursor.ts'
 import { ClaudeConnector } from './federation-claude.ts'
 import { ChatGptWorkspaceConnector } from './federation-chatgpt.ts'
 
@@ -24,6 +25,7 @@ export class LocalRuntimeRegistry {
   readonly dsh: DshConnector
   readonly codex: CodexConnector
   readonly antigravity: AntigravityConnector
+  readonly cursor: CursorConnector
   readonly claude: ClaudeConnector
   readonly chatgpt: ChatGptWorkspaceConnector
   private readonly adapters: Map<RuntimeId, NativeRuntimeAdapter>
@@ -37,12 +39,14 @@ export class LocalRuntimeRegistry {
     this.dsh = (overrides.dsh as DshConnector | undefined) ?? new DshConnector()
     this.codex = (overrides.codex as CodexConnector | undefined) ?? new CodexConnector()
     this.antigravity = (overrides.antigravity as AntigravityConnector | undefined) ?? new AntigravityConnector()
+    this.cursor = (overrides.cursor as CursorConnector | undefined) ?? new CursorConnector()
     this.claude = (overrides.claude as ClaudeConnector | undefined) ?? new ClaudeConnector()
     this.chatgpt = (overrides.chatgpt as ChatGptWorkspaceConnector | undefined) ?? new ChatGptWorkspaceConnector(stateDir)
     this.adapters = new Map<RuntimeId, NativeRuntimeAdapter>([
       ['dsh', this.dsh],
       ['codex', this.codex],
       ['antigravity', this.antigravity],
+      ['cursor', this.cursor],
       ['claude', this.claude],
       ['chatgpt', this.chatgpt],
     ])
@@ -100,7 +104,9 @@ export class LocalRuntimeRegistry {
               ? '已登记代理（未配置 Token）'
               : runtime === 'antigravity' && !caps.send
                 ? `桌面端只读 · ${tagged.length} 个主会话（安装 agy CLI 后可双向发消息）`
-                : `在线 · ${tagged.length} 个主会话`,
+                : runtime === 'cursor' && !caps.send
+                  ? `桌面端只读 · ${tagged.length} 个主会话（登录 Cursor Desktop 或配置 CURSOR_API_KEY 后可双向发消息）`
+                  : `在线 · ${tagged.length} 个主会话`,
             capabilities: caps,
             sessionCount: tagged.length,
           })
@@ -138,7 +144,7 @@ export class LocalRuntimeRegistry {
       }),
     )
 
-    const order: Record<RuntimeId, number> = { dsh: 1, codex: 2, antigravity: 3, claude: 4, chatgpt: 5 }
+    const order: Record<RuntimeId, number> = { dsh: 1, codex: 2, antigravity: 3, cursor: 4, claude: 5, chatgpt: 6 }
     runtimes.sort((a, b) => order[a.runtime] - order[b.runtime])
     const uniqueSessions = new Map<string, NativeSession>()
     for (const s of sessions) {
