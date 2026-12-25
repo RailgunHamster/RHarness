@@ -16,6 +16,7 @@ import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } f
 import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { readPersistedState, usePersistedState, useTextDraft, writePersistedState } from './panel-draft.ts'
+import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
 import styles from './federation.css?raw'
 
@@ -533,6 +534,8 @@ function MentionPopover({
   activeIdx,
   setActiveIdx,
   onPick,
+  onOpenPicker,
+  lang,
   zh,
 }: {
   sessions: NativeSession[]
@@ -543,6 +546,8 @@ function MentionPopover({
   activeIdx: number
   setActiveIdx: (i: number) => void
   onPick: (session: NativeSession) => void
+  onOpenPicker?: () => void
+  lang: Lang
   zh: boolean
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
@@ -577,6 +582,7 @@ function MentionPopover({
         ) : sessions.slice(0, 30).map((s, idx) => {
           const rt = s.runtime ?? 'dsh'
           const already = attachedSet.has(s.id)
+          const when = s.updatedAt ?? s.createdAt
           return (
             <button
               key={s.id}
@@ -592,11 +598,19 @@ function MentionPopover({
             >
               <span className="rf-badge" data-rt={rt}>{RUNTIME_LABELS[rt]}</span>
               <span>{nameOf(s)}{already ? (zh ? '（已引用）' : ' (added)') : ''}</span>
-              <small>{[s.deviceName, s.cwd].filter(Boolean).join(' · ')}</small>
+              <small>{[s.deviceName, s.cwd, when ? timestamp(when, lang) : ''].filter(Boolean).join(' · ')}</small>
             </button>
           )
         })}
       </div>
+      {onOpenPicker && (
+        <div className="rf-mention-foot">
+          <small>{zh ? `显示前 ${Math.min(30, sessions.length)} 条` : `Top ${Math.min(30, sessions.length)}`}</small>
+          <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenPicker}>
+            {zh ? '🔍 高级筛选与按时间选择…' : '🔍 Browse & filter all…'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
@@ -1182,8 +1196,6 @@ function TrackEditorModal({
     return [...map.values()]
   })()
   const existingExecutors = new Set(index.bindings.map(b => b.executor))
-  const optionLabel = (s: NativeSession) =>
-    `${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}${s.model ? ` (${s.model})` : ''}`
   const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
 
   const handleCreatedInline = (newId: string, meta?: { title: string; runtime: RuntimeId; deviceId?: string; deviceName?: string; cwd?: string; model?: string }) => {
@@ -1283,10 +1295,18 @@ function TrackEditorModal({
         </label>
         <label>{zh ? '执行者会话' : 'Executor session'}
           <div className="rf-select-with-new">
-            <select required value={executor} onChange={e => setExecutor(e.target.value)}>
-              <option value="">{zh ? '选择执行者会话' : 'Select executor'}</option>
-              {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-            </select>
+            <SessionPickerField
+              ariaLabel="executor-session"
+              sessions={allSessions}
+              devices={index.devices}
+              value={executor}
+              onChange={setExecutor}
+              placeholder={zh ? '选择执行者会话…' : 'Select executor…'}
+              modalTitle={zh ? '选择执行者会话' : 'Choose executor session'}
+              zh={zh}
+              lang={zh ? 'zh' : 'en'}
+              onCreateNew={() => setCreatingFor({ kind: 'executor' })}
+            />
             <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'executor' })}>
               {zh ? '＋ 新建' : '+ New'}
             </Button>
@@ -1301,11 +1321,20 @@ function TrackEditorModal({
           </div>
           {auditors.map((aud, idx) => <div key={idx} className="rf-track-draft">
             <div className="rf-select-with-new">
-              <select value={aud.sessionRef} onChange={e => setAuditors(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
-                <option value="">{zh ? '暂不绑定审计员' : 'None'}</option>
-                {allSessions.filter(s => s.id !== executor && (!existingExecutors.has(s.id) || s.id === aud.sessionRef)).map(s =>
-                  <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-              </select>
+              <SessionPickerField
+                ariaLabel={`auditor-session-${idx}`}
+                sessions={allSessions.filter(s => s.id !== executor && (!existingExecutors.has(s.id) || s.id === aud.sessionRef))}
+                devices={index.devices}
+                value={aud.sessionRef}
+                onChange={next => setAuditors(list => list.map((x, i) => i === idx ? { ...x, sessionRef: next } : x))}
+                placeholder={zh ? '暂不绑定审计员（点击选择）' : 'None (click to pick)'}
+                modalTitle={zh ? `选择审计员 ${idx + 1}` : `Choose auditor ${idx + 1}`}
+                allowEmpty
+                emptyLabel={zh ? '暂不绑定审计员' : 'None'}
+                zh={zh}
+                lang={zh ? 'zh' : 'en'}
+                onCreateNew={() => setCreatingFor({ kind: 'auditor', index: idx })}
+              />
               <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'auditor', index: idx })}>
                 {zh ? '＋ 新建' : '+ New'}
               </Button>
@@ -1408,8 +1437,6 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
     return [...map.values()]
   })()
   const existingExecutors = new Set(index.bindings.map(b => b.executor))
-  const optionLabel = (s: NativeSession) =>
-    `${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}${s.model ? ` (${s.model})` : ''}`
   const primaryExecId = tracks.find(t => t.executor)?.executor
   const execDeviceId = allSessions.find(s => s.id === primaryExecId)?.deviceId ?? index.localDeviceId
 
@@ -1545,22 +1572,39 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
             <Input placeholder={zh ? '子目标（可选，留空沿用空间总目标）' : 'Sub-goal (optional)'} value={tr.goal}
               onChange={e => setTracks(list => list.map((x, i) => i === ti ? { ...x, goal: e.target.value } : x))} />
             <div className="rf-select-with-new">
-              <select value={tr.executor} onChange={e => setTracks(list => list.map((x, i) => i === ti ? { ...x, executor: e.target.value } : x))}>
-                <option value="">{zh ? '选择执行者会话（留空则忽略本条草稿）' : 'Select executor session'}</option>
-                {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-              </select>
+              <SessionPickerField
+                ariaLabel={`new-space-track-exec-${ti}`}
+                sessions={allSessions}
+                devices={index.devices}
+                value={tr.executor}
+                onChange={next => setTracks(list => list.map((x, i) => i === ti ? { ...x, executor: next } : x))}
+                placeholder={zh ? '选择执行者会话（留空则忽略本条草稿）' : 'Select executor session'}
+                modalTitle={zh ? `选择任务线 ${ti + 1} 执行者` : `Choose Track ${ti + 1} executor`}
+                allowEmpty
+                zh={zh}
+                lang={zh ? 'zh' : 'en'}
+                onCreateNew={() => setCreatingFor({ kind: 'track-exec', trackIdx: ti })}
+              />
               <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'track-exec', trackIdx: ti })}>
                 {zh ? '＋ 新建' : '+ New'}
               </Button>
             </div>
             {tr.auditors.map((aud, ai) => <div key={ai} className="rf-form" style={{ gap: 4 }}>
               <div className="rf-select-with-new">
-                <select value={aud.sessionRef} onChange={e => setTracks(list => list.map((x, i) => i === ti
-                  ? { ...x, auditors: x.auditors.map((a, j) => j === ai ? { ...a, sessionRef: e.target.value } : a) } : x))}>
-                  <option value="">{zh ? `审计员 ${ai + 1}（可选，可跨线复用）` : `Auditor ${ai + 1} (optional)`}</option>
-                  {allSessions.filter(s => s.id !== tr.executor && !existingExecutors.has(s.id)).map(s =>
-                    <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-                </select>
+                <SessionPickerField
+                  ariaLabel={`new-space-track-aud-${ti}-${ai}`}
+                  sessions={allSessions.filter(s => s.id !== tr.executor && !existingExecutors.has(s.id))}
+                  devices={index.devices}
+                  value={aud.sessionRef}
+                  onChange={next => setTracks(list => list.map((x, i) => i === ti
+                    ? { ...x, auditors: x.auditors.map((a, j) => j === ai ? { ...a, sessionRef: next } : a) } : x))}
+                  placeholder={zh ? `审计员 ${ai + 1}（可选，可跨线复用）` : `Auditor ${ai + 1} (optional)`}
+                  modalTitle={zh ? `选择审计员 ${ai + 1}` : `Choose auditor ${ai + 1}`}
+                  allowEmpty
+                  zh={zh}
+                  lang={zh ? 'zh' : 'en'}
+                  onCreateNew={() => setCreatingFor({ kind: 'track-auditor', trackIdx: ti, audIdx: ai })}
+                />
                 <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'track-auditor', trackIdx: ti, audIdx: ai })}>
                   {zh ? '＋ 新建' : '+ New'}
                 </Button>
@@ -1585,10 +1629,19 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
             <select value={item.role} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: e.target.value as AgentRole } : x))}>
               {(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
             </select>
-            <select value={item.sessionRef} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
-              <option value="">{zh ? '选择空间公共角色会话' : 'Select shared role session'}</option>
-              {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-            </select>
+            <SessionPickerField
+              ariaLabel={`new-space-role-${idx}`}
+              sessions={allSessions}
+              devices={index.devices}
+              value={item.sessionRef}
+              onChange={next => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: next } : x))}
+              placeholder={zh ? '选择空间公共角色会话' : 'Select shared role session'}
+              modalTitle={zh ? `选择 ${ROLE_LABELS[item.role][0]} 会话` : `Choose ${ROLE_LABELS[item.role][1]} session`}
+              allowEmpty
+              zh={zh}
+              lang={zh ? 'zh' : 'en'}
+              onCreateNew={() => setCreatingFor({ kind: 'extra', index: idx, role: item.role })}
+            />
             <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'extra', index: idx, role: item.role })}>
               {zh ? '＋ 新建' : '+ New'}
             </Button>
@@ -2137,10 +2190,19 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
             : (zh ? '当前会话负责执行。可跨平台、跨设备绑定 1 位或多位独立审计员（1 对 1 / 1 对 N）。' : 'This session does the work. Bind one or more independent auditors (1:1 or 1:N).')}</p>
           <label>{zh ? '审计员' : 'Auditor'}
             <div className="rf-select-with-new">
-              <select value={target ?? ''} onChange={e => setAuditor(e.target.value)}>
-                <option value="">{zh ? '选择会话' : 'Choose a session'}</option>
-                {options.map(s => <option key={s.id} value={s.id}>{`${s.runtime ? RUNTIME_LABELS[s.runtime] + ' · ' : ''}${nameOf(s)} · ${s.id.slice(-6)}`}</option>)}
-              </select>
+              <SessionPickerField
+                ariaLabel="auditor-session"
+                sessions={options}
+                devices={index.devices}
+                value={target ?? ''}
+                onChange={setAuditor}
+                placeholder={zh ? '选择审计员会话…' : 'Choose a session…'}
+                modalTitle={zh ? '选择独立审计员会话' : 'Choose auditor session'}
+                zh={zh}
+                lang={lang}
+                disabled={disabled}
+                onCreateNew={() => setCreatingAuditor(true)}
+              />
               <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setCreatingAuditor(true)}>
                 {zh ? '＋ 新建' : '+ New'}
               </Button>
@@ -2510,7 +2572,6 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const [addingTrack, setAddingTrack] = useState(false)
   const [editingTrack, setEditingTrack] = useState<SpaceTrack | null>(null)
   const [mergingTrack, setMergingTrack] = useState<SpaceTrack | null>(null)
-  const [relayTarget, setRelayTarget] = usePersistedState<string>(`fed:space-target:${spaceKey}`, 'all')
   const [relayText, setRelayText] = useTextDraft(`fed:space-relay:${spaceKey}`)
   const [relayRefs, setRelayRefs] = usePersistedState<string[]>(`fed:space-refs:${spaceKey}`, [])
   const [newCriterion, setNewCriterion] = useTextDraft(`fed:space-criterion:${spaceKey}`)
@@ -2624,14 +2685,33 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     for (const a of t.auditors) uniqueMemberRefs.add(a.sessionRef)
   }
   const hasExecutors = tracks.length > 0 || (space?.participants ?? []).some(p => p.role === 'executor')
+  const defaultRelayTarget =
+    tracks.length === 1
+      ? tracks[0]!.executor.sessionRef
+      : tracks.length > 1 || hasExecutors
+        ? 'executor'
+        : sharedRoles.length > 0
+          ? sharedRoles[0]!.sessionRef
+          : 'all'
+  const [relayTarget, setRelayTarget] = usePersistedState<string>(`fed:space-target-v2:${spaceKey}`, defaultRelayTarget)
+  const [spaceRefPickerOpen, setSpaceRefPickerOpen] = useState(false)
   const relayTargetOptions: SelectMenuOption[] = space ? [
-    {
-      value: 'all',
-      label: zh
-        ? `@全空间所有成员（共 ${uniqueMemberRefs.size} 人，含执行与审计）`
-        : `@All members (${uniqueMemberRefs.size}, incl. auditors)`,
-    },
-    ...(hasExecutors ? [{
+    ...(tracks.length > 1 || (hasExecutors && tracks.length === 0) ? [{
+      value: 'executor',
+      label: zh ? '@仅全部执行者（不含审计员）' : '@Executors only (no auditors)',
+    }] : []),
+    ...tracks.map(t => ({
+      value: t.executor.sessionRef,
+      label: `@${t.name} · ${zh ? '执行' : 'Exec'} ${t.executor.name}`,
+    })),
+    ...sharedRoles.map(p => ({
+      value: p.sessionRef,
+      label: `@${ROLE_LABELS[p.role][zh ? 0 : 1]} · ${p.name}`,
+    })),
+    ...tracks.flatMap(t =>
+      t.auditors.map(a => ({ value: a.sessionRef, label: `@${t.name} · ${zh ? '审计' : 'Audit'} ${a.name}` })),
+    ),
+    ...(tracks.length === 1 ? [{
       value: 'executor',
       label: zh ? '@仅全部执行者（不含审计员）' : '@Executors only (no auditors)',
     }] : []),
@@ -2639,16 +2719,14 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
       value: `track:${t.id}`,
       label: zh ? `@任务线：${t.name}（执行+审计）` : `@Track: ${t.name}`,
     })),
-    ...sharedRoles.map(p => ({
-      value: p.sessionRef,
-      label: `@${ROLE_LABELS[p.role][zh ? 0 : 1]} · ${p.name}`,
-    })),
-    ...tracks.flatMap(t => [
-      { value: t.executor.sessionRef, label: `@${t.name} · ${zh ? '执行' : 'Exec'} ${t.executor.name}` },
-      ...t.auditors.map(a => ({ value: a.sessionRef, label: `@${t.name} · ${zh ? '审计' : 'Audit'} ${a.name}` })),
-    ]),
+    {
+      value: 'all',
+      label: zh
+        ? `@全空间所有成员（共 ${uniqueMemberRefs.size} 人，含执行与审计）`
+        : `@All members (${uniqueMemberRefs.size}, incl. auditors)`,
+    },
   ].filter((opt, idx, arr) => arr.findIndex(x => x.value === opt.value) === idx) : []
-  const effectiveRelayTarget = relayTargetOptions.some(o => o.value === relayTarget) ? relayTarget : 'all'
+  const effectiveRelayTarget = relayTargetOptions.some(o => o.value === relayTarget) ? relayTarget : defaultRelayTarget
   const showBootstrapBox = Boolean(
     space && (
       space.iterationConfig?.enabled ||
@@ -3134,6 +3212,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               activeIdx={spaceMention.activeIdx}
               setActiveIdx={spaceMention.setActiveIdx}
               onPick={spaceMention.pick}
+              onOpenPicker={() => { spaceMention.closeAll(); setSpaceRefPickerOpen(true) }}
+              lang={lang}
               zh={zh}
             />
           )}
@@ -3171,10 +3251,10 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               size="sm"
               variant="ghost"
               className="rf-mention-btn"
-              aria-expanded={spaceMention.open}
+              aria-expanded={spaceRefPickerOpen}
               aria-label={zh ? '引用其他对话' : 'Reference conversation'}
-              title={zh ? '引用其他对话作为参考上下文（也可在输入框键入 @）' : 'Attach another conversation as context'}
-              onClick={spaceMention.toggleButton}
+              title={zh ? '打开对话选择器并引用为参考上下文（也可在输入框键入 @）' : 'Pick conversations to reference'}
+              onClick={() => { spaceMention.closeAll(); setSpaceRefPickerOpen(v => !v) }}
             >
               {zh ? '@ 引用' : '@ Ref'}
             </Button>
@@ -3293,11 +3373,19 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               {(['designer', 'coordinator', 'advisor', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
             </select>
             <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
-            <select value={addRef} onChange={e => setAddRef(e.target.value)}>
-              <option value="">{zh ? '选择要加入的会话…' : 'Select a session to add…'}</option>
-              {index.sessions.filter(s => !sharedRoles.some(p => p.sessionRef === s.id)).map(s =>
-                <option key={s.id} value={s.id}>{`${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}`}</option>)}
-            </select>
+            <SessionPickerField
+              ariaLabel="space-add-session"
+              sessions={index.sessions.filter(s => !sharedRoles.some(p => p.sessionRef === s.id))}
+              devices={index.devices}
+              value={addRef}
+              onChange={setAddRef}
+              placeholder={zh ? '选择要加入的会话…' : 'Select a session to add…'}
+              modalTitle={zh ? '选择要加入空间的会话' : 'Select session to add'}
+              allowEmpty
+              zh={zh}
+              lang={lang}
+              onCreateNew={() => setCreatingMember(true)}
+            />
             <div className="rf-row">
               <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setCreatingMember(true)}>
                 {zh ? '＋ 新建并加入' : '+ New'}
@@ -3312,6 +3400,19 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     </aside>
 
     {creating && <CreateSpaceModal index={index} zh={zh} close={() => setCreating(false)} created={id => { setCreating(false); setActiveSpaceId(id); reload() }} reload={reload} onOpenAgents={openAgents} />}
+    <SessionPickerModal
+      mode="multi"
+      open={spaceRefPickerOpen}
+      onClose={() => setSpaceRefPickerOpen(false)}
+      sessions={index.sessions}
+      devices={index.devices}
+      values={relayRefs}
+      maxSelect={MAX_ATTACHED_REFS}
+      title={zh ? '选择要引用的参考对话（最多 5 个）' : 'Select reference conversations (max 5)'}
+      zh={zh}
+      lang={lang}
+      onConfirm={setRelayRefs}
+    />
     {addingTrack && space && <TrackEditorModal index={index} space={space} zh={zh} close={() => setAddingTrack(false)} saved={() => { setAddingTrack(false); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {editingTrack && space && <TrackEditorModal index={index} space={space} track={editingTrack} zh={zh} close={() => setEditingTrack(null)} saved={() => { setEditingTrack(null); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {mergingTrack && space && <MergePublishModal space={space} track={mergingTrack} zh={zh} close={() => setMergingTrack(null)} done={reload} />}
@@ -3458,10 +3559,18 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
           <select value={agentRole} onChange={e => setAgentRole(e.target.value as AgentRole)}>
             {(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
           </select>
-          <select value={agentRef} onChange={e => setAgentRef(e.target.value)}>
-            <option value="">{zh ? '绑定原生会话…' : 'Bind native session…'}</option>
-            {index.sessions.map(s => <option key={s.id} value={s.id}>{`${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}`}</option>)}
-          </select>
+          <SessionPickerField
+            ariaLabel="agent-bind-session"
+            sessions={index.sessions}
+            devices={index.devices}
+            value={agentRef}
+            onChange={setAgentRef}
+            placeholder={zh ? '绑定原生会话…' : 'Bind native session…'}
+            modalTitle={zh ? '选择要绑定的原生会话' : 'Select native session to bind'}
+            allowEmpty
+            zh={zh}
+            lang={lang}
+          />
           <Button type="submit" variant="primary" disabled={!agentName.trim() || !agentRef}>{zh ? '登记身份' : 'Save agent'}</Button>
         </div>
         <Input placeholder={zh ? '备注或职责说明（可选）' : 'Notes (optional)'} value={agentNotes} onChange={e => setAgentNotes(e.target.value)} />
@@ -3557,6 +3666,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [jumpSignal, setJumpSignal] = useState<{ seq: number; tick: number; action?: 'top' | 'latest' }>({ seq: 0, tick: 0 })
   const navRef = useRef<HTMLDivElement>(null)
   const [creating, setCreating] = useState(false)
+  const [chatRefPickerOpen, setChatRefPickerOpen] = useState(false)
   const [renaming, setRenaming] = useState<{ sessionRef: string; title: string } | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameBusy, setRenameBusy] = useState(false)
@@ -3950,6 +4060,8 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   activeIdx={chatMention.activeIdx}
                   setActiveIdx={chatMention.setActiveIdx}
                   onPick={chatMention.pick}
+                  onOpenPicker={() => { chatMention.closeAll(); setChatRefPickerOpen(true) }}
+                  lang={lang}
                   zh={zh}
                 />
               )}
@@ -3987,10 +4099,10 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   size="sm"
                   variant="ghost"
                   className="rf-mention-btn"
-                  aria-expanded={chatMention.open}
+                  aria-expanded={chatRefPickerOpen}
                   aria-label={zh ? '引用其他对话' : 'Reference conversation'}
-                  title={zh ? '引用其他对话作为参考上下文（也可在输入框键入 @）' : 'Attach another conversation as context'}
-                  onClick={chatMention.toggleButton}
+                  title={zh ? '打开对话选择器并引用为参考上下文（也可在输入框键入 @）' : 'Pick conversations to reference'}
+                  onClick={() => { chatMention.closeAll(); setChatRefPickerOpen(v => !v) }}
                 >
                   {zh ? '@ 引用' : '@ Ref'}
                 </Button>
@@ -4018,6 +4130,20 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     </>}
 
     {creating && <CreateSession index={index} zh={zh} close={() => setCreating(false)} onOpenAgents={() => setSection('agents')} created={next => { setCreating(false); setQuery(''); open(next); reload() }} />}
+    <SessionPickerModal
+      mode="multi"
+      open={chatRefPickerOpen}
+      onClose={() => setChatRefPickerOpen(false)}
+      sessions={sessions}
+      devices={index?.devices}
+      excludeIds={id ? [id] : undefined}
+      values={chatRefs}
+      maxSelect={MAX_ATTACHED_REFS}
+      title={zh ? '选择要引用的参考对话（最多 5 个）' : 'Select reference conversations (max 5)'}
+      zh={zh}
+      lang={lang}
+      onConfirm={setChatRefs}
+    />
     {renaming && (
       <Modal
         open

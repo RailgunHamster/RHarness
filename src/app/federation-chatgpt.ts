@@ -189,6 +189,7 @@ export class ChatGptWorkspaceConnector implements NativeRuntimeAdapter {
       running: this.running.has(a.id),
       url: a.conversationUrl || 'https://chatgpt.com',
       nativeHint: 'ChatGPT Workspace Agent',
+      createdAt: a.createdAt,
       updatedAt: a.updatedAt,
       capabilities: CHATGPT_WORKSPACE_CAPABILITIES,
     }))
@@ -224,6 +225,7 @@ export class ChatGptWorkspaceConnector implements NativeRuntimeAdapter {
       running: isRunning,
       url: agent.conversationUrl || 'https://chatgpt.com',
       nativeHint: 'ChatGPT Workspace Agent',
+      createdAt: agent.createdAt,
       updatedAt: agent.updatedAt,
       capabilities: CHATGPT_WORKSPACE_CAPABILITIES,
       messages: [...agent.messages],

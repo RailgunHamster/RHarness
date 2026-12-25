@@ -40,6 +40,7 @@ export interface NativeSession {
   model?: string
   url?: string
   nativeHint?: string
+  createdAt?: number
   updatedAt?: number
   capabilities?: RuntimeCapabilities
 }

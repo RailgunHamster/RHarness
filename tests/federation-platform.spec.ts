@@ -639,6 +639,8 @@ it('discovers Antigravity Desktop conversations, decodes pbtxt UTF-8 octal title
     title: '分享中继',
     model: 'gemini-helium-medium',
   })
+  expect(idx.sessions[0]!.createdAt).toBeGreaterThan(0)
+  expect(idx.sessions[0]!.updatedAt).toBeGreaterThan(0)
 
   const view = await connector.view(convId)
   expect(view.title).toBe('分享中继')

@@ -151,6 +151,7 @@ export function projectCodexThread(
     running,
     url: `codex://threads/${thread.id}`,
     nativeHint: 'Codex Desktop / CLI',
+    createdAt: thread.createdAt ? thread.createdAt * 1000 : undefined,
     updatedAt: (thread.updatedAt ?? thread.createdAt ?? 0) * 1000,
     capabilities: CODEX_CAPABILITIES,
     messages,
@@ -304,6 +305,7 @@ export function projectCodexRolloutTail(
     running,
     url: `codex://threads/${thread.id}`,
     nativeHint: 'Codex Desktop / CLI',
+    createdAt: thread.createdAt ? thread.createdAt * 1000 : undefined,
     updatedAt: (thread.updatedAt ?? thread.createdAt ?? 0) * 1000,
     capabilities: CODEX_CAPABILITIES,
     messages,
@@ -489,6 +491,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
           running,
           url: `codex://threads/${t.id}`,
           nativeHint: 'Codex Desktop / CLI',
+          createdAt: t.createdAt ? t.createdAt * 1000 : undefined,
           updatedAt,
           capabilities: CODEX_CAPABILITIES,
         })
