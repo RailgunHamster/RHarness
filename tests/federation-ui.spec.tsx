@@ -34,6 +34,8 @@ const bodies = (path: string) => transport.mock.calls.filter(([url]) => url === 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.useFakeTimers()
+  window.localStorage.clear()
+  window.history.replaceState(null, '', '/')
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   index = { url: 'http://localhost:3080', sessions: [first, second], bindings: [] }
   transport.mockReset().mockImplementation(async (url, req) => {
@@ -434,4 +436,50 @@ it('shows exact per-Harness creation details (Codex approval/sandbox/instruction
     sandbox: 'workspace-write',
     systemPrompt: '只修改前端组件',
   })
+})
+
+it('collapses the right collaboration panel by default, supports in-chat search & prompt navigator, and persists active session across F5 reload', async () => {
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?')) {
+      return Response.json({
+        ...view(first.id),
+        messages: [
+          { seq: 1, role: 'user', text: '第一个问题：修复滚动条', at: 1000, turn: 1 },
+          { seq: 2, role: 'assistant', text: '滚动条宽度已调大', at: 1100, turn: 1 },
+          { seq: 3, role: 'user', text: '第二个问题：支持搜索和导航', at: 2000, turn: 2 },
+          { seq: 4, role: 'assistant', text: '已加入搜索框与提问导航条', at: 2100, turn: 2 },
+        ],
+      })
+    }
+    if (req.method === 'POST') return Response.json({ ok: true })
+    throw new Error(url)
+  })
+  await mount()
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('false')
+  await selectSession('Implementation')
+
+  // Toggle right panel open
+  const toggleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="展开或收起协作面板"]')!
+  await act(async () => { toggleBtn.click() })
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('true')
+
+  // In-chat search highlights hits and shows count
+  await fill('input[aria-label="搜索对话内容"]', '导航')
+  expect(host.querySelector('.rf-history-search')?.textContent).toContain('1/2')
+  expect(host.querySelector('article[data-match="active"]')?.getAttribute('data-seq')).toBe('3')
+
+  // Prompt navigator lists both user turns
+  const navBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-history-bar button')].find(b => b.textContent?.includes('提问导航 (2)'))!
+  await act(async () => { navBtn.click() })
+  expect(host.querySelectorAll('.rf-turn-item')).toHaveLength(2)
+  await act(async () => { host.querySelectorAll<HTMLButtonElement>('.rf-turn-item')[0]!.click() })
+  expect(host.querySelector('.rf-turn-popover')).toBeNull()
+
+  // Simulate F5 full page reload (unmount + remount fresh FederationView with no memory prop)
+  await act(async () => { root.unmount() })
+  root = createRoot(host)
+  await mount()
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('true')
+  expect(host.querySelector('.rf-history')?.textContent).toContain('第一个问题：修复滚动条')
 })

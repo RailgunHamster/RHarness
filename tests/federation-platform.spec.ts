@@ -351,6 +351,16 @@ it('browses and creates directories via fs/list and fs/mkdir, enforces multi-dim
     const r2 = await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, decision: 'rework', text: '缺少单元测试' }) as { phase: string; question?: string }
     expect(r2.phase).toBe('asked')
     expect(r2.question).toContain('无进展熔断')
+
+    // Live SSE stream pushes initial view snapshot and exits cleanly on abort
+    const ac = new AbortController()
+    const pushed: Array<{ event: string; payload: unknown }> = []
+    await fed.streamSession('local:dsh:exec-1', (event, payload) => {
+      pushed.push({ event, payload })
+      ac.abort()
+    }, ac.signal)
+    expect(pushed).toHaveLength(1)
+    expect(pushed[0]?.event).toBe('view')
   } finally {
     await fed.close()
   }
