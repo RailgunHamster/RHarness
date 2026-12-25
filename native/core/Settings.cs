@@ -264,6 +264,16 @@ public static class SettingsJson
         return entry;
     }
 
+    /// <summary>Parses a Source admission table (rows of listedUnaddressed/unlistedAddressed/unlistedUnaddressed settings).</summary>
+    public static Dictionary<string, AdmissionRow> ParseAdmissionTable(JsonNode? node, string path = "admission")
+    {
+        var table = new Dictionary<string, AdmissionRow>();
+        if (node is null) return table;
+        if (node is not JsonObject obj) throw new FormatException($"{path}: expected object");
+        foreach (var pair in obj) table[pair.Key] = ReadAdmissionRow(pair.Value, $"{path}.{pair.Key}");
+        return table;
+    }
+
     private static AdmissionRow ReadAdmissionRow(JsonNode? node, string path)
     {
         var obj = Object(node, path);
