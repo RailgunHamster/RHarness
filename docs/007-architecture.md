@@ -340,6 +340,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
 | `src/app/bridge-team.ts` | Persistent bridge dialogue, parallel assignments, independent review and targeted rework |
+| `src/app/federation-types.ts` | Native main-session contract, public message projection and review state |
+| `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH connector |
+| `src/app/federation-audit.ts` | Durable assignment of two native conversations, correlated reviews, decisions and bounded rework |
 | `src/app/bridge-repository.ts` | Isolated worker checkouts, candidate integration, read-only inspection and offline audit checks |
 | `src/app/teamwork-preflight.ts` | Read-only workspace discovery, handoff lookup and assignment ownership checks against Git snapshots |
 | `src/app/teamwork-replica.ts` | Incremental Teamwork history feed, legacy backfill and per-owner SQLite read replicas |
@@ -425,10 +428,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel-images.ts` | Validates panel image uploads, stores immutable local image references and restores images for conversation history |
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
+| `src/server/federation.ts` | Browser pairing, loopback request boundary and session coordination independent of open tabs |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores, execution sessions and Teamwork |
 | `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/bridge-team.tsx` | Bridge chat, model settings and assignment audit history |
+| `src/client/federation.tsx` | Native session picker, live chat, review settings and responses |
+| `src/client/federation.css` | Responsive native chat, role and audit panels |
 | `src/client/team-project-picker.tsx` | Browse the current Teamwork node’s directories and select a committed Git working tree |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |
 | `src/client/ui-slots.tsx` | First-class UI slot plugin registry (`BUILTIN_UI_VIEW_SLOTS`) and the Claw Personal Assistant window with one-way verbatim engineering handoff cards |
@@ -524,6 +530,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-draft.spec.ts` | Text and preference storage recovery, topic/path isolation, corrupt/unavailable storage and ordered image transactions; generic field drafts and the global input-draft safety net (save-on-type, refill-after-remount, programmatic-clear sync) |
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
 | `tests/bridge-team.spec.ts` | Bridge dispatch, version-bound independent audits, rework, recovery and role selection |
+| `tests/federation-audit.spec.ts` | Review correlation, restarts, invalidated results and rework budget |
+| `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting and reviewer controls |
+| `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
 | `tests/teamwork-sync.spec.ts` | Paired history backfill, pagination, reconnect, authorization and execution isolation |
 | `tests/teamwork-history-ui.spec.tsx` | Remote conversation discovery, in-place interaction, live role inspection and offline state |
 | `tests/conversations.spec.ts` | External conversation discovery, scope enforcement, pagination, formats and historical records |

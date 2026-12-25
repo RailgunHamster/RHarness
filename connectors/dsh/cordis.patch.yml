@@ -1,0 +1,4 @@
+- insert:
+    - id: rharness-native-session-bridge
+      name: '@rharness/native-session-bridge'
+      config: {}

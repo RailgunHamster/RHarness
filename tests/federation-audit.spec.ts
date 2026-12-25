@@ -1,0 +1,382 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it } from 'vitest'
+import { FederationAudit } from '../src/app/federation-audit.ts'
+import type { AuditConfig, NativeMessage, NativeView } from '../src/app/federation-types.ts'
+
+const cleanups: (() => void)[] = []
+afterEach(() => { while (cleanups.length) cleanups.pop()!() })
+
+function session(id: string): NativeView {
+  return { id, title: 'PRIVATE_TITLE', cwd: 'PRIVATE_CWD', running: false, pending: [], messages: [], live: 'PRIVATE_LIVE', cursor: 0 }
+}
+function message(view: NativeView, role: NativeMessage['role'], text: string, requestId?: string) {
+  const turn = (view.messages.at(-1)?.turn ?? 0) + (role === 'user' ? 1 : 0)
+  const m = { seq: view.cursor++, at: Date.now(), role, text, turn, requestId }
+  view.messages.push(m)
+  return m
+}
+function deliver(view: NativeView, text: string) {
+  view.delivered = message(view, 'assistant', text).seq
+}
+
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'rh-audit-'))
+  const main = session('main'), audit = session('audit'), other = session('other'), fourth = session('fourth')
+  const config: AuditConfig = { executor: main.id, auditor: audit.id, auto: true, maxReworks: 2, prompt: '检查输出格式' }
+  const sent: { id: string; text: string; requestId: string }[] = []
+  const flags = { offline: '', loseAck: false, noEcho: false, echoId: true, onRead: (_id: string) => {} }
+  const get = (id: string) => [main, audit, other, fourth].find(v => v.id === id)!
+  const io = {
+    async view(id: string) {
+      if (flags.offline === id) throw new Error('PRIVATE_DIAGNOSTIC')
+      flags.onRead(id)
+      return structuredClone(get(id))
+    },
+    async send(id: string, text: string, requestId: string) {
+      sent.push({ id, text, requestId })
+      if (!flags.noEcho) message(get(id), 'user', text, flags.echoId ? requestId : undefined)
+      if (flags.loseAck) throw new Error('lost ACK')
+    },
+  }
+  let machine = new FederationAudit(dir, io)
+  cleanups.push(() => { machine.close(); rmSync(dir, { recursive: true, force: true }) })
+  const restart = () => { machine.close(); machine = new FederationAudit(dir, io) }
+  const bind = (overrides: Partial<AuditConfig> = {}) => machine.bind({ ...config, ...overrides })
+  const tick = () => machine.tick()
+  const state = () => machine.list()[0]!
+  const action = (a: Parameters<FederationAudit['action']>[1], text?: string) => machine.action(main.id, a, text)
+  const verdict = (decision: string, text: string, id = sent.at(-1)!.requestId) =>
+    message(audit, 'assistant', JSON.stringify({ id, decision, text }))
+  async function start(overrides: Partial<AuditConfig> = {}) {
+    await bind(overrides)
+    message(main, 'user', '实现目标')
+    deliver(main, '首次交付')
+    await tick()
+  }
+  return { main, audit, other, fourth, flags, sent, bind, action, tick, restart, state, verdict, start, list: () => machine.list() }
+}
+
+it('enforces disjoint session pairs, integer bounds, and clean unbind across restarts', async () => {
+  const f = fixture()
+  for (const maxReworks of [-1, 1.5, 6, NaN]) await expect(f.bind({ maxReworks })).rejects.toThrow()
+  await expect(f.bind({ auditor: 'main' })).rejects.toThrow()
+  const attempts = await Promise.allSettled([f.bind(), f.bind({ executor: 'other' })])
+  expect(attempts.map(a => a.status)).toEqual(['fulfilled', 'rejected'])
+  f.restart()
+  await expect(f.bind({ executor: 'audit', auditor: 'main' })).rejects.toThrow()
+  await expect(f.bind({ executor: 'audit', auditor: 'other' })).rejects.toThrow()
+  await expect(f.bind({ auditor: 'other' })).rejects.toThrow()
+  await f.action('unbind')
+  f.restart()
+  expect(f.list()).toEqual([])
+  await f.bind({ executor: 'audit', auditor: 'main', maxReworks: 5 })
+})
+
+it('requires a new confirmed idle delivery, sends only relevant text, and serializes simultaneous polls', async () => {
+  const f = fixture()
+  message(f.main, 'user', 'PRIVATE_GOAL')
+  deliver(f.main, 'PRIVATE_ANSWER')
+  await f.bind()
+  await f.tick()
+  message(f.main, 'user', '当前目标')
+  message(f.main, 'assistant', 'PRIVATE_DRAFT')
+  await f.tick()
+  deliver(f.main, '交付物')
+  f.main.running = true
+  await f.tick()
+  f.main.running = false
+  f.main.pending.push('审批')
+  await f.tick()
+  f.main.pending = []
+  f.audit.pending.push('待答')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  f.audit.pending = []
+  await Promise.all([f.tick(), f.tick(), f.tick()])
+  expect(f.sent).toHaveLength(1)
+  const request = f.sent[0]!
+  expect(request.id).toBe('audit')
+  for (const text of [request.requestId, '当前目标', '交付物', '检查输出格式']) expect(request.text).toContain(text)
+  expect(request.text).not.toContain('PRIVATE')
+  expect(JSON.stringify(f.state())).not.toContain(request.requestId)
+  expect(f.state().phase).toBe('reviewing')
+  f.verdict('approve', '验收完成')
+  f.audit.running = true
+  await f.tick()
+  expect(f.state().phase).toBe('reviewing')
+  f.audit.running = false
+  await f.tick()
+  expect(f.state().phase).toBe('approved')
+  await expect(f.action('submit')).rejects.toThrow()
+  f.restart()
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+})
+
+it('allows manual submission of only the current idle answer and keeps suggestions local', async () => {
+  const f = fixture()
+  message(f.main, 'user', '需求')
+  message(f.main, 'assistant', '当前答案')
+  await f.bind({ auto: false })
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  f.main.running = true
+  await expect(f.action('submit')).rejects.toThrow()
+  f.main.running = false
+  await Promise.allSettled([f.action('submit'), f.action('submit'), f.tick()])
+  expect(f.sent).toHaveLength(1)
+  f.verdict('rework', '需要增加一个测试')
+  await f.tick()
+  expect(f.state().phase).toBe('waiting')
+  expect(f.state().log.at(-1)?.text).toContain('需要增加一个测试')
+  message(f.main, 'user', '新问题')
+  await expect(f.action('submit')).rejects.toThrow()
+  deliver(f.main, '已明确交付')
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+})
+
+it('updates a pair in place, retaining logs and pause while revoking outstanding decisions', async () => {
+  const f = fixture()
+  await f.start()
+  await f.bind()
+  expect(f.state().phase).toBe('reviewing')
+  await f.action('pause')
+  const log = f.state().log
+  await f.bind({ prompt: '改为检查兼容性', maxReworks: 1 })
+  expect(f.state()).toMatchObject({ phase: 'paused', maxReworks: 1, prompt: '改为检查兼容性' })
+  expect(f.state().log.slice(0, log.length)).toEqual(log)
+  f.restart()
+  f.verdict('rework', '旧决策')
+  await f.action('resume')
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  await f.action('submit')
+  expect(f.sent.at(-1)?.text).toContain('改为检查兼容性')
+  expect(f.sent.at(-1)?.requestId).not.toBe(f.sent[0]?.requestId)
+  f.verdict('rework', '新意见')
+  await f.tick()
+  await f.bind({ auto: false, maxReworks: 1 })
+  expect(f.state()).toMatchObject({ phase: 'waiting', round: 1, auto: false })
+  deliver(f.main, '新交付')
+  await f.tick()
+  expect(f.sent).toHaveLength(3)
+  await f.action('submit')
+  expect(f.sent.at(-1)?.text).toContain('实现目标')
+})
+
+it('allows user-confirmed submission of idle rework even without another automatic delivery marker', async () => {
+  const f = fixture()
+  await f.start()
+  f.verdict('rework', '修复')
+  await f.tick()
+  message(f.main, 'assistant', '修好，未附标识')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  await f.action('submit')
+  expect(f.sent.at(-1)?.text).toContain('修好，未附标识')
+  expect(f.state()).toMatchObject({ phase: 'reviewing', round: 1 })
+})
+
+it('uses fresh correlation IDs for questions and only returns explicit answers to the auditor', async () => {
+  const f = fixture()
+  f.flags.echoId = false
+  await f.start()
+  f.verdict('ask_user', '选择何种格式？')
+  await f.tick()
+  expect(f.state()).toMatchObject({ phase: 'asked', question: '选择何种格式？' })
+  f.restart()
+  await expect(f.action('answer', '   ')).rejects.toThrow()
+  await expect(f.action('submit')).rejects.toThrow()
+  await f.action('answer', '使用 Markdown')
+  await expect(f.action('answer', '重复回答')).rejects.toThrow()
+  expect(f.sent[1]!.id).toBe('audit')
+  expect(f.sent[1]!.requestId).not.toBe(f.sent[0]!.requestId)
+  expect(f.sent[1]!.text).toContain('使用 Markdown')
+  expect(f.state().question).toBeUndefined()
+  f.verdict('approve', '通过')
+  await f.tick()
+  expect(f.state().phase).toBe('approved')
+})
+
+it('keeps same-turn amendments and allows only an explicit retry of an invalid decision', async () => {
+  const f = fixture()
+  await f.bind()
+  const goal = message(f.main, 'user', '原始目标')
+  message(f.main, 'user', '补充约束').turn = goal.turn
+  deliver(f.main, '交付')
+  await f.tick()
+  expect(f.sent[0]?.text).toContain('原始目标')
+  expect(f.sent[0]?.text).toContain('补充约束')
+  message(f.audit, 'assistant', '仅普通文本')
+  await f.tick()
+  expect(f.state().phase).toBe('error')
+  f.restart()
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  await f.action('submit')
+  expect(f.sent[0]?.requestId).not.toBe(f.sent[1]?.requestId)
+  f.verdict('approve', '通过')
+  await f.tick()
+  expect(f.state().phase).toBe('approved')
+})
+
+it('never treats a mismatched rework echo as a new human goal that replenishes the budget', async () => {
+  const f = fixture()
+  await f.start({ maxReworks: 1 })
+  f.verdict('rework', '最后一次返工')
+  await f.tick()
+  f.main.messages.at(-1)!.requestId = 'wrong'
+  deliver(f.main, '错误回显的交付')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  expect(f.state().round).toBe(1)
+})
+
+it.each([0, 2, 5])('keeps the target and stops exactly at the configured %i reworks', async maxReworks => {
+  const f = fixture()
+  f.flags.echoId = false
+  await f.start({ maxReworks })
+  for (let i = 1; i <= maxReworks; i++) {
+    f.verdict('rework', `缺陷 ${i}`)
+    await Promise.all([f.tick(), f.tick()])
+    expect(f.state()).toMatchObject({ phase: 'reworking', round: i })
+    expect(f.sent.at(-1)?.id).toBe('main')
+    expect(f.sent.at(-1)?.text).toContain('[RH:DELIVER]')
+    f.restart()
+    message(f.main, 'assistant', '未完成')
+    await f.tick()
+    expect(f.sent).toHaveLength(2 * i)
+    deliver(f.main, `新交付 ${i}`)
+    await f.tick()
+    expect(f.sent.at(-1)?.id).toBe('audit')
+    expect(f.sent.at(-1)?.text).toContain('实现目标')
+    expect(f.sent.at(-1)?.text).toContain(`新交付 ${i}`)
+    expect(f.sent.at(-1)?.text).not.toContain('[RH:REWORK:')
+  }
+  f.verdict('rework', '超出次数')
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.state()).toMatchObject({ phase: 'waiting', round: maxReworks })
+  expect(f.sent).toHaveLength(maxReworks * 2 + 1)
+  expect(new Set(f.sent.map(s => s.requestId)).size).toBe(f.sent.length)
+})
+
+it.each(['private', 'wrong-id', 'wrong-turn', 'prose', 'extra-fields', 'no-echo'])('ignores %s rather than forwarding private messages', async kind => {
+  const f = fixture()
+  f.flags.noEcho = kind === 'no-echo'
+  await f.start()
+  if (kind === 'private') message(f.audit, 'user', '私聊')
+  const result = f.verdict('rework', 'PRIVATE_REPLY', kind === 'wrong-id' ? 'stale' : undefined)
+  if (kind === 'wrong-turn') result.turn++
+  if (kind === 'prose') result.text = '示例：' + result.text
+  if (kind === 'extra-fields') result.text = JSON.stringify({ ...JSON.parse(result.text), private: true })
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(JSON.stringify(f.state())).not.toContain('PRIVATE_REPLY')
+})
+
+it('rejects tool steps, interrupted text, and decisions superseded by same-turn steering', async () => {
+  for (const test of ['draft', 'steer', 'aborted']) {
+    const f = fixture()
+    await f.start()
+    const result = f.verdict('rework','不得转发的临时结论')
+    if (test === 'draft') Object.assign(result,{final:false})
+    if (test === 'steer') message(f.audit,'user','新意见').turn = result.turn
+    if (test === 'aborted') f.audit.lastEnd = 'aborted'
+    await f.tick()
+    expect(f.state().phase).toBe('error')
+    expect(f.sent).toHaveLength(1)
+  }
+})
+
+it('invalidates old decisions during a new turn, including a change while reading the auditor', async () => {
+  const f = fixture()
+  await f.start()
+  f.verdict('rework', '应当作废')
+  f.flags.onRead = id => {
+    if (id === 'audit') {
+      f.flags.onRead = () => {}
+      message(f.main, 'user', '改为新目标')
+      f.main.running = true
+    }
+  }
+  await f.tick()
+  expect(f.state().phase).toBe('waiting')
+  expect(f.sent).toHaveLength(1)
+  f.main.running = false
+  deliver(f.main, '新交付')
+  await f.tick()
+  expect(f.sent[1]?.text).toContain('改为新目标')
+  expect(f.sent[1]?.text).not.toContain('首次交付')
+  f.verdict('ask_user', '仍需确认吗？')
+  await f.tick()
+  message(f.main, 'user', '新要求')
+  await expect(f.action('answer', '是')).rejects.toThrow()
+  expect(f.state().question).toBeUndefined()
+  expect(f.sent).toHaveLength(2)
+})
+
+it('does not dispatch while paused and does not reuse old replies after unbinding', async () => {
+  const f = fixture()
+  await f.start()
+  await f.action('pause')
+  f.verdict('rework', '暂停期间到达')
+  f.restart()
+  await f.tick()
+  await expect(f.action('submit')).rejects.toThrow()
+  expect(f.sent).toHaveLength(1)
+  await f.action('resume')
+  await f.tick()
+  expect(f.state().phase).toBe('reworking')
+  await f.action('unbind')
+  deliver(f.main, '旧返工')
+  await f.bind()
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+})
+
+it('recovers both lost send acknowledgements without ever replaying a send', async () => {
+  const f = fixture()
+  f.flags.loseAck = true
+  await f.start()
+  expect(f.state().phase).toBe('error')
+  f.restart()
+  f.flags.offline = 'audit'
+  await f.tick()
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  f.flags.offline = ''
+  f.verdict('rework', '修复缺陷')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  f.restart()
+  f.flags.loseAck = false
+  await f.tick()
+  deliver(f.main, '恢复后新交付')
+  await f.tick()
+  expect(f.sent.map(m => m.id)).toEqual(['audit', 'main', 'audit'])
+  expect(f.state()).toMatchObject({ phase: 'reviewing', round: 1 })
+})
+
+it('isolates unavailable pairs and never retries even a send with no known receipt', async () => {
+  const f = fixture()
+  f.flags.noEcho = f.flags.loseAck = true
+  await f.start()
+  f.restart()
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  await f.bind({ executor: 'other', auditor: 'fourth' })
+  f.flags.offline = 'main'
+  f.flags.noEcho = f.flags.loseAck = false
+  message(f.other, 'user', '另一目标')
+  deliver(f.other, '另一交付')
+  await f.tick()
+  expect(f.sent.map(m => m.id)).toEqual(['audit', 'fourth'])
+  expect(JSON.stringify(f.list())).not.toContain('PRIVATE_DIAGNOSTIC')
+})
