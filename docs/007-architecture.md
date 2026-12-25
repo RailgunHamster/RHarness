@@ -460,6 +460,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/video-player.tsx` | Themed custom HTML5 video player for Markdown media with globally persisted volume, playback speed, loop, direct download, PiP, and fullscreen controls |
 | `src/client/context-menu.tsx` | Full-page custom right-click context menu unifying session ID, native deep-link, RHarness link, file path, message, and clipboard actions |
 | `src/client/directory-picker.tsx` | Cross-machine Web GUI directory browser modal & input for choosing local or remote working directories |
+| `src/client/resource-picker.tsx` | Cross-node media/file resource picker modal with image/video thumbnail grid, Android/mobile file upload, removable attachment chips, and rich Markdown sub-goal editor (`RichGoalEditor`) |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |

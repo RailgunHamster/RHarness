@@ -13,7 +13,7 @@ import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
-import { createDeviceDirectory, listDeviceDirectories } from '../src/app/federation-fs.ts'
+import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
 import { FederationSpaces } from '../src/app/federation-spaces.ts'
@@ -1121,6 +1121,158 @@ it('safely deletes empty drafts and dismisses empty sessions while rejecting non
       participants: [{ sessionRef: 'local:dsh:dsh-bound', role: 'advisor', name: 'Bound Advisor' }],
     })
     await expect(fed.call('POST', 'delete-empty', { id: 'local:dsh:dsh-bound' })).rejects.toThrow('协作空间')
+  } finally {
+    await fed.close()
+  }
+})
+
+it('lists classified files across directories, saves uploaded resources safely, supports peer fs_upload, and attaches media on send/relay', async () => {
+  const stateDir = makeDir()
+  const workDir = makeDir()
+  const targetDir = makeDir()
+  writeFileSync(join(workDir, 'shot.png'), Buffer.from([137, 80, 78, 71]))
+  writeFileSync(join(workDir, 'demo.mp4'), Buffer.from('mp4bytes'))
+  writeFileSync(join(workDir, 'spec.md'), '# Spec\n')
+  writeFileSync(join(workDir, '.env'), 'SECRET=1')
+  writeFileSync(join(workDir, 'private.key'), 'KEYDATA')
+
+  // 1. includeFiles classifies images/videos/docs and hides sensitive files
+  const listing = listDeviceDirectories(workDir, { includeFiles: true })
+  expect(listing.files?.map(f => `${f.name}:${f.kind}`).sort()).toEqual([
+    'demo.mp4:video',
+    'shot.png:image',
+    'spec.md:doc',
+  ])
+  const dirsOnly = listDeviceDirectories(workDir)
+  expect(dirsOnly.files).toBeUndefined()
+
+  // 2. saveUploadedDeviceFile writes safely, avoids overwriting, and blocks sensitive names
+  const savedDefault = saveUploadedDeviceFile(stateDir, 'mobile photo?.png', Buffer.from('abc'))
+  expect(savedDefault.kind).toBe('image')
+  expect(savedDefault.path).toContain('federation-uploads')
+  expect(savedDefault.name).toContain('mobile photo_.png')
+
+  const savedTarget1 = saveUploadedDeviceFile(stateDir, 'clip.mp4', Buffer.from('111'), targetDir)
+  const savedTarget2 = saveUploadedDeviceFile(stateDir, 'clip.mp4', Buffer.from('222'), targetDir)
+  expect(savedTarget1.name).toBe('clip.mp4')
+  expect(savedTarget2.name).not.toBe('clip.mp4')
+  expect(savedTarget2.kind).toBe('video')
+
+  expect(() => saveUploadedDeviceFile(stateDir, '.env', Buffer.from('BAD=1'))).toThrow('敏感')
+
+  // 3. Signed peer RPC supports fs_list(includeFiles) and fs_upload
+  const idA = ensureDeviceIdentity(undefined, 4318, ['数据中心'])
+  const idB = ensureDeviceIdentity(undefined, 4319, ['worker'])
+  const packet = createDeviceGroup(idA, 'G')
+  const claimA = verifySignedClaim(packet.root)
+  const claimB = verifySignedClaim(signClaim({
+    v: 1, kind: 'member', groupId: claimA.groupId, groupName: claimA.groupName,
+    deviceId: idB.deviceId, deviceName: idB.deviceName, hostname: idB.hostname,
+    publicKeyB64: idB.publicKeyB64, issuerPublicKeyB64: idA.publicKeyB64,
+    endpoints: ['http://127.0.0.1:4319'], tags: ['worker'], canInvite: false,
+    nonce: 'test-nonce-fs', issuedAt: new Date().toISOString(),
+  }, idA.privateKeyPem))
+  const receiver = new FederationPeerReceiver()
+  const peerServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(Buffer.from(c))
+    const env = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+    const reply = await receiver.receive(idB, [claimA], {
+      index: async () => ({ sessions: [] }),
+      models: async () => ({ models: [] }),
+      view: async () => ({}),
+      create: async () => ({ id: 'x' }),
+      send: async () => {},
+      cancel: async () => {},
+      watch: async () => {},
+      syncSpaces: s => s,
+      fsList: async (p, h, inc) => listDeviceDirectories(p, { showHidden: h, includeFiles: inc }),
+      fsUpload: async (name, b64, dir) => saveUploadedDeviceFile(stateDir, name, Buffer.from(b64, 'base64'), dir),
+    }, env)
+    res.writeHead(reply ? 200 : 403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(reply ?? { error: 'denied' }))
+  })
+  await new Promise<void>(resolve => peerServer.listen(0, '127.0.0.1', resolve))
+  const port = (peerServer.address() as { port: number }).port
+  const peerEp = `http://127.0.0.1:${port}`
+  try {
+    const remoteList = await callFederationPeer<{ files?: Array<{ name: string; kind: string }> }>(
+      idA,
+      claimB,
+      [peerEp],
+      { kind: 'fs_list', path: workDir, includeFiles: true },
+    )
+    expect(remoteList.files?.some(f => f.name === 'shot.png' && f.kind === 'image')).toBe(true)
+
+    const remoteSaved = await callFederationPeer<{ path: string; kind: string; name: string }>(
+      idA,
+      claimB,
+      [peerEp],
+      { kind: 'fs_upload', name: 'android.jpg', dataBase64: Buffer.from('jpgdata').toString('base64') },
+    )
+    expect(remoteSaved.kind).toBe('image')
+    expect(remoteSaved.name).toContain('android.jpg')
+  } finally {
+    peerServer.close()
+  }
+
+  // 4. send and space-action relay append Markdown [参考资源附件]
+  const sent: Array<{ id: string; text: string }> = []
+  const fakeAdapter: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [{ id: 'exec-r', title: 'Exec R', running: false, cwd: workDir }],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, running: false, cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async (id, text) => { sent.push({ id, text }) },
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(stateDir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeAdapter,
+    codex: { ...fakeAdapter, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeAdapter, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeAdapter, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeAdapter, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir, registry })
+  try {
+    await fed.call('GET', 'index', {})
+    await fed.call('POST', 'send', {
+      id: 'local:dsh:exec-r',
+      text: '',
+      mode: 'queue',
+      requestId: '22222222-2222-4222-8222-222222222222',
+      attachments: [
+        { path: savedDefault.path, name: 'mobile.png', kind: 'image', deviceName: 'Local' },
+        { path: savedTarget1.path, name: 'clip.mp4', kind: 'video', deviceName: 'Local' },
+      ],
+    })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.text).toContain('[参考资源附件]')
+    expect(sent[0]!.text).toContain(`![mobile.png](<${savedDefault.path}>)`)
+    expect(sent[0]!.text).toContain(`[clip.mp4](<${savedTarget1.path}>)`)
+
+    const sp = await fed.call('POST', 'space-create', {
+      name: 'MediaSpace',
+      goal: 'Share media',
+      tracks: [{ name: 'T1', executor: { sessionRef: 'local:dsh:exec-r', name: 'Exec R' } }],
+    }) as { space: { id: string } }
+    sent.length = 0
+    await fed.call('POST', 'space-action', {
+      spaceId: sp.space.id,
+      action: 'relay',
+      target: 'executor',
+      text: '参考这张截图',
+      attachments: [{ path: savedDefault.path, name: 'mobile.png', kind: 'image', deviceName: 'Local' }],
+    })
+    expect(sent[0]!.text).toContain('参考这张截图')
+    expect(sent[0]!.text).toContain(`![mobile.png](<${savedDefault.path}>)`)
   } finally {
     await fed.close()
   }
