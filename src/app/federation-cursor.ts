@@ -14,6 +14,7 @@ import {
   type CatalogGroup,
 } from './local-drivers.ts'
 import { createCursorEventCollector } from './session-events.ts'
+import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
   NativeMessage,
@@ -372,7 +373,23 @@ export class CursorConnector implements NativeRuntimeAdapter {
     private readonly findBundle: () => { nodeExe: string; indexJs: string; version: string } | undefined = findCursorAgentBundle,
     private readonly resolveToken: () => string | undefined = resolveCursorAuthToken,
     private readonly discoverCatalog: () => Promise<CatalogGroup | undefined> = discoverCursorCatalog,
-  ) {}
+    private readonly stateDir?: string,
+  ) {
+    for (const d of loadPersistedDrafts<CursorDraft>(this.stateDir, 'cursor')) {
+      if (d?.id) {
+        this.drafts.set(d.id, {
+          ...d,
+          messages: Array.isArray(d.messages) ? d.messages : [],
+          createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+          updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : (typeof d.createdAt === 'number' ? d.createdAt : Date.now()),
+        })
+      }
+    }
+  }
+
+  private persistDrafts(): void {
+    savePersistedDrafts(this.stateDir, 'cursor', this.drafts.values())
+  }
 
   get capabilities(): RuntimeCapabilities {
     return this.findBundle() && this.resolveToken() ? CURSOR_CAPABILITIES : CURSOR_DESKTOP_CAPABILITIES
@@ -571,6 +588,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       updatedAt: now,
       messages: [],
     })
+    this.persistDrafts()
     this.cachedIndex = undefined
     return { id }
   }
@@ -605,6 +623,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     const now = Date.now()
     draft.messages.push({ seq: (draft.messages.at(-1)?.seq ?? 0) + 1, role: 'user', text, at: now, turn: turnNo, requestId })
     draft.updatedAt = now
+    this.persistDrafts()
 
     let payload = text
     if (draft.systemPrompt && !draft.systemPromptSent) {
@@ -646,6 +665,10 @@ export class CursorConnector implements NativeRuntimeAdapter {
       signal: abort.signal,
       env: { ...process.env, CURSOR_AUTH_TOKEN: token },
     })
+    let stderrBuf = ''
+    child.stderr?.setEncoding('utf8').on('data', chunk => {
+      stderrBuf = (stderrBuf + String(chunk)).slice(-2000)
+    })
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
     const collector = createCursorEventCollector((type, data) => {
       if (type === 'assistant_text' && data && typeof data === 'object' && 'text' in data) {
@@ -656,7 +679,10 @@ export class CursorConnector implements NativeRuntimeAdapter {
       if (!line.trim()) return
       try { collector.event(JSON.parse(line)) } catch {}
     })
-    child.on('close', () => {
+    let settled = false
+    child.on('close', code => {
+      if (settled) return
+      settled = true
       collector.flush()
       collector.close()
       this.active.delete(id)
@@ -671,12 +697,39 @@ export class CursorConnector implements NativeRuntimeAdapter {
           final: true,
         })
         draft!.updatedAt = Date.now()
+        this.persistDrafts()
+      } else if (!abort.signal.aborted && code !== 0) {
+        draft!.messages.push({
+          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
+          role: 'assistant',
+          text: `⚠️ Cursor Agent CLI 执行失败：${stderrBuf.trim() || `exit ${code}`}`,
+          at: Date.now(),
+          turn: turnNo,
+          final: true,
+        })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
       }
       this.cachedIndex = undefined
     })
-    child.on('error', () => {
+    child.on('error', err => {
+      if (settled) return
+      settled = true
       collector.close()
       this.active.delete(id)
+      if (!abort.signal.aborted) {
+        draft!.messages.push({
+          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
+          role: 'assistant',
+          text: `⚠️ 无法启动 Cursor Agent CLI：${err.message}`,
+          at: Date.now(),
+          turn: turnNo,
+          final: true,
+        })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
+      }
+      this.cachedIndex = undefined
     })
   }
 

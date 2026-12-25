@@ -962,3 +962,78 @@ it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd,
   expect((await rw.probe()).available).toBe(true)
   expect((await rw.models()).models).toEqual([{ provider: 'cursor', runtime: 'cursor', id: 'auto', name: 'Auto', efforts: [] }])
 })
+
+it('persists Antigravity drafts across restarts, resolves draft and nativeId views, and surfaces CLI stderr errors', async () => {
+  const fakeHome = makeDir()
+  const stateDir = makeDir()
+  const binDir = makeDir()
+  const fakeAgy = join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy.sh')
+  if (process.platform === 'win32') {
+    writeFileSync(
+      fakeAgy,
+      '@echo off\r\nif "%1"=="conversations" exit /b 0\r\necho auth expired 1>&2\r\nexit /b 1\r\n',
+      'utf8',
+    )
+  } else {
+    writeFileSync(
+      fakeAgy,
+      '#!/bin/sh\nif [ "$1" = "conversations" ]; then exit 0; fi\necho "auth expired" >&2\nexit 1\n',
+      { mode: 0o755 },
+    )
+  }
+  const conn1 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const { id } = await conn1.create({
+    title: 'My Persistent AGY Draft',
+    cwd: stateDir,
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+  })
+  expect(id.startsWith('agy-')).toBe(true)
+  const v1 = await conn1.view(id)
+  expect(v1.title).toBe('My Persistent AGY Draft')
+  expect(v1.nativeHint).toContain('草稿')
+  conn1.close()
+
+  // Simulate full process restart with a brand new connector instance sharing stateDir
+  const conn2 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const idx = await conn2.index()
+  const listed = idx.sessions.find(s => s.id === id)
+  expect(listed).toBeDefined()
+  expect(listed).toMatchObject({
+    title: 'My Persistent AGY Draft',
+    cwd: stateDir,
+    model: 'gemini-4-neon-high',
+  })
+  expect(listed!.nativeHint).toContain('草稿')
+
+  const v2 = await conn2.view(id)
+  expect(v2.title).toBe('My Persistent AGY Draft')
+  expect(v2.cwd).toBe(stateDir)
+  expect(v2.model).toBe('gemini-4-neon-high')
+  expect(v2.createdAt).toBeGreaterThan(0)
+
+  // Verify stderr error is surfaced in conversation messages when CLI exits non-zero (no silent swallow)
+  await conn2.send(id, 'hello world', 'req-err-1')
+  for (let i = 0; i < 40; i++) {
+    const viewAfter = await conn2.view(id)
+    if (!viewAfter.running && viewAfter.messages.some(m => m.role === 'assistant')) break
+    await new Promise(r => setTimeout(r, 50))
+  }
+  const vErr = await conn2.view(id)
+  const errMsg = vErr.messages.find(m => m.role === 'assistant')
+  expect(errMsg?.text).toContain('Antigravity CLI')
+  expect(errMsg?.text).toContain('auth expired')
+
+  // Verify bidirectional lookup via nativeId once linked in persisted drafts
+  const nativeId = '11111111-2222-3333-4444-555555555555'
+  const draftsFile = join(stateDir, 'federation-drafts-antigravity.json')
+  const rawDrafts = JSON.parse((await import('node:fs')).readFileSync(draftsFile, 'utf8')) as Array<Record<string, unknown>>
+  rawDrafts[0]!.nativeId = nativeId
+  writeFileSync(draftsFile, JSON.stringify(rawDrafts, null, 2), 'utf8')
+  const conn3 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const byDraftId = await conn3.view(id)
+  const byNativeId = await conn3.view(nativeId)
+  expect(byDraftId.nativeSessionId).toBe(nativeId)
+  expect(byNativeId.title).toBe('My Persistent AGY Draft')
+  expect(byNativeId.messages.length).toBe(byDraftId.messages.length)
+})

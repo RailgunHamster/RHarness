@@ -38,9 +38,9 @@ export class LocalRuntimeRegistry {
   ) {
     this.dsh = (overrides.dsh as DshConnector | undefined) ?? new DshConnector()
     this.codex = (overrides.codex as CodexConnector | undefined) ?? new CodexConnector()
-    this.antigravity = (overrides.antigravity as AntigravityConnector | undefined) ?? new AntigravityConnector()
-    this.cursor = (overrides.cursor as CursorConnector | undefined) ?? new CursorConnector()
-    this.claude = (overrides.claude as ClaudeConnector | undefined) ?? new ClaudeConnector()
+    this.antigravity = (overrides.antigravity as AntigravityConnector | undefined) ?? new AntigravityConnector(undefined, undefined, stateDir)
+    this.cursor = (overrides.cursor as CursorConnector | undefined) ?? new CursorConnector(undefined, undefined, undefined, undefined, undefined, stateDir)
+    this.claude = (overrides.claude as ClaudeConnector | undefined) ?? new ClaudeConnector(undefined, undefined, stateDir)
     this.chatgpt = (overrides.chatgpt as ChatGptWorkspaceConnector | undefined) ?? new ChatGptWorkspaceConnector(stateDir)
     this.adapters = new Map<RuntimeId, NativeRuntimeAdapter>([
       ['dsh', this.dsh],
@@ -193,6 +193,7 @@ export class LocalRuntimeRegistry {
   async create(runtime: RuntimeId, options: NativeCreation): Promise<{ id: string }> {
     const dev = this.device()
     const created = await this.adapter(runtime).create(options)
+    this.lastGoodIndex.delete(runtime)
     return { id: encodeSessionRef(dev.deviceId, runtime, created.id) }
   }
 

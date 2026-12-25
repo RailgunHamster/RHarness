@@ -351,6 +351,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for the cross-device Coordination Broker (协调中介) |
 | `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |
 | `src/app/federation-bootstrap.ts` | Self-bootstrapping toolkit: per-track Git worktree isolation, isolated staging preview launcher (port 4319), real headless Chrome/Edge CDP Visual & DOM Geometry QA, and role protocol card generator |
+| `src/app/federation-drafts.ts` | Atomic JSON persistence for broker-created CLI session drafts (Antigravity, Claude Code, Cursor) so unsent drafts survive browser reloads and service restarts |
 | `src/app/federation-audit.ts` | Durable 1:1 / 1:N / M:N review state machine (role-cycle protected), correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |

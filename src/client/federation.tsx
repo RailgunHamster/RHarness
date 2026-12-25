@@ -66,7 +66,7 @@ const RUNTIME_CREATION_SPECS: Record<RuntimeId, {
   },
   antigravity: {
     protocol: 'Antigravity CLI (agy --input-format stream-json)',
-    zhSummary: '以草稿会话登记，首次发消息时按此处目录、模型与强度启动 agy CLI 并绑定 conversation_id。',
+    zhSummary: '新建时先持久化保存草稿（刷新或重启不丢），发送第一条消息后按此处目录、模型与强度启动 agy CLI 并正式落盘绑定 conversation_id。',
     enSummary: 'Registers a session draft; first message spawns agy CLI with these exact flags and binds its conversation_id.',
     zhDefaults: '未指定模型/强度时使用本机 agy CLI 默认设置；之后可在 agy agentview 查看。',
     enDefaults: 'Unspecified model/effort uses local agy CLI defaults; visible later in agy agentview.',
@@ -2155,7 +2155,11 @@ function History({
       <div className="rf-history-inner" ref={inner}>
         {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
         {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
-          {zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.'}</div>}
+          {(view.runtime === 'antigravity' || view.runtime === 'claude' || view.runtime === 'cursor')
+            ? (zh
+                ? `草稿已持久化保存 · 发送第一条消息后将由 ${runtimeLabel} 正式创建原生会话`
+                : `Draft saved · Send the first message to create the native ${runtimeLabel} session`)
+            : (zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.')}</div>}
         {view.messages.map(m => {
           const isHit = trimmedSearch ? matchedSeqs.includes(m.seq) : false
           const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
