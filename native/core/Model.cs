@@ -1,8 +1,10 @@
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace RHarness.Core;
 
 /// <summary>How strongly a gate admitted the Trigger.</summary>
+[JsonConverter(typeof(StrengthJsonConverter))]
 public enum Strength
 {
     Inferred,
@@ -90,6 +92,7 @@ public sealed class TriggerDisposition
     public string? DecisionId { get; set; }
     public List<string> Fanout { get; set; } = new();
     public List<string>? Context { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Requeued { get; set; }
     public List<Handback>? Handbacks { get; set; }
     public List<string>? Acked { get; set; }
@@ -109,6 +112,14 @@ public sealed class TriggerDisposition
     };
 }
 
+/// <summary>An admission observation recorded on a Mandate basis; mode is omitted when unknown ({}).</summary>
+public sealed class MandateObservation
+{
+    [JsonPropertyName("mode")] public string? Mode { get; set; }
+
+    public MandateObservation Clone() => new() { Mode = Mode };
+}
+
 /// <summary>How the gate admitted the Trigger a Mandate came from.</summary>
 public sealed class MandateBasis
 {
@@ -122,8 +133,21 @@ public sealed class MandateBasis
     public string? Addressed { get; set; }
     public string? Authority { get; set; }
     public string? Cell { get; set; }
-    public bool HasObservation { get; set; }
-    public string? ObservationMode { get; set; }
+    [JsonPropertyName("observation")] public MandateObservation? Observation { get; set; }
+
+    [JsonIgnore]
+    public bool HasObservation
+    {
+        get => Observation is not null;
+        set { if (value) Observation ??= new MandateObservation(); else Observation = null; }
+    }
+
+    [JsonIgnore]
+    public string? ObservationMode
+    {
+        get => Observation?.Mode;
+        set { Observation ??= new MandateObservation(); Observation.Mode = value; }
+    }
 
     public MandateBasis Clone() => new()
     {
@@ -136,8 +160,7 @@ public sealed class MandateBasis
         Addressed = Addressed,
         Authority = Authority,
         Cell = Cell,
-        HasObservation = HasObservation,
-        ObservationMode = ObservationMode,
+        Observation = Observation?.Clone(),
     };
 }
 
@@ -240,6 +263,7 @@ public sealed class Decision
     public string? TicketId { get; set; }
     public Mandate? Mandate { get; set; }
     public JsonObject? Audit { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Dismissed { get; set; }
 
     public Decision Clone() => new()
@@ -327,6 +351,7 @@ public sealed class PolicyEffect
 }
 
 /// <summary>An input to a ticket: a trigger, a policy change, a reopen, a resume, text or a note.</summary>
+[JsonConverter(typeof(TicketInputJsonConverter))]
 public sealed class TicketInput
 {
     public string Id { get; set; } = "";
