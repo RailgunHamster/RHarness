@@ -178,7 +178,7 @@ public sealed class Effects
         Kick();
     }
 
-    private void Kick()
+    public void Kick()
     {
         lock (_gate)
         {
