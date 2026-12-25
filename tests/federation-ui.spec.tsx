@@ -469,18 +469,29 @@ it('collapses the right collaboration panel by default, supports in-chat search 
   expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('false')
   await selectSession('Implementation')
 
-  // Toggle right panel open
+  // Toggle right panel open & verify search bar stays hidden until 🔍 is clicked
+  expect(host.querySelector('.rf-history-search-bar')).toBeNull()
   const toggleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="展开或收起协作面板"]')!
   await act(async () => { toggleBtn.click() })
   expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('true')
 
-  // In-chat search highlights hits and shows count
+  // Inner sessions toggle collapses session list cleanly
+  const sessionsToggle = host.querySelector<HTMLButtonElement>('button[aria-label="展开或收起会话列表"]')!
+  expect(host.querySelector('button[aria-label="返回列表"]')).toBeTruthy()
+  await act(async () => { sessionsToggle.click() })
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-sessions-open')).toBe('false')
+  await act(async () => { sessionsToggle.click() })
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-sessions-open')).toBe('true')
+
+  // In-chat search opens from header button, highlights hits and shows count
+  const searchBtn = host.querySelector<HTMLButtonElement>('button[aria-label="搜索对话内容"]')!
+  await act(async () => { searchBtn.click() })
   await fill('input[aria-label="搜索对话内容"]', '导航')
   expect(host.querySelector('.rf-history-search')?.textContent).toContain('1/2')
   expect(host.querySelector('article[data-match="active"]')?.getAttribute('data-seq')).toBe('3')
 
-  // Prompt navigator lists both user turns
-  const navBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-history-bar button')].find(b => b.textContent?.includes('提问导航 (2)'))!
+  // Prompt navigator in header lists both user turns
+  const navBtn = host.querySelector<HTMLButtonElement>('.rf-chat > header button[aria-label="提问导航"]')!
   await act(async () => { navBtn.click() })
   expect(host.querySelectorAll('.rf-turn-item')).toHaveLength(2)
   await act(async () => { host.querySelectorAll<HTMLButtonElement>('.rf-turn-item')[0]!.click() })
@@ -514,6 +525,8 @@ it('does not yank scroll back to an earlier search match after the user clicks J
   await selectSession('Implementation')
 
   // Search triggers one explicit instant jump to match #1 and pauses follow
+  const searchBtn = host.querySelector<HTMLButtonElement>('button[aria-label="搜索对话内容"]')!
+  await act(async () => { searchBtn.click() })
   scrollToSpy.mockClear()
   await fill('input[aria-label="搜索对话内容"]', 'alpha')
   expect(scrollToSpy).toHaveBeenCalledTimes(1)
@@ -690,6 +703,7 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   await mount()
   expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('false')
   expect(host.querySelector('.rf-bootstrap-box')).toBeNull()
+  expect(host.querySelector('.rf-chat > header button[aria-label="返回列表"]')).toBeTruthy()
 
   // Space overflow menu exposes secondary actions and reveals bootstrap settings on demand
   const spaceMenuBtn = host.querySelector<HTMLButtonElement>('button[aria-label="空间操作"]')!
