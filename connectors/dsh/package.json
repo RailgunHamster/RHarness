@@ -1,0 +1,14 @@
+{
+  "name": "@rharness/native-session-bridge",
+  "version": "0.1.0",
+  "description": "Connect local RHarness to native DSH conversations",
+  "private": true,
+  "type": "module",
+  "engines": { "dsh": "^0.3.0-rc.2" },
+  "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg", "./package.json": "./package.json", "./cordis.patch.yml": "./cordis.patch.yml" },
+  "files": ["index.js", "surface.js", "client.js", "locale/*.json", "icon.svg", "cordis.patch.yml"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-workspace"] }
+  }
+}

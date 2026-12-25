@@ -13,6 +13,8 @@ import { basename, extname, join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { BridgeTeams } from '../app/bridge-team.ts'
+import { DshConnector } from '../app/federation-dsh.ts'
+import { Federation, NativeBrowserSessions, nativeOperator } from './federation.ts'
 import { browseProjectDirectories } from '../app/bridge-repository.ts'
 import { exchangeTeamHistory, receiveTeamHistory } from '../app/teamwork-sync.ts'
 import { requestTeamOwner, TeamOwnerControl, TeamOwnerUnavailable } from '../app/teamwork-control.ts'
@@ -549,6 +551,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
   const repoDir = resolve(options.repoDir ?? process.cwd())
   const liveAgents = options.liveAgents ?? true
+  let federation: Federation | undefined
+  const dshConnector = new DshConnector()
+  const nativeBrowsers = new NativeBrowserSessions(dshConnector)
   let bridgeTeams: BridgeTeams | undefined
   const teams = () => bridgeTeams ??= new BridgeTeams(stateDir, async req => {
     if (options.driver) return options.driver(req)
@@ -3189,6 +3194,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse) => {
+    const localNative = nativeOperator(req,actualPort)
     const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0]!.trim() : undefined
     const rawHost = forwardedHost || req.headers.host
     const localOperator = !forwardedHost && !req.headers['x-forwarded-for'] &&
@@ -3233,6 +3239,19 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     // 2. Standalone extensions (`/orchestrator/standalone/...`)
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
+      if (sub.startsWith('federation/')) {
+        if (!localNative) {sendJson(res,403,{error:'仅允许从本机同源 RHarness 访问原生会话'}); return}
+        if (!federation) {sendJson(res,503,{error:'原生会话服务未运行'}); return}
+        try {
+          const data = req.method === 'POST' ? await readJsonBody(req,512 * 1024) : Object.fromEntries(url.searchParams)
+          const op = sub.slice('federation/'.length)
+          const response = await nativeBrowsers.admit(req,res,op,data)
+          sendJson(res,200,response ?? await federation.call(req.method ?? '',op,data))
+        } catch (e) {
+          sendJson(res,400,{error:e instanceof z.ZodError ? '会话请求格式不正确' : e instanceof Error ? e.message : '会话操作失败'})
+        }
+        return
+      }
       const isLanWorkerCall =
         sub === 'network/peer' || sub === 'storage/peer' || sub === 'discovery/peer' ||
         sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' || sub === 'bridge/control' ||
@@ -7653,6 +7672,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const pollStop = new AbortController()
+  if (liveAgents) federation = new Federation(stateDir, dshConnector)
   const teamSyncTimer = liveAgents ? setInterval(syncTeamwork, 8000) : undefined
   const eventTimer = liveAgents ? setInterval(() => void storage.tick(),60_000) : undefined
   eventTimer?.unref()
@@ -7685,6 +7705,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     config: layeredConfig,
     host,
     stop: async () => {
+      await federation?.close()
       clearInterval(scheduleTimer)
       clearInterval(backupCheckTimer)
       clearTimeout(backupStartupTimer)

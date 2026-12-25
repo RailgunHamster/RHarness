@@ -1,0 +1,188 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { NativeIndex, NativeView } from '../src/app/federation-types.ts'
+import { FederationView } from '../src/client/federation.tsx'
+
+declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
+
+const server = '/orchestrator/standalone/federation/'
+const first = { id: 'a & b', title: 'Implementation', cwd: '/work/a', running: false }
+const second = { id: 'review', title: 'Reviewer', cwd: '/work/b', running: false }
+const view = (id = first.id): NativeView => ({ ...(id === first.id ? first : second), id, live: '', pending: [], cursor: 1,
+  messages: [{ seq: 1, role: 'user', text: `**Message** for ${id}`, at: 1000, turn: 1 }] })
+let host: HTMLDivElement, root: Root, index: NativeIndex
+const button = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent === text)!
+const click = (text: string) => act(async () => { button(text).click() })
+const selectSession = (name: string) => act(async () => {
+  const row = [...host.querySelectorAll<HTMLButtonElement>('.rf-session')].find(el => el.textContent?.includes(name))!
+  row.click()
+})
+const fill = (selector: string, value: string) => act(async () => {
+  const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(selector)!
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')!.set!.call(input, value)
+  input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }))
+})
+const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+const mount = (lang: 'zh' | 'en' = 'zh') => act(async () => { root.render(<FederationView lang={lang} />) })
+const reply = () => host.querySelector<HTMLTextAreaElement>('.rf-compose textarea')!
+const transport = vi.fn<(url: string, request: RequestInit) => Promise<Response>>()
+const bodies = (path: string) => transport.mock.calls.filter(([url]) => url === server + path).map(([, req]) => JSON.parse(String(req.body)))
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  index = { url: 'http://localhost:3080', sessions: [first, second], bindings: [] }
+  transport.mockReset().mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url === server + 'models') return Response.json({ models: [{ provider: 'local', id: 'm', name: 'Model M', efforts: ['high'] }] })
+    if (url === server + 'create') return Response.json({ id: 'new' })
+    if (url.startsWith(server + 'view?')) return Response.json(view(new URL(url, location.href).searchParams.get('id')!))
+    if (req.method === 'POST') return Response.json({ ok: true })
+    throw new Error(url)
+  })
+  vi.stubGlobal('fetch', transport)
+})
+afterEach(async () => {
+  await act(async () => root.unmount())
+  host.remove(); vi.useRealTimers(); vi.unstubAllGlobals()
+})
+
+it('opens a dedicated DSH pairing view before there is permission to see any chat',async()=>{
+  transport.mockResolvedValueOnce(Response.json({url:index.url,pairing:true,sessions:[],bindings:[]}))
+  await mount()
+  expect(host.querySelector('.rf-session')).toBeNull()
+  expect(host.querySelector('a')?.getAttribute('href')).toBe(index.url+'/api/rharness/code')
+  expect(button('配对并查看会话').disabled).toBe(true)
+  await fill('.rf-pair input','123456789abcdef0')
+  await click('配对并查看会话')
+  expect(bodies('pair')).toEqual([{code:'123456789abcdef0'}])
+  expect(host.querySelectorAll('.rf-session')).toHaveLength(2)
+})
+
+it('only polls the index until selection and replaces live text with the final Markdown reply', async () => {
+  await mount(); await tick(6000)
+  expect(transport.mock.calls.map(([url]) => url)).toEqual([server + 'index', server + 'index'])
+  await fill('input[type=search]', 'WORK/A')
+  expect(host.querySelectorAll('.rf-session')).toHaveLength(1)
+  transport.mockResolvedValueOnce(Response.json({ ...view(), running: true, live: 'Writing…', pending: ['question'], hasMore: true }))
+  await selectSession('Implementation')
+  expect(transport.mock.calls.at(-1)?.[0]).toBe(server + 'view?id=a%20%26%20b')
+  expect(host.querySelector('.rf-live')?.textContent).toContain('Writing…')
+  expect(host.querySelector('.rf-history')?.textContent).toContain('仅显示近期消息')
+  expect(host.querySelector('.rf-compose')?.textContent).toContain('待办 1')
+  expect(host.querySelector('.rf-chat a')?.getAttribute('href')).toBe(index.url)
+  transport.mockResolvedValueOnce(Response.json({ ...view(), cursor: 2, messages: [...view().messages,
+    { role: 'assistant', text: '**Completed**', seq: 2, at: 1500, turn: 1 }] }))
+  await tick(900)
+  expect(host.querySelector('.rf-live')).toBeNull()
+  expect(host.querySelectorAll('.rf-history article')).toHaveLength(2)
+  expect(host.querySelector('article[data-role=assistant] .dt-md strong')?.textContent).toBe('Completed')
+  await fill('.rf-compose textarea', 'follow up')
+  await click('排队'); await click('发送')
+  expect(bodies('send')).toEqual([{ id: first.id, text: 'follow up', mode: 'queue', requestId: expect.stringMatching(/^[a-f\d-]{36}$/) }])
+  expect(reply().value).toBe('')
+  expect(transport.mock.calls.every(([, req]) => new Headers(req.headers).get('x-orchestrator-request') === '1')).toBe(true)
+})
+
+it('discards late snapshots, isolates drafts, and lets the user stop a running session', async () => {
+  await mount('en')
+  const late = Promise.withResolvers<Response>()
+  transport.mockReturnValueOnce(late.promise)
+  await selectSession('Implementation')
+  const request = transport.mock.calls.at(-1)![1]
+  await fill('.rf-compose textarea', 'first draft')
+  transport.mockResolvedValueOnce(Response.json({ ...view(second.id), running: true }))
+  await selectSession('Reviewer')
+  expect(request.signal?.aborted).toBe(true)
+  await act(async () => late.resolve(Response.json(view())))
+  expect(host.querySelector('.rf-history')?.textContent).toContain('Message for review')
+  expect(reply().value).toBe('')
+  await click('Stop')
+  expect(bodies('cancel')).toEqual([{ id: second.id }])
+  await selectSession('Implementation')
+  expect(reply().value).toBe('first draft')
+  transport.mockResolvedValueOnce(Response.json({ error: 'Not sent' }, { status: 409 }))
+  await click('Send')
+  expect(bodies('send')[0]).toMatchObject({ id: first.id, mode: 'steer' })
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Not sent')
+  expect(reply().value).toBe('first draft')
+})
+
+it('explains bridge setup, preserves unsent input during failure, and suspends polling while disconnected', async () => {
+  transport.mockResolvedValueOnce(Response.json({ error: 'offline' }, { status: 503 }))
+  await mount()
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('RHarness 原生会话桥')
+  expect(button('新建会话').disabled).toBe(true)
+  await click('重连'); await selectSession('Implementation'); await fill('.rf-compose textarea', 'still here')
+  transport.mockRejectedValueOnce(new Error('unreachable'))
+  await tick(2000)
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('unreachable')
+  expect(button('发送').disabled).toBe(true)
+  await tick(2000)
+  expect(button('发送').disabled).toBe(false)
+  await click('断开')
+  const count = transport.mock.calls.length
+  await tick(12000)
+  expect(transport).toHaveBeenCalledTimes(count)
+  await click('重连')
+  expect(reply().value).toBe('still here')
+})
+
+it('loads models on demand and creates the selected model without a required working directory', async () => {
+  await mount(); await click('新建会话')
+  await fill('[role=dialog] input', '  Plan  ')
+  await fill('[role=dialog] select', '0'); await fill('[role=dialog] label:last-of-type select', 'high')
+  await click('创建会话')
+  expect(bodies('create')).toEqual([{ title: 'Plan', provider: 'local', model: 'm', effort: 'high' }])
+  expect(document.querySelector('[role=dialog]')).toBeNull()
+  expect(host.querySelector('.rf-history')?.textContent).toContain('Message for new')
+})
+
+it('allows manual resubmission of unmarked rework only once the executor is idle', async () => {
+  index.bindings.push({ executor: first.id, auditor: second.id, auto: true, prompt: '', maxReworks: 1, phase: 'reworking', round: 1, log: [] })
+  await mount('en')
+  transport.mockResolvedValueOnce(Response.json({ ...view(), running: true }))
+  await selectSession('Implementation')
+  expect(button('Submit for review').disabled).toBe(true)
+  transport.mockResolvedValueOnce(Response.json({ ...view(), pending: ['approval'] }))
+  await tick(900)
+  expect(button('Submit for review').disabled).toBe(true)
+  await tick(2000)
+  await click('Submit for review')
+  expect(bodies('action')).toEqual([{ executor: first.id, action: 'submit' }])
+})
+
+it('pairs distinct free main sessions, switches to the auditor and back, answers decisions and updates the same pair', async () => {
+  const config = { executor: first.id, auditor: second.id, auto: true, prompt: 'Check tests', maxReworks: 3 }
+  index.sessions.push({ ...second, id: 'used' })
+  index.bindings.push({ ...config, executor: 'used', auditor: 'other', phase: 'paused', round: 0, log: [] })
+  await mount(); await selectSession('Implementation')
+  expect([...host.querySelectorAll<HTMLOptionElement>('.rf-audit option')].map(o => o.value)).toEqual(['', second.id])
+  await fill('.rf-audit select', second.id); await fill('.rf-audit textarea', 'Check tests')
+  await act(async () => host.querySelector<HTMLButtonElement>('[role=switch]')!.click())
+  await fill('.rf-audit label:last-of-type select', '3')
+  expect(host.querySelector('.rf-audit')?.textContent).toContain('[RH:DELIVER]')
+  index.bindings.push({ ...config, phase: 'waiting', round: 0, log: [{ at: 1000, text: 'Review linked' }] })
+  await click('绑定审计员')
+  expect(bodies('bind')).toEqual([config])
+  expect(host.querySelector('.rf-log')?.textContent).toContain('Review linked')
+  await click('与审计员交流'); await fill('.rf-compose textarea', 'private question'); await click('发送')
+  expect(bodies('send')[0]).toMatchObject({ id: second.id, text: 'private question' })
+  await click('返回执行会话')
+  Object.assign(index.bindings[1]!, { phase: 'asked', question: 'Which branch?' })
+  await click('提交验收')
+  expect(host.querySelector('.rf-decision')?.textContent).toContain('Which branch?')
+  await fill('.rf-decision textarea', 'main'); await click('提交决定')
+  await click('修改审计设置')
+  expect(host.querySelector('.rf-audit')?.textContent).toContain('作废')
+  await fill('.rf-audit textarea', 'New criteria'); await click('保存设置')
+  expect(bodies('bind')[1]).toEqual({ ...config, prompt: 'New criteria' })
+  index.bindings[1]!.phase = 'paused'; await click('暂停'); await click('恢复')
+  await click('解除绑定'); await click('确认解除')
+  expect(bodies('action')).toEqual(['submit', 'answer', 'pause', 'resume', 'unbind'].map(action => ({
+    executor: first.id, action, ...(action === 'answer' ? { text: 'main' } : {}),
+  })))
+})

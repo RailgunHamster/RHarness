@@ -376,7 +376,8 @@ it('keeps secondary views and tools reachable from the phone navigation in both 
   expect(palette.getAttribute('aria-expanded')).toBe('false')
   for (const layout of ['focus', 'studio']) {
     await act(async () => container.querySelector<HTMLButtonElement>(`[data-testid="layout-${layout}"]`)!.click())
-    expect(container.querySelectorAll('.dt-workspace-tabs [role=tab]')).toHaveLength(3)
+    expect(container.querySelectorAll('.dt-workspace-tabs [role=tab]')).toHaveLength(4)
+    expect(container.querySelector('.dt-workspace-tabs [data-testid="view-tab-federation"]')).toBeTruthy()
     await act(async () => container.querySelector<HTMLButtonElement>('.dt-nav-more')!.click())
     expect(document.querySelector('.dt-nav-tools [data-testid="open-markdown-reader-btn"]')).toBeTruthy()
     await act(async () => document.querySelector<HTMLButtonElement>('.dt-nav-tools [data-testid="view-tab-live-inspector"]')!.click())
