@@ -1,10 +1,16 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { DeviceIdentityRecord, GroupClaim } from '../app/device-group.ts'
 import { sameOrigin } from '../app/http.ts'
 import { FederationAudit } from '../app/federation-audit.ts'
+import {
+  buildBootstrapProtocolMessage,
+  createTrackWorktree,
+  verifyCandidatePreview,
+} from '../app/federation-bootstrap.ts'
 import { createDeviceDirectory, listDeviceDirectories, type DirectoryListing } from '../app/federation-fs.ts'
 import {
   callFederationPeer,
@@ -27,9 +33,11 @@ import {
   type RuntimeId,
   type RuntimeStatus,
   type SessionConnector,
+  type SpaceBacklogItem,
   type SpaceParticipant,
   type SpaceTrack,
   type SpaceTrackAuditor,
+  type VisualQaReport,
 } from '../app/federation-types.ts'
 import { FederationMcpServer } from './federation-mcp.ts'
 
@@ -113,6 +121,17 @@ const trackInputSchema = z.object({
   criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
   rules: spaceRulesSchema.optional(),
 }).strict()
+const iterationConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  autoDispatchNext: z.boolean().optional(),
+  maxIterations: z.number().int().min(0).max(100).optional(),
+  completedIterations: z.number().int().min(0).max(1000).optional(),
+  previewPort: z.number().int().min(1024).max(65535).optional(),
+  requireVisualQa: z.boolean().optional(),
+  protectedNote: z.string().trim().max(2000).optional(),
+})
+const backlogPrioritySchema = z.enum(['high', 'normal', 'low'])
+const backlogStatusSchema = z.enum(['queued', 'in_progress', 'done', 'skipped'])
 const spaceCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
   goal: z.string().trim().min(1).max(8000),
@@ -121,6 +140,13 @@ const spaceCreateSchema = z.object({
   tracks: z.array(trackInputSchema).max(32).optional(),
   criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
   rules: spaceRulesSchema.optional(),
+  iterationConfig: iterationConfigSchema.optional(),
+  backlog: z.array(z.object({
+    title: z.string().trim().min(1).max(240),
+    detail: z.string().trim().max(4000).optional(),
+    priority: backlogPrioritySchema.optional(),
+    trackId: z.string().trim().max(128).optional(),
+  }).strict()).max(50).optional(),
 }).strict()
 const spaceActionSchema = z.object({
   spaceId: z.string().trim().min(1).max(128),
@@ -139,6 +165,14 @@ const spaceActionSchema = z.object({
     'update_track_criterion',
     'remove_track_criterion',
     'update_rules',
+    'update_iteration',
+    'verify_preview',
+    'inject_protocol',
+    'create_worktree',
+    'add_backlog',
+    'update_backlog',
+    'remove_backlog',
+    'dispatch_next',
     'submit',
     'answer',
     'pause',
@@ -151,6 +185,15 @@ const spaceActionSchema = z.object({
   text: z.string().trim().max(20000).optional(),
   criterionId: z.string().trim().max(64).optional(),
   status: z.enum(['pending', 'met', 'waived']).optional(),
+  backlogId: z.string().trim().max(64).optional(),
+  backlogStatus: backlogStatusSchema.optional(),
+  priority: backlogPrioritySchema.optional(),
+  title: z.string().trim().max(240).optional(),
+  detail: z.string().trim().max(4000).optional(),
+  branch: z.string().trim().max(128).optional(),
+  previewPort: z.number().int().min(1024).max(65535).optional(),
+  existingUrl: z.string().trim().max(512).optional(),
+  injectProtocol: z.boolean().optional(),
   role: roleSchema.optional(),
   sessionRef: sessionRefSchema.optional(),
   name: z.string().trim().max(120).optional(),
@@ -163,6 +206,7 @@ const spaceActionSchema = z.object({
   auditors: z.array(trackAuditorInputSchema).max(16).optional(),
   criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
   rules: spaceRulesSchema.optional(),
+  iterationConfig: iterationConfigSchema.optional(),
 }).strict()
 const chatgptConfigSchema = z.object({
   action: z.enum(['configure', 'register', 'remove']),
@@ -233,6 +277,7 @@ export class Federation {
   readonly registry?: LocalRuntimeRegistry
   readonly spaces: FederationSpaces
   readonly mcp: FederationMcpServer
+  private readonly stateDir: string
   private readonly audit: FederationAudit
   private readonly peerReceiver = new FederationPeerReceiver()
   private readonly workingEndpoints = new Map<string, string>()
@@ -259,6 +304,7 @@ export class Federation {
       ? { stateDir: dirOrOptions, connector: legacyConnector }
       : dirOrOptions
     this.peers = opts.peers
+    this.stateDir = opts.stateDir
     this.legacyConnector = opts.connector
     this.registry = opts.registry ?? (opts.connector ? undefined : new LocalRuntimeRegistry(opts.stateDir, () => this.localDevice()))
     this.spaces = new FederationSpaces(opts.stateDir)
@@ -275,6 +321,7 @@ export class Federation {
       submitSpaceDelivery: (spaceId, summary, actor, trackId) => this.submitSpaceDelivery(spaceId, summary, actor, trackId),
       submitSpaceVerdict: (spaceId, decision, text, actor, trackId) => this.submitSpaceVerdict(spaceId, decision, text, actor, trackId),
       getEvidence: (spaceId, trackId) => this.getSpaceEvidence(spaceId, trackId),
+      verifyPreview: (spaceId, opts) => this.runSpaceVisualQa(spaceId, opts),
     })
 
     this.timer = setInterval(() => this.schedule(), 2000)
@@ -464,8 +511,11 @@ export class Federation {
   private schedule() {
     if (this.pending || this.closing) return
     this.pending = this.audit.tick()
-      .then(() => {
-        this.spaces.syncAuditStates(this.audit.list())
+      .then(async () => {
+        const newlyApproved = this.spaces.syncAuditStates(this.audit.list())
+        for (const item of newlyApproved) {
+          await this.maybeAdvanceIteration(item.spaceId, item.trackId).catch(() => {})
+        }
       })
       .catch(e => console.warn('RHarness review tick:', e instanceof Error ? e.message : String(e)))
       .finally(() => { this.pending = undefined })
@@ -1017,10 +1067,12 @@ export class Federation {
     }
 
     if (decision === 'approve') {
-      return applyUpdate(
+      const approvedSpace = applyUpdate(
         { phase: 'approved', question: null, cycleStartedAt: null, lastFindingDigest: null, consecutiveSameFindings: 0 },
         { kind: 'approved', text: `已通过：${text}` },
       )
+      if (track) void this.maybeAdvanceIteration(spaceId, track.id).catch(() => {})
+      return approvedSpace
     }
     if (decision === 'ask_user') {
       return applyUpdate(
@@ -1115,9 +1167,161 @@ export class Federation {
         id: t.id, name: t.name, phase: t.phase, round: t.round,
         executor: t.executor.name, auditors: t.auditors.map(a => a.name),
       })),
+      ...(space.lastVisualQa ? {
+        last_visual_qa: {
+          ok: space.lastVisualQa.ok,
+          runId: space.lastVisualQa.runId,
+          at: space.lastVisualQa.at,
+          stagingUrl: space.lastVisualQa.stagingUrl,
+          checks: space.lastVisualQa.checks,
+          screenshots: space.lastVisualQa.screenshots,
+        },
+      } : {}),
+      ...(space.backlog?.length ? { backlog: space.backlog } : {}),
       latest_delivery: latestDelivery,
       recent_events: space.events.slice(-15),
     }
+  }
+
+  private async runSpaceVisualQa(
+    spaceId: string,
+    opts: { trackId?: string; cwd?: string; port?: number; existingUrl?: string; actor?: string } = {},
+  ): Promise<{ report: VisualQaReport; space: CollaborationSpace }> {
+    const space = this.spaces.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const track = opts.trackId ? this.resolveSpaceTrack(space, opts.trackId) : undefined
+    const targetCwd = opts.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+    const port = opts.port ?? space.iterationConfig?.previewPort ?? 4319
+    const report = await verifyCandidatePreview({
+      cwd: targetCwd,
+      screenshotRoot: join(this.stateDir, 'visual-qa'),
+      port,
+      existingUrl: opts.existingUrl,
+    })
+    const updated = this.spaces.recordVisualQa(spaceId, report, opts.actor ?? (track ? `视觉回归 [${track.name}]` : '视觉回归门禁'))
+    this.schedulePeerSync()
+    return { report, space: updated }
+  }
+
+  private async injectSpaceProtocols(spaceId: string, trackId?: string): Promise<{ notified: string[]; space: CollaborationSpace }> {
+    const space = this.spaces.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const mcpUrl = this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318').url
+    const targetTracks = trackId ? (space.tracks ?? []).filter(t => t.id === trackId) : (space.tracks ?? [])
+    const notified: string[] = []
+
+    const sendBrief = async (sessionRef: string, role: AgentRole, name: string, track?: SpaceTrack, focus?: string) => {
+      const msg = buildBootstrapProtocolMessage({ space, track, role, recipientName: name, focus, mcpUrl })
+      await this.sendSession(sessionRef, msg, randomUUID(), 'queue')
+      notified.push(sessionRef)
+    }
+
+    for (const tr of targetTracks) {
+      await sendBrief(tr.executor.sessionRef, 'executor', tr.executor.name, tr).catch(() => {})
+      for (const aud of tr.auditors) {
+        await sendBrief(aud.sessionRef, 'auditor', aud.name, tr, aud.focus).catch(() => {})
+      }
+    }
+    if (!trackId) {
+      for (const shared of space.participants.filter(p => p.role !== 'executor' && p.role !== 'auditor')) {
+        await sendBrief(shared.sessionRef, shared.role, shared.name).catch(() => {})
+      }
+    }
+    const updated = this.spaces.addEvent(
+      spaceId,
+      'protocol_injected',
+      'RHarness',
+      `已向 ${notified.length} 位成员注入角色协作协议卡${trackId && targetTracks[0] ? `（任务线：${targetTracks[0].name}）` : ''}`,
+      { role: 'system' },
+    )
+    this.schedulePeerSync()
+    return { notified, space: updated }
+  }
+
+  private async dispatchNextBacklogItem(
+    spaceId: string,
+    opts: { trackId?: string; backlogId?: string; actor?: string; countIteration?: boolean } = {},
+  ): Promise<{ dispatched: boolean; item?: SpaceBacklogItem; reason?: string; space: CollaborationSpace }> {
+    const space = this.spaces.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const cfg = space.iterationConfig
+    if (opts.countIteration && cfg && cfg.maxIterations > 0 && cfg.completedIterations >= cfg.maxIterations) {
+      const halted = this.spaces.updateSpace(spaceId, {
+        phase: 'asked',
+        question: `自举迭代已达到设定的安全上限（${cfg.completedIterations}/${cfg.maxIterations} 轮）。请复核当前产出，如需继续请调高上限或手动派发下一项。`,
+      }, {
+        kind: 'question_asked',
+        actor: 'RHarness',
+        role: 'system',
+        text: `已达自举迭代上限（${cfg.completedIterations}/${cfg.maxIterations} 轮），暂停自动推进并等待人工复核`,
+      })
+      this.schedulePeerSync()
+      return { dispatched: false, reason: 'max_iterations_reached', space: halted }
+    }
+
+    const track = opts.trackId
+      ? this.resolveSpaceTrack(space, opts.trackId)
+      : (space.tracks ?? []).find(t => t.phase === 'waiting' || t.phase === 'approved') ?? space.tracks?.[0]
+    if (!track) throw new Error('空间内暂无可派发的任务线，请先新增至少一条任务线')
+
+    // Mark any currently in_progress item for this track as done before dispatching the next
+    for (const prev of (space.backlog ?? []).filter(b => b.status === 'in_progress' && b.trackId === track.id)) {
+      this.spaces.updateBacklogItem(spaceId, prev.id, { status: 'done' }, opts.actor ?? 'RHarness')
+    }
+
+    const refreshed = this.spaces.getSpace(spaceId)!
+    const nextItem = opts.backlogId
+      ? (refreshed.backlog ?? []).find(b => b.id === opts.backlogId)
+      : this.spaces.pickNextBacklogItem(spaceId, track.id)
+
+    if (!nextItem) {
+      // No queued backlog item -> wake coordinator/designer if available to propose next iteration
+      const planner = refreshed.participants.find(p => p.role === 'coordinator' || p.role === 'designer')
+      if (planner) {
+        const prompt = [
+          `[RH:PLAN_NEXT:${space.id}:${track.id}]`,
+          `协作空间「${space.name}」的任务线「${track.name}」已完成当前轮验收，目前迭代待办队列为空。`,
+          `空间总目标：${space.goal}`,
+          ...(refreshed.lastVisualQa ? [`最近一次视觉回归结果：${refreshed.lastVisualQa.ok ? '通过' : '未通过'}（${refreshed.lastVisualQa.checks.filter(c => !c.passed).map(c => c.label).join('、') || '全通过'}）`] : []),
+          '请你基于最新进展与总目标，调用 MCP 工具 rh_manage_backlog（action="add"）规划下一批具体、可验证的小步改进任务；若总目标已全部达成，请调用 rh_ask_user 向人类汇报收尾。',
+        ].join('\n\n')
+        await this.sendSession(planner.sessionRef, prompt, randomUUID(), 'queue').catch(() => {})
+        const updated = this.spaces.addEvent(spaceId, 'iteration_dispatched', 'RHarness', `待办队列为空，已唤醒 ${planner.name}（${planner.role}）规划下一轮自举迭代`, { role: 'system' })
+        this.schedulePeerSync()
+        return { dispatched: false, reason: 'planner_notified', space: updated }
+      }
+      return { dispatched: false, reason: 'backlog_empty', space: refreshed }
+    }
+
+    this.spaces.updateBacklogItem(spaceId, nextItem.id, { status: 'in_progress', trackId: track.id }, opts.actor ?? 'RHarness')
+    if (cfg && opts.countIteration) {
+      this.spaces.updateIterationConfig(spaceId, { completedIterations: cfg.completedIterations + 1 })
+    }
+    const previewPort = cfg?.previewPort ?? 4319
+    const requireVisual = cfg?.requireVisualQa !== false
+    const prompt = [
+      `[RH:ITERATION:${space.id}:${track.id}:${nextItem.id}]`,
+      `协作空间「${space.name}」· 任务线「${track.name}」派发下一轮迭代任务：`,
+      `任务标题：${nextItem.title}`,
+      ...(nextItem.detail ? [`详细说明：\n${nextItem.detail}`] : []),
+      ...(track.cwd || space.cwd ? [`工作目录：${track.cwd || space.cwd}`] : []),
+      `验证要求：完成后请运行全量检查（pnpm check）${requireVisual ? `并调用 rh_verify_preview（隔离预览端口 ${previewPort}）确保真实浏览器视觉回归通过` : ''}，随后调用 rh_submit_delivery 或末尾单独一行写 [RH:DELIVER] 提交验收。`,
+    ].join('\n\n')
+    await this.sendSession(track.executor.sessionRef, prompt, randomUUID(), 'queue')
+    const updated = this.spaces.updateTrack(spaceId, track.id, { phase: 'waiting', question: null }, {
+      kind: 'iteration_dispatched',
+      actor: opts.actor ?? 'RHarness',
+      role: 'system',
+      text: `[${track.name}] 已派发下一轮迭代待办「${nextItem.title}」给执行者 ${track.executor.name}`,
+    })
+    this.schedulePeerSync()
+    return { dispatched: true, item: nextItem, space: updated }
+  }
+
+  private async maybeAdvanceIteration(spaceId: string, trackId: string): Promise<void> {
+    const space = this.spaces.getSpace(spaceId)
+    if (!space?.iterationConfig?.enabled || !space.iterationConfig.autoDispatchNext) return
+    await this.dispatchNextBacklogItem(spaceId, { trackId, actor: '自举驱动器', countIteration: true })
   }
 
   /** Streams live Federation view or index deltas over SSE, pushing only when state actually changes. */
@@ -1273,6 +1477,8 @@ export class Federation {
           ...(tracks !== undefined ? { tracks } : {}),
           criteria: input.criteria,
           rules: input.rules,
+          ...(input.iterationConfig ? { iterationConfig: input.iterationConfig } : {}),
+          ...(input.backlog ? { backlog: input.backlog } : {}),
         })
         await this.syncSpaceAuditBinding(space).catch(() => {})
         this.schedulePeerSync()
@@ -1319,7 +1525,7 @@ export class Federation {
           if (!a.name?.trim() || !a.executor) throw new Error('请填写任务线名称并选择执行者会话')
           const exec = this.buildParticipant({ sessionRef: a.executor.sessionRef, role: 'executor', name: a.executor.name })
           const auditors = (a.auditors ?? []).map(aud => this.buildTrackAuditor(aud))
-          const { space: updated } = this.spaces.addTrack(a.spaceId, {
+          const { space: updated, track } = this.spaces.addTrack(a.spaceId, {
             name: a.name.trim(),
             goal: a.goal,
             cwd: a.cwd,
@@ -1329,8 +1535,72 @@ export class Federation {
             rules: a.rules,
           })
           await this.syncSpaceAuditBinding(updated).catch(() => {})
+          if (a.injectProtocol ?? Boolean(updated.iterationConfig?.enabled)) {
+            await this.injectSpaceProtocols(a.spaceId, track.id).catch(() => {})
+          }
+          this.schedulePeerSync()
+          return { ok: true, space: this.spaces.getSpace(a.spaceId) ?? updated, track }
+        }
+        if (a.action === 'update_iteration') {
+          const updated = this.spaces.updateIterationConfig(a.spaceId, a.iterationConfig ?? {})
           this.schedulePeerSync()
           return { ok: true, space: updated }
+        }
+        if (a.action === 'verify_preview') {
+          const res = await this.runSpaceVisualQa(a.spaceId, {
+            trackId: a.trackId,
+            cwd: a.cwd,
+            port: a.previewPort,
+            existingUrl: a.existingUrl,
+          })
+          return { ok: true, report: res.report, space: res.space }
+        }
+        if (a.action === 'inject_protocol') {
+          const res = await this.injectSpaceProtocols(a.spaceId, a.trackId)
+          return { ok: true, notified: res.notified, space: res.space }
+        }
+        if (a.action === 'create_worktree') {
+          const repoDir = a.cwd?.trim() || space.cwd || process.cwd()
+          const res = createTrackWorktree(repoDir, a.name?.trim() || 'track', a.branch)
+          return { ok: true, ...res }
+        }
+        if (a.action === 'add_backlog') {
+          const { space: updated, item } = this.spaces.addBacklogItem(a.spaceId, {
+            title: a.title || a.text || '',
+            detail: a.detail,
+            priority: a.priority,
+            trackId: a.trackId,
+            addedBy: '用户',
+          })
+          this.schedulePeerSync()
+          return { ok: true, item, space: updated }
+        }
+        if (a.action === 'update_backlog') {
+          if (!a.backlogId) throw new Error('缺少待办项标识')
+          const updated = this.spaces.updateBacklogItem(a.spaceId, a.backlogId, {
+            ...(a.title !== undefined ? { title: a.title } : {}),
+            ...(a.detail !== undefined ? { detail: a.detail } : {}),
+            ...(a.priority !== undefined ? { priority: a.priority } : {}),
+            ...(a.backlogStatus !== undefined ? { status: a.backlogStatus } : {}),
+            ...(a.trackId !== undefined ? { trackId: a.trackId || null } : {}),
+          })
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'remove_backlog') {
+          if (!a.backlogId) throw new Error('缺少待办项标识')
+          const updated = this.spaces.removeBacklogItem(a.spaceId, a.backlogId)
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'dispatch_next') {
+          const res = await this.dispatchNextBacklogItem(a.spaceId, {
+            trackId: a.trackId,
+            backlogId: a.backlogId,
+            actor: '用户',
+            countIteration: false,
+          })
+          return { ok: true, ...res }
         }
         if (a.action === 'update_track') {
           if (!a.trackId) throw new Error('缺少任务线标识')

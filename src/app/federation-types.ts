@@ -151,8 +151,55 @@ export type SpaceEventKind =
   | 'approved'
   | 'message_relayed'
   | 'help_requested'
+  | 'visual_qa'
+  | 'backlog_updated'
+  | 'iteration_dispatched'
+  | 'protocol_injected'
   | 'status_changed'
   | 'error'
+
+export interface SpaceBacklogItem {
+  id: string
+  title: string
+  detail: string
+  priority: 'high' | 'normal' | 'low'
+  status: 'queued' | 'in_progress' | 'done' | 'skipped'
+  trackId?: string
+  addedBy: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface SpaceIterationConfig {
+  enabled: boolean
+  autoDispatchNext: boolean
+  maxIterations: number
+  completedIterations: number
+  previewPort?: number
+  requireVisualQa?: boolean
+  protectedNote?: string
+}
+
+export interface VisualQaCheck {
+  id: string
+  label: string
+  passed: boolean
+  detail?: string
+}
+
+export interface VisualQaReport {
+  ok: boolean
+  runId: string
+  at: number
+  cwd: string
+  stagingUrl: string
+  durationMs: number
+  browser?: string
+  checks: VisualQaCheck[]
+  screenshots: Array<{ name: string; label: string; path: string }>
+  errors: string[]
+  markdown: string
+}
 
 export interface SpaceTrackAuditor {
   sessionRef: string
@@ -204,6 +251,9 @@ export interface CollaborationSpace {
   cwd?: string
   participants: SpaceParticipant[]
   tracks?: SpaceTrack[]
+  backlog?: SpaceBacklogItem[]
+  iterationConfig?: SpaceIterationConfig
+  lastVisualQa?: VisualQaReport
   criteria: SpaceCriterion[]
   rules: SpaceRules
   phase: AuditState['phase']

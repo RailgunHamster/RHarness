@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import type { AgentRole, CollaborationSpace, NativeView } from '../app/federation-types.ts'
+import type { AgentRole, CollaborationSpace, NativeView, VisualQaReport } from '../app/federation-types.ts'
 import { collectSpaceParticipants, type FederationSpaces } from '../app/federation-spaces.ts'
 
 export interface McpFederationBridge {
@@ -12,6 +12,7 @@ export interface McpFederationBridge {
   submitSpaceDelivery(spaceId: string, summary: string, actor?: string, trackId?: string): Promise<CollaborationSpace>
   submitSpaceVerdict(spaceId: string, decision: 'approve' | 'rework' | 'ask_user', text: string, actor?: string, trackId?: string): Promise<CollaborationSpace>
   getEvidence(spaceId: string, trackId?: string): Promise<Record<string, unknown>>
+  verifyPreview?(spaceId: string, opts?: { trackId?: string; cwd?: string; port?: number; existingUrl?: string; actor?: string }): Promise<{ report: VisualQaReport; space: CollaborationSpace }>
 }
 
 interface McpToolDef {
@@ -164,6 +165,40 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
         from: { type: 'string' },
       },
       required: ['space_id', 'decision', 'text'],
+    },
+  },
+  {
+    name: 'rh_verify_preview',
+    description: '在隔离预览端口（默认 4319 + 临时状态目录，绝不影响线上 4318）启动候选构建并执行真实无头浏览器视觉与布局回归，返回截图路径与检查清单。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        space_id: { type: 'string' },
+        track_id: { type: 'string', description: '可选：验证指定任务线的隔离 worktree 构建' },
+        cwd: { type: 'string', description: '可选：覆盖候选项目目录' },
+        port: { type: 'integer', minimum: 1024, maximum: 65535, description: '可选：隔离预览端口（默认 4319）' },
+        from: { type: 'string' },
+      },
+      required: ['space_id'],
+    },
+  },
+  {
+    name: 'rh_manage_backlog',
+    description: '读取或维护协作空间的持续自迭代待办队列（list / add / update / remove），供协调员/设计师规划下一轮自举任务。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        space_id: { type: 'string' },
+        action: { type: 'string', enum: ['list', 'add', 'update', 'remove'] },
+        item_id: { type: 'string' },
+        title: { type: 'string' },
+        detail: { type: 'string' },
+        priority: { type: 'string', enum: ['high', 'normal', 'low'] },
+        status: { type: 'string', enum: ['queued', 'in_progress', 'done', 'skipped'] },
+        track_id: { type: 'string' },
+        from: { type: 'string' },
+      },
+      required: ['space_id', 'action'],
     },
   },
 ]
@@ -464,6 +499,59 @@ export class FederationMcpServer {
         }
         const updated = await this.bridge.submitSpaceVerdict(s.id, decision, text, from, trackId)
         return { ok: true, phase: updated.phase, round: updated.round, question: updated.question }
+      }
+      case 'rh_verify_preview': {
+        const s = requireSpace()
+        if (!this.bridge.verifyPreview) throw new Error('当前实例未启用隔离预览验证')
+        const port = typeof args.port === 'number' && Number.isFinite(args.port) ? Math.floor(args.port) : undefined
+        const { report } = await this.bridge.verifyPreview(s.id, {
+          trackId: str('track_id') || undefined,
+          cwd: str('cwd') || undefined,
+          port,
+          actor: str('from') || 'MCP 视觉回归门禁',
+        })
+        return report
+      }
+      case 'rh_manage_backlog': {
+        const s = requireSpace()
+        const act = str('action') || 'list'
+        const actor = str('from') || 'MCP Agent'
+        if (act === 'list') {
+          return { space_id: s.id, iterationConfig: s.iterationConfig, backlog: s.backlog ?? [] }
+        }
+        if (act === 'add') {
+          const priorityRaw = str('priority')
+          const priority = priorityRaw === 'high' || priorityRaw === 'low' ? priorityRaw : 'normal'
+          const { item, space: updated } = this.bridge.spaces.addBacklogItem(s.id, {
+            title: str('title'),
+            detail: str('detail'),
+            priority,
+            trackId: str('track_id') || undefined,
+            addedBy: actor,
+          })
+          return { ok: true, item, backlog: updated.backlog ?? [] }
+        }
+        if (act === 'update') {
+          const itemId = str('item_id')
+          if (!itemId) throw new Error('item_id 不能为空')
+          const priorityRaw = str('priority')
+          const statusRaw = str('status')
+          const updated = this.bridge.spaces.updateBacklogItem(s.id, itemId, {
+            ...(str('title') ? { title: str('title') } : {}),
+            ...(args.detail !== undefined ? { detail: str('detail') } : {}),
+            ...(priorityRaw === 'high' || priorityRaw === 'normal' || priorityRaw === 'low' ? { priority: priorityRaw } : {}),
+            ...(statusRaw === 'queued' || statusRaw === 'in_progress' || statusRaw === 'done' || statusRaw === 'skipped' ? { status: statusRaw } : {}),
+            ...(args.track_id !== undefined ? { trackId: str('track_id') || null } : {}),
+          }, actor)
+          return { ok: true, backlog: updated.backlog ?? [] }
+        }
+        if (act === 'remove') {
+          const itemId = str('item_id')
+          if (!itemId) throw new Error('item_id 不能为空')
+          const updated = this.bridge.spaces.removeBacklogItem(s.id, itemId, actor)
+          return { ok: true, backlog: updated.backlog ?? [] }
+        }
+        throw new Error(`未知 backlog 操作：${act}`)
       }
       default:
         throw new Error(`未知 RHarness MCP 工具：${name}`)
