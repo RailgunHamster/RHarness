@@ -3,15 +3,15 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import type { AgentRole, CollaborationSpace, NativeView } from '../app/federation-types.ts'
-import type { FederationSpaces } from '../app/federation-spaces.ts'
+import { collectSpaceParticipants, type FederationSpaces } from '../app/federation-spaces.ts'
 
 export interface McpFederationBridge {
   spaces: FederationSpaces
   viewSession(sessionRef: string): Promise<NativeView>
   sendToSession(sessionRef: string, text: string, requestId: string, mode?: 'steer' | 'queue'): Promise<void>
-  submitSpaceDelivery(spaceId: string, summary: string, actor?: string): Promise<CollaborationSpace>
-  submitSpaceVerdict(spaceId: string, decision: 'approve' | 'rework' | 'ask_user', text: string, actor?: string): Promise<CollaborationSpace>
-  getEvidence(spaceId: string): Promise<Record<string, unknown>>
+  submitSpaceDelivery(spaceId: string, summary: string, actor?: string, trackId?: string): Promise<CollaborationSpace>
+  submitSpaceVerdict(spaceId: string, decision: 'approve' | 'rework' | 'ask_user', text: string, actor?: string, trackId?: string): Promise<CollaborationSpace>
+  getEvidence(spaceId: string, trackId?: string): Promise<Record<string, unknown>>
 }
 
 interface McpToolDef {
@@ -23,33 +23,39 @@ interface McpToolDef {
 export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
   {
     name: 'rh_get_task',
-    description: '获取协作空间当前的任务目标、工作目录、状态阶段和返工轮次。',
+    description: '获取协作空间及下属并行任务线的目标、工作目录、状态阶段和返工轮次。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string', description: '协作空间 ID（省略时自动返回最近活跃空间列表）' } },
+      properties: {
+        space_id: { type: 'string', description: '协作空间 ID（省略时返回最近活跃空间列表）' },
+        track_id: { type: 'string', description: '可选：指定任务线 ID 或名称' },
+      },
     },
   },
   {
     name: 'rh_get_requirements',
-    description: '获取协作空间最新的验收标准列表与协作规则。',
+    description: '获取协作空间全局约束、指定任务线验收标准与协作规则。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string' } },
+      properties: {
+        space_id: { type: 'string' },
+        track_id: { type: 'string', description: '可选：指定任务线 ID 或名称' },
+      },
       required: ['space_id'],
     },
   },
   {
     name: 'rh_get_participants',
-    description: '查看协作空间中所有参与智能体的角色、设备、运行时与原生会话标识。',
+    description: '查看协作空间中所有公共角色及各任务线执行者/审计员的角色、设备、运行时与原生会话标识。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string' } },
+      properties: { space_id: { type: 'string' }, track_id: { type: 'string' } },
       required: ['space_id'],
     },
   },
   {
     name: 'rh_get_progress',
-    description: '查看协作空间的最新协作动态和各成员进度。',
+    description: '查看协作空间的全部并行任务线进度总览与最新协作动态。',
     inputSchema: {
       type: 'object',
       properties: { space_id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 } },
@@ -58,12 +64,12 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'rh_send_message',
-    description: '向协作空间中的指定角色或参与者发送正式协作消息，并写入空间动态。',
+    description: '向协作空间中的指定角色、任务线（track:<id>）或参与者发送正式协作消息，并写入空间动态。',
     inputSchema: {
       type: 'object',
       properties: {
         space_id: { type: 'string' },
-        to: { type: 'string', description: '目标角色（executor/auditor/designer/advisor/coordinator/all）或 sessionRef' },
+        to: { type: 'string', description: '目标角色、track:<track_id>、sessionRef 或 all' },
         text: { type: 'string' },
         from: { type: 'string' },
       },
@@ -98,7 +104,7 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
     description: '遇到重要分歧或缺少决策时，暂停流程并向用户提出需要明确答复的问题。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string' }, question: { type: 'string' }, from: { type: 'string' } },
+      properties: { space_id: { type: 'string' }, track_id: { type: 'string' }, question: { type: 'string' }, from: { type: 'string' } },
       required: ['space_id', 'question'],
     },
   },
@@ -107,7 +113,7 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
     description: '执行者正式提交当前交付成果，立即通知独立审计员开始验收。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string' }, summary: { type: 'string' }, from: { type: 'string' } },
+      properties: { space_id: { type: 'string' }, track_id: { type: 'string' }, summary: { type: 'string' }, from: { type: 'string' } },
       required: ['space_id', 'summary'],
     },
   },
@@ -116,17 +122,18 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
     description: '审计员获取待审交付正文、原始任务目标、验收标准和最近协作事件。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string' } },
+      properties: { space_id: { type: 'string' }, track_id: { type: 'string' } },
       required: ['space_id'],
     },
   },
   {
     name: 'rh_update_criteria',
-    description: '新增、更新或豁免协作空间的正式验收标准（例如用户在官方端与审计员交流后追加要求）。',
+    description: '新增、更新或豁免协作空间（或指定任务线）的正式验收标准。',
     inputSchema: {
       type: 'object',
       properties: {
         space_id: { type: 'string' },
+        track_id: { type: 'string', description: '可选：指定任务线 ID 时更新该任务线标准，省略则更新空间全局约束' },
         criterion_id: { type: 'string', description: '已有标准 ID（新增时省略）' },
         text: { type: 'string' },
         status: { type: 'string', enum: ['pending', 'met', 'waived'] },
@@ -137,10 +144,10 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'rh_request_rework',
-    description: '审计员发现缺陷后正式要求执行者返工（受空间最大返工次数约束）。',
+    description: '审计员发现缺陷后正式要求执行者返工（受空间/任务线最大返工预算约束）。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string' }, findings: { type: 'string' }, from: { type: 'string' } },
+      properties: { space_id: { type: 'string' }, track_id: { type: 'string' }, findings: { type: 'string' }, from: { type: 'string' } },
       required: ['space_id', 'findings'],
     },
   },
@@ -151,6 +158,7 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         space_id: { type: 'string' },
+        track_id: { type: 'string' },
         decision: { type: 'string', enum: ['approve', 'rework', 'ask_user'] },
         text: { type: 'string' },
         from: { type: 'string' },
@@ -282,28 +290,56 @@ export class FederationMcpServer {
     switch (name) {
       case 'rh_get_task': {
         const id = str('space_id')
+        const trackId = str('track_id') || undefined
         if (!id) {
           return {
             spaces: this.bridge.spaces.listSpaces().map(s => ({
-              id: s.id, name: s.name, goal: s.goal, cwd: s.cwd, phase: s.phase, round: s.round, participants: s.participants.length,
+              id: s.id, name: s.name, goal: s.goal, cwd: s.cwd, phase: s.phase, round: s.round,
+              tracks: (s.tracks ?? []).length,
+              participants: collectSpaceParticipants(s).length,
             })),
           }
         }
         const s = requireSpace()
-        return { id: s.id, name: s.name, goal: s.goal, cwd: s.cwd, phase: s.phase, round: s.round, question: s.question }
+        const tr = trackId ? (s.tracks ?? []).find(t => t.id === trackId || t.name === trackId) : undefined
+        return {
+          id: s.id, name: s.name, goal: s.goal, cwd: s.cwd, phase: s.phase, round: s.round, question: s.question,
+          ...(tr ? { track: tr } : { tracks: (s.tracks ?? []).map(t => ({ id: t.id, name: t.name, goal: t.goal, phase: t.phase, round: t.round })) }),
+        }
       }
       case 'rh_get_requirements': {
         const s = requireSpace()
-        return { space_id: s.id, goal: s.goal, criteria: s.criteria, rules: s.rules }
+        const trackId = str('track_id') || undefined
+        const tr = trackId ? (s.tracks ?? []).find(t => t.id === trackId || t.name === trackId) : undefined
+        return {
+          space_id: s.id, goal: s.goal, criteria: s.criteria, rules: s.rules,
+          ...(tr ? { track_id: tr.id, track_name: tr.name, track_criteria: tr.criteria, track_rules: tr.rules } : {}),
+        }
       }
       case 'rh_get_participants': {
         const s = requireSpace()
-        return { space_id: s.id, participants: s.participants }
+        const trackId = str('track_id') || undefined
+        const tr = trackId ? (s.tracks ?? []).find(t => t.id === trackId || t.name === trackId) : undefined
+        return {
+          space_id: s.id,
+          participants: collectSpaceParticipants(s),
+          shared_roles: s.participants,
+          tracks: (tr ? [tr] : (s.tracks ?? [])).map(t => ({
+            id: t.id, name: t.name, executor: t.executor, auditors: t.auditors,
+          })),
+        }
       }
       case 'rh_get_progress': {
         const s = requireSpace()
         const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(50, Math.floor(args.limit)) : 20
-        return { space_id: s.id, phase: s.phase, round: s.round, events: s.events.slice(-limit) }
+        return {
+          space_id: s.id, phase: s.phase, round: s.round,
+          tracks: (s.tracks ?? []).map(t => ({
+            id: t.id, name: t.name, phase: t.phase, round: t.round, question: t.question,
+            executor: t.executor.name, auditors: t.auditors.map(a => a.name),
+          })),
+          events: s.events.slice(-limit),
+        }
       }
       case 'rh_send_message': {
         const s = requireSpace()
@@ -311,9 +347,18 @@ export class FederationMcpServer {
         const text = str('text')
         const from = str('from') || 'MCP Agent'
         if (!to || !text) throw new Error('to 和 text 不能为空')
-        const targets = to === 'all'
-          ? s.participants
-          : s.participants.filter(p => p.role === to || p.sessionRef === to || p.name === to)
+        const allMembers = collectSpaceParticipants(s)
+        let targets = allMembers
+        if (to !== 'all') {
+          if (to.startsWith('track:')) {
+            const tid = to.slice('track:'.length)
+            const tr = (s.tracks ?? []).find(t => t.id === tid || t.name === tid)
+            const refs = tr ? new Set([tr.executor.sessionRef, ...tr.auditors.map(a => a.sessionRef)]) : new Set<string>()
+            targets = allMembers.filter(p => refs.has(p.sessionRef))
+          } else {
+            targets = allMembers.filter(p => p.role === to || p.sessionRef === to || p.name === to)
+          }
+        }
         const recorded = this.bridge.spaces.recordMessage({ spaceId: s.id, from, to, text })
         this.bridge.spaces.addEvent(s.id, 'message_relayed', from, `→ ${to}：${text}`)
         const delivered: string[] = []
@@ -338,7 +383,7 @@ export class FederationMcpServer {
         const request = str('request')
         const from = str('from') || '执行者'
         if (!targetRole || !request) throw new Error('target_role 和 request 不能为空')
-        const targets = s.participants.filter(p => p.role === targetRole)
+        const targets = collectSpaceParticipants(s).filter(p => p.role === targetRole)
         this.bridge.spaces.recordMessage({ spaceId: s.id, from, to: targetRole, text: `[协助请求] ${request}` })
         this.bridge.spaces.addEvent(s.id, 'help_requested', from, `请求 ${targetRole} 协助：${request}`)
         for (const t of targets) {
@@ -355,26 +400,41 @@ export class FederationMcpServer {
         const s = requireSpace()
         const question = str('question')
         const from = str('from') || '智能体'
+        const trackId = str('track_id') || undefined
         if (!question) throw new Error('question 不能为空')
-        const updated = await this.bridge.submitSpaceVerdict(s.id, 'ask_user', question, from)
+        const updated = await this.bridge.submitSpaceVerdict(s.id, 'ask_user', question, from, trackId)
         return { ok: true, phase: updated.phase, question: updated.question }
       }
       case 'rh_submit_delivery': {
         const s = requireSpace()
         const summary = str('summary')
         const from = str('from') || '执行者'
+        const trackId = str('track_id') || undefined
         if (!summary) throw new Error('summary 不能为空')
-        const updated = await this.bridge.submitSpaceDelivery(s.id, summary, from)
+        const updated = await this.bridge.submitSpaceDelivery(s.id, summary, from, trackId)
         return { ok: true, phase: updated.phase, round: updated.round }
       }
       case 'rh_get_evidence': {
         const s = requireSpace()
-        return this.bridge.getEvidence(s.id)
+        const trackId = str('track_id') || undefined
+        return this.bridge.getEvidence(s.id, trackId)
       }
       case 'rh_update_criteria': {
         const s = requireSpace()
+        const trackId = str('track_id') || undefined
         const statusRaw = str('status')
         const status = statusRaw === 'pending' || statusRaw === 'met' || statusRaw === 'waived' ? statusRaw : undefined
+        if (trackId) {
+          const updated = this.bridge.spaces.upsertTrackCriterion(s.id, trackId, {
+            id: str('criterion_id') || undefined,
+            text: str('text') || undefined,
+            status,
+            source: str('source') || 'MCP 审计员',
+            actor: str('source') || 'MCP 审计员',
+          })
+          const tr = (updated.tracks ?? []).find(t => t.id === trackId)
+          return { ok: true, track_id: trackId, criteria: tr?.criteria ?? [] }
+        }
         const updated = this.bridge.spaces.upsertCriterion(s.id, {
           id: str('criterion_id') || undefined,
           text: str('text') || undefined,
@@ -388,8 +448,9 @@ export class FederationMcpServer {
         const s = requireSpace()
         const findings = str('findings')
         const from = str('from') || '审计员'
+        const trackId = str('track_id') || undefined
         if (!findings) throw new Error('findings 不能为空')
-        const updated = await this.bridge.submitSpaceVerdict(s.id, 'rework', findings, from)
+        const updated = await this.bridge.submitSpaceVerdict(s.id, 'rework', findings, from, trackId)
         return { ok: true, phase: updated.phase, round: updated.round }
       }
       case 'rh_submit_verdict': {
@@ -397,10 +458,11 @@ export class FederationMcpServer {
         const decision = str('decision')
         const text = str('text')
         const from = str('from') || '审计员'
+        const trackId = str('track_id') || undefined
         if ((decision !== 'approve' && decision !== 'rework' && decision !== 'ask_user') || !text) {
           throw new Error('decision 须为 approve/rework/ask_user 且 text 不能为空')
         }
-        const updated = await this.bridge.submitSpaceVerdict(s.id, decision, text, from)
+        const updated = await this.bridge.submitSpaceVerdict(s.id, decision, text, from, trackId)
         return { ok: true, phase: updated.phase, round: updated.round, question: updated.question }
       }
       default:

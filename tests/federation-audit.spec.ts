@@ -58,23 +58,70 @@ function fixture() {
   return { main, audit, other, fourth, flags, sent, bind, action, tick, restart, state, verdict, start, list: () => machine.list() }
 }
 
-it('enforces disjoint session pairs, integer bounds, and clean unbind across restarts', async () => {
+it('enforces role disjointness (no cycles), allows 1:N and M:1 bindings, integer bounds, and clean unbind across restarts', async () => {
   const f = fixture()
   for (const maxReworks of [-1, 1.5, 1000, NaN]) await expect(f.bind({ maxReworks })).rejects.toThrow()
   await expect(f.bind({ maxDurationMinutes: -5 })).rejects.toThrow()
   await expect(f.bind({ maxDurationMinutes: 1441 })).rejects.toThrow()
   await expect(f.bind({ maxNoProgressRounds: 21 })).rejects.toThrow()
   await expect(f.bind({ auditor: 'main' })).rejects.toThrow()
-  const attempts = await Promise.allSettled([f.bind(), f.bind({ executor: 'other' })])
-  expect(attempts.map(a => a.status)).toEqual(['fulfilled', 'rejected'])
+
+  // M:1 (shared auditor across multiple executors) AND 1:N (multiple auditors for one executor) are allowed
+  await f.bind({ executor: 'main', auditor: 'audit', focus: '逻辑正确性' })
+  await f.bind({ executor: 'other', auditor: 'audit', focus: '兼容性' })
+  await f.bind({ executor: 'main', auditor: 'fourth', focus: '性能与安全' })
+  expect(f.list()).toHaveLength(3)
+
   f.restart()
+  // Role inversion / cycles are still rejected
   await expect(f.bind({ executor: 'audit', auditor: 'main' })).rejects.toThrow()
   await expect(f.bind({ executor: 'audit', auditor: 'other' })).rejects.toThrow()
-  await expect(f.bind({ auditor: 'other' })).rejects.toThrow()
+  await expect(f.bind({ executor: 'fourth', auditor: 'main' })).rejects.toThrow()
+
+  // Unbind a single pair or all pairs for an executor cleanly
   await f.action('unbind')
+  expect(f.list().map(b => `${b.executor}->${b.auditor}`)).toEqual(['other->audit'])
+  // Remove remaining binding so 'audit' can swap roles
+  await expect(f.bind({ executor: 'audit', auditor: 'main' })).rejects.toThrow()
   f.restart()
-  expect(f.list()).toEqual([])
-  await f.bind({ executor: 'audit', auditor: 'main', maxReworks: 5 })
+  expect(f.list()).toHaveLength(1)
+})
+
+it('runs 1:N parallel audits for one executor and serializes M:1 shared auditor cleanly', async () => {
+  const f = fixture()
+  await f.bind({ executor: 'main', auditor: 'audit', focus: '功能测试', auto: true, maxReworks: 2 })
+  await f.bind({ executor: 'main', auditor: 'fourth', focus: '性能审计', auto: true, maxReworks: 2 })
+  message(f.main, 'user', '实现 ECS 查询')
+  deliver(f.main, 'ECS 查询已完成')
+  await f.tick()
+
+  // Both auditors receive independent audit requests in parallel with their own focus
+  expect(f.sent).toHaveLength(2)
+  const reqA = f.sent.find(s => s.id === 'audit')!
+  const reqB = f.sent.find(s => s.id === 'fourth')!
+  expect(reqA.text).toContain('功能测试')
+  expect(reqB.text).toContain('性能审计')
+
+  // First auditor approves, second requests rework -> triggers rework on main
+  message(f.audit, 'assistant', JSON.stringify({ id: reqA.requestId, decision: 'approve', text: '功能测试全通过' }))
+  message(f.fourth, 'assistant', JSON.stringify({ id: reqB.requestId, decision: 'rework', text: '热循环存在冗余分配' }))
+  await f.tick()
+  expect(f.list().find(b => b.auditor === 'audit')?.phase).toBe('approved')
+  expect(f.list().find(b => b.auditor === 'fourth')?.phase).toBe('reworking')
+  expect(f.sent.at(-1)?.id).toBe('main')
+  expect(f.sent.at(-1)?.text).toContain('热循环存在冗余分配')
+
+  // Executor delivers fixed version -> BOTH auditors re-verify and approve
+  deliver(f.main, '已消除热循环冗余分配')
+  await f.tick()
+  const round2A = f.sent.findLast(s => s.id === 'audit')!
+  const round2B = f.sent.findLast(s => s.id === 'fourth')!
+  expect(round2A.requestId).not.toBe(reqA.requestId)
+  expect(round2B.requestId).not.toBe(reqB.requestId)
+  message(f.audit, 'assistant', JSON.stringify({ id: round2A.requestId, decision: 'approve', text: '复核通过' }))
+  message(f.fourth, 'assistant', JSON.stringify({ id: round2B.requestId, decision: 'approve', text: '性能达标' }))
+  await f.tick()
+  expect(f.list().every(b => b.phase === 'approved')).toBe(true)
 })
 
 it('requires a new confirmed idle delivery, sends only relevant text, and serializes simultaneous polls', async () => {

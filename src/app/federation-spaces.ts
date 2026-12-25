@@ -13,6 +13,8 @@ import type {
   SpaceEventKind,
   SpaceParticipant,
   SpaceRules,
+  SpaceTrack,
+  SpaceTrackAuditor,
 } from './federation-types.ts'
 
 export interface SpaceRelayMessage {
@@ -37,6 +39,41 @@ const DEFAULT_RULES: SpaceRules = {
   maxReworks: 2,
   syncRequirements: true,
   askOnConflict: true,
+}
+
+export function aggregatePhase(phases: AuditState['phase'][]): AuditState['phase'] {
+  if (!phases.length) return 'waiting'
+  if (phases.includes('asked')) return 'asked'
+  if (phases.includes('error')) return 'error'
+  if (phases.includes('reworking')) return 'reworking'
+  if (phases.includes('reviewing')) return 'reviewing'
+  if (phases.every(p => p === 'approved')) return 'approved'
+  if (phases.every(p => p === 'paused')) return 'paused'
+  return 'waiting'
+}
+
+export function collectSpaceParticipants(space: CollaborationSpace): SpaceParticipant[] {
+  const map = new Map<string, SpaceParticipant>()
+  for (const p of space.participants) map.set(p.sessionRef, p)
+  for (const t of space.tracks ?? []) {
+    if (!map.has(t.executor.sessionRef)) map.set(t.executor.sessionRef, t.executor)
+    for (const a of t.auditors) {
+      if (!map.has(a.sessionRef)) {
+        map.set(a.sessionRef, {
+          sessionRef: a.sessionRef,
+          deviceId: a.deviceId,
+          deviceName: a.deviceName,
+          runtime: a.runtime,
+          nativeSessionId: a.nativeSessionId,
+          name: a.name,
+          role: 'auditor',
+          model: a.model,
+          nativeUrl: a.nativeUrl,
+        })
+      }
+    }
+  }
+  return [...map.values()]
 }
 
 /** Durable store for persistent Agent Identities, multi-role Collaboration Spaces, criteria, events, and formal inter-agent messages. */
@@ -150,7 +187,20 @@ export class FederationSpaces {
   }
 
   findSpaceBySession(sessionRef: string): CollaborationSpace | undefined {
-    return this.listSpaces().find(s => s.participants.some(p => p.sessionRef === sessionRef))
+    return this.listSpaces().find(s =>
+      s.participants.some(p => p.sessionRef === sessionRef) ||
+      (s.tracks ?? []).some(t => t.executor.sessionRef === sessionRef || t.auditors.some(a => a.sessionRef === sessionRef)),
+    )
+  }
+
+  private recomputeSpaceFromTracks(space: CollaborationSpace): void {
+    const tracks = space.tracks
+    if (!tracks || !tracks.length) return
+    space.phase = aggregatePhase(tracks.map(t => t.phase))
+    space.round = tracks.reduce((sum, t) => sum + (t.round || 0), 0)
+    const asked = tracks.find(t => t.phase === 'asked' && t.question)
+    if (asked) space.question = tracks.length > 1 ? `[${asked.name}] ${asked.question}` : asked.question
+    else delete space.question
   }
 
   private saveSpace(space: CollaborationSpace): CollaborationSpace {
@@ -168,23 +218,90 @@ export class FederationSpaces {
     goal: string
     cwd?: string
     participants: SpaceParticipant[]
+    tracks?: Array<{
+      id?: string
+      name: string
+      goal?: string
+      cwd?: string
+      executor: SpaceParticipant
+      auditors: SpaceTrackAuditor[]
+      criteria?: string[]
+      rules?: Partial<SpaceRules>
+    }>
     criteria?: string[]
     rules?: Partial<SpaceRules>
   }): CollaborationSpace {
     const now = Date.now()
     const id = input.id ?? `space-${randomUUID().slice(0, 12)}`
+    const spaceRules: SpaceRules = { ...DEFAULT_RULES, ...(input.rules ?? {}) }
     const criteria: SpaceCriterion[] = (input.criteria ?? [])
       .map(c => c.trim())
       .filter(Boolean)
       .map(text => ({ id: randomUUID().slice(0, 8), text, status: 'pending' as const, source: '用户创建', updatedAt: now }))
+    let tracks: SpaceTrack[] | undefined
+    if (input.tracks !== undefined) {
+      tracks = input.tracks.map(t => ({
+        id: t.id ?? `track-${randomUUID().slice(0, 8)}`,
+        name: t.name.trim(),
+        goal: (t.goal?.trim() || input.goal.trim()),
+        ...(t.cwd?.trim() ? { cwd: t.cwd.trim() } : input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+        executor: { ...t.executor, role: 'executor' },
+        auditors: t.auditors,
+        criteria: (t.criteria ?? []).map(c => c.trim()).filter(Boolean).map(text => ({
+          id: randomUUID().slice(0, 8), text, status: 'pending' as const, source: '用户创建', updatedAt: now,
+        })),
+        rules: { ...spaceRules, ...(t.rules ?? {}) },
+        phase: 'waiting',
+        round: 0,
+        createdAt: now,
+        updatedAt: now,
+      }))
+    } else {
+      // Auto-materialize a default track when legacy participants contain an executor
+      const exec = input.participants.find(p => p.role === 'executor')
+      if (exec) {
+        const auditors: SpaceTrackAuditor[] = input.participants
+          .filter(p => p.role === 'auditor')
+          .map(a => ({
+            sessionRef: a.sessionRef,
+            deviceId: a.deviceId,
+            deviceName: a.deviceName,
+            runtime: a.runtime,
+            nativeSessionId: a.nativeSessionId,
+            name: a.name,
+            model: a.model,
+            nativeUrl: a.nativeUrl,
+          }))
+        tracks = [{
+          id: `track-${randomUUID().slice(0, 8)}`,
+          name: input.name.trim(),
+          goal: input.goal.trim(),
+          ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          executor: exec,
+          auditors,
+          criteria: [],
+          rules: { ...spaceRules },
+          phase: 'waiting',
+          round: 0,
+          createdAt: now,
+          updatedAt: now,
+        }]
+      }
+    }
+    const totalMembers = collectSpaceParticipants({
+      id, name: input.name.trim(), goal: input.goal.trim(),
+      participants: input.participants, tracks, criteria, rules: spaceRules,
+      phase: 'waiting', round: 0, createdAt: now, updatedAt: now, events: [],
+    }).length
     const space: CollaborationSpace = {
       id,
       name: input.name.trim(),
       goal: input.goal.trim(),
       ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
       participants: input.participants,
+      ...(tracks ? { tracks } : {}),
       criteria,
-      rules: { ...DEFAULT_RULES, ...(input.rules ?? {}) },
+      rules: spaceRules,
       phase: 'waiting',
       round: 0,
       createdAt: now,
@@ -195,7 +312,7 @@ export class FederationSpaces {
         kind: 'created',
         actor: '用户',
         role: 'user',
-        text: `创建协作空间「${input.name.trim()}」，共 ${input.participants.length} 位参与者`,
+        text: `创建协作空间「${input.name.trim()}」${tracks?.length ? `，共 ${tracks.length} 条任务线` : ''}，${totalMembers} 位参与者`,
       }],
     }
     return this.saveSpace(space)
@@ -355,30 +472,269 @@ export class FederationSpaces {
     return this.saveSpace(space)
   }
 
-  /** Keep a Space's phase/round/question in sync with an AuditState transition. */
-  syncAuditState(binding: AuditState): void {
-    const space = this.listSpaces().find(
-      s => s.participants.some(p => p.role === 'executor' && p.sessionRef === binding.executor) &&
-        s.participants.some(p => p.role === 'auditor' && p.sessionRef === binding.auditor),
-    )
-    if (!space) return
-    const changed = space.phase !== binding.phase || space.round !== binding.round || space.question !== binding.question
-    if (!changed) return
-    space.phase = binding.phase
-    space.round = binding.round
-    if (binding.question) space.question = binding.question
-    else delete space.question
-    const latestLog = binding.log.at(-1)?.text
-    if (latestLog && space.events.at(-1)?.text !== latestLog) {
-      const kind: SpaceEventKind =
-        binding.phase === 'approved' ? 'approved' :
-        binding.phase === 'asked' ? 'question_asked' :
-        binding.phase === 'reworking' ? 'rework_requested' :
-        binding.phase === 'reviewing' ? 'review_started' :
-        binding.phase === 'error' ? 'error' : 'status_changed'
-      space.events.push({ id: randomUUID().slice(0, 12), at: Date.now(), kind, actor: 'RHarness', role: 'system', text: latestLog })
+  // ---- Parallel Task Tracks (N x 1:1 or M x 1:N within a Space) ----
+
+  addTrack(
+    spaceId: string,
+    input: {
+      id?: string
+      name: string
+      goal?: string
+      cwd?: string
+      executor: SpaceParticipant
+      auditors: SpaceTrackAuditor[]
+      criteria?: string[]
+      rules?: Partial<SpaceRules>
+    },
+  ): { space: CollaborationSpace; track: SpaceTrack } {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const now = Date.now()
+    const track: SpaceTrack = {
+      id: input.id ?? `track-${randomUUID().slice(0, 8)}`,
+      name: input.name.trim(),
+      goal: input.goal?.trim() || space.goal,
+      ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : space.cwd ? { cwd: space.cwd } : {}),
+      executor: { ...input.executor, role: 'executor' },
+      auditors: input.auditors,
+      criteria: (input.criteria ?? []).map(c => c.trim()).filter(Boolean).map(text => ({
+        id: randomUUID().slice(0, 8), text, status: 'pending' as const, source: '用户创建', updatedAt: now,
+      })),
+      rules: { ...space.rules, ...(input.rules ?? {}) },
+      phase: 'waiting',
+      round: 0,
+      createdAt: now,
+      updatedAt: now,
     }
-    this.saveSpace(space)
+    space.tracks = [...(space.tracks ?? []), track]
+    this.recomputeSpaceFromTracks(space)
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: now,
+      kind: 'track_added',
+      actor: '用户',
+      role: 'user',
+      text: `新增任务线「${track.name}」（执行：${track.executor.name}，审计：${track.auditors.map(a => a.name).join('、') || '暂无'}）`,
+    })
+    return { space: this.saveSpace(space), track }
+  }
+
+  updateTrack(
+    spaceId: string,
+    trackId: string,
+    patch: {
+      name?: string
+      goal?: string
+      cwd?: string
+      executor?: SpaceParticipant
+      auditors?: SpaceTrackAuditor[]
+      rules?: Partial<SpaceRules>
+      phase?: AuditState['phase']
+      round?: number
+      cycleStartedAt?: number | null
+      lastFindingDigest?: string | null
+      consecutiveSameFindings?: number
+      question?: string | null
+      questionAuditor?: string | null
+    },
+    event?: Omit<SpaceEvent, 'id' | 'at'>,
+  ): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const track = (space.tracks ?? []).find(t => t.id === trackId)
+    if (!track) throw new Error('未找到对应的任务线')
+    if (patch.name !== undefined && patch.name.trim()) track.name = patch.name.trim()
+    if (patch.goal !== undefined && patch.goal.trim()) track.goal = patch.goal.trim()
+    if (patch.cwd !== undefined) track.cwd = patch.cwd.trim() || undefined
+    if (patch.executor) track.executor = { ...patch.executor, role: 'executor' }
+    if (patch.auditors) track.auditors = patch.auditors
+    if (patch.rules) track.rules = { ...track.rules, ...patch.rules }
+    if (patch.phase !== undefined) track.phase = patch.phase
+    if (patch.round !== undefined) track.round = patch.round
+    if (patch.cycleStartedAt === null) delete track.cycleStartedAt
+    else if (patch.cycleStartedAt !== undefined) track.cycleStartedAt = patch.cycleStartedAt
+    if (patch.lastFindingDigest === null) delete track.lastFindingDigest
+    else if (patch.lastFindingDigest !== undefined) track.lastFindingDigest = patch.lastFindingDigest
+    if (patch.consecutiveSameFindings !== undefined) track.consecutiveSameFindings = patch.consecutiveSameFindings
+    if (patch.question === null) delete track.question
+    else if (patch.question !== undefined) track.question = patch.question
+    if (patch.questionAuditor === null) delete track.questionAuditor
+    else if (patch.questionAuditor !== undefined) track.questionAuditor = patch.questionAuditor
+    track.updatedAt = Date.now()
+    this.recomputeSpaceFromTracks(space)
+    if (event) space.events.push({ ...event, id: randomUUID().slice(0, 12), at: Date.now() })
+    return this.saveSpace(space)
+  }
+
+  removeTrack(spaceId: string, trackId: string): { space: CollaborationSpace; removed?: SpaceTrack } {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const removed = (space.tracks ?? []).find(t => t.id === trackId)
+    if (!removed) return { space }
+    space.tracks = (space.tracks ?? []).filter(t => t.id !== trackId)
+    this.recomputeSpaceFromTracks(space)
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: Date.now(),
+      kind: 'track_removed',
+      actor: '用户',
+      role: 'user',
+      text: `移除任务线「${removed.name}」`,
+    })
+    return { space: this.saveSpace(space), removed }
+  }
+
+  upsertTrackCriterion(
+    spaceId: string,
+    trackId: string,
+    input: { id?: string; text?: string; status?: SpaceCriterion['status']; source: string; actor?: string },
+  ): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const track = (space.tracks ?? []).find(t => t.id === trackId)
+    if (!track) throw new Error('未找到对应的任务线')
+    const now = Date.now()
+    const existing = input.id ? track.criteria.find(c => c.id === input.id) : undefined
+    if (existing) {
+      if (input.text?.trim()) existing.text = input.text.trim()
+      if (input.status) existing.status = input.status
+      existing.source = input.source
+      existing.updatedAt = now
+    } else if (input.text?.trim()) {
+      track.criteria.push({
+        id: randomUUID().slice(0, 8),
+        text: input.text.trim(),
+        status: input.status ?? 'pending',
+        source: input.source,
+        updatedAt: now,
+      })
+    } else {
+      throw new Error('验收标准内容不能为空')
+    }
+    track.updatedAt = now
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: now,
+      kind: 'criteria_updated',
+      actor: input.actor ?? input.source,
+      text: existing
+        ? `[${track.name}] 更新验收标准 [${existing.status}]：${existing.text}`
+        : `[${track.name}] 新增验收标准：${input.text!.trim()}`,
+    })
+    return this.saveSpace(space)
+  }
+
+  removeTrackCriterion(spaceId: string, trackId: string, criterionId: string, actor = '用户'): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const track = (space.tracks ?? []).find(t => t.id === trackId)
+    if (!track) throw new Error('未找到对应的任务线')
+    const target = track.criteria.find(c => c.id === criterionId)
+    if (!target) return space
+    track.criteria = track.criteria.filter(c => c.id !== criterionId)
+    track.updatedAt = Date.now()
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: Date.now(),
+      kind: 'criteria_updated',
+      actor,
+      role: 'user',
+      text: `[${track.name}] 移除验收标准：${target.text}`,
+    })
+    return this.saveSpace(space)
+  }
+
+  /** Keep every Space's tracks and aggregate phase/round/question in sync with live AuditState bindings. */
+  syncAuditStates(bindings: AuditState[]): void {
+    const byPair = new Map<string, AuditState>()
+    for (const b of bindings) byPair.set(`${b.executor}\0${b.auditor}`, b)
+
+    for (const space of this.listSpaces()) {
+      let dirty = false
+      const tracks = space.tracks
+      if (tracks && tracks.length) {
+        for (const track of tracks) {
+          const matched = track.auditors
+            .map(a => byPair.get(`${track.executor.sessionRef}\0${a.sessionRef}`))
+            .filter((x): x is AuditState => Boolean(x))
+          if (!matched.length) continue
+          const nextPhase = aggregatePhase(matched.map(m => m.phase))
+          const nextRound = matched.reduce((max, m) => Math.max(max, m.round), 0)
+          const asked = matched.find(m => m.phase === 'asked' && m.question)
+          const nextQ = asked?.question
+          const nextQA = asked?.auditor
+          if (
+            track.phase !== nextPhase ||
+            track.round !== nextRound ||
+            track.question !== nextQ ||
+            track.questionAuditor !== nextQA
+          ) {
+            track.phase = nextPhase
+            track.round = nextRound
+            if (nextQ) track.question = nextQ
+            else delete track.question
+            if (nextQA) track.questionAuditor = nextQA
+            else delete track.questionAuditor
+            track.updatedAt = Date.now()
+            dirty = true
+            const latestLog = matched
+              .map(m => m.log.at(-1))
+              .filter((x): x is { at: number; text: string } => Boolean(x))
+              .sort((a, b) => b.at - a.at)[0]?.text
+            const labeled = latestLog ? (tracks.length > 1 ? `[${track.name}] ${latestLog}` : latestLog) : undefined
+            if (labeled && space.events.at(-1)?.text !== labeled) {
+              const kind: SpaceEventKind =
+                nextPhase === 'approved' ? 'approved' :
+                nextPhase === 'asked' ? 'question_asked' :
+                nextPhase === 'reworking' ? 'rework_requested' :
+                nextPhase === 'reviewing' ? 'review_started' :
+                nextPhase === 'error' ? 'error' : 'status_changed'
+              space.events.push({ id: randomUUID().slice(0, 12), at: Date.now(), kind, actor: 'RHarness', role: 'system', text: labeled })
+            }
+          }
+        }
+        if (dirty) {
+          this.recomputeSpaceFromTracks(space)
+          this.saveSpace(space)
+        }
+      } else {
+        const exec = space.participants.find(p => p.role === 'executor')
+        const auditors = space.participants.filter(p => p.role === 'auditor')
+        if (!exec || !auditors.length) continue
+        const matched = auditors
+          .map(a => byPair.get(`${exec.sessionRef}\0${a.sessionRef}`))
+          .filter((x): x is AuditState => Boolean(x))
+        if (!matched.length) continue
+        const nextPhase = aggregatePhase(matched.map(m => m.phase))
+        const nextRound = matched.reduce((max, m) => Math.max(max, m.round), 0)
+        const nextQ = matched.find(m => m.phase === 'asked' && m.question)?.question
+        if (space.phase !== nextPhase || space.round !== nextRound || space.question !== nextQ) {
+          space.phase = nextPhase
+          space.round = nextRound
+          if (nextQ) space.question = nextQ
+          else delete space.question
+          const latestLog = matched
+            .map(m => m.log.at(-1))
+            .filter((x): x is { at: number; text: string } => Boolean(x))
+            .sort((a, b) => b.at - a.at)[0]?.text
+          if (latestLog && space.events.at(-1)?.text !== latestLog) {
+            const kind: SpaceEventKind =
+              nextPhase === 'approved' ? 'approved' :
+              nextPhase === 'asked' ? 'question_asked' :
+              nextPhase === 'reworking' ? 'rework_requested' :
+              nextPhase === 'reviewing' ? 'review_started' :
+              nextPhase === 'error' ? 'error' : 'status_changed'
+            space.events.push({ id: randomUUID().slice(0, 12), at: Date.now(), kind, actor: 'RHarness', role: 'system', text: latestLog })
+          }
+          this.saveSpace(space)
+        }
+      }
+    }
+  }
+
+  /** Backward-compatible single-binding sync helper. */
+  syncAuditState(binding: AuditState): void {
+    this.syncAuditStates([binding])
   }
 
   // ---- Formal Collaboration Relay Messages (for MCP rh_send_message / rh_read_messages / rh_request_help) ----

@@ -346,10 +346,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |
-| `src/app/federation-spaces.ts` | Durable SQLite store for persistent Agent Identities, multi-role Collaboration Spaces, criteria, events and sync snapshots |
+| `src/app/federation-spaces.ts` | Durable SQLite store for persistent Agent Identities, project/group-level Collaboration Spaces with parallel task tracks (`N × 1:1` or `M × 1:N`), global & per-track criteria, events and sync snapshots |
 | `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for the cross-device Coordination Broker (协调中介) |
 | `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |
-| `src/app/federation-audit.ts` | Durable 1:1 review state machine, correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
+| `src/app/federation-audit.ts` | Durable 1:1 / 1:N / M:N review state machine (role-cycle protected), correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |
@@ -435,7 +435,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
 | `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
-| `src/client/federation.tsx` | Unified Coordination Broker (协调中介) UI: Native Chats (with search, prompt navigator, collapsible review panel & SSE live stream), Collaboration Spaces and Agents/Runtimes/MCP |
+| `src/client/federation.tsx` | Unified Coordination Broker (协调中介) UI: Native Chats (1:1 / 1:N review panel, search, prompt navigator & SSE live stream), Project/Group Collaboration Spaces (multi-track dashboard) and Agents/Runtimes/MCP |
 | `src/client/federation.css` | Responsive styles for the Coordination Broker (Native Chats, Collaboration Spaces and Runtime Capability Matrix) |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |
 | `src/client/ui-slots.tsx` | First-class UI slot plugin registry (`BUILTIN_UI_VIEW_SLOTS`) and the Claw Personal Assistant window with one-way verbatim engineering handoff cards |

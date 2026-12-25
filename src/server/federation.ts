@@ -12,7 +12,7 @@ import {
   type FederationPeerExecutor,
 } from '../app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../app/federation-registry.ts'
-import { FederationSpaces, type SpacesSyncSnapshot } from '../app/federation-spaces.ts'
+import { collectSpaceParticipants, FederationSpaces, type SpacesSyncSnapshot } from '../app/federation-spaces.ts'
 import {
   decodeSessionRef,
   encodeSessionRef,
@@ -28,6 +28,8 @@ import {
   type RuntimeStatus,
   type SessionConnector,
   type SpaceParticipant,
+  type SpaceTrack,
+  type SpaceTrackAuditor,
 } from '../app/federation-types.ts'
 import { FederationMcpServer } from './federation-mcp.ts'
 
@@ -58,6 +60,7 @@ const binding = z.object({
   executor: sessionRefSchema,
   auditor: sessionRefSchema,
   prompt: z.string().trim().max(12000),
+  focus: z.string().trim().max(240).optional(),
   auto: z.boolean(),
   maxReworks: z.int().min(0).max(999),
   unlimitedReworks: z.boolean().optional(),
@@ -67,6 +70,7 @@ const binding = z.object({
 }).strict()
 const auditAction = z.object({
   executor: sessionRefSchema,
+  auditor: sessionRefSchema.optional(),
   action: z.enum(['submit', 'pause', 'resume', 'unbind', 'answer']),
   text: z.string().trim().max(12000).optional(),
 }).strict()
@@ -82,6 +86,11 @@ const participantInputSchema = z.object({
   role: roleSchema,
   name: z.string().trim().min(1).max(120).optional(),
 }).strict()
+const trackAuditorInputSchema = z.object({
+  sessionRef: sessionRefSchema,
+  name: z.string().trim().min(1).max(120).optional(),
+  focus: z.string().trim().max(240).optional(),
+}).strict()
 const spaceRulesSchema = z.object({
   autoReview: z.boolean().optional(),
   maxReworks: z.int().min(0).max(999).optional(),
@@ -92,11 +101,24 @@ const spaceRulesSchema = z.object({
   syncRequirements: z.boolean().optional(),
   askOnConflict: z.boolean().optional(),
 })
+const trackInputSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  goal: z.string().trim().max(8000).optional(),
+  cwd: z.string().trim().max(4096).optional(),
+  executor: z.object({
+    sessionRef: sessionRefSchema,
+    name: z.string().trim().min(1).max(120).optional(),
+  }).strict(),
+  auditors: z.array(trackAuditorInputSchema).max(16).optional(),
+  criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
+  rules: spaceRulesSchema.optional(),
+}).strict()
 const spaceCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
   goal: z.string().trim().min(1).max(8000),
   cwd: z.string().trim().max(4096).optional(),
-  participants: z.array(participantInputSchema).min(1).max(16),
+  participants: z.array(participantInputSchema).max(32).optional(),
+  tracks: z.array(trackInputSchema).max(32).optional(),
   criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
   rules: spaceRulesSchema.optional(),
 }).strict()
@@ -110,6 +132,12 @@ const spaceActionSchema = z.object({
     'remove_criterion',
     'add_participant',
     'remove_participant',
+    'add_track',
+    'update_track',
+    'remove_track',
+    'add_track_criterion',
+    'update_track_criterion',
+    'remove_track_criterion',
     'update_rules',
     'submit',
     'answer',
@@ -117,6 +145,8 @@ const spaceActionSchema = z.object({
     'resume',
     'delete',
   ]),
+  trackId: z.string().trim().max(128).optional(),
+  auditor: sessionRefSchema.optional(),
   target: z.string().trim().max(260).optional(),
   text: z.string().trim().max(20000).optional(),
   criterionId: z.string().trim().max(64).optional(),
@@ -124,6 +154,14 @@ const spaceActionSchema = z.object({
   role: roleSchema.optional(),
   sessionRef: sessionRefSchema.optional(),
   name: z.string().trim().max(120).optional(),
+  goal: z.string().trim().max(8000).optional(),
+  cwd: z.string().trim().max(4096).optional(),
+  executor: z.object({
+    sessionRef: sessionRefSchema,
+    name: z.string().trim().min(1).max(120).optional(),
+  }).strict().optional(),
+  auditors: z.array(trackAuditorInputSchema).max(16).optional(),
+  criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
   rules: spaceRulesSchema.optional(),
 }).strict()
 const chatgptConfigSchema = z.object({
@@ -234,9 +272,9 @@ export class Federation {
       spaces: this.spaces,
       viewSession: ref => this.viewSession(ref),
       sendToSession: (ref, text, requestId, mode) => this.sendSession(ref, text, requestId, mode),
-      submitSpaceDelivery: (spaceId, summary, actor) => this.submitSpaceDelivery(spaceId, summary, actor),
-      submitSpaceVerdict: (spaceId, decision, text, actor) => this.submitSpaceVerdict(spaceId, decision, text, actor),
-      getEvidence: spaceId => this.getSpaceEvidence(spaceId),
+      submitSpaceDelivery: (spaceId, summary, actor, trackId) => this.submitSpaceDelivery(spaceId, summary, actor, trackId),
+      submitSpaceVerdict: (spaceId, decision, text, actor, trackId) => this.submitSpaceVerdict(spaceId, decision, text, actor, trackId),
+      getEvidence: (spaceId, trackId) => this.getSpaceEvidence(spaceId, trackId),
     })
 
     this.timer = setInterval(() => this.schedule(), 2000)
@@ -381,7 +419,7 @@ export class Federation {
   }
 
   private async lease() {
-    const activeExecutors = this.audit.list().filter(b => b.auto && b.phase !== 'paused').map(b => b.executor)
+    const activeExecutors = [...new Set(this.audit.list().filter(b => b.auto && b.phase !== 'paused').map(b => b.executor))]
     const nextKey = activeExecutors.join(',')
     if (nextKey === this.watching && (!nextKey || Date.now() - this.refreshedAt < 10000)) return
     if (this.legacyConnector) {
@@ -427,7 +465,7 @@ export class Federation {
     if (this.pending || this.closing) return
     this.pending = this.audit.tick()
       .then(() => {
-        for (const b of this.audit.list()) this.spaces.syncAuditState(b)
+        this.spaces.syncAuditStates(this.audit.list())
       })
       .catch(e => console.warn('RHarness review tick:', e instanceof Error ? e.message : String(e)))
       .finally(() => { this.pending = undefined })
@@ -723,10 +761,32 @@ export class Federation {
     }
   }
 
+  private buildTrackAuditor(input: { sessionRef: string; name?: string; focus?: string }): SpaceTrackAuditor {
+    const p = this.buildParticipant({ sessionRef: input.sessionRef, role: 'auditor', name: input.name })
+    return {
+      sessionRef: p.sessionRef,
+      deviceId: p.deviceId,
+      deviceName: p.deviceName,
+      runtime: p.runtime,
+      nativeSessionId: p.nativeSessionId,
+      name: p.name,
+      ...(input.focus?.trim() ? { focus: input.focus.trim() } : {}),
+      ...(p.model ? { model: p.model } : {}),
+      ...(p.nativeUrl ? { nativeUrl: p.nativeUrl } : {}),
+    }
+  }
+
+  private resolveSpaceTrack(space: CollaborationSpace, trackId?: string): SpaceTrack | undefined {
+    const tracks = space.tracks ?? []
+    if (!tracks.length) return undefined
+    if (!trackId) return tracks[0]
+    return tracks.find(t => t.id === trackId || t.name === trackId || t.executor.sessionRef === trackId)
+  }
+
   private spaceRoleRosterLine(space: CollaborationSpace): string {
     const others = space.participants.filter(p => p.role !== 'executor' && p.role !== 'auditor')
     if (!others.length) return ''
-    return `空间内其他协作角色（可通过 MCP rh_request_help / rh_send_message 协同）：${others.map(p => `${p.role}=${p.name}(${p.runtime}@${p.deviceName})`).join('、')}`
+    return `空间公共协作角色（可通过 MCP rh_request_help / rh_send_message 协同）：${others.map(p => `${p.role}=${p.name}(${p.runtime}@${p.deviceName})`).join('、')}`
   }
 
   private async notifyRequirementSync(space: CollaborationSpace, summary: string): Promise<void> {
@@ -734,52 +794,100 @@ export class Federation {
     const watchers = space.participants.filter(p => p.role === 'coordinator' || p.role === 'designer')
     if (!watchers.length) return
     const criteriaLines = space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n') || '（暂无）'
+    const trackSummary = (space.tracks ?? []).length
+      ? `\n并行任务线（${space.tracks!.length} 条）：\n` + space.tracks!.map(t => `- ${t.name} [${t.phase}]（执行：${t.executor.name}，审计：${t.auditors.map(a => a.name).join('、') || '无'}）`).join('\n')
+      : ''
     const text = [
       `[RH:SYNC:${space.id}] 协作空间「${space.name}」验收标准已更新：${summary}`,
-      `最新验收标准：\n${criteriaLines}`,
+      `全局约束 / 验收标准：\n${criteriaLines}${trackSummary}`,
       '请同步知悉；如有需要可通过 RHarness MCP（rh_send_message / rh_update_criteria）介入协调。',
     ].join('\n\n')
     await Promise.allSettled(watchers.map(w => this.sendSession(w.sessionRef, text, randomUUID(), 'queue')))
   }
 
-  private async consultSpaceRole(space: CollaborationSpace, targetSessionRef: string, customPrompt?: string): Promise<CollaborationSpace> {
-    const participant = space.participants.find(p => p.sessionRef === targetSessionRef || p.role === targetSessionRef)
+  private async consultSpaceRole(space: CollaborationSpace, targetSessionRef: string, customPrompt?: string, trackId?: string): Promise<CollaborationSpace> {
+    const allMembers = collectSpaceParticipants(space)
+    const participant = allMembers.find(p => p.sessionRef === targetSessionRef || p.role === targetSessionRef)
     if (!participant) throw new Error('空间内未找到目标角色或参与者')
-    const evidence = await this.getSpaceEvidence(space.id)
+    const focusedTrack = trackId ? this.resolveSpaceTrack(space, trackId) : undefined
+    const evidence = await this.getSpaceEvidence(space.id, focusedTrack?.id)
     const latestDelivery = String(evidence.latest_delivery ?? '').slice(0, 4000)
     const criteriaText = space.criteria.length
       ? space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')
-      : '（暂未设置具体验收标准）'
+      : '（暂未设置空间全局约束）'
+    const tracksOverview = (space.tracks ?? []).length
+      ? (space.tracks ?? []).map((t, i) =>
+          `${i + 1}. 「${t.name}」[${t.phase} · 返工 ${t.round} 次] 执行：${t.executor.name}；审计：${t.auditors.map(a => a.focus ? `${a.name}(${a.focus})` : a.name).join('、') || '无'}${t.goal && t.goal !== space.goal ? `；目标：${t.goal}` : ''}${t.question ? `；待拍板：${t.question}` : ''}`,
+        ).join('\n')
+      : ''
     const roleTaskMap: Record<AgentRole, string> = {
       designer: '请以「设计师」身份评审当前架构、交互或技术方案，指出潜在设计隐患并给出可落地的优化建议。',
       advisor: '请以「顾问」身份给出独立诊断与第二意见，帮助判断当前卡点、权衡利弊并提供决策建议。',
-      coordinator: '请以「协调员」身份汇总当前多成员进展、未决验收标准与阻塞项，梳理清晰的下阶段分工建议。',
-      assistant: '请以「助理」身份整理当前协作空间的目标、验收结论与关键动态，输出结构化纪要以便归档。',
+      coordinator: '请以「协调员」身份汇总当前多任务线/多成员进展、未决验收标准与阻塞项，梳理清晰的下阶段分工建议。',
+      assistant: '请以「助理」身份整理当前协作空间的目标、各任务线验收结论与关键动态，输出结构化纪要以便归档。',
       executor: '请以「执行者」身份继续推进当前任务目标并在完成后提交验收。',
       auditor: '请以「审计员」身份独立核对最新交付与验收标准，给出正式结论。',
     }
     const prompt = [
       `[RH:CONSULT:${space.id}:${participant.role}]`,
-      `协作空间「${space.name}」（space_id: ${space.id}）邀请你（角色：${participant.role}）介入协作。`,
+      `协作空间「${space.name}」（space_id: ${space.id}）邀请你（角色：${participant.role}）介入协作${focusedTrack ? `（聚焦任务线：${focusedTrack.name}）` : ''}。`,
       customPrompt?.trim() ? `本次邀请说明：${customPrompt.trim()}` : roleTaskMap[participant.role],
-      `原始目标：${space.goal}`,
+      `空间总目标：${space.goal}`,
       ...(space.cwd ? [`工作目录：${space.cwd}`] : []),
-      `当前阶段：${space.phase}（已返工 ${space.round} 次）`,
-      `验收标准：\n${criteriaText}`,
-      ...(latestDelivery ? [`执行者最新进展摘要：\n${latestDelivery}`] : []),
+      `空间整体阶段：${space.phase}（累计返工 ${space.round} 次）`,
+      `全局约束 / 验收标准：\n${criteriaText}`,
+      ...(tracksOverview ? [`空间并行任务线总览：\n${tracksOverview}`] : []),
+      ...(focusedTrack?.criteria.length
+        ? [`任务线「${focusedTrack.name}」专属验收标准：\n${focusedTrack.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')}`]
+        : []),
+      ...(latestDelivery ? [`${focusedTrack ? `任务线「${focusedTrack.name}」` : '执行者'}最新进展摘要：\n${latestDelivery}`] : []),
       '回复后，如需向空间内其他成员转发意见，可调用 RHarness MCP 工具 rh_send_message / rh_update_criteria。',
     ].join('\n\n')
     this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: participant.sessionRef, text: customPrompt?.trim() || roleTaskMap[participant.role] })
-    this.spaces.addEvent(space.id, 'help_requested', '用户', `邀请 ${participant.name}（${participant.role}）介入：${customPrompt?.trim() || roleTaskMap[participant.role]}`, { role: 'user' })
+    this.spaces.addEvent(space.id, 'help_requested', '用户', `邀请 ${participant.name}（${participant.role}）介入${focusedTrack ? `任务线「${focusedTrack.name}」` : ''}：${customPrompt?.trim() || roleTaskMap[participant.role]}`, { role: 'user' })
     await this.sendSession(participant.sessionRef, prompt, randomUUID(), 'queue')
     return this.spaces.getSpace(space.id)!
   }
 
   private async syncSpaceAuditBinding(space: CollaborationSpace): Promise<void> {
-    const executor = space.participants.find(p => p.role === 'executor')
-    const auditor = space.participants.find(p => p.role === 'auditor')
-    if (!executor || !auditor) return
     const roster = this.spaceRoleRosterLine(space)
+    const tracks = space.tracks
+    if (tracks && tracks.length) {
+      for (const track of tracks) {
+        for (const auditor of track.auditors) {
+          const promptLines = [
+            `协作空间：${space.name}`,
+            `空间总目标：${space.goal}`,
+            ...(tracks.length > 1 || track.name !== space.name ? [`当前任务线：${track.name}`] : []),
+            ...(track.goal && track.goal !== space.goal ? [`任务线子目标：${track.goal}`] : []),
+            ...(roster ? [roster] : []),
+            ...(space.criteria.length
+              ? ['空间全局约束：', ...space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`)]
+              : []),
+            ...(track.criteria.length
+              ? ['本任务线验收标准：', ...track.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`)]
+              : []),
+          ]
+          await this.audit.bind({
+            executor: track.executor.sessionRef,
+            auditor: auditor.sessionRef,
+            prompt: promptLines.join('\n'),
+            ...(auditor.focus ? { focus: auditor.focus } : {}),
+            auto: track.rules.autoReview,
+            maxReworks: track.rules.maxReworks,
+            ...(track.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
+            ...(track.rules.maxDurationMinutes ? { maxDurationMinutes: track.rules.maxDurationMinutes } : {}),
+            ...(track.rules.maxNoProgressRounds ? { maxNoProgressRounds: track.rules.maxNoProgressRounds } : {}),
+            ...(track.rules.stopCondition ? { stopCondition: track.rules.stopCondition } : {}),
+          }).catch(() => {})
+        }
+      }
+      await this.updateWatch().catch(() => {})
+      return
+    }
+    const executor = space.participants.find(p => p.role === 'executor')
+    const auditors = space.participants.filter(p => p.role === 'auditor')
+    if (!executor || !auditors.length) return
     const promptLines = [
       `协作空间：${space.name}`,
       `原始目标：${space.goal}`,
@@ -788,55 +896,84 @@ export class Federation {
         ? ['验收标准：', ...space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`)]
         : []),
     ]
-    await this.audit.bind({
-      executor: executor.sessionRef,
-      auditor: auditor.sessionRef,
-      prompt: promptLines.join('\n'),
-      auto: space.rules.autoReview,
-      maxReworks: space.rules.maxReworks,
-      ...(space.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
-      ...(space.rules.maxDurationMinutes ? { maxDurationMinutes: space.rules.maxDurationMinutes } : {}),
-      ...(space.rules.maxNoProgressRounds ? { maxNoProgressRounds: space.rules.maxNoProgressRounds } : {}),
-      ...(space.rules.stopCondition ? { stopCondition: space.rules.stopCondition } : {}),
-    })
+    for (const auditor of auditors) {
+      await this.audit.bind({
+        executor: executor.sessionRef,
+        auditor: auditor.sessionRef,
+        prompt: promptLines.join('\n'),
+        auto: space.rules.autoReview,
+        maxReworks: space.rules.maxReworks,
+        ...(space.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
+        ...(space.rules.maxDurationMinutes ? { maxDurationMinutes: space.rules.maxDurationMinutes } : {}),
+        ...(space.rules.maxNoProgressRounds ? { maxNoProgressRounds: space.rules.maxNoProgressRounds } : {}),
+        ...(space.rules.stopCondition ? { stopCondition: space.rules.stopCondition } : {}),
+      }).catch(() => {})
+    }
     await this.updateWatch().catch(() => {})
   }
 
-  private async submitSpaceDelivery(spaceId: string, summary: string, actor = '执行者'): Promise<CollaborationSpace> {
+  private async submitSpaceDelivery(spaceId: string, summary: string, actor = '执行者', trackId?: string): Promise<CollaborationSpace> {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到协作空间')
-    this.spaces.addEvent(spaceId, 'delivery_submitted', actor, summary, { role: 'executor' })
-    const auditor = space.participants.find(p => p.role === 'auditor')
-    if (!auditor) {
+    const track = this.resolveSpaceTrack(space, trackId)
+    const labelPrefix = track && (space.tracks?.length ?? 0) > 1 ? `[${track.name}] ` : ''
+    this.spaces.addEvent(spaceId, 'delivery_submitted', actor, `${labelPrefix}${summary}`, { role: 'executor' })
+
+    const auditors: Array<{ sessionRef: string; name: string; focus?: string }> = track
+      ? track.auditors
+      : space.participants.filter(p => p.role === 'auditor')
+
+    if (!auditors.length) {
+      if (track) {
+        return this.spaces.updateTrack(spaceId, track.id, { phase: 'approved' }, {
+          kind: 'approved', actor: 'RHarness', role: 'system', text: `${labelPrefix}无绑定审计员，交付已记录完成`,
+        })
+      }
       return this.spaces.updateSpace(spaceId, { phase: 'approved' }, {
         kind: 'approved', actor: 'RHarness', role: 'system', text: '无绑定审计员，交付已记录完成',
       })
     }
-    this.spaces.updateSpace(spaceId, { phase: 'reviewing', ...(!space.cycleStartedAt ? { cycleStartedAt: Date.now() } : {}) }, {
-      kind: 'review_started', actor: 'RHarness', role: 'system', text: `已提交交付给审计员 ${auditor.name}`,
-    })
-    const criteriaText = space.criteria.length
-      ? space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')
+
+    if (track) {
+      this.spaces.updateTrack(spaceId, track.id, { phase: 'reviewing', ...(!track.cycleStartedAt ? { cycleStartedAt: Date.now() } : {}) }, {
+        kind: 'review_started', actor: 'RHarness', role: 'system', text: `${labelPrefix}已提交交付给审计员：${auditors.map(a => a.name).join('、')}`,
+      })
+    } else {
+      this.spaces.updateSpace(spaceId, { phase: 'reviewing', ...(!space.cycleStartedAt ? { cycleStartedAt: Date.now() } : {}) }, {
+        kind: 'review_started', actor: 'RHarness', role: 'system', text: `已提交交付给审计员：${auditors.map(a => a.name).join('、')}`,
+      })
+    }
+
+    const combinedCriteria = [
+      ...space.criteria.map(c => `[全局/${c.status}] ${c.text}`),
+      ...(track?.criteria.map(c => `[任务线/${c.status}] ${c.text}`) ?? []),
+    ]
+    const criteriaText = combinedCriteria.length
+      ? combinedCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')
       : '检查目标是否达成、证据是否充分、有无遗漏或回归。'
+    const rules = track?.rules ?? space.rules
     const roster = this.spaceRoleRosterLine(space)
-    const reqId = randomUUID()
-    await this.sendSession(
-      auditor.sessionRef,
-      [
-        `[RH:AUDIT:${reqId}]`,
-        `协作空间「${space.name}」（space_id: ${space.id}）提交了新交付，请独立验收。`,
-        `原始目标：${space.goal}`,
-        ...(roster ? [roster] : []),
-        `当前验收标准：\n${criteriaText}`,
-        ...(space.rules.stopCondition?.trim()
-          ? [`人工升级/终止条件（触发时直接 ask_user）：${space.rules.stopCondition.trim()}`]
-          : []),
-        `执行者提交摘要：\n${summary}`,
-        '请通过 RHarness MCP 工具 rh_submit_verdict 提交结论，或直接回复 JSON {"id":"' + reqId + '","decision":"approve|rework|ask_user","text":"..."}。',
-      ].join('\n\n'),
-      reqId,
-      'queue',
-    ).catch(() => {})
+    await Promise.allSettled(auditors.map(auditor => {
+      const reqId = randomUUID()
+      return this.sendSession(
+        auditor.sessionRef,
+        [
+          `[RH:AUDIT:${reqId}]`,
+          `协作空间「${space.name}」（space_id: ${space.id}${track ? `, track_id: ${track.id}, 任务线: ${track.name}` : ''}）提交了新交付，请独立验收。`,
+          `目标：${track?.goal || space.goal}`,
+          ...(auditor.focus ? [`本审计员专属侧重点：${auditor.focus}`] : []),
+          ...(roster ? [roster] : []),
+          `当前验收标准：\n${criteriaText}`,
+          ...(rules.stopCondition?.trim()
+            ? [`人工升级/终止条件（触发时直接 ask_user）：${rules.stopCondition.trim()}`]
+            : []),
+          `执行者提交摘要：\n${summary}`,
+          '请通过 RHarness MCP 工具 rh_submit_verdict 提交结论，或直接回复 JSON {"id":"' + reqId + '","decision":"approve|rework|ask_user","text":"..."}。',
+        ].join('\n\n'),
+        reqId,
+        'queue',
+      )
+    }))
     return this.spaces.getSpace(spaceId)!
   }
 
@@ -845,71 +982,103 @@ export class Federation {
     decision: 'approve' | 'rework' | 'ask_user',
     text: string,
     actor = '审计员',
+    trackId?: string,
   ): Promise<CollaborationSpace> {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到协作空间')
-    const executor = space.participants.find(p => p.role === 'executor')
-    const auditor = space.participants.find(p => p.role === 'auditor')
-    if (auditor?.runtime === 'chatgpt' && this.registry) {
-      this.registry.chatgpt.recordReply(auditor.nativeSessionId, `[${decision}] ${text}`)
+    const track = this.resolveSpaceTrack(space, trackId)
+    const labelPrefix = track && (space.tracks?.length ?? 0) > 1 ? `[${track.name}] ` : ''
+    const executorRef = track?.executor.sessionRef ?? space.participants.find(p => p.role === 'executor')?.sessionRef
+    const firstAuditor = track?.auditors[0] ?? space.participants.find(p => p.role === 'auditor')
+    if (firstAuditor?.runtime === 'chatgpt' && this.registry) {
+      this.registry.chatgpt.recordReply(firstAuditor.nativeSessionId, `[${decision}] ${text}`)
     }
+    const rules = track?.rules ?? space.rules
+    const currentRound = track ? track.round : space.round
+    const startedAt = track ? track.cycleStartedAt : space.cycleStartedAt
+    const prevDigest = track ? track.lastFindingDigest : space.lastFindingDigest
+    const prevSame = track ? (track.consecutiveSameFindings ?? 1) : (space.consecutiveSameFindings ?? 1)
+
+    const applyUpdate = (
+      patch: {
+        phase?: 'waiting' | 'reviewing' | 'reworking' | 'asked' | 'approved' | 'paused' | 'error'
+        round?: number
+        cycleStartedAt?: number | null
+        lastFindingDigest?: string | null
+        consecutiveSameFindings?: number
+        question?: string | null
+      },
+      ev: { kind: 'approved' | 'question_asked' | 'status_changed' | 'rework_requested'; text: string },
+    ) => {
+      if (track) {
+        return this.spaces.updateTrack(spaceId, track.id, patch, { kind: ev.kind, actor, role: 'auditor', text: `${labelPrefix}${ev.text}` })
+      }
+      return this.spaces.updateSpace(spaceId, patch, { kind: ev.kind, actor, role: 'auditor', text: ev.text })
+    }
+
     if (decision === 'approve') {
-      return this.spaces.updateSpace(spaceId, { phase: 'approved', question: null, cycleStartedAt: null, lastFindingDigest: null, consecutiveSameFindings: 0 }, {
-        kind: 'approved', actor, role: 'auditor', text: `已通过：${text}`,
-      })
+      return applyUpdate(
+        { phase: 'approved', question: null, cycleStartedAt: null, lastFindingDigest: null, consecutiveSameFindings: 0 },
+        { kind: 'approved', text: `已通过：${text}` },
+      )
     }
     if (decision === 'ask_user') {
-      return this.spaces.updateSpace(spaceId, { phase: 'asked', question: text }, {
-        kind: 'question_asked', actor, role: 'auditor', text: `请用户确认：${text}`,
-      })
+      return applyUpdate(
+        { phase: 'asked', question: text },
+        { kind: 'question_asked', text: `请用户确认：${text}` },
+      )
     }
-    const elapsedMinutes = space.cycleStartedAt ? Math.floor((Date.now() - space.cycleStartedAt) / 60_000) : 0
+    const elapsedMinutes = startedAt ? Math.floor((Date.now() - startedAt) / 60_000) : 0
     const digest = createHash('sha256').update(text.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 400)).digest('hex').slice(0, 16)
-    const sameCount = space.lastFindingDigest === digest ? (space.consecutiveSameFindings ?? 1) + 1 : 1
+    const sameCount = prevDigest === digest ? prevSame + 1 : 1
 
-    if (!space.rules.unlimitedReworks && space.round >= space.rules.maxReworks) {
-      return this.spaces.updateSpace(spaceId, { phase: 'waiting', question: null, lastFindingDigest: digest, consecutiveSameFindings: sameCount }, {
-        kind: 'status_changed', actor, role: 'auditor', text: `已达最大返工次数上限（${space.rules.maxReworks} 次），修改建议：${text}`,
-      })
+    if (!rules.unlimitedReworks && currentRound >= rules.maxReworks) {
+      return applyUpdate(
+        { phase: 'waiting', question: null, lastFindingDigest: digest, consecutiveSameFindings: sameCount },
+        { kind: 'status_changed', text: `已达最大返工次数上限（${rules.maxReworks} 次），修改建议：${text}` },
+      )
     }
-    if (space.rules.maxDurationMinutes && space.rules.maxDurationMinutes > 0 && elapsedMinutes >= space.rules.maxDurationMinutes) {
-      return this.spaces.updateSpace(spaceId, {
-        phase: 'asked',
-        question: `本轮返工已耗时 ${elapsedMinutes} 分钟，达到设定上限（${space.rules.maxDurationMinutes} 分钟）。请决定是否继续返工或人工介入。\n\n最新审计意见：\n${text}`,
+    if (rules.maxDurationMinutes && rules.maxDurationMinutes > 0 && elapsedMinutes >= rules.maxDurationMinutes) {
+      return applyUpdate(
+        {
+          phase: 'asked',
+          question: `本轮返工已耗时 ${elapsedMinutes} 分钟，达到设定上限（${rules.maxDurationMinutes} 分钟）。请决定是否继续返工或人工介入。\n\n最新审计意见：\n${text}`,
+          lastFindingDigest: digest,
+          consecutiveSameFindings: sameCount,
+        },
+        { kind: 'question_asked', text: `已达最长耗时上限（${rules.maxDurationMinutes} 分钟），暂停并请用户确认` },
+      )
+    }
+    if (rules.maxNoProgressRounds && rules.maxNoProgressRounds > 0 && sameCount >= rules.maxNoProgressRounds) {
+      return applyUpdate(
+        {
+          phase: 'asked',
+          question: `审计员已连续 ${sameCount} 轮报告相似缺陷（触发无进展熔断），请人工确认下一步。\n\n最新审计意见：\n${text}`,
+          lastFindingDigest: digest,
+          consecutiveSameFindings: sameCount,
+        },
+        { kind: 'question_asked', text: `连续 ${sameCount} 轮相似缺陷触发熔断，暂停并请用户确认` },
+      )
+    }
+    const nextRound = currentRound + 1
+    const updated = applyUpdate(
+      {
+        phase: 'reworking',
+        round: nextRound,
+        question: null,
         lastFindingDigest: digest,
         consecutiveSameFindings: sameCount,
-      }, {
-        kind: 'question_asked', actor, role: 'auditor', text: `已达最长耗时上限（${space.rules.maxDurationMinutes} 分钟），暂停并请用户确认`,
-      })
-    }
-    if (space.rules.maxNoProgressRounds && space.rules.maxNoProgressRounds > 0 && sameCount >= space.rules.maxNoProgressRounds) {
-      return this.spaces.updateSpace(spaceId, {
-        phase: 'asked',
-        question: `审计员已连续 ${sameCount} 轮报告相似缺陷（触发无进展熔断），请人工确认下一步。\n\n最新审计意见：\n${text}`,
-        lastFindingDigest: digest,
-        consecutiveSameFindings: sameCount,
-      }, {
-        kind: 'question_asked', actor, role: 'auditor', text: `连续 ${sameCount} 轮相似缺陷触发熔断，暂停并请用户确认`,
-      })
-    }
-    const nextRound = space.round + 1
-    const updated = this.spaces.updateSpace(spaceId, {
-      phase: 'reworking',
-      round: nextRound,
-      question: null,
-      lastFindingDigest: digest,
-      consecutiveSameFindings: sameCount,
-      ...(!space.cycleStartedAt ? { cycleStartedAt: Date.now() } : {}),
-    }, {
-      kind: 'rework_requested', actor, role: 'auditor', text: `第 ${nextRound} 次返工：${text}`,
-    })
-    if (executor) {
+        ...(!startedAt ? { cycleStartedAt: Date.now() } : {}),
+      },
+      { kind: 'rework_requested', text: `第 ${nextRound} 次返工：${text}` },
+    )
+    if (executorRef) {
       const reqId = randomUUID()
       await this.sendSession(
-        executor.sessionRef,
+        executorRef,
         [
           `[RH:REWORK:${reqId}]`,
-          `协作空间「${space.name}」审计员（${actor}）要求第 ${nextRound} 次返工：`,
+          `协作空间「${space.name}」${track ? `任务线「${track.name}」` : ''}审计员（${actor}）要求第 ${nextRound} 次返工：`,
           text,
           '完成后请通过 rh_submit_delivery 或在最终回复末尾单独一行写 [RH:DELIVER] 重新提交验收。',
         ].join('\n\n'),
@@ -920,26 +1089,32 @@ export class Federation {
     return updated
   }
 
-  private async getSpaceEvidence(spaceId: string): Promise<Record<string, unknown>> {
+  private async getSpaceEvidence(spaceId: string, trackId?: string): Promise<Record<string, unknown>> {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到协作空间')
-    const executor = space.participants.find(p => p.role === 'executor')
+    const track = this.resolveSpaceTrack(space, trackId)
+    const executorRef = track?.executor.sessionRef ?? space.participants.find(p => p.role === 'executor')?.sessionRef
     let latestDelivery = ''
-    if (executor) {
+    if (executorRef) {
       try {
-        const view = await this.viewSession(executor.sessionRef)
+        const view = await this.viewSession(executorRef)
         const lastAssistant = view.messages.findLast(m => m.role === 'assistant')
         latestDelivery = lastAssistant?.text ?? ''
       } catch {}
     }
     return {
       space_id: space.id,
+      ...(track ? { track_id: track.id, track_name: track.name, track_goal: track.goal, track_criteria: track.criteria } : {}),
       name: space.name,
       goal: space.goal,
-      cwd: space.cwd,
+      cwd: track?.cwd ?? space.cwd,
       criteria: space.criteria,
-      phase: space.phase,
-      round: space.round,
+      phase: track?.phase ?? space.phase,
+      round: track?.round ?? space.round,
+      tracks: (space.tracks ?? []).map(t => ({
+        id: t.id, name: t.name, phase: t.phase, round: t.round,
+        executor: t.executor.name, auditors: t.auditors.map(a => a.name),
+      })),
       latest_delivery: latestDelivery,
       recent_events: space.events.slice(-15),
     }
@@ -1045,7 +1220,8 @@ export class Federation {
       }
       case 'action': {
         const a = auditAction.parse(data)
-        await this.audit.action(a.executor, a.action, a.text)
+        await this.audit.action(a.executor, a.action, a.text, a.auditor)
+        this.spaces.syncAuditStates(this.audit.list())
         await this.updateWatch().catch(() => { this.refreshedAt = 0 })
         break
       }
@@ -1079,12 +1255,22 @@ export class Federation {
       }
       case 'space-create': {
         const input = spaceCreateSchema.parse(data)
-        const participants = input.participants.map(p => this.buildParticipant(p))
+        const participants = (input.participants ?? []).map(p => this.buildParticipant(p))
+        const tracks = input.tracks?.map(t => ({
+          name: t.name,
+          goal: t.goal,
+          cwd: t.cwd,
+          executor: this.buildParticipant({ sessionRef: t.executor.sessionRef, role: 'executor', name: t.executor.name }),
+          auditors: (t.auditors ?? []).map(a => this.buildTrackAuditor(a)),
+          criteria: t.criteria,
+          rules: t.rules,
+        }))
         const space = this.spaces.createSpace({
           name: input.name,
           goal: input.goal,
           cwd: input.cwd,
           participants,
+          ...(tracks !== undefined ? { tracks } : {}),
           criteria: input.criteria,
           rules: input.rules,
         })
@@ -1097,6 +1283,11 @@ export class Federation {
         const space = this.spaces.getSpace(a.spaceId)
         if (!space) throw new Error('未找到对应的协作空间')
         if (a.action === 'delete') {
+          for (const t of space.tracks ?? []) {
+            for (const aud of t.auditors) {
+              await this.audit.action(t.executor.sessionRef, 'unbind', undefined, aud.sessionRef).catch(() => {})
+            }
+          }
           const exec = space.participants.find(p => p.role === 'executor')
           if (exec) await this.audit.action(exec.sessionRef, 'unbind').catch(() => {})
           this.spaces.deleteSpace(a.spaceId)
@@ -1106,28 +1297,109 @@ export class Federation {
         if (a.action === 'add_criterion') {
           const updated = this.spaces.upsertCriterion(a.spaceId, { text: a.text, status: a.status ?? 'pending', source: '用户' })
           await this.syncSpaceAuditBinding(updated).catch(() => {})
-          void this.notifyRequirementSync(updated, `新增标准「${a.text ?? ''}」`)
+          void this.notifyRequirementSync(updated, `新增全局标准「${a.text ?? ''}」`)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
         if (a.action === 'update_criterion') {
           const updated = this.spaces.upsertCriterion(a.spaceId, { id: a.criterionId, text: a.text, status: a.status, source: '用户' })
           await this.syncSpaceAuditBinding(updated).catch(() => {})
-          void this.notifyRequirementSync(updated, `更新标准状态为 ${a.status ?? 'pending'}`)
+          void this.notifyRequirementSync(updated, `更新全局标准状态为 ${a.status ?? 'pending'}`)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
         if (a.action === 'remove_criterion') {
           const updated = this.spaces.removeCriterion(a.spaceId, a.criterionId ?? '')
           await this.syncSpaceAuditBinding(updated).catch(() => {})
-          void this.notifyRequirementSync(updated, '移除了 1 条验收标准')
+          void this.notifyRequirementSync(updated, '移除了 1 条全局标准')
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'add_track') {
+          if (!a.name?.trim() || !a.executor) throw new Error('请填写任务线名称并选择执行者会话')
+          const exec = this.buildParticipant({ sessionRef: a.executor.sessionRef, role: 'executor', name: a.executor.name })
+          const auditors = (a.auditors ?? []).map(aud => this.buildTrackAuditor(aud))
+          const { space: updated } = this.spaces.addTrack(a.spaceId, {
+            name: a.name.trim(),
+            goal: a.goal,
+            cwd: a.cwd,
+            executor: exec,
+            auditors,
+            criteria: a.criteria,
+            rules: a.rules,
+          })
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'update_track') {
+          if (!a.trackId) throw new Error('缺少任务线标识')
+          const prevTrack = (space.tracks ?? []).find(t => t.id === a.trackId)
+          if (!prevTrack) throw new Error('未找到对应的任务线')
+          const nextExec = a.executor
+            ? this.buildParticipant({ sessionRef: a.executor.sessionRef, role: 'executor', name: a.executor.name })
+            : prevTrack.executor
+          const nextAuditors = a.auditors
+            ? a.auditors.map(aud => this.buildTrackAuditor(aud))
+            : prevTrack.auditors
+          // Unbind removed (executor, auditor) pairs cleanly
+          const nextKeys = new Set(nextAuditors.map(aud => `${nextExec.sessionRef}\0${aud.sessionRef}`))
+          for (const oldAud of prevTrack.auditors) {
+            if (!nextKeys.has(`${prevTrack.executor.sessionRef}\0${oldAud.sessionRef}`)) {
+              await this.audit.action(prevTrack.executor.sessionRef, 'unbind', undefined, oldAud.sessionRef).catch(() => {})
+            }
+          }
+          const updated = this.spaces.updateTrack(a.spaceId, a.trackId, {
+            ...(a.name !== undefined ? { name: a.name } : {}),
+            ...(a.goal !== undefined ? { goal: a.goal } : {}),
+            ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+            ...(a.executor ? { executor: nextExec } : {}),
+            ...(a.auditors ? { auditors: nextAuditors } : {}),
+            ...(a.rules ? { rules: a.rules } : {}),
+          }, {
+            kind: 'track_updated', actor: '用户', role: 'user', text: `更新任务线「${a.name?.trim() || prevTrack.name}」`,
+          })
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'remove_track') {
+          if (!a.trackId) throw new Error('缺少任务线标识')
+          const { space: updated, removed } = this.spaces.removeTrack(a.spaceId, a.trackId)
+          if (removed) {
+            for (const aud of removed.auditors) {
+              await this.audit.action(removed.executor.sessionRef, 'unbind', undefined, aud.sessionRef).catch(() => {})
+            }
+          }
+          await this.updateWatch().catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'add_track_criterion') {
+          if (!a.trackId) throw new Error('缺少任务线标识')
+          const updated = this.spaces.upsertTrackCriterion(a.spaceId, a.trackId, { text: a.text, status: a.status ?? 'pending', source: '用户' })
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'update_track_criterion') {
+          if (!a.trackId) throw new Error('缺少任务线标识')
+          const updated = this.spaces.upsertTrackCriterion(a.spaceId, a.trackId, { id: a.criterionId, text: a.text, status: a.status, source: '用户' })
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          this.schedulePeerSync()
+          return { ok: true, space: updated }
+        }
+        if (a.action === 'remove_track_criterion') {
+          if (!a.trackId) throw new Error('缺少任务线标识')
+          const updated = this.spaces.removeTrackCriterion(a.spaceId, a.trackId, a.criterionId ?? '')
+          await this.syncSpaceAuditBinding(updated).catch(() => {})
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
         if (a.action === 'consult_role') {
           const targetRef = a.sessionRef || a.target || a.role
           if (!targetRef) throw new Error('请选择要邀请介入的角色或参与者')
-          const updated = await this.consultSpaceRole(space, targetRef, a.text)
+          const updated = await this.consultSpaceRole(space, targetRef, a.text, a.trackId)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
@@ -1149,20 +1421,46 @@ export class Federation {
           const updated = this.spaces.updateSpace(a.spaceId, { rules: a.rules }, {
             kind: 'status_changed', actor: '用户', role: 'user', text: '更新了协作空间规则',
           })
-          await this.syncSpaceAuditBinding(updated).catch(() => {})
+          // Also propagate default rule update to tracks when space has single track or caller requests space-wide rule sync
+          if (updated.tracks?.length === 1 && a.rules) {
+            this.spaces.updateTrack(a.spaceId, updated.tracks[0]!.id, { rules: a.rules })
+          }
+          const latestSpace = this.spaces.getSpace(a.spaceId) ?? updated
+          await this.syncSpaceAuditBinding(latestSpace).catch(() => {})
           this.schedulePeerSync()
-          return { ok: true, space: updated }
+          return { ok: true, space: latestSpace }
         }
         if (a.action === 'relay') {
           const text = a.text?.trim()
           if (!text) throw new Error('消息内容不能为空')
           const target = a.target || 'all'
-          const recipients = target === 'all'
-            ? space.participants
-            : space.participants.filter(p => p.role === target || p.sessionRef === target)
+          const allMembers = collectSpaceParticipants(space)
+          let recipients: SpaceParticipant[]
+          let displayTarget = target
+          if (target === 'all') {
+            recipients = allMembers
+            displayTarget = '所有人'
+          } else if (target.startsWith('track:')) {
+            const tid = target.slice('track:'.length)
+            const tr = (space.tracks ?? []).find(t => t.id === tid)
+            if (!tr) throw new Error('未找到目标任务线')
+            displayTarget = `任务线「${tr.name}」`
+            const seen = new Map<string, SpaceParticipant>()
+            seen.set(tr.executor.sessionRef, tr.executor)
+            for (const aud of tr.auditors) {
+              seen.set(aud.sessionRef, {
+                sessionRef: aud.sessionRef, deviceId: aud.deviceId, deviceName: aud.deviceName,
+                runtime: aud.runtime, nativeSessionId: aud.nativeSessionId, name: aud.name,
+                role: 'auditor', model: aud.model, nativeUrl: aud.nativeUrl,
+              })
+            }
+            recipients = [...seen.values()]
+          } else {
+            recipients = allMembers.filter(p => p.role === target || p.sessionRef === target)
+          }
           if (!recipients.length) throw new Error('空间内没有匹配的目标参与者')
           this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: target, text })
-          this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${target}：${text}`, { role: 'user' })
+          this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${displayTarget}：${text}`, { role: 'user' })
           await Promise.all(
             recipients.map(r =>
               this.sendSession(r.sessionRef, text, randomUUID(), 'queue'),
@@ -1172,13 +1470,31 @@ export class Federation {
           return { ok: true, space: this.spaces.getSpace(a.spaceId) }
         }
         if (a.action === 'submit') {
-          const exec = space.participants.find(p => p.role === 'executor')
-          if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
-            await this.audit.action(exec.sessionRef, 'submit')
-            const updated = this.audit.list().find(b => b.executor === exec.sessionRef)
-            if (updated) this.spaces.syncAuditState(updated)
+          const targetTracks = a.trackId
+            ? (space.tracks ?? []).filter(t => t.id === a.trackId)
+            : (space.tracks ?? [])
+          if (targetTracks.length) {
+            for (const tr of targetTracks) {
+              const hasBinding = this.audit.list().some(b =>
+                b.executor === tr.executor.sessionRef &&
+                (!a.auditor || b.auditor === a.auditor) &&
+                tr.auditors.some(aud => aud.sessionRef === b.auditor),
+              )
+              if (hasBinding) {
+                await this.audit.action(tr.executor.sessionRef, 'submit', undefined, a.auditor)
+              } else {
+                await this.submitSpaceDelivery(a.spaceId, a.text?.trim() || '用户手动触发当前交付验收', '用户', tr.id)
+              }
+            }
+            this.spaces.syncAuditStates(this.audit.list())
           } else {
-            await this.submitSpaceDelivery(a.spaceId, a.text?.trim() || '用户手动触发当前交付验收', '用户')
+            const exec = space.participants.find(p => p.role === 'executor')
+            if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
+              await this.audit.action(exec.sessionRef, 'submit', undefined, a.auditor)
+              this.spaces.syncAuditStates(this.audit.list())
+            } else {
+              await this.submitSpaceDelivery(a.spaceId, a.text?.trim() || '用户手动触发当前交付验收', '用户')
+            }
           }
           this.schedulePeerSync()
           return { ok: true, space: this.spaces.getSpace(a.spaceId) }
@@ -1186,11 +1502,22 @@ export class Federation {
         if (a.action === 'answer') {
           const answer = a.text?.trim()
           if (!answer) throw new Error('请输入答复内容')
-          const exec = space.participants.find(p => p.role === 'executor')
-          if (exec && this.audit.list().some(b => b.executor === exec.sessionRef && b.phase === 'asked')) {
-            await this.audit.action(exec.sessionRef, 'answer', answer)
-            const updated = this.audit.list().find(b => b.executor === exec.sessionRef)
-            if (updated) this.spaces.syncAuditState(updated)
+          const tr = a.trackId
+            ? this.resolveSpaceTrack(space, a.trackId)
+            : (space.tracks ?? []).find(t => t.phase === 'asked') ?? space.tracks?.[0]
+          const execRef = tr?.executor.sessionRef ?? space.participants.find(p => p.role === 'executor')?.sessionRef
+          const targetAuditor = a.auditor ?? tr?.questionAuditor
+          if (execRef && this.audit.list().some(b => b.executor === execRef && b.phase === 'asked' && (!targetAuditor || b.auditor === targetAuditor))) {
+            await this.audit.action(execRef, 'answer', answer, targetAuditor)
+            this.spaces.syncAuditStates(this.audit.list())
+          } else if (tr) {
+            this.spaces.updateTrack(a.spaceId, tr.id, { phase: 'reviewing', question: null, questionAuditor: null }, {
+              kind: 'user_answered', actor: '用户', role: 'user', text: `[${tr.name}] 用户答复：${answer}`,
+            })
+            const aud = tr.auditors.find(x => !targetAuditor || x.sessionRef === targetAuditor) ?? tr.auditors[0]
+            if (aud) {
+              await this.sendSession(aud.sessionRef, `用户针对你的问题答复如下：\n${answer}\n请继续验收并给出结论。`, randomUUID(), 'queue').catch(() => {})
+            }
           } else {
             this.spaces.updateSpace(a.spaceId, { phase: 'reviewing', question: null }, {
               kind: 'user_answered', actor: '用户', role: 'user', text: `用户答复：${answer}`,
@@ -1204,9 +1531,29 @@ export class Federation {
           return { ok: true, space: this.spaces.getSpace(a.spaceId) }
         }
         if (a.action === 'pause' || a.action === 'resume') {
+          const targetTracks = a.trackId
+            ? (space.tracks ?? []).filter(t => t.id === a.trackId)
+            : (space.tracks ?? [])
+          if (targetTracks.length) {
+            for (const tr of targetTracks) {
+              for (const aud of tr.auditors) {
+                if (a.auditor && aud.sessionRef !== a.auditor) continue
+                await this.audit.action(tr.executor.sessionRef, a.action, undefined, aud.sessionRef).catch(() => {})
+              }
+              if (!a.auditor) {
+                this.spaces.updateTrack(a.spaceId, tr.id, { phase: a.action === 'pause' ? 'paused' : 'waiting' }, {
+                  kind: 'status_changed', actor: '用户', role: 'user',
+                  text: a.action === 'pause' ? `已暂停任务线「${tr.name}」` : `已恢复任务线「${tr.name}」`,
+                })
+              }
+            }
+            this.spaces.syncAuditStates(this.audit.list())
+            this.schedulePeerSync()
+            return { ok: true, space: this.spaces.getSpace(a.spaceId) }
+          }
           const exec = space.participants.find(p => p.role === 'executor')
           if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
-            await this.audit.action(exec.sessionRef, a.action)
+            await this.audit.action(exec.sessionRef, a.action, undefined, a.auditor)
           }
           const updated = this.spaces.updateSpace(a.spaceId, { phase: a.action === 'pause' ? 'paused' : 'waiting' }, {
             kind: 'status_changed', actor: '用户', role: 'user', text: a.action === 'pause' ? '已暂停协作空间' : '已恢复协作空间',
