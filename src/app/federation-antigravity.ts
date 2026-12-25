@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -29,6 +29,22 @@ export const ANTIGRAVITY_CAPABILITIES: RuntimeCapabilities = {
   nativeOpen: true,
   concurrentControl: false,
 }
+
+export const ANTIGRAVITY_DESKTOP_CAPABILITIES: RuntimeCapabilities = {
+  list: true,
+  history: true,
+  streaming: false,
+  send: false,
+  steer: false,
+  queue: false,
+  cancel: false,
+  create: false,
+  nativeOpen: false,
+  concurrentControl: false,
+}
+
+const ANTIGRAVITY_DATA_FOLDERS = ['antigravity', 'antigravity-cli', 'antigravity-ide'] as const
+const UUID_DIR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const execFileAsync = promisify(execFile)
 const DELIVERY_LINE = /(?:^|\n)\[RH:DELIVER\]\s*$/
@@ -75,6 +91,35 @@ export function parseAgyConversationsList(output: string): NativeSession[] {
   return sessions
 }
 
+export function parsePbtxtTitle(raw: string): string | undefined {
+  const m = /\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw)
+  if (!m?.[1]) return undefined
+  const body = m[1]
+  const bytes: number[] = []
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!
+    if (ch !== '\\' || i + 1 >= body.length) {
+      for (const b of Buffer.from(ch, 'utf8')) bytes.push(b)
+      continue
+    }
+    const next = body[i + 1]!
+    if (next >= '0' && next <= '7') {
+      const oct = /^[0-7]{1,3}/.exec(body.slice(i + 1))![0]
+      bytes.push(parseInt(oct, 8) & 0xff)
+      i += oct.length
+    } else if (next === 'n') { bytes.push(0x0a); i++ }
+    else if (next === 'r') { bytes.push(0x0d); i++ }
+    else if (next === 't') { bytes.push(0x09); i++ }
+    else if (next === '"' || next === '\\' || next === "'") { bytes.push(next.charCodeAt(0)); i++ }
+    else {
+      for (const b of Buffer.from(next, 'utf8')) bytes.push(b)
+      i++
+    }
+  }
+  const decoded = Buffer.from(bytes).toString('utf8').trim()
+  return decoded || undefined
+}
+
 export function parseAgyTranscript(raw: string): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
@@ -102,6 +147,13 @@ export function parseAgyTranscript(raw: string): NativeMessage[] {
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
       messages.push({ seq: seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
     } else if (
+      type === 'PLANNER_RESPONSE' &&
+      typeof (row.content ?? row.response ?? row.text) === 'string'
+    ) {
+      const text = String(row.content ?? row.response ?? row.text).trim()
+      if (!text) continue
+      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true })
+    } else if (
       (type === 'ASSISTANT_OUTPUT' || type === 'MODEL_RESPONSE' || row.role === 'assistant' || row.role === 'model') &&
       typeof (row.text ?? row.content ?? row.response) === 'string'
     ) {
@@ -114,18 +166,115 @@ export function parseAgyTranscript(raw: string): NativeMessage[] {
 }
 
 function findAgyTranscriptPath(id: string, home = homedir()): string | undefined {
-  for (const folder of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
+  for (const folder of ANTIGRAVITY_DATA_FOLDERS) {
     const candidate = join(home, '.gemini', folder, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')
     if (existsSync(candidate)) return candidate
   }
   return undefined
 }
 
-/** Native Antigravity CLI (`agy`) runtime adapter for conversation discovery, transcripts, and streaming turns. */
+function findAgyAnnotationPath(id: string, home = homedir()): string | undefined {
+  for (const folder of ANTIGRAVITY_DATA_FOLDERS) {
+    const candidate = join(home, '.gemini', folder, 'annotations', `${id}.pbtxt`)
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+function findDesktopAntigravityRoots(home = homedir()): string[] {
+  const roots: string[] = []
+  for (const folder of ANTIGRAVITY_DATA_FOLDERS) {
+    const root = join(home, '.gemini', folder)
+    if (existsSync(join(root, 'brain'))) roots.push(root)
+  }
+  return roots
+}
+
+async function readDesktopSessionMeta(
+  id: string,
+  transcriptPath: string,
+  home: string,
+): Promise<{ title?: string; model?: string }> {
+  let title: string | undefined
+  let model: string | undefined
+  const annPath = findAgyAnnotationPath(id, home)
+  if (annPath) {
+    try {
+      title = parsePbtxtTitle(await readFile(annPath, 'utf8'))
+    } catch {}
+  }
+  try {
+    const info = await stat(transcriptPath)
+    if (info.size > 0 && info.size <= 16 * 1024 * 1024) {
+      const raw = await readFile(transcriptPath, 'utf8')
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue
+        let row: Record<string, unknown>
+        try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+        if (!title && row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT' && typeof row.content === 'string') {
+          const inner = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(row.content)?.[1]?.trim() ?? row.content.trim()
+          const oneLine = inner.replace(/\s+/g, ' ').trim()
+          if (oneLine) title = oneLine.length > 64 ? `${oneLine.slice(0, 63)}…` : oneLine
+        }
+        if (typeof row.model === 'string' && row.model.trim()) {
+          model = row.model.trim()
+        }
+        if (title && model) break
+      }
+    }
+  } catch {}
+  return { title, model }
+}
+
+export async function listDesktopAntigravitySessions(
+  home = homedir(),
+  capabilities: RuntimeCapabilities = ANTIGRAVITY_DESKTOP_CAPABILITIES,
+  limit = 60,
+): Promise<NativeSession[]> {
+  const roots = findDesktopAntigravityRoots(home)
+  if (!roots.length) return []
+  const entries: Array<{ id: string; transcriptPath: string; mtimeMs: number }> = []
+  const seen = new Set<string>()
+  for (const root of roots) {
+    const brainDir = join(root, 'brain')
+    let dirs: string[]
+    try { dirs = await readdir(brainDir) } catch { continue }
+    for (const dir of dirs) {
+      if (!UUID_DIR_RE.test(dir) || seen.has(dir)) continue
+      const transcriptPath = join(brainDir, dir, '.system_generated', 'logs', 'transcript.jsonl')
+      try {
+        const st = await stat(transcriptPath)
+        if (!st.isFile() || st.size === 0) continue
+        seen.add(dir)
+        entries.push({ id: dir, transcriptPath, mtimeMs: st.mtimeMs })
+      } catch {}
+    }
+  }
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const top = entries.slice(0, limit)
+  const sessions = await Promise.all(
+    top.map(async entry => {
+      const meta = await readDesktopSessionMeta(entry.id, entry.transcriptPath, home)
+      return {
+        id: entry.id,
+        nativeSessionId: entry.id,
+        runtime: 'antigravity' as const,
+        title: meta.title || `Antigravity · ${entry.id.slice(0, 8)}`,
+        model: meta.model,
+        running: false,
+        nativeHint: capabilities.send ? 'agy agentview' : 'Antigravity Desktop（只读）',
+        updatedAt: Math.round(entry.mtimeMs),
+        capabilities,
+      } satisfies NativeSession
+    }),
+  )
+  return sessions
+}
+
+/** Native Antigravity CLI (`agy`) and Desktop session library adapter for conversation discovery, transcripts, and streaming turns. */
 export class AntigravityConnector implements NativeRuntimeAdapter {
   readonly runtime = 'antigravity' as const
   readonly label = 'Antigravity'
-  readonly capabilities = ANTIGRAVITY_CAPABILITIES
 
   private drafts = new Map<string, DraftConversation>()
   private active = new Map<string, ActiveTurn>()
@@ -134,27 +283,43 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   private cachedIndex?: { at: number; sessions: NativeSession[] }
   private cachedModels?: { at: number; models: NativeModel[] }
 
-  constructor(private readonly home = homedir()) {}
+  constructor(private readonly home = homedir(), private readonly findBin: () => string | undefined = findAntigravity) {}
+
+  get capabilities(): RuntimeCapabilities {
+    return this.findBin() ? ANTIGRAVITY_CAPABILITIES : ANTIGRAVITY_DESKTOP_CAPABILITIES
+  }
 
   async probe() {
-    const bin = findAntigravity()
-    if (!bin) return { available: false, detail: '本机未检测到 Antigravity CLI (agy)' }
-    return { available: true, detail: '已连接 Antigravity CLI (agy)，原生会话可在 agy agentview 查看' }
+    const bin = this.findBin()
+    if (bin) return { available: true, detail: '已连接 Antigravity CLI (agy)，原生会话可在 agy agentview 查看' }
+    if (findDesktopAntigravityRoots(this.home).length > 0) {
+      return { available: true, detail: '已连接本机 Antigravity 桌面端会话库（只读；安装 agy CLI 后可双向发消息）' }
+    }
+    return { available: false, detail: '本机未检测到 Antigravity CLI (agy) 或桌面端会话库 (~/.gemini/antigravity)' }
   }
 
   async index() {
-    const bin = findAntigravity()
-    if (!bin) throw Object.assign(new Error('本机未安装 Antigravity CLI (agy)'), { notSent: true })
+    const bin = this.findBin()
+    const desktopRoots = findDesktopAntigravityRoots(this.home)
+    if (!bin && !desktopRoots.length) {
+      throw Object.assign(new Error('本机未检测到 Antigravity CLI (agy) 或桌面端会话库'), { notSent: true })
+    }
     let listed: NativeSession[]
     if (this.cachedIndex && Date.now() - this.cachedIndex.at < 4000) {
       listed = this.cachedIndex.sessions
-    } else {
+    } else if (bin) {
       const { stdout } = await execFileAsync(bin, ['conversations', 'list', '--sort', 'age', '--limit', '60'], {
         windowsHide: true,
         timeout: 15_000,
         encoding: 'utf8',
       })
       listed = parseAgyConversationsList(stdout)
+      if (!listed.length && desktopRoots.length) {
+        listed = await listDesktopAntigravitySessions(this.home, ANTIGRAVITY_CAPABILITIES)
+      }
+      this.cachedIndex = { at: Date.now(), sessions: listed }
+    } else {
+      listed = await listDesktopAntigravitySessions(this.home, ANTIGRAVITY_DESKTOP_CAPABILITIES)
       this.cachedIndex = { at: Date.now(), sessions: listed }
     }
     const merged = new Map<string, NativeSession>()
@@ -170,7 +335,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
         running: this.active.has(d.id),
         nativeHint: 'agy agentview',
         updatedAt: d.createdAt,
-        capabilities: ANTIGRAVITY_CAPABILITIES,
+        capabilities: this.capabilities,
       })
     }
     for (const s of listed) {
@@ -186,6 +351,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   }
 
   async models() {
+    if (!this.findBin()) return { models: [] }
     if (this.cachedModels && Date.now() - this.cachedModels.at < 30_000) {
       return { models: this.cachedModels.models }
     }
@@ -204,7 +370,10 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   async view(id: string): Promise<NativeView> {
     const draft = this.drafts.get(id)
     const nativeId = draft?.nativeId ?? id
+    const caps = this.capabilities
     let messages: NativeMessage[] = []
+    let title = draft?.title
+    let model = draft?.model
     const transcriptPath = findAgyTranscriptPath(nativeId, this.home)
     if (transcriptPath) {
       try {
@@ -213,6 +382,11 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
           messages = parseAgyTranscript(await readFile(transcriptPath, 'utf8'))
         }
       } catch {}
+      if (!title || !model) {
+        const meta = await readDesktopSessionMeta(nativeId, transcriptPath, this.home)
+        if (!title && meta.title) title = meta.title
+        if (!model && meta.model) model = meta.model
+      }
     }
     if (draft && draft.messages.length > messages.length) {
       messages = [...draft.messages]
@@ -230,12 +404,12 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       id,
       nativeSessionId: nativeId,
       runtime: 'antigravity',
-      title: draft?.title || `Antigravity · ${nativeId.slice(0, 8)}`,
+      title: title || `Antigravity · ${nativeId.slice(0, 8)}`,
       cwd: draft?.cwd,
-      model: draft?.model,
+      model,
       running,
-      nativeHint: 'agy agentview',
-      capabilities: ANTIGRAVITY_CAPABILITIES,
+      nativeHint: caps.send ? 'agy agentview' : 'Antigravity Desktop（只读）',
+      capabilities: caps,
       messages,
       cursor: last?.seq ?? 0,
       live: runningTurn?.live ?? '',
@@ -246,8 +420,8 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   }
 
   async create(options: NativeCreation): Promise<{ id: string }> {
-    const bin = findAntigravity()
-    if (!bin) throw Object.assign(new Error('本机未安装 Antigravity CLI (agy)'), { notSent: true })
+    const bin = this.findBin()
+    if (!bin) throw Object.assign(new Error('当前设备仅检测到 Antigravity 桌面端会话库（只读）；安装 agy CLI 后可从协调中介新建会话。'), { notSent: true })
     const id = `agy-${randomUUID()}`
     this.drafts.set(id, {
       id,
@@ -266,8 +440,8 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
     if (this.active.has(id)) throw Object.assign(new Error('Antigravity 会话正在执行中，请等待本轮结束或先停止'), { notSent: true })
-    const bin = findAntigravity()
-    if (!bin) throw Object.assign(new Error('本机未安装 Antigravity CLI (agy)'), { notSent: true })
+    const bin = this.findBin()
+    if (!bin) throw Object.assign(new Error('当前设备仅检测到 Antigravity 桌面端会话库（只读）；安装 agy CLI 后可双向发送消息。'), { notSent: true })
 
     let draft = this.drafts.get(id)
     if (!draft) {

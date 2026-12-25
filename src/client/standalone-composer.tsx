@@ -649,7 +649,14 @@ function ConversationForm({
         />
       ))}
     </div>
-    {!follow && <Button size="sm" variant="ghost" onClick={() => setFollow(true)}>{lang === 'zh' ? '回到最新消息' : 'Jump to latest'}</Button>}
+    {!follow && <Button size="sm" variant="ghost" onClick={() => {
+      setFollow(true)
+      const node = history.current
+      if (node) {
+        try { node.scrollTo({ top: node.scrollHeight, behavior: 'instant' as ScrollBehavior }) } catch {}
+        node.scrollTop = node.scrollHeight
+      }
+    }}>{lang === 'zh' ? '回到最新消息' : 'Jump to latest'}</Button>}
 
     {(() => {
       const fullMsg = fullscreenMsgId ? messages.find(m => m.id === fullscreenMsgId) : undefined

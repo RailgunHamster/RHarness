@@ -1,12 +1,12 @@
 import { Context } from '@deepseek-ai/cordis'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
-import { parseAgyConversationsList, parseAgyTranscript } from '../src/app/federation-antigravity.ts'
+import { AntigravityConnector, parseAgyConversationsList, parseAgyTranscript, parsePbtxtTitle } from '../src/app/federation-antigravity.ts'
 import { buildBootstrapProtocolMessage, createTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
@@ -603,4 +603,48 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
   } finally {
     await fed.close()
   }
+})
+
+it('discovers Antigravity Desktop conversations, decodes pbtxt UTF-8 octal titles, and parses PLANNER_RESPONSE replies when agy CLI is absent', async () => {
+  expect(parsePbtxtTitle('title:"Telegram Media Downloader" last_user_view_time:{seconds:1}')).toBe('Telegram Media Downloader')
+  // UTF-8 octal for "分享中继" (\345\210\206\344\272\253\344\270\255\347\273\247)
+  expect(parsePbtxtTitle('title:"\\345\\210\\206\\344\\272\\253\\344\\270\\255\\347\\273\\247"')).toBe('分享中继')
+
+  const fakeHome = makeDir()
+  const convId = '1cfe5d8a-9518-41d0-9d7b-1f251c99e914'
+  const logDir = join(fakeHome, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs')
+  const annDir = join(fakeHome, '.gemini', 'antigravity', 'annotations')
+  mkdirSync(logDir, { recursive: true })
+  mkdirSync(annDir, { recursive: true })
+  writeFileSync(join(annDir, `${convId}.pbtxt`), 'title:"\\345\\210\\206\\344\\272\\253\\344\\270\\255\\347\\273\\247"\n')
+  writeFileSync(join(logDir, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-20T15:47:01Z', content: '<USER_REQUEST>\n查一下分享中继\n</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', model: 'gemini-helium-medium', tool_calls: [{ name: 'search_web' }] }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', model: 'gemini-helium-medium', content: '找到了 ShareRelay 项目。' }),
+  ].join('\n'))
+
+  const connector = new AntigravityConnector(fakeHome, () => undefined)
+  expect(connector.capabilities.list).toBe(true)
+  expect(connector.capabilities.history).toBe(true)
+  expect(connector.capabilities.send).toBe(false)
+
+  const probe = await connector.probe()
+  expect(probe.available).toBe(true)
+  expect(probe.detail).toContain('桌面端会话库')
+
+  const idx = await connector.index()
+  expect(idx.sessions).toHaveLength(1)
+  expect(idx.sessions[0]).toMatchObject({
+    id: convId,
+    title: '分享中继',
+    model: 'gemini-helium-medium',
+  })
+
+  const view = await connector.view(convId)
+  expect(view.title).toBe('分享中继')
+  expect(view.messages.map(m => `${m.role}:${m.text}`)).toEqual([
+    'user:查一下分享中继',
+    'assistant:找到了 ShareRelay 项目。',
+  ])
+  await expect(connector.send(convId, 'hi', 'req-1')).rejects.toThrow('只读')
 })

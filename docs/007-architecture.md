@@ -453,6 +453,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/panel-draft.ts` | Browser-local conversation drafts and preferences, synchronous text storage and ordered IndexedDB image storage; generic refresh-safe field drafts (`useTextDraft`) plus the global input-draft safety net (`useGlobalInputDrafts`, testid/name-keyed, empty-fields-only refill, password/file excluded) |
 | `src/client/image-composer.tsx` | Shared image attachment limits, MIME validation and standalone composer controls |
 | `src/client/markdown-view.tsx` | Context-free safe Markdown rendering (documents, images, video/audio, lightbox), shared by the management panel and standalone workspace |
+| `src/client/video-player.tsx` | Themed custom HTML5 video player for Markdown media with globally persisted volume, playback speed, loop, direct download, PiP, and fullscreen controls |
 | `src/client/context-menu.tsx` | Full-page custom right-click context menu unifying session ID, native deep-link, RHarness link, file path, message, and clipboard actions |
 | `src/client/directory-picker.tsx` | Cross-machine Web GUI directory browser modal & input for choosing local or remote working directories |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |

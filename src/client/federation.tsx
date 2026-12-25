@@ -12,7 +12,7 @@ import type {
   RuntimeId,
   SpaceTrack,
 } from '../app/federation-types.ts'
-import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag, useFollowOnResize } from './controls.tsx'
+import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } from './controls.tsx'
 import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
@@ -1154,11 +1154,78 @@ function parseSpaceFromHash(): string {
   return new URLSearchParams(match[1]).get('space')?.trim() ?? ''
 }
 
+const FED_SCROLL_STORAGE_KEY = 'rharness:federation:scroll-v1'
+interface SavedHistoryScroll {
+  follow: boolean
+  seq?: number
+  offset?: number
+}
+function readSavedScroll(sessionId: string): SavedHistoryScroll | undefined {
+  if (typeof window === 'undefined' || !sessionId) return undefined
+  try {
+    const raw = window.sessionStorage.getItem(FED_SCROLL_STORAGE_KEY)
+    if (!raw) return undefined
+    const map = JSON.parse(raw) as Record<string, SavedHistoryScroll>
+    return map && typeof map === 'object' ? map[sessionId] : undefined
+  } catch {
+    return undefined
+  }
+}
+function writeSavedScroll(sessionId: string, entry: SavedHistoryScroll): void {
+  if (typeof window === 'undefined' || !sessionId) return
+  try {
+    const raw = window.sessionStorage.getItem(FED_SCROLL_STORAGE_KEY)
+    const map = raw ? (JSON.parse(raw) as Record<string, SavedHistoryScroll>) : {}
+    const keys = Object.keys(map)
+    if (keys.length > 80) {
+      for (const k of keys.slice(0, keys.length - 60)) delete map[k]
+    }
+    map[sessionId] = entry
+    window.sessionStorage.setItem(FED_SCROLL_STORAGE_KEY, JSON.stringify(map))
+  } catch {}
+}
+
+function teleportScrollTop(el: HTMLElement, top: number): void {
+  const clamped = Math.max(0, Math.min(top, Math.max(0, el.scrollHeight - el.clientHeight)))
+  if (typeof el.scrollTo === 'function') {
+    try { el.scrollTo({ top: clamped, behavior: 'instant' as ScrollBehavior }) } catch {}
+  }
+  el.scrollTop = clamped
+}
+
+function captureTopAnchor(el: HTMLElement): SavedHistoryScroll {
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  if (atBottom) return { follow: true }
+  const hostRect = el.getBoundingClientRect()
+  const articles = el.querySelectorAll<HTMLElement>('article[data-seq]')
+  for (const art of articles) {
+    const rect = art.getBoundingClientRect()
+    if (rect.bottom > hostRect.top + 4) {
+      const seq = Number(art.dataset.seq)
+      if (Number.isFinite(seq)) {
+        return { follow: false, seq, offset: Math.round(hostRect.top - rect.top) }
+      }
+      break
+    }
+  }
+  return { follow: false }
+}
+
 function History({ view, lang }: { view: NativeView; lang: Lang }) {
-  const zh = lang === 'zh', feed = useRef<HTMLDivElement>(null), navRef = useRef<HTMLDivElement>(null)
-  const [follow, setFollow] = useState(true)
-  const followRef = useRef(true)
-  const ignoreScrollUntil = useRef(0)
+  const zh = lang === 'zh'
+  const feed = useRef<HTMLDivElement>(null)
+  const inner = useRef<HTMLDivElement>(null)
+  const navRef = useRef<HTMLDivElement>(null)
+  const initialSaved = useRef<SavedHistoryScroll | undefined>(readSavedScroll(view.id)).current
+  const startFollowing = !initialSaved || initialSaved.follow || initialSaved.seq === undefined
+  const [follow, setFollow] = useState(startFollowing)
+  const followRef = useRef(startFollowing)
+  const programmaticUntil = useRef(0)
+  const restoreLock = useRef<{ seq: number; offset: number; until: number } | null>(
+    !startFollowing && initialSaved?.seq !== undefined
+      ? { seq: initialSaved.seq, offset: initialSaved.offset ?? 0, until: Date.now() + 1800 }
+      : null,
+  )
   const [searchText, setSearchText] = useState('')
   const [matchCursor, setMatchCursor] = useState(0)
   const [searchJumpTick, setSearchJumpTick] = useState(0)
@@ -1166,7 +1233,6 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
   const [flashSeq, setFlashSeq] = useState<number | null>(null)
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const runtimeLabel = RUNTIME_LABELS[view.runtime ?? 'dsh']
-  useFollowOnResize(feed, follow)
 
   const trimmedSearch = searchText.trim().toLowerCase()
   const matchedSeqs = trimmedSearch
@@ -1179,46 +1245,112 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
   const lastMsg = view.messages.at(-1)
   const lastMsgLen = lastMsg?.text.length ?? 0
 
-  const pinToBottom = (cancelSmooth = false) => {
+  const pinToBottom = () => {
     const el = feed.current
     if (!el) return
-    ignoreScrollUntil.current = Date.now() + 260
-    if (cancelSmooth && typeof el.scrollTo === 'function') {
-      try { el.scrollTo({ top: el.scrollHeight, behavior: 'auto' }) } catch {}
-    }
-    el.scrollTop = el.scrollHeight
+    programmaticUntil.current = Date.now() + 90
+    teleportScrollTop(el, el.scrollHeight)
+  }
+
+  const alignToSeq = (seq: number, offsetFromTop = 0): boolean => {
+    const el = feed.current
+    if (!el) return false
+    const node = el.querySelector<HTMLElement>(`article[data-seq="${seq}"]`)
+    if (!node) return false
+    const hostRect = el.getBoundingClientRect()
+    const nodeRect = node.getBoundingClientRect()
+    const targetTop = el.scrollTop + (nodeRect.top - hostRect.top) + offsetFromTop
+    programmaticUntil.current = Date.now() + 90
+    teleportScrollTop(el, targetTop)
+    return true
+  }
+
+  const cancelAutoScrollLocks = () => {
+    programmaticUntil.current = 0
+    restoreLock.current = null
   }
 
   const jumpToLatest = () => {
+    restoreLock.current = null
     followRef.current = true
     setFollow(true)
     setNavOpen(false)
     setFlashSeq(null)
+    writeSavedScroll(view.id, { follow: true })
     if (flashTimer.current) clearTimeout(flashTimer.current)
     // Blur any focused element inside history so Chromium focus-anchoring never snaps back to a middle node
     const activeEl = document.activeElement
     if (activeEl instanceof HTMLElement && feed.current?.contains(activeEl) && activeEl !== feed.current) {
       activeEl.blur()
     }
-    pinToBottom(true)
+    pinToBottom()
     requestAnimationFrame(() => {
-      if (followRef.current) pinToBottom(true)
+      if (followRef.current) pinToBottom()
     })
   }
 
   const jumpToSeq = (seq: number, block: ScrollLogicalPosition = 'start') => {
+    restoreLock.current = null
     followRef.current = false
     setFollow(false)
     setNavOpen(false)
-    ignoreScrollUntil.current = Date.now() + 400
-    const node = feed.current?.querySelector<HTMLElement>(`article[data-seq="${seq}"]`)
-    if (node) {
-      node.scrollIntoView?.({ behavior: 'auto', block })
+    const el = feed.current
+    const node = el?.querySelector<HTMLElement>(`article[data-seq="${seq}"]`)
+    if (el && node) {
+      const hostRect = el.getBoundingClientRect()
+      const nodeRect = node.getBoundingClientRect()
+      const delta = nodeRect.top - hostRect.top
+      const offset = block === 'center'
+        ? -Math.max(0, Math.round((el.clientHeight - nodeRect.height) / 2))
+        : -14
+      const targetTop = el.scrollTop + delta + offset
+      programmaticUntil.current = Date.now() + 120
+      teleportScrollTop(el, targetTop)
+      writeSavedScroll(view.id, { follow: false, seq, offset: Math.round(-offset) })
       setFlashSeq(seq)
       if (flashTimer.current) clearTimeout(flashTimer.current)
       flashTimer.current = setTimeout(() => setFlashSeq(null), 1800)
     }
   }
+
+  // Observe both outer viewport and inner content height so lazy images, custom videos,
+  // and streaming tokens never strand a following view (or a just-restored anchor) off-target.
+  useEffect(() => {
+    const el = feed.current
+    const content = inner.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const sync = () => {
+      if (followRef.current) {
+        pinToBottom()
+      } else if (restoreLock.current) {
+        if (Date.now() <= restoreLock.current.until) {
+          alignToSeq(restoreLock.current.seq, restoreLock.current.offset)
+        } else {
+          restoreLock.current = null
+        }
+      }
+    }
+    const observer = new ResizeObserver(sync)
+    observer.observe(el)
+    if (content) observer.observe(content)
+    return () => observer.disconnect()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view.id])
+
+  // Restore saved middle reading position once on mount if user wasn't at bottom
+  useLayoutEffect(() => {
+    if (!startFollowing && initialSaved?.seq !== undefined) {
+      const ok = alignToSeq(initialSaved.seq, initialSaved.offset ?? 0)
+      if (!ok) {
+        restoreLock.current = null
+        followRef.current = true
+        setFollow(true)
+        writeSavedScroll(view.id, { follow: true })
+        pinToBottom()
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Only jump to a search match when the user explicitly edits the search query or clicks next/prev,
   // never on background SSE/poll refreshes after the user clicked "Jump to latest".
@@ -1240,7 +1372,7 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
   useLayoutEffect(() => {
     followRef.current = follow
     if (follow && feed.current) {
-      pinToBottom(false)
+      pinToBottom()
     }
   }, [view.cursor, view.live, view.messages.length, lastMsg?.seq, lastMsgLen, follow])
 
@@ -1293,7 +1425,17 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
               <div className="rf-turn-popover-head">
                 <strong>{zh ? `共 ${userTurns.length} 条提问（点击跳转）` : `${userTurns.length} prompts`}</strong>
                 <div className="rf-actions">
-                  <Button size="sm" variant="ghost" onClick={() => { followRef.current = false; setFollow(false); setNavOpen(false); ignoreScrollUntil.current = Date.now() + 260; if (feed.current) feed.current.scrollTop = 0 }}>
+                  <Button size="sm" variant="ghost" onClick={() => {
+                    restoreLock.current = null
+                    followRef.current = false
+                    setFollow(false)
+                    setNavOpen(false)
+                    if (feed.current) {
+                      programmaticUntil.current = Date.now() + 90
+                      teleportScrollTop(feed.current, 0)
+                      writeSavedScroll(view.id, captureTopAnchor(feed.current))
+                    }
+                  }}>
                     {zh ? '顶部' : 'Top'}
                   </Button>
                   <Button size="sm" variant="ghost" onClick={jumpToLatest}>
@@ -1320,28 +1462,50 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
       </div>
     )}
     <div className="rf-history" ref={feed} aria-label={zh ? '会话历史' : 'Message history'} tabIndex={0}
-      onLoadCapture={() => { if (followRef.current) pinToBottom(false) }}
+      onWheel={cancelAutoScrollLocks}
+      onPointerDown={cancelAutoScrollLocks}
+      onTouchStart={cancelAutoScrollLocks}
+      onKeyDown={e => {
+        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
+          cancelAutoScrollLocks()
+        }
+      }}
+      onLoadCapture={() => {
+        if (followRef.current) pinToBottom()
+        else if (restoreLock.current && Date.now() <= restoreLock.current.until) {
+          alignToSeq(restoreLock.current.seq, restoreLock.current.offset)
+        }
+      }}
+      onLoadedMetadataCapture={() => {
+        if (followRef.current) pinToBottom()
+        else if (restoreLock.current && Date.now() <= restoreLock.current.until) {
+          alignToSeq(restoreLock.current.seq, restoreLock.current.offset)
+        }
+      }}
       onScroll={({ currentTarget: el }) => {
-        if (Date.now() < ignoreScrollUntil.current) return
-        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-        followRef.current = atBottom
-        setFollow(atBottom)
+        if (Date.now() < programmaticUntil.current) return
+        const snap = captureTopAnchor(el)
+        followRef.current = snap.follow
+        setFollow(snap.follow)
+        writeSavedScroll(view.id, snap)
       }}>
-      {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
-      {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
-        {zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.'}</div>}
-      {view.messages.map(m => {
-        const isHit = trimmedSearch ? matchedSeqs.includes(m.seq) : false
-        const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
-        return <article key={m.seq} data-seq={m.seq} data-role={m.role} data-match={matchState} data-flash={flashSeq === m.seq ? 'true' : undefined} data-ctx-message-text={m.text}>
-          <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
-          <Markdown text={m.text} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
-        </article>
-      })}
-      {(view.running || view.live) && <article className="rf-live" data-ctx-message-text={view.live}>
-        <div className="rf-byline"><strong>{runtimeLabel}</strong><StateDot state="ongoing" />{view.live ? (zh ? '回复中' : 'Responding') : (zh ? '执行中' : 'Working')}</div>
-        {view.live && <Markdown text={view.live} idPrefix="rf-live" basePath={view.cwd} sourceNode={view.deviceName} />}
-      </article>}
+      <div className="rf-history-inner" ref={inner}>
+        {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
+        {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
+          {zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.'}</div>}
+        {view.messages.map(m => {
+          const isHit = trimmedSearch ? matchedSeqs.includes(m.seq) : false
+          const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
+          return <article key={m.seq} data-seq={m.seq} data-role={m.role} data-match={matchState} data-flash={flashSeq === m.seq ? 'true' : undefined} data-ctx-message-text={m.text}>
+            <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
+            <Markdown text={m.text} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
+          </article>
+        })}
+        {(view.running || view.live) && <article className="rf-live" data-ctx-message-text={view.live}>
+          <div className="rf-byline"><strong>{runtimeLabel}</strong><StateDot state="ongoing" />{view.live ? (zh ? '回复中' : 'Responding') : (zh ? '执行中' : 'Working')}</div>
+          {view.live && <Markdown text={view.live} idPrefix="rf-live" basePath={view.cwd} sourceNode={view.deviceName} />}
+        </article>}
+      </div>
     </div>
     {!follow && <Button size="sm" className="rf-latest" variant="outline" icon={<Icon name="chevron-down" />} onClick={jumpToLatest}>
       {zh ? '回到最新' : 'Jump to latest'}</Button>}

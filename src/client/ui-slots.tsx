@@ -1820,7 +1820,14 @@ export function PersonalAssistantSlotView(props: {
           </span>
           <div className="dt-row-buttons">
             {!follow && (
-              <Button size="sm" variant="outline" onClick={() => setFollow(true)}>
+              <Button size="sm" variant="outline" onClick={() => {
+                setFollow(true)
+                const node = historyRef.current
+                if (node) {
+                  try { node.scrollTo({ top: node.scrollHeight, behavior: 'instant' as ScrollBehavior }) } catch {}
+                  node.scrollTop = node.scrollHeight
+                }
+              }}>
                 {lang === 'zh' ? '⬇ 回到最新消息' : '⬇ Jump to latest'}
               </Button>
             )}
