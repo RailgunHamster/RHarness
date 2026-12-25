@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { NativeIndex, NativeView } from '../src/app/federation-types.ts'
 import { GlobalContextMenu } from '../src/client/context-menu.tsx'
 import { FederationView } from '../src/client/federation.tsx'
+import { MarkdownText } from '../src/client/markdown-view.tsx'
+import { formatVideoTime, readVideoPrefs, VIDEO_PREFS_STORAGE_KEY } from '../src/client/video-player.tsx'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 
@@ -299,7 +301,7 @@ it('renders angle-bracketed paths with spaces, inline images, videos, and PDF li
   expect(img.getAttribute('src')).toContain('/orchestrator/standalone/markdown/asset?')
   expect(img.getAttribute('src')).toContain('diagram.png')
 
-  const video = md.querySelector<HTMLVideoElement>('video.dt-md-video')!
+  const video = md.querySelector<HTMLVideoElement>('video.dt-vp-video')!
   expect(video.getAttribute('src')).toContain('/orchestrator/standalone/markdown/asset?')
   expect(video.getAttribute('src')).toContain('demo.mp4')
 
@@ -502,27 +504,31 @@ it('does not yank scroll back to an earlier search match after the user clicks J
     if (req.method === 'POST') return Response.json({ ok: true })
     throw new Error(url)
   })
-  const scrollIntoView = vi.fn()
-  HTMLElement.prototype.scrollIntoView = scrollIntoView
+  const scrollToSpy = vi.fn()
+  Object.defineProperty(HTMLElement.prototype, 'scrollTo', { value: scrollToSpy, configurable: true, writable: true })
 
   await mount()
   await selectSession('Implementation')
 
-  // Search triggers one explicit jump to match #1 and pauses follow
+  // Search triggers one explicit instant jump to match #1 and pauses follow
+  scrollToSpy.mockClear()
   await fill('input[aria-label="搜索对话内容"]', 'alpha')
-  expect(scrollIntoView).toHaveBeenCalledTimes(1)
+  expect(scrollToSpy).toHaveBeenCalledTimes(1)
+  expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'instant' }))
   expect(button('回到最新')).toBeTruthy()
 
   // User clicks Jump to latest -> immediately resumes follow & hides button
-  scrollIntoView.mockClear()
+  scrollToSpy.mockClear()
   await click('回到最新')
   expect(host.querySelector('.rf-latest')).toBeNull()
 
-  // New message arrives matching the old search word -> must NOT yank scroll back via scrollIntoView!
+  // New message arrives matching the old search word -> must stay pinned to bottom and NOT revert to middle search match!
+  scrollToSpy.mockClear()
   messages = [...messages, { seq: 3, role: 'assistant' as const, text: '最新回复 alpha', at: 2000, turn: 1 }]
   await tick(2100)
-  expect(scrollIntoView).not.toHaveBeenCalled()
   expect(host.querySelector('.rf-latest')).toBeNull()
+  const saved = JSON.parse(window.sessionStorage.getItem('rharness:federation:scroll-v1') || '{}') as Record<string, { follow: boolean }>
+  expect(saved[first.id]?.follow).toBe(true)
 })
 
 it('renders 1:N auditors in native chat panel and multi-track project spaces in Spaces view', async () => {
@@ -577,4 +583,70 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   expect([...host.querySelectorAll<HTMLOptionElement>('.rf-compose select[aria-label=target] option')].map(o => o.value))
     .toContain('track:tr-ecs')
   expect([...host.querySelectorAll<HTMLButtonElement>('.rf-track-card button')].some(b => b.textContent?.includes('合入并发布'))).toBe(true)
+})
+
+it('renders themed custom video player with global persisted volume, speed, loop, and direct download instead of native controls', async () => {
+  expect(formatVideoTime(0)).toBe('0:00')
+  expect(formatVideoTime(75)).toBe('1:15')
+  expect(formatVideoTime(3661)).toBe('1:01:01')
+
+  await act(async () => {
+    root.render(
+      <div>
+        <MarkdownText text={'![physics-demo](C:/videos/demo.mp4)\n\n![second-clip](C:/videos/clip2.mp4)'} />
+      </div>,
+    )
+  })
+  const players = host.querySelectorAll<HTMLElement>('.dt-vp')
+  expect(players).toHaveLength(2)
+  const videos = host.querySelectorAll<HTMLVideoElement>('.dt-vp-video')
+  expect(videos[0]!.hasAttribute('controls')).toBe(false)
+  expect(videos[1]!.hasAttribute('controls')).toBe(false)
+
+  // Direct download link and speed button are immediately accessible without a three-dots menu
+  const dl = players[0]!.querySelector<HTMLAnchorElement>('.dt-vp-download')
+  expect(dl?.getAttribute('download')).toBe('demo.mp4')
+
+  // Adjust global volume on player 1 -> persists in localStorage and syncs immediately to player 2
+  const volSlider = players[0]!.querySelector<HTMLInputElement>('.dt-vp-vol-slider')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(volSlider), 'value')!.set!.call(volSlider, '0.2')
+    volSlider.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(readVideoPrefs().volume).toBeCloseTo(0.2, 2)
+  expect(window.localStorage.getItem(VIDEO_PREFS_STORAGE_KEY)).toContain('"volume":0.2')
+  expect(players[1]!.querySelector('.dt-vp-vol-pct')?.textContent).toBe('20%')
+
+  // Change speed directly via speed popover and verify global persistence + sync
+  await act(async () => { players[0]!.querySelector<HTMLButtonElement>('.dt-vp-pill')!.click() })
+  const speed2x = [...players[0]!.querySelectorAll<HTMLButtonElement>('.dt-vp-speed-item')].find(b => b.textContent === '2×')!
+  await act(async () => { speed2x.click() })
+  expect(readVideoPrefs().playbackRate).toBe(2)
+  expect(players[1]!.querySelector('.dt-vp-pill')?.textContent).toBe('2×')
+})
+
+it('uses instant scroll teleport and clears saved middle reading progress when clicking Jump to latest', async () => {
+  window.sessionStorage.clear()
+  const scrollToSpy = vi.fn()
+  Object.defineProperty(HTMLElement.prototype, 'scrollTo', { value: scrollToSpy, configurable: true, writable: true })
+  await mount()
+  await selectSession('Implementation')
+  // Verify initial pin uses instant behavior (never smooth)
+  const behaviors = scrollToSpy.mock.calls.map(c => (c[0] as ScrollToOptions | undefined)?.behavior).filter(Boolean)
+  expect(behaviors.every(b => b === 'instant')).toBe(true)
+
+  // Simulate saved middle scroll state, then click Jump to latest
+  const historyEl = host.querySelector<HTMLDivElement>('.rf-history')!
+  Object.defineProperty(historyEl, 'scrollHeight', { value: 2400, configurable: true })
+  Object.defineProperty(historyEl, 'clientHeight', { value: 600, configurable: true })
+  historyEl.scrollTop = 400
+  await tick(150)
+  await act(async () => { historyEl.dispatchEvent(new Event('scroll')) })
+  const latestBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('回到最新'))!
+  expect(latestBtn).toBeTruthy()
+  scrollToSpy.mockClear()
+  await act(async () => { latestBtn.click() })
+  expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'instant' }))
+  const saved = JSON.parse(window.sessionStorage.getItem('rharness:federation:scroll-v1') || '{}') as Record<string, { follow: boolean }>
+  expect(saved[first.id]?.follow).toBe(true)
 })

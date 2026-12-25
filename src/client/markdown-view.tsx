@@ -2,6 +2,7 @@
 import { Fragment, createElement, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { inlines, markdownBlocks, type Inline } from './markdown.ts'
+import { CustomVideoPlayer } from './video-player.tsx'
 
 const external = { target: '_blank', rel: 'noopener noreferrer' } as const
 
@@ -149,12 +150,8 @@ function MediaFigure({
   const label = alt.trim() || fileBasename(src)
   if (VIDEO_EXT.test(src)) {
     return (
-      <span className="dt-md-media" data-ctx-file-path={src}>
-        <video className="dt-md-video" controls playsInline preload="metadata" src={resolved} />
-        <span className="dt-md-media-caption">
-          <span>🎬 {label}</span>
-          <a className="dt-inline-link" href={resolved} {...external}>打开原视频 ↗</a>
-        </span>
+      <span className="dt-md-media dt-md-media-video" data-ctx-file-path={src}>
+        <CustomVideoPlayer src={resolved} title={label} filePath={src} />
       </span>
     )
   }
@@ -345,7 +342,16 @@ export function MarkdownText({
           )
         }
         if (block.kind !== 'list') {
-          return <p key={index}><Inlines parts={inlines(block.text)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></p>
+          const parts = inlines(block.text)
+          const hasMedia = parts.some(
+            p =>
+              p.kind === 'image' ||
+              (p.kind === 'link' && (VIDEO_EXT.test(cleanTargetPath(p.url)) || AUDIO_EXT.test(cleanTargetPath(p.url)) || (isLocalPath(p.url) && IMAGE_EXT.test(cleanTargetPath(p.url))))),
+          )
+          if (hasMedia) {
+            return <div key={index} className="dt-md-p"><Inlines parts={parts} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></div>
+          }
+          return <p key={index}><Inlines parts={parts} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></p>
         }
         const items = block.items.map((item, at) => (
           <li key={at}><Inlines parts={inlines(item)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></li>

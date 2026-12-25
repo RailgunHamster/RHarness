@@ -1,4 +1,5 @@
 import { request } from 'node:http'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -29,9 +30,17 @@ export class DshConnector implements NativeRuntimeAdapter {
   private owner = randomUUID()
   constructor(private file = join(homedir(), '.rharness', 'links', 'dsh-web.json')) {}
 
+  private missingBridgeMessage(): string {
+    const dshDir = join(homedir(), '.dsh')
+    if (existsSync(dshDir)) {
+      return '检测到本机已安装 DSH，但尚未启用「@rharness/native-session-bridge」插件（缺少 ~/.rharness/links/dsh-web.json）。'
+    }
+    return '未检测到 DSH 原生会话桥，请在本机 DSH 中启用连接器。'
+  }
+
   private async call<T>(op: string, body: object = {}): Promise<T> {
     const key = await readFile(this.file,'utf8').then(s => descriptor.parse(JSON.parse(s))).catch(() => {
-      throw Object.assign(new Error('未检测到 DSH 原生会话桥，请在本机 DSH 中启用连接器。'),{notSent:true})
+      throw Object.assign(new Error(this.missingBridgeMessage()),{notSent:true})
     })
     const json = JSON.stringify(body)
     return new Promise<T>((resolve, reject) => {

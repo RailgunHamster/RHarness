@@ -72,7 +72,8 @@
 .rf-turn-item strong { color: var(--accent); font-variant-numeric: tabular-nums; }
 .rf-turn-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-turn-item time { font-size: 11px; color: var(--muted); white-space: nowrap; }
-.rf-history { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; padding: 20px max(18px, (100% - var(--reading, 820px)) / 2); }
+.rf-history { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; scroll-behavior: auto !important; padding: 20px max(18px, (100% - var(--reading, 820px)) / 2); }
+.rf-history-inner { min-height: 100%; display: flex; flex-direction: column; }
 .rf-history article { scroll-margin-top: 14px; transition: box-shadow 220ms ease, background 220ms ease; border-radius: 12px; }
 .rf-history article[data-match='hit'] { outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 4px; }
 .rf-history article[data-match='active'], .rf-history article[data-flash='true'] { outline: 2px solid var(--accent); outline-offset: 4px; box-shadow: 0 0 0 4px var(--wash); }

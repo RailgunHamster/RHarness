@@ -2642,7 +2642,7 @@ function MarkdownReaderModal({
 
   const scrollToHeading = (id: string) => {
     const el = document.getElementById(id)
-    el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    el?.scrollIntoView?.({ behavior: 'instant' as ScrollBehavior, block: 'start' })
   }
 
   const copyContent = async () => {
@@ -3098,7 +3098,7 @@ export function StandaloneRoot() {
     // The Live Execution Inspector lives on its own dedicated tab now: jump straight to it.
     setViewMode('live-inspector')
     setTimeout(() => {
-      document.getElementById('live-execution')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+      document.getElementById('live-execution')?.scrollIntoView?.({ behavior: 'instant' as ScrollBehavior, block: 'nearest' })
     }, 60)
   }, [])
 

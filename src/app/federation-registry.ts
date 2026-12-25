@@ -88,6 +88,7 @@ export class LocalRuntimeRegistry {
           const tagged = res.sessions.map(s => this.tagSession(runtime, s))
           this.lastGoodIndex.set(runtime, { url: res.url ?? '', sessions: tagged, at: Date.now() })
           sessions.push(...tagged)
+          const caps = adapter.capabilities
           runtimes.push({
             runtime,
             label: adapter.label,
@@ -97,8 +98,10 @@ export class LocalRuntimeRegistry {
             url: res.url || undefined,
             detail: runtime === 'chatgpt' && !this.chatgpt.summary().configured
               ? '已登记代理（未配置 Token）'
-              : `在线 · ${tagged.length} 个主会话`,
-            capabilities: adapter.capabilities,
+              : runtime === 'antigravity' && !caps.send
+                ? `桌面端只读 · ${tagged.length} 个主会话（安装 agy CLI 后可双向发消息）`
+                : `在线 · ${tagged.length} 个主会话`,
+            capabilities: caps,
             sessionCount: tagged.length,
           })
         } catch (err) {

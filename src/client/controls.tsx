@@ -6,17 +6,27 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ButtonH
   type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 
-/** Keep a following stream pinned when the rail, keyboard or layout changes its size. */
-export function useFollowOnResize(history: RefObject<HTMLElement | null>, follow: boolean) {
+/** Keep a following stream pinned instantaneously when viewport or inner content size changes. */
+export function useFollowOnResize(
+  history: RefObject<HTMLElement | null>,
+  follow: boolean,
+  content?: RefObject<HTMLElement | null>,
+) {
   useEffect(() => {
     const node = history.current
     if (!node || !follow || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      if (node.clientHeight) node.scrollTop = node.scrollHeight
-    })
+    const pin = () => {
+      if (!node.clientHeight) return
+      if (typeof node.scrollTo === 'function') {
+        try { node.scrollTo({ top: node.scrollHeight, behavior: 'instant' as ScrollBehavior }) } catch {}
+      }
+      node.scrollTop = node.scrollHeight
+    }
+    const observer = new ResizeObserver(pin)
     observer.observe(node)
+    if (content?.current) observer.observe(content.current)
     return () => observer.disconnect()
-  }, [history, follow])
+  }, [history, content, follow])
 }
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ')
