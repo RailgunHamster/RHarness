@@ -411,6 +411,11 @@ it('shows exact per-Harness creation details (Codex approval/sandbox/instruction
   await act(async () => { spacesTab.click() })
   await click('新建协作空间')
 
+  // By default CreateSpaceModal starts with 0 track drafts; user can optionally pre-add a track
+  expect(document.querySelectorAll('[role=dialog] .rf-track-draft')).toHaveLength(0)
+  await click('＋ 预添加任务线')
+  expect(document.querySelectorAll('[role=dialog] .rf-track-draft')).toHaveLength(1)
+
   // Click inline "+ 新建" beside Executor inside CreateSpaceModal
   const inlineNewBtn = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(b => b.textContent?.includes('＋ 新建'))!
   await act(async () => { inlineNewBtn.click() })

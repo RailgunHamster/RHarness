@@ -231,16 +231,8 @@ export function DirectoryPickerModal({
           </div>
         )}
 
-        <div className="rf-dir-toolbar">
-          <div className="rf-dir-crumbs">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!listing?.parent || loading}
-              onClick={() => listing?.parent && void load(selectedDevice, listing.parent, showHidden)}
-            >
-              ↑ {zh ? '上级' : 'Up'}
-            </Button>
+        {crumbs.length > 0 && (
+          <div className="rf-dir-crumbs" aria-label={zh ? '当前路径层级' : 'Current path'}>
             {crumbs.map((c, idx) => (
               <span key={c.path} className="rf-dir-crumb-item">
                 {idx > 0 && <span className="rf-dir-crumb-sep">/</span>}
@@ -250,6 +242,17 @@ export function DirectoryPickerModal({
               </span>
             ))}
           </div>
+        )}
+
+        <div className="rf-dir-toolbar">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!listing?.parent || loading}
+            onClick={() => listing?.parent && void load(selectedDevice, listing.parent, showHidden)}
+          >
+            ↑ {zh ? '上级目录' : 'Up'}
+          </Button>
           <div className="rf-actions">
             <Button size="sm" variant="outline" onClick={() => setCreatingFolder(v => !v)}>
               {zh ? '+ 新建文件夹' : '+ New folder'}

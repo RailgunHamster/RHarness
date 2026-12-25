@@ -829,7 +829,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   const [name, setName] = useState('')
   const [goal, setGoal] = useState('')
   const [cwd, setCwd] = useState('')
-  const [tracks, setTracks] = useState<TrackDraft[]>([emptyTrackDraft(1)])
+  const [tracks, setTracks] = useState<TrackDraft[]>([])
   const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>([])
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
   const [creatingFor, setCreatingFor] = useState<
@@ -942,11 +942,12 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
 
         <div className="rf-form" style={{ gap: 8 }}>
           <div className="rf-row">
-            <strong>{zh ? '并行任务线（可建 N 个 1 对 1 或 M 个 1 对 N，也可建好空间后再加）' : 'Parallel task tracks'}</strong>
+            <strong>{zh ? '并行任务线（可选，创建后在空间内再添加即可）' : 'Parallel task tracks (optional)'}</strong>
             <Button type="button" size="sm" variant="outline" onClick={() => setTracks(list => [...list, emptyTrackDraft(list.length + 1)])}>
-              {zh ? '＋ 新增任务线' : '+ Add track'}
+              {zh ? '＋ 预添加任务线' : '+ Add track'}
             </Button>
           </div>
+          {!tracks.length && <small>{zh ? '默认不预填任务线，创建空间后随时按需添加 N 个 1 对 1 或 M 个 1 对 N 并行任务线。' : 'You can add 1:1 or 1:N tracks right after creating the space.'}</small>}
           {tracks.map((tr, ti) => <div key={ti} className="rf-track-draft">
             <div className="rf-row">
               <Input placeholder={zh ? `任务线 ${ti + 1} 名称（如：ECS 核心）` : `Track ${ti + 1} name`} value={tr.name}
