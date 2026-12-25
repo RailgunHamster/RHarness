@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -6,6 +7,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
 import { parseAgyConversationsList, parseAgyTranscript } from '../src/app/federation-antigravity.ts'
+import { buildBootstrapProtocolMessage, createTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
@@ -181,10 +183,10 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
   }) as { space: { id: string } }
   const spaceId = created.space.id
 
-  // Verify MCP tools/list returns all 13 roadmap tools
+  // Verify MCP tools/list returns all 15 roadmap + self-bootstrap tools
   const listResp = await fed.mcp.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: Array<{ name: string }> } }
   expect(listResp.result.tools.map(t => t.name)).toEqual(FEDERATION_MCP_TOOLS.map(t => t.name))
-  expect(listResp.result.tools).toHaveLength(13)
+  expect(listResp.result.tools).toHaveLength(15)
 
   // Call MCP tools end-to-end
   await fed.mcp.callTool('rh_update_criteria', { space_id: spaceId, text: '移动端完整可用', source: 'ChatGPT 审计员' })
@@ -481,6 +483,101 @@ it('supports project-level spaces with N parallel tracks (1:1 and 1:N with share
     expect(progress.tracks.find(t => t.id === trackEcs!.id)?.phase).toBe('approved')
     expect(progress.tracks.find(t => t.id === trackRender!.id)?.phase).toBe('asked')
     expect(progress.tracks.find(t => t.id === trackRender!.id)?.question).toContain('RayQuery')
+  } finally {
+    await fed.close()
+  }
+})
+
+it('supports self-bootstrap workflow: isolated git worktree, role protocol injection, backlog auto-advance, and max-iteration guard', async () => {
+  const dir = makeDir()
+  const repoDir = makeDir()
+  execFileSync('git', ['-C', repoDir, 'init'], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test'], { stdio: 'ignore' })
+  writeFileSync(join(repoDir, 'README.md'), '# RHarness\n', 'utf8')
+  execFileSync('git', ['-C', repoDir, 'add', '.'], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init'], { stdio: 'ignore' })
+
+  const wt = createTrackWorktree(repoDir, 'ui-polish')
+  expect(wt.branch).toBe('rh/ui-polish')
+  expect(wt.worktreePath).toContain('.rharness-worktrees')
+
+  const sent: Array<{ id: string; text: string }> = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [
+        { id: 'exec-1', title: 'UI 执行者', running: false, cwd: wt.worktreePath },
+        { id: 'audit-1', title: '视觉审计员', running: false },
+        { id: 'coord-1', title: '迭代协调员', running: false },
+      ],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, running: false, cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async (id, text) => { sent.push({ id, text }) },
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    await fed.call('GET', 'index', {})
+    const created = await fed.call('POST', 'space-create', {
+      name: 'RHarness 自举迭代',
+      goal: '持续自我优化界面与协作引擎',
+      cwd: repoDir,
+      participants: [{ sessionRef: 'local:dsh:coord-1', role: 'coordinator', name: '迭代协调员' }],
+      criteria: ['4319 隔离预览视觉回归通过'],
+      iterationConfig: {
+        enabled: true,
+        autoDispatchNext: true,
+        maxIterations: 1,
+        previewPort: 4319,
+        requireVisualQa: true,
+        protectedNote: '禁止直接修改线上 4318',
+      },
+    }) as { space: { id: string } }
+    const spaceId = created.space.id
+
+    const added = await fed.call('POST', 'space-action', {
+      spaceId,
+      action: 'add_track',
+      name: '前端 UI 优化',
+      cwd: wt.worktreePath,
+      executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
+      auditors: [{ sessionRef: 'local:dsh:audit-1', name: '视觉审计员', focus: '视觉与布局回归' }],
+    }) as { track: { id: string }; space: { id: string } }
+    const trackId = added.track.id
+    expect(sent.some(s => s.id === 'exec-1' && s.text.includes('[RH:BOOTSTRAP:') && s.text.includes('rh_verify_preview'))).toBe(true)
+    expect(sent.some(s => s.id === 'audit-1' && s.text.includes('[RH:BOOTSTRAP:') && s.text.includes('视觉与布局回归'))).toBe(true)
+
+    const spaceObj = fed.spaces.getSpace(spaceId)!
+    const coordBrief = buildBootstrapProtocolMessage({ space: spaceObj, role: 'coordinator', recipientName: '迭代协调员' })
+    expect(coordBrief).toContain('rh_manage_backlog')
+
+    await fed.mcp.callTool('rh_manage_backlog', { space_id: spaceId, action: 'add', title: '优化弹窗间距', priority: 'high', track_id: trackId })
+    await fed.mcp.callTool('rh_manage_backlog', { space_id: spaceId, action: 'add', title: '优化暗色对比度', priority: 'normal', track_id: trackId })
+
+    sent.length = 0
+    await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, track_id: trackId, decision: 'approve', text: '首轮通过' })
+    await new Promise(r => setTimeout(r, 40))
+    expect(sent.some(s => s.id === 'exec-1' && s.text.includes('[RH:ITERATION:') && s.text.includes('优化弹窗间距'))).toBe(true)
+
+    sent.length = 0
+    await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, track_id: trackId, decision: 'approve', text: '第二轮通过' })
+    await new Promise(r => setTimeout(r, 40))
+    const finalSpace = fed.spaces.getSpace(spaceId)!
+    expect(finalSpace.phase).toBe('asked')
+    expect(finalSpace.question).toContain('自举迭代已达到设定的安全上限')
   } finally {
     await fed.close()
   }

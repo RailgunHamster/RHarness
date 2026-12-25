@@ -8,13 +8,16 @@ import type {
   AuditState,
   CollaborationSpace,
   RuntimeId,
+  SpaceBacklogItem,
   SpaceCriterion,
   SpaceEvent,
   SpaceEventKind,
+  SpaceIterationConfig,
   SpaceParticipant,
   SpaceRules,
   SpaceTrack,
   SpaceTrackAuditor,
+  VisualQaReport,
 } from './federation-types.ts'
 
 export interface SpaceRelayMessage {
@@ -230,6 +233,8 @@ export class FederationSpaces {
     }>
     criteria?: string[]
     rules?: Partial<SpaceRules>
+    iterationConfig?: Partial<SpaceIterationConfig>
+    backlog?: Array<{ title: string; detail?: string; priority?: SpaceBacklogItem['priority']; trackId?: string }>
   }): CollaborationSpace {
     const now = Date.now()
     const id = input.id ?? `space-${randomUUID().slice(0, 12)}`
@@ -238,6 +243,30 @@ export class FederationSpaces {
       .map(c => c.trim())
       .filter(Boolean)
       .map(text => ({ id: randomUUID().slice(0, 8), text, status: 'pending' as const, source: '用户创建', updatedAt: now }))
+    const iterationConfig: SpaceIterationConfig | undefined = input.iterationConfig
+      ? {
+          enabled: Boolean(input.iterationConfig.enabled),
+          autoDispatchNext: Boolean(input.iterationConfig.autoDispatchNext),
+          maxIterations: Math.max(0, Math.min(100, Math.floor(input.iterationConfig.maxIterations ?? 5))),
+          completedIterations: Math.max(0, Math.floor(input.iterationConfig.completedIterations ?? 0)),
+          previewPort: input.iterationConfig.previewPort ?? 4319,
+          requireVisualQa: input.iterationConfig.requireVisualQa ?? true,
+          ...(input.iterationConfig.protectedNote?.trim() ? { protectedNote: input.iterationConfig.protectedNote.trim() } : {}),
+        }
+      : undefined
+    const backlog: SpaceBacklogItem[] | undefined = input.backlog?.length
+      ? input.backlog.filter(b => b.title.trim()).map(b => ({
+          id: `item-${randomUUID().slice(0, 8)}`,
+          title: b.title.trim(),
+          detail: (b.detail ?? '').trim(),
+          priority: b.priority ?? 'normal',
+          status: 'queued' as const,
+          ...(b.trackId ? { trackId: b.trackId } : {}),
+          addedBy: '用户',
+          createdAt: now,
+          updatedAt: now,
+        }))
+      : undefined
     let tracks: SpaceTrack[] | undefined
     if (input.tracks !== undefined) {
       tracks = input.tracks.map(t => ({
@@ -300,6 +329,8 @@ export class FederationSpaces {
       ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
       participants: input.participants,
       ...(tracks ? { tracks } : {}),
+      ...(backlog ? { backlog } : {}),
+      ...(iterationConfig ? { iterationConfig } : {}),
       criteria,
       rules: spaceRules,
       phase: 'waiting',
@@ -644,8 +675,146 @@ export class FederationSpaces {
     return this.saveSpace(space)
   }
 
-  /** Keep every Space's tracks and aggregate phase/round/question in sync with live AuditState bindings. */
-  syncAuditStates(bindings: AuditState[]): void {
+  // ---- Self-Bootstrap Backlog, Iteration Config & Visual QA ----
+
+  updateIterationConfig(spaceId: string, patch: Partial<SpaceIterationConfig>): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const prev: SpaceIterationConfig = space.iterationConfig ?? {
+      enabled: false,
+      autoDispatchNext: false,
+      maxIterations: 5,
+      completedIterations: 0,
+      previewPort: 4319,
+      requireVisualQa: true,
+    }
+    const next: SpaceIterationConfig = {
+      ...prev,
+      ...patch,
+      maxIterations: Math.max(0, Math.min(100, Math.floor(patch.maxIterations ?? prev.maxIterations))),
+      completedIterations: Math.max(0, Math.floor(patch.completedIterations ?? prev.completedIterations)),
+      previewPort: Math.max(1024, Math.min(65535, Math.floor(patch.previewPort ?? prev.previewPort ?? 4319))),
+      ...(patch.protectedNote !== undefined ? { protectedNote: patch.protectedNote.trim() || undefined } : {}),
+    }
+    space.iterationConfig = next
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: Date.now(),
+      kind: 'status_changed',
+      actor: '用户',
+      role: 'user',
+      text: `更新自举迭代配置：${next.enabled ? '已启用' : '已关闭'}（预览端口 ${next.previewPort}，视觉回归${next.requireVisualQa ? '必检' : '可选'}，自动推进${next.autoDispatchNext ? `开启/上限 ${next.maxIterations} 轮` : '关闭'}）`,
+    })
+    return this.saveSpace(space)
+  }
+
+  recordVisualQa(spaceId: string, report: VisualQaReport, actor = '视觉回归门禁'): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    space.lastVisualQa = report
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: report.at,
+      kind: 'visual_qa',
+      actor,
+      role: 'system',
+      text: report.markdown,
+    })
+    return this.saveSpace(space)
+  }
+
+  addBacklogItem(
+    spaceId: string,
+    input: { title: string; detail?: string; priority?: SpaceBacklogItem['priority']; trackId?: string; addedBy?: string },
+  ): { space: CollaborationSpace; item: SpaceBacklogItem } {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const title = input.title.trim()
+    if (!title) throw new Error('待办标题不能为空')
+    const now = Date.now()
+    const item: SpaceBacklogItem = {
+      id: `item-${randomUUID().slice(0, 8)}`,
+      title,
+      detail: (input.detail ?? '').trim(),
+      priority: input.priority ?? 'normal',
+      status: 'queued',
+      ...(input.trackId?.trim() ? { trackId: input.trackId.trim() } : {}),
+      addedBy: input.addedBy?.trim() || '用户',
+      createdAt: now,
+      updatedAt: now,
+    }
+    space.backlog = [...(space.backlog ?? []), item]
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: now,
+      kind: 'backlog_updated',
+      actor: item.addedBy,
+      text: `新增迭代待办 [${item.priority}]：${item.title}`,
+    })
+    return { space: this.saveSpace(space), item }
+  }
+
+  updateBacklogItem(
+    spaceId: string,
+    itemId: string,
+    patch: { title?: string; detail?: string; priority?: SpaceBacklogItem['priority']; status?: SpaceBacklogItem['status']; trackId?: string | null },
+    actor = '用户',
+  ): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const item = (space.backlog ?? []).find(b => b.id === itemId)
+    if (!item) throw new Error('未找到对应的迭代待办')
+    if (patch.title !== undefined && patch.title.trim()) item.title = patch.title.trim()
+    if (patch.detail !== undefined) item.detail = patch.detail.trim()
+    if (patch.priority !== undefined) item.priority = patch.priority
+    if (patch.status !== undefined) item.status = patch.status
+    if (patch.trackId === null) delete item.trackId
+    else if (patch.trackId !== undefined) item.trackId = patch.trackId.trim() || undefined
+    item.updatedAt = Date.now()
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: item.updatedAt,
+      kind: 'backlog_updated',
+      actor,
+      text: `更新迭代待办 [${item.status}]：${item.title}`,
+    })
+    return this.saveSpace(space)
+  }
+
+  removeBacklogItem(spaceId: string, itemId: string, actor = '用户'): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const target = (space.backlog ?? []).find(b => b.id === itemId)
+    if (!target) return space
+    space.backlog = (space.backlog ?? []).filter(b => b.id !== itemId)
+    space.events.push({
+      id: randomUUID().slice(0, 12),
+      at: Date.now(),
+      kind: 'backlog_updated',
+      actor,
+      text: `移除迭代待办：${target.title}`,
+    })
+    return this.saveSpace(space)
+  }
+
+  pickNextBacklogItem(spaceId: string, trackId?: string): SpaceBacklogItem | undefined {
+    const space = this.getSpace(spaceId)
+    if (!space?.backlog?.length) return undefined
+    const priorityRank = { high: 0, normal: 1, low: 2 } as const
+    const candidates = space.backlog
+      .filter(b => b.status === 'queued' && (!trackId || !b.trackId || b.trackId === trackId))
+      .sort((a, b) => {
+        const trackMatchA = trackId && a.trackId === trackId ? 0 : 1
+        const trackMatchB = trackId && b.trackId === trackId ? 0 : 1
+        return trackMatchA - trackMatchB || priorityRank[a.priority] - priorityRank[b.priority] || a.createdAt - b.createdAt
+      })
+    return candidates[0]
+  }
+
+  /** Keep every Space's tracks and aggregate phase/round/question in sync with live AuditState bindings.
+   *  Returns tracks that newly transitioned to 'approved' so the iteration driver can advance automatically. */
+  syncAuditStates(bindings: AuditState[]): Array<{ spaceId: string; trackId: string }> {
+    const newlyApproved: Array<{ spaceId: string; trackId: string }> = []
     const byPair = new Map<string, AuditState>()
     for (const b of bindings) byPair.set(`${b.executor}\0${b.auditor}`, b)
 
@@ -658,6 +827,7 @@ export class FederationSpaces {
             .map(a => byPair.get(`${track.executor.sessionRef}\0${a.sessionRef}`))
             .filter((x): x is AuditState => Boolean(x))
           if (!matched.length) continue
+          const prevPhase = track.phase
           const nextPhase = aggregatePhase(matched.map(m => m.phase))
           const nextRound = matched.reduce((max, m) => Math.max(max, m.round), 0)
           const asked = matched.find(m => m.phase === 'asked' && m.question)
@@ -677,6 +847,9 @@ export class FederationSpaces {
             else delete track.questionAuditor
             track.updatedAt = Date.now()
             dirty = true
+            if (prevPhase !== 'approved' && nextPhase === 'approved') {
+              newlyApproved.push({ spaceId: space.id, trackId: track.id })
+            }
             const latestLog = matched
               .map(m => m.log.at(-1))
               .filter((x): x is { at: number; text: string } => Boolean(x))
@@ -730,6 +903,7 @@ export class FederationSpaces {
         }
       }
     }
+    return newlyApproved
   }
 
   /** Backward-compatible single-binding sync helper. */

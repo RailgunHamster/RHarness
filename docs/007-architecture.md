@@ -349,6 +349,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-spaces.ts` | Durable SQLite store for persistent Agent Identities, project/group-level Collaboration Spaces with parallel task tracks (`N × 1:1` or `M × 1:N`), global & per-track criteria, events and sync snapshots |
 | `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for the cross-device Coordination Broker (协调中介) |
 | `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |
+| `src/app/federation-bootstrap.ts` | Self-bootstrapping toolkit: per-track Git worktree isolation, isolated staging preview launcher (port 4319), real headless Chrome/Edge CDP Visual & DOM Geometry QA, and role protocol card generator |
 | `src/app/federation-audit.ts` | Durable 1:1 / 1:N / M:N review state machine (role-cycle protected), correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
@@ -431,7 +432,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
 | `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
-| `src/server/federation-mcp.ts` | Built-in Streamable HTTP JSON-RPC 2.0 MCP Server exposing all 13 `rh_*` collaboration tools |
+| `src/server/federation-mcp.ts` | Built-in Streamable HTTP JSON-RPC 2.0 MCP Server exposing all 15 `rh_*` collaboration & self-bootstrap tools (including `rh_verify_preview` and `rh_manage_backlog`) |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
 | `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
