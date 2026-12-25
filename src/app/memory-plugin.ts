@@ -1209,10 +1209,10 @@ export function buildPluginCatalog(input: {
     {
       id: 'dsh-federation',
       packageName: '@rharness/plugin-agent-federation',
-      title: { zh: '原生智能体协作中枢与 MCP Server (Agent Federation)', en: 'Native Agent Federation Hub & MCP Server' },
+      title: { zh: '智能体协调中介与 MCP Server (Coordination Broker)', en: 'Agent Coordination Broker & MCP Server' },
       description: {
-        zh: '跨设备、跨运行时的原生 AI 会话管理与协作空间插件（替代旧工作组）：连接 DSH、Codex App Server、Antigravity CLI、Claude Code 与 ChatGPT Workspace Agents，提供持久智能体身份、多角色协作空间、有界返工验收、设备组签名同步及内置 13 项协作工具的 RHarness MCP Server。',
-        en: 'Cross-device, multi-runtime native AI session manager, collaboration spaces, persistent agent identities, bounded review loop, and built-in 13-tool RHarness MCP Server.',
+        zh: '轻量跨设备、跨平台的原生 AI 协调中介（不替代各家官方 Harness，专注省去人类在多窗口间复制粘贴传话）：连接 DSH、Codex App Server、Antigravity CLI、Claude Code 与 ChatGPT Workspace Agents，提供原生会话聚合、多角色协作空间、多维返工熔断、跨机目录浏览、设备组签名同步及 13 项协作工具的 RHarness MCP Server。',
+        en: 'Lightweight cross-device, multi-harness Coordination Broker (never replaces native Harnesses; automates cross-agent handoffs): connects DSH, Codex App Server, Antigravity CLI, Claude Code and ChatGPT Workspace Agents with Collaboration Spaces, multi-dimensional rework budgets, remote directory browsing, and a 13-tool RHarness MCP Server.',
       },
       category: 'ui-slot',
       enabled: isEnabled('dsh-federation'),
@@ -1223,7 +1223,7 @@ export function buildPluginCatalog(input: {
         'rh_send_message', 'rh_read_messages', 'rh_request_help', 'rh_ask_user',
         'rh_submit_delivery', 'rh_get_evidence', 'rh_update_criteria', 'rh_request_rework', 'rh_submit_verdict',
       ],
-      uiSlot: 'topbar.tab#2: 协作空间',
+      uiSlot: 'topbar.tab#2: 协调中介',
       stats: {
         zh: 'DSH / Codex / AGY / Claude / ChatGPT + MCP',
         en: 'DSH / Codex / AGY / Claude / ChatGPT + MCP',

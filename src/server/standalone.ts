@@ -3212,7 +3212,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }
       if (sub === 'federation/peer' && req.method === 'POST') {
         const fed = getFederation()
-        if (!fed) { sendJson(res, 503, { error: '原生协作服务未运行' }); return }
+        if (!fed) { sendJson(res, 503, { error: '协调中介服务未运行' }); return }
         try {
           const envelope = await readJsonBody(req, 16 * 1024 * 1024)
           const reply = await fed.receivePeer(envelope)
@@ -3223,10 +3223,10 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         return
       }
       if (sub.startsWith('federation/')) {
-        if (!sameOrigin(req, actualPort)) { sendJson(res, 403, { error: '仅允许从同源 RHarness 面板访问协作空间' }); return }
-        if (!isPluginEnabled('dsh-federation')) { sendJson(res, 404, { error: '协作空间插件已停用，请在插件中心启用' }); return }
+        if (!sameOrigin(req, actualPort)) { sendJson(res, 403, { error: '仅允许从同源 RHarness 面板访问协调中介' }); return }
+        if (!isPluginEnabled('dsh-federation')) { sendJson(res, 404, { error: '协调中介插件已停用，请在插件中心启用' }); return }
         const fed = getFederation()
-        if (!fed) { sendJson(res, 503, { error: '原生协作服务未运行' }); return }
+        if (!fed) { sendJson(res, 503, { error: '协调中介服务未运行' }); return }
         try {
           const data = req.method === 'POST' ? await readJsonBody(req, 512 * 1024) : Object.fromEntries(url.searchParams)
           const op = sub.slice('federation/'.length)
