@@ -4,12 +4,28 @@ import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import type { NativeView, NativeModel, NativeCreation, NativeIndex, SessionConnector } from './federation-types.ts'
+import type { NativeView, NativeModel, NativeCreation, NativeIndex, NativeRuntimeAdapter, RuntimeCapabilities } from './federation-types.ts'
 
 const descriptor = z.object({version:z.literal(1), port:z.number().int().min(1).max(65535), secret:z.string().regex(/^[a-f0-9]{64}$/)})
 
+export const DSH_CAPABILITIES: RuntimeCapabilities = {
+  list: true,
+  history: true,
+  streaming: true,
+  send: true,
+  steer: true,
+  queue: true,
+  cancel: true,
+  create: true,
+  nativeOpen: true,
+  concurrentControl: true,
+}
+
 /** Talk only to the same user's rotating loopback rendezvous; never forward a browser cookie or a user-supplied URL. */
-export class DshConnector implements SessionConnector {
+export class DshConnector implements NativeRuntimeAdapter {
+  readonly runtime = 'dsh' as const
+  readonly label = 'DSH'
+  readonly capabilities = DSH_CAPABILITIES
   private owner = randomUUID()
   constructor(private file = join(homedir(), '.rharness', 'links', 'dsh-web.json')) {}
 
@@ -39,6 +55,14 @@ export class DshConnector implements SessionConnector {
       req.on('error', e => reject(Object.assign(new Error(e.name === 'AbortError' ? 'DSH 请求超时，请先核对投递状态' : 'DSH 已断开，请检查本机会话桥'),{notSent:(e as NodeJS.ErrnoException).code === 'ECONNREFUSED'})))
       req.end(json)
     })
+  }
+  async probe() {
+    try {
+      const loc = await this.location()
+      return { available: true, url: loc.url, detail: '已连接本机 DSH 会话桥' }
+    } catch (err) {
+      return { available: false, detail: err instanceof Error ? err.message : String(err) }
+    }
   }
   index() { return this.call<Omit<NativeIndex,'bindings'>>('index') }
   location() { return this.call<{url:string}>('location') }

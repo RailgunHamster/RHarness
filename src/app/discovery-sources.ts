@@ -9,7 +9,7 @@ import type { AssistantStoredMessage } from './claw-assistant.ts'
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 const handle = z.string().min(1).max(512)
 const source = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('rharness'), id: handle.regex(/^(?:session|panel|teamwork):[A-Za-z0-9:._@ -]+$/) }),
+  z.object({ kind: z.literal('rharness'), id: handle.regex(/^(?:session|panel):[A-Za-z0-9:._@ -]+$/) }),
   z.object({ kind: z.literal('codex'), id: handle.regex(new RegExp('^(?:codex://threads/)?' + uuid + '$', 'i')) }),
   z.object({ kind: z.literal('file'), provider: z.string().regex(/^[A-Za-z0-9_-]{1,32}$/), path: z.string().min(1).max(1024),
     format: z.enum(['messages', 'codex', 'claude', 'dsh', 'antigravity', 'cursor']).default('messages') }),

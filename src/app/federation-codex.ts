@@ -1,0 +1,419 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { delimiter, isAbsolute, join } from 'node:path'
+import { createInterface } from 'node:readline'
+import type {
+  NativeCreation,
+  NativeMessage,
+  NativeModel,
+  NativeRuntimeAdapter,
+  NativeSession,
+  NativeView,
+  RuntimeCapabilities,
+} from './federation-types.ts'
+
+export const CODEX_CAPABILITIES: RuntimeCapabilities = {
+  list: true,
+  history: true,
+  streaming: true,
+  send: true,
+  steer: true,
+  queue: true,
+  cancel: true,
+  create: true,
+  nativeOpen: true,
+  concurrentControl: true,
+}
+
+const DELIVERY_LINE = /(?:^|\n)\[RH:DELIVER\]\s*$/
+const DELIVERY_HINT =
+  '\n\n[RHarness] 此会话已连接独立审计员。仅在正式交付完整成果时，在最终回复末尾单独一行写 [RH:DELIVER]；普通沟通或未完成时不要加此标记。'
+
+export function findCodexBinary(): string | undefined {
+  const override = process.env.RHARNESS_CODEX_COMMAND
+  if (override && statSync(override, { throwIfNoEntry: false })?.isFile()) return override
+  const executable = process.platform === 'win32' ? 'codex.exe' : 'codex'
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex')
+  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
+  const candidates = [
+    ...pathDirs.map(dir => join(dir, executable)),
+    join(home, 'plugins', '.plugin-appserver', executable),
+    join(home, '.sandbox-bin', executable),
+  ]
+  return candidates.find(file => isAbsolute(file) && statSync(file, { throwIfNoEntry: false })?.isFile())
+}
+
+interface CodexThreadRow {
+  id: string
+  name?: string | null
+  preview?: string | null
+  cwd?: string | null
+  model?: string | null
+  modelProvider?: string | null
+  parentThreadId?: string | null
+  status?: { type?: string } | null
+  createdAt?: number
+  updatedAt?: number
+  turns?: CodexTurn[]
+}
+
+interface CodexTurn {
+  id: string
+  status?: string
+  items?: CodexItem[]
+}
+
+interface CodexItem {
+  type: string
+  id?: string
+  clientId?: string
+  text?: string
+  phase?: string
+  content?: Array<{ type?: string; text?: string }>
+  startedAtMs?: number
+  completedAtMs?: number
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+export function projectCodexThread(
+  thread: CodexThreadRow,
+  liveState?: { running: boolean; live: string; lastEnd?: string },
+): NativeView {
+  const messages: NativeMessage[] = []
+  let seq = 1
+  let turnIndex = 0
+  let delivered: number | undefined
+  let lastEnd = liveState?.lastEnd
+
+  for (const turn of thread.turns ?? []) {
+    turnIndex++
+    let lastAssistant: NativeMessage | undefined
+    let candidateDelivery: number | undefined
+    for (const item of turn.items ?? []) {
+      if (item.type === 'userMessage') {
+        const text = (item.content ?? [])
+          .filter(part => part.type === 'text' && typeof part.text === 'string')
+          .map(part => part.text!)
+          .join('\n')
+          .trim()
+        if (!text) continue
+        const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
+        messages.push({
+          seq: seq++,
+          role: 'user',
+          text,
+          at: item.startedAtMs ?? (thread.updatedAt ?? thread.createdAt ?? Math.floor(Date.now() / 1000)) * 1000,
+          turn: turnIndex,
+          requestId: rhId ?? item.clientId,
+        })
+        lastAssistant = undefined
+        candidateDelivery = undefined
+      } else if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim()) {
+        const msg: NativeMessage = {
+          seq: seq++,
+          role: 'assistant',
+          text: item.text,
+          at: item.completedAtMs ?? item.startedAtMs ?? Date.now(),
+          turn: turnIndex,
+          final: false,
+        }
+        messages.push(msg)
+        lastAssistant = msg
+        candidateDelivery = DELIVERY_LINE.test(item.text) ? msg.seq : undefined
+      }
+    }
+    const turnDone = !turn.status || turn.status === 'completed'
+    if (turn.status && turn.status !== 'inProgress') lastEnd = turn.status === 'completed' ? 'completed' : turn.status
+    if (lastAssistant && turnDone) {
+      lastAssistant.final = true
+      delivered = candidateDelivery
+    } else if (!turnDone) {
+      delivered = undefined
+    }
+  }
+
+  const running = liveState?.running || thread.status?.type === 'active'
+  const title = (thread.name?.trim() || thread.preview?.trim() || `Codex · ${thread.id.slice(0, 8)}`).slice(0, 120)
+  return {
+    id: thread.id,
+    nativeSessionId: thread.id,
+    runtime: 'codex',
+    title,
+    cwd: thread.cwd ?? undefined,
+    model: thread.model ?? undefined,
+    running,
+    url: `codex://threads/${thread.id}`,
+    nativeHint: 'Codex Desktop / CLI',
+    updatedAt: (thread.updatedAt ?? thread.createdAt ?? 0) * 1000,
+    capabilities: CODEX_CAPABILITIES,
+    messages,
+    cursor: seq,
+    live: running ? (liveState?.live ?? '') : '',
+    pending: [],
+    delivered: running ? undefined : delivered,
+    lastEnd,
+  }
+}
+
+/** Persistent JSON-RPC stdio client for `codex app-server`. Starts lazily and recovers on crash. */
+export class CodexConnector implements NativeRuntimeAdapter {
+  readonly runtime = 'codex' as const
+  readonly label = 'Codex'
+  readonly capabilities = CODEX_CAPABILITIES
+
+  private proc?: ChildProcess
+  private ready?: Promise<void>
+  private nextId = 1
+  private pending = new Map<number, PendingRpc>()
+  private loaded = new Set<string>()
+  private watched = new Set<string>()
+  private sent = new Set<string>()
+  private live = new Map<string, { running: boolean; live: string; lastEnd?: string }>()
+  private closed = false
+
+  constructor(private readonly findBinary: () => string | undefined = findCodexBinary) {}
+
+  async probe() {
+    const bin = this.findBinary()
+    if (!bin) return { available: false, detail: '本机未检测到 codex 可执行文件' }
+    try {
+      await this.ensureStarted()
+      return { available: true, detail: '已通过 codex app-server 连接本地 Codex 原生线程' }
+    } catch (err) {
+      return { available: false, detail: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  private ensureStarted(): Promise<void> {
+    if (this.closed) return Promise.reject(new Error('Codex 连接器已关闭'))
+    if (this.ready && this.proc && !this.proc.killed) return this.ready
+    const bin = this.findBinary()
+    if (!bin) return Promise.reject(Object.assign(new Error('本机未安装 Codex CLI / App Server'), { notSent: true }))
+
+    this.ready = (async () => {
+      const child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      this.proc = child
+      const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity })
+      rl.on('line', line => {
+        if (!line.trim()) return
+        let msg: Record<string, unknown>
+        try { msg = JSON.parse(line) as Record<string, unknown> } catch { return }
+        if (typeof msg.id === 'number') {
+          const entry = this.pending.get(msg.id)
+          if (!entry) return
+          this.pending.delete(msg.id)
+          clearTimeout(entry.timer)
+          if (msg.error) {
+            const errObj = msg.error as { message?: string }
+            entry.reject(new Error(errObj.message || 'Codex app-server error'))
+          } else {
+            entry.resolve(msg.result)
+          }
+          return
+        }
+        this.onNotification(String(msg.method ?? ''), (msg.params ?? {}) as Record<string, unknown>)
+      })
+      child.on('exit', () => {
+        if (this.proc === child) {
+          this.proc = undefined
+          this.ready = undefined
+          this.loaded.clear()
+        }
+        for (const [id, entry] of this.pending) {
+          clearTimeout(entry.timer)
+          entry.reject(new Error('Codex app-server 已断开'))
+          this.pending.delete(id)
+        }
+      })
+      child.on('error', () => {
+        if (this.proc === child) {
+          this.proc = undefined
+          this.ready = undefined
+        }
+      })
+      await this.rawRpc('initialize', {
+        clientInfo: { name: 'rharness', version: '0.2.0' },
+        capabilities: { experimentalApi: true },
+      }, 15_000)
+      child.stdin?.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }) + '\n')
+    })()
+    this.ready.catch(() => { this.ready = undefined })
+    return this.ready
+  }
+
+  private onNotification(method: string, params: Record<string, unknown>) {
+    const threadId = typeof params.threadId === 'string'
+      ? params.threadId
+      : typeof (params.thread as { id?: unknown } | undefined)?.id === 'string'
+        ? (params.thread as { id: string }).id
+        : undefined
+    if (!threadId) return
+    const state = this.live.get(threadId) ?? { running: false, live: '' }
+    if (method === 'turn/started') {
+      state.running = true
+      state.live = ''
+      state.lastEnd = undefined
+      this.live.set(threadId, state)
+    } else if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+      state.running = true
+      state.live += params.delta
+      this.live.set(threadId, state)
+    } else if (method === 'turn/completed') {
+      const status = (params.turn as { status?: string } | undefined)?.status ?? 'completed'
+      state.running = false
+      state.live = ''
+      state.lastEnd = status === 'completed' ? 'completed' : status
+      this.live.set(threadId, state)
+    } else if (method === 'turn/aborted' || method === 'turn/interrupted') {
+      state.running = false
+      state.live = ''
+      state.lastEnd = 'aborted'
+      this.live.set(threadId, state)
+    }
+  }
+
+  private rawRpc<T>(method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<T> {
+    if (!this.proc?.stdin?.writable) {
+      return Promise.reject(Object.assign(new Error('Codex app-server 未运行'), { notSent: true }))
+    }
+    const id = this.nextId++
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`Codex 请求超时 (${method})`))
+      }, timeoutMs)
+      timer.unref()
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer })
+      this.proc!.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n', err => {
+        if (err) {
+          clearTimeout(timer)
+          this.pending.delete(id)
+          reject(Object.assign(new Error(err.message), { notSent: true }))
+        }
+      })
+    })
+  }
+
+  private async rpc<T>(method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<T> {
+    await this.ensureStarted()
+    return this.rawRpc<T>(method, params, timeoutMs)
+  }
+
+  async index() {
+    const res = await this.rpc<{ data?: CodexThreadRow[] }>('thread/list', { limit: 60 })
+    const sessions: NativeSession[] = (res.data ?? [])
+      .filter(t => t.id && !t.parentThreadId)
+      .map(t => ({
+        id: t.id,
+        nativeSessionId: t.id,
+        runtime: 'codex',
+        title: (t.name?.trim() || t.preview?.trim() || `Codex · ${t.id.slice(0, 8)}`).slice(0, 120),
+        cwd: t.cwd ?? undefined,
+        model: t.model ?? undefined,
+        running: this.live.get(t.id)?.running || t.status?.type === 'active',
+        url: `codex://threads/${t.id}`,
+        nativeHint: 'Codex Desktop / CLI',
+        updatedAt: (t.updatedAt ?? t.createdAt ?? 0) * 1000,
+        capabilities: CODEX_CAPABILITIES,
+      }))
+    return { url: 'codex://', sessions }
+  }
+
+  async models() {
+    const res = await this.rpc<{
+      data?: Array<{
+        id: string
+        displayName?: string
+        supportedReasoningEfforts?: Array<{ reasoningEffort: string }>
+      }>
+    }>('model/list', {})
+    const models: NativeModel[] = (res.data ?? []).map(m => ({
+      provider: 'codex',
+      runtime: 'codex',
+      id: m.id,
+      name: m.displayName || m.id,
+      efforts: (m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort),
+    }))
+    return { models }
+  }
+
+  async view(id: string): Promise<NativeView> {
+    const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true })
+    return projectCodexThread(res.thread, this.live.get(id))
+  }
+
+  async create(options: NativeCreation): Promise<{ id: string }> {
+    const params: Record<string, unknown> = {}
+    if (options.cwd) params.cwd = options.cwd
+    if (options.model) params.model = options.model
+    if (options.effort) params.reasoningEffort = options.effort
+    const res = await this.rpc<{ thread?: { id: string }; threadId?: string }>('thread/start', params, 25_000)
+    const threadId = res.thread?.id ?? res.threadId
+    if (!threadId) throw new Error('Codex 未返回新线程标识')
+    this.loaded.add(threadId)
+    if (options.title?.trim()) {
+      await this.rpc('thread/name/set', { threadId, name: options.title.trim() }).catch(() => {})
+    }
+    return { id: threadId }
+  }
+
+  async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue'): Promise<void> {
+    const dedup = `${id}:${requestId}`
+    if (this.sent.has(dedup)) return
+    if (!this.loaded.has(id)) {
+      await this.rpc('thread/resume', { threadId: id }).catch(() => {})
+      this.loaded.add(id)
+    }
+    const payload =
+      this.watched.has(id) && !text.startsWith('[RH:')
+        ? text + DELIVERY_HINT
+        : text
+    const isRunning = this.live.get(id)?.running === true
+    if (this.sent.size >= 2048) this.sent.delete(this.sent.values().next().value!)
+    this.sent.add(dedup)
+    try {
+      if (isRunning && mode === 'steer') {
+        await this.rpc('turn/steer', { threadId: id, input: [{ type: 'text', text: payload }] }, 25_000)
+      } else {
+        this.live.set(id, { running: true, live: '' })
+        await this.rpc('turn/start', { threadId: id, input: [{ type: 'text', text: payload }] }, 25_000)
+      }
+    } catch (err) {
+      this.sent.delete(dedup)
+      const current = this.live.get(id)
+      if (current && !isRunning) {
+        current.running = false
+      }
+      throw err
+    }
+  }
+
+  async cancel(id: string): Promise<void> {
+    await this.rpc('turn/interrupt', { threadId: id }).catch(() => {})
+    const state = this.live.get(id)
+    if (state) {
+      state.running = false
+      state.live = ''
+      state.lastEnd = 'aborted'
+    }
+  }
+
+  async watch(executors: string[]): Promise<void> {
+    this.watched = new Set(executors)
+  }
+
+  close(): void {
+    this.closed = true
+    if (this.proc && !this.proc.killed) {
+      try { this.proc.kill() } catch {}
+    }
+    this.proc = undefined
+    this.ready = undefined
+  }
+}

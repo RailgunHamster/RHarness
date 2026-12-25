@@ -41,7 +41,6 @@ body:has(.dt-palette) { --dsw-alias-label-primary: var(--ink); --dsw-alias-label
 [data-layout] .tw-title h2 { font-size: 21px; }
 [data-layout='studio'] :is(.tw-workspace, .tw-sidebar, .tw-columns) { gap: 12px; }
 [data-layout='studio'] :is(.tw-card-head, .tw-feed, .tw-compose, .tw-card:not(.tw-chat)) { padding: 13px; }
-[data-layout='studio'] .tw-card-head h3 { font-size: 17px; }
 @media (min-width: 801px) {
   [data-layout] .dt-mode-tab[data-primary='true'] + .dt-mode-tab[data-primary='false'] { margin-top: 20px; }
   [data-layout] .dt-mode-tab[data-primary='true'] + .dt-mode-tab[data-primary='false']::before { content: ''; position: absolute; top: -13px; left: 10px; right: 10px; border-top: 1px solid var(--line); }

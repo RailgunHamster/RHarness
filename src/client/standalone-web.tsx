@@ -12,7 +12,6 @@ import {
   type VisualModelCatalog,
 } from './settings-kit.tsx'
 import { PanelConversation } from './standalone-composer.tsx'
-import { BridgeTeamView, linkedTeamId } from './bridge-team.tsx'
 import { FederationView, type FederationMemory } from './federation.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
@@ -75,7 +74,7 @@ function makeTranslator(dict: Record<string, string>): T {
 }
 
 const workspaceIcons: Record<string, IconName> = {
-  assistant: 'message', workbench: 'session', 'bridge-team': 'team', federation: 'message', clawfeed: 'inbox', rhtoolkit: 'hash',
+  assistant: 'message', workbench: 'session', federation: 'team', clawfeed: 'inbox', rhtoolkit: 'hash',
   knowledge: 'review', 'persona-ambient': 'user', 'plugin-center': 'settings',
   'live-inspector': 'running', pipeline: 'pull', management: 'shield',
 }
@@ -92,7 +91,7 @@ const palettes = {
   graphite: { zh: '石墨灰', en: 'Graphite' },
 }
 type PaletteId = keyof typeof palettes
-const primaryViews = new Set(['assistant', 'workbench', 'bridge-team', 'federation'])
+const primaryViews = new Set(['assistant', 'workbench', 'federation'])
 
 function appearancePreference<T extends string>(key: string, param: string, valid: (value: string) => value is T) {
   const preview = new URLSearchParams(window.location.search).get(param)
@@ -3007,8 +3006,7 @@ export function StandaloneRoot() {
   }, [viewMode, hasActiveAssistantOrHandoffRun, refreshAssistantMessages])
 
   const enabledSlots = useMemo(() => getEnabledUIViewSlots(plugins), [plugins])
-  const openLinkedTeam = useRef(!!linkedTeamId())
-  const openFederation = useRef(window.location.hash === '#federation')
+  const openFederation = useRef(/^#(?:federation|spaces|agents)(?:\/|$)/i.test(window.location.hash))
   const federationMemory = useRef<FederationMemory>({})
   const tabBarGroups = useMemo(() => groupUIViewSlotsIntoTabBars(enabledSlots), [enabledSlots])
   const [tabBarSelection, setTabBarSelection] = useState<Partial<Record<string, MainViewSlotId>>>({})
@@ -3032,13 +3030,20 @@ export function StandaloneRoot() {
     if (openFederation.current && enabledSlots.some(s => s.id === 'federation')) {
       openFederation.current = false
       setViewMode('federation')
-    } else if (openLinkedTeam.current && enabledSlots.some(s => s.id === 'bridge-team')) {
-      openLinkedTeam.current = false
-      setViewMode('bridge-team')
     } else if (!enabledSlots.some(s => s.id === viewMode)) {
       setViewMode(enabledSlots[0]?.id ?? 'memory-library')
     }
   }, [enabledSlots, viewMode])
+
+  useEffect(() => {
+    const onHash = () => {
+      if (/^#(?:federation|spaces|agents)(?:\/|$)/i.test(window.location.hash) && enabledSlots.some(s => s.id === 'federation')) {
+        setViewMode('federation')
+      }
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [enabledSlots])
 
   useEffect(() => {
     const onOpenMd = (event: Event) => {
@@ -3349,9 +3354,8 @@ export function StandaloneRoot() {
           </div>
           <PipelineAuditSection rows={pipelineRows} lang={lang} onInspectSession={id => { handleInspectSession(id) }} />
         </section>}
-        {viewMode === 'bridge-team' && <BridgeTeamView lang={lang} />}
         {viewMode === 'federation' && <FederationView lang={lang} memory={federationMemory.current} />}
-        <div className="dt-management-suite" hidden={viewMode === 'federation' || viewMode === 'bridge-team' || viewMode === 'pipeline' || viewMode === 'memory-library' || viewMode === 'siyuan-kb' || viewMode === 'persona-ambient' || viewMode === 'plugin-center' || viewMode === 'live-inspector' || viewMode === 'assistant' || viewMode === 'clawfeed' || viewMode === 'rhtoolkit'}>
+        <div className="dt-management-suite" hidden={viewMode === 'federation' || viewMode === 'pipeline' || viewMode === 'memory-library' || viewMode === 'siyuan-kb' || viewMode === 'persona-ambient' || viewMode === 'plugin-center' || viewMode === 'live-inspector' || viewMode === 'assistant' || viewMode === 'clawfeed' || viewMode === 'rhtoolkit'}>
           <App t={t} openSession={async id => setActiveSession(id)} deploymentForm={undefined}
             renderSessionActivity={id => <TicketActivity key={id} sessionId={id} lang={lang} />} />
         </div>

@@ -1,0 +1,271 @@
+import { Context } from '@deepseek-ai/cordis'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
+import { parseAgyConversationsList, parseAgyTranscript } from '../src/app/federation-antigravity.ts'
+import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
+import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
+import { projectCodexThread } from '../src/app/federation-codex.ts'
+import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
+import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
+import { FederationSpaces } from '../src/app/federation-spaces.ts'
+import { decodeSessionRef, encodeSessionRef, type NativeRuntimeAdapter, type NativeView } from '../src/app/federation-types.ts'
+import { FEDERATION_MCP_TOOLS } from '../src/server/federation-mcp.ts'
+import { Federation, federationPlugin } from '../src/server/federation.ts'
+
+const dirs: string[] = []
+const makeDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rh-fed-full-'))
+  dirs.push(dir)
+  return dir
+}
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+it('encodes and decodes cross-device composite session refs cleanly', () => {
+  const ref = encodeSessionRef('devA', 'codex', 'thread-123')
+  expect(ref).toBe('devA:codex:thread-123')
+  expect(decodeSessionRef(ref)).toEqual({ deviceId: 'devA', runtime: 'codex', nativeSessionId: 'thread-123' })
+  expect(decodeSessionRef('session-legacy', 'devA', 'dsh')).toEqual({
+    deviceId: 'devA',
+    runtime: 'dsh',
+    nativeSessionId: 'session-legacy',
+  })
+})
+
+it('projects Codex threads, Antigravity transcripts/lists, and Claude transcripts accurately', () => {
+  const codexView = projectCodexThread({
+    id: 'th-1',
+    name: 'Refactor UI',
+    cwd: 'D:\\git\\RHarness',
+    model: 'gpt-6.3-astra',
+    updatedAt: 1798117349,
+    turns: [{
+      id: 't1',
+      status: 'completed',
+      items: [
+        { type: 'userMessage', content: [{ type: 'text', text: 'Ship it' }], startedAtMs: 1000 },
+        { type: 'agentMessage', text: 'Done!\n[RH:DELIVER]', completedAtMs: 2000 },
+      ],
+    }],
+  })
+  expect(codexView.runtime).toBe('codex')
+  expect(codexView.messages).toHaveLength(2)
+  expect(codexView.delivered).toBe(2)
+  expect(codexView.url).toBe('codex://threads/th-1')
+
+  const agyList = parseAgyConversationsList([
+    'Saved conversations: 1',
+    'ID                                    SIZE      MODIFIED          STATUS  TITLE',
+    'cd828e2a-db28-407c-90d0-e27d86ae5f6a  448.0 KB  2026-11-30 18:48  idle    Build federation',
+  ].join('\n'))
+  expect(agyList).toHaveLength(1)
+  expect(agyList[0]).toMatchObject({ id: 'cd828e2a-db28-407c-90d0-e27d86ae5f6a', title: 'Build federation', running: false })
+
+  const agyMsgs = parseAgyTranscript([
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>Check tests</USER_REQUEST>', created_at: '2026-12-25T00:00:00Z' }),
+    JSON.stringify({ type: 'ASSISTANT_OUTPUT', text: 'All tests passed' }),
+  ].join('\n'))
+  expect(agyMsgs.map(m => `${m.role}:${m.text}`)).toEqual(['user:Check tests', 'assistant:All tests passed'])
+
+  const claudeMsgs = parseClaudeTranscript([
+    JSON.stringify({ message: { role: 'user', content: 'Review PR' } }),
+    JSON.stringify({ message: { role: 'assistant', content: [{ type: 'text', text: 'Looks good' }] } }),
+  ].join('\n'))
+  expect(claudeMsgs.map(m => `${m.role}:${m.text}`)).toEqual(['user:Review PR', 'assistant:Looks good'])
+})
+
+it('triggers official ChatGPT Workspace Agents API and records conversation_url + MCP replies', async () => {
+  const dir = makeDir()
+  const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ conversation_url: 'https://chatgpt.com/c/abc123' }))
+  const cgpt = new ChatGptWorkspaceConnector(dir, fetchMock)
+  expect((await cgpt.probe()).available).toBe(false)
+  cgpt.configure({ apiToken: 'tok-secret' })
+  const agent = cgpt.registerAgent({ name: '技术总监', workspaceAgentId: 'wa_001', conversationKey: 'proj-1' })
+  await cgpt.send(agent.id, '请验收', 'req-1')
+  expect(fetchMock).toHaveBeenCalledWith(
+    'https://api.chatgpt.com/v1/workspace_agents/wa_001/trigger',
+    expect.objectContaining({ method: 'POST' }),
+  )
+  cgpt.recordReply(agent.id, '验收通过')
+  const view = await cgpt.view(agent.id)
+  expect(view.url).toBe('https://chatgpt.com/c/abc123')
+  expect(view.messages.map(m => m.text)).toEqual(['请验收', '验收通过'])
+})
+
+it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP collaboration tools', async () => {
+  const dir = makeDir()
+  const sent: Array<{ id: string; text: string }> = []
+  const fakeView = (id: string, text = 'Ready\n[RH:DELIVER]'): NativeView => ({
+    id,
+    nativeSessionId: id,
+    runtime: 'dsh',
+    title: `Session ${id}`,
+    running: false,
+    live: '',
+    pending: [],
+    cursor: 2,
+    messages: [
+      { seq: 1, role: 'user', text: 'Build feature', at: 1000, turn: 1 },
+      { seq: 2, role: 'assistant', text, at: 2000, turn: 1, final: true },
+    ],
+    delivered: 2,
+    lastEnd: 'completed',
+  })
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [
+        { id: 'exec-1', title: 'Flash Executor', running: false, model: 'deepseek-flash' },
+        { id: 'audit-1', title: 'GPT Auditor', running: false, model: 'gpt-6.3-astra' },
+        { id: 'design-1', title: 'Gemini Designer', running: false, model: 'gemini-4-neon-high' },
+      ],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => fakeView(id),
+    create: async () => ({ id: 'new-1' }),
+    send: async (id, text) => { sent.push({ id, text }) },
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const offline = (runtime: 'codex' | 'antigravity' | 'claude'): NativeRuntimeAdapter => ({
+    runtime,
+    label: runtime,
+    capabilities: { list: false, history: false, streaming: false, send: false, steer: false, queue: false, cancel: false, create: false, nativeOpen: false, concurrentControl: false },
+    index: async () => { throw new Error('offline') },
+    models: async () => ({ models: [] }),
+    view: async () => { throw new Error('offline') },
+    create: async () => { throw new Error('offline') },
+    send: async () => { throw new Error('offline') },
+    cancel: async () => {},
+    watch: async () => {},
+  })
+
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'LocalPC' }), {
+    dsh: fakeDsh,
+    codex: offline('codex'),
+    antigravity: offline('antigravity'),
+    claude: offline('claude'),
+  })
+
+  const ctx = new Context()
+  const fork = ctx.plugin(federationPlugin, { stateDir: dir, registry })
+  const fed = await new Promise<Federation>(resolve => {
+    ctx.inject(['federation'] as never, child => resolve((child as unknown as { get(k: string): Federation }).get('federation')))
+  })
+  expect(fed).toBeInstanceOf(Federation)
+
+  const ix = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
+  expect(ix.sessions.map(s => s.id)).toEqual(['local:dsh:exec-1', 'local:dsh:audit-1', 'local:dsh:design-1'])
+
+  // Register persistent Agent Identity & create a multi-role Space
+  await fed.call('POST', 'agent-upsert', { name: '技术总监', role: 'auditor', sessionRef: 'local:dsh:audit-1', notes: '严格验收' })
+  const created = await fed.call('POST', 'space-create', {
+    name: '前端重构',
+    goal: '完成跨平台协作中枢',
+    participants: [
+      { sessionRef: 'local:dsh:exec-1', role: 'executor', name: 'Flash' },
+      { sessionRef: 'local:dsh:audit-1', role: 'auditor', name: '技术总监' },
+      { sessionRef: 'local:dsh:design-1', role: 'designer', name: 'Gemini' },
+    ],
+    criteria: ['保留原有功能'],
+    rules: { autoReview: true, maxReworks: 2 },
+  }) as { space: { id: string } }
+  const spaceId = created.space.id
+
+  // Verify MCP tools/list returns all 13 roadmap tools
+  const listResp = await fed.mcp.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: Array<{ name: string }> } }
+  expect(listResp.result.tools.map(t => t.name)).toEqual(FEDERATION_MCP_TOOLS.map(t => t.name))
+  expect(listResp.result.tools).toHaveLength(13)
+
+  // Call MCP tools end-to-end
+  await fed.mcp.callTool('rh_update_criteria', { space_id: spaceId, text: '移动端完整可用', source: 'ChatGPT 审计员' })
+  const reqs = await fed.mcp.callTool('rh_get_requirements', { space_id: spaceId }) as { criteria: Array<{ text: string }> }
+  expect(reqs.criteria.map(c => c.text)).toEqual(['保留原有功能', '移动端完整可用'])
+
+  await fed.mcp.callTool('rh_request_help', { space_id: spaceId, target_role: 'designer', request: '请提供暗色模式配色', from: 'Flash' })
+  expect(sent.some(s => s.id === 'design-1' && s.text.includes('暗色模式配色'))).toBe(true)
+
+  const inbox = await fed.mcp.callTool('rh_read_messages', { space_id: spaceId, recipient: 'designer' }) as { messages: Array<{ text: string }> }
+  expect(inbox.messages[0]?.text).toContain('暗色模式配色')
+
+  await fed.mcp.callTool('rh_submit_delivery', { space_id: spaceId, summary: '第一版已完成', from: 'Flash' })
+  const evidence = await fed.mcp.callTool('rh_get_evidence', { space_id: spaceId }) as { latest_delivery: string }
+  expect(evidence.latest_delivery).toContain('[RH:DELIVER]')
+
+  await fed.mcp.callTool('rh_request_rework', { space_id: spaceId, findings: '补充暗色样式', from: '技术总监' })
+  expect(sent.some(s => s.id === 'exec-1' && s.text.includes('补充暗色样式'))).toBe(true)
+
+  const verdict = await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, decision: 'approve', text: '全部验收通过', from: '技术总监' }) as { phase: string }
+  expect(verdict.phase).toBe('approved')
+
+  await fed.close()
+  fork.dispose()
+})
+
+it('authenticates cross-device Federation peer RPCs with ECDSA signatures and syncs Spaces with tombstones', async () => {
+  const dirA = makeDir()
+  const dirB = makeDir()
+  const root = ensureDeviceIdentity(undefined, 4318, ['数据中心'])
+  const devB = ensureDeviceIdentity(undefined, 4319, ['worker'])
+  const packet = createDeviceGroup(root, 'TestGroup')
+  const claimA = verifySignedClaim(packet.root)
+  const claimB = verifySignedClaim(signClaim({
+    v: 1, kind: 'member', groupId: claimA.groupId, groupName: claimA.groupName,
+    deviceId: devB.deviceId, deviceName: devB.deviceName, hostname: devB.hostname,
+    publicKeyB64: devB.publicKeyB64, issuerPublicKeyB64: root.publicKeyB64,
+    endpoints: ['http://127.0.0.1:4319'], tags: ['worker'], canInvite: false,
+    nonce: 'test-nonce-1', issuedAt: new Date().toISOString(),
+  }, root.privateKeyPem))
+
+  const spacesA = new FederationSpaces(dirA)
+  const spacesB = new FederationSpaces(dirB)
+  const s = spacesA.createSpace({ name: 'SyncSpace', goal: 'Test sync', participants: [] })
+
+  const receiver = new FederationPeerReceiver()
+  const sentOnB: string[] = []
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(c as Buffer)
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const reply = await receiver.receive(devB, [claimA], {
+      index: async () => ({ url: '', runtimes: [], sessions: [{ id: 's1', title: 'Remote Session', running: false }] }),
+      models: async () => ({ models: [] }),
+      view: async () => { throw new Error('unused') },
+      create: async () => ({ id: 'created-remote' }),
+      send: async (_rt, id, text) => { sentOnB.push(`${id}:${text}`) },
+      cancel: async () => {},
+      watch: async () => {},
+      syncSpaces: incoming => { spacesB.mergeSnapshot(incoming); return spacesB.exportSnapshot() },
+    }, body)
+    res.writeHead(reply ? 200 : 403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(reply ?? { error: 'forbidden' }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  const endpoint = `http://127.0.0.1:${port}`
+
+  try {
+    const idx = await callFederationPeer<{ sessions: Array<{ title: string }> }>(root, claimB, [endpoint], { kind: 'index' })
+    expect(idx.sessions[0]?.title).toBe('Remote Session')
+
+    await callFederationPeer(root, claimB, [endpoint], { kind: 'send', runtime: 'dsh', id: 's1', text: 'hello peer', requestId: '11111111-1111-4111-8111-111111111111', mode: 'queue' })
+    expect(sentOnB).toEqual(['s1:hello peer'])
+
+    const synced = await callFederationPeer(root, claimB, [endpoint], { kind: 'spaces_sync', snapshot: spacesA.exportSnapshot() })
+    expect((synced as { spaces: Array<{ id: string }> }).spaces.map(x => x.id)).toEqual([s.id])
+    expect(spacesB.listSpaces().map(x => x.name)).toEqual(['SyncSpace'])
+  } finally {
+    spacesA.close()
+    spacesB.close()
+    server.closeAllConnections()
+    server.close()
+  }
+})

@@ -339,15 +339,16 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/worktree-merge.ts` | Inspects a Ticket's isolated Git worktree branch and merges its commits back into the main repository branch |
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
-| `src/app/bridge-team.ts` | Persistent bridge dialogue, parallel assignments, independent review and targeted rework |
-| `src/app/federation-types.ts` | Native main-session contract, public message projection and review state |
-| `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH connector |
-| `src/app/federation-audit.ts` | Durable assignment of two native conversations, correlated reviews, decisions and bounded rework |
-| `src/app/bridge-repository.ts` | Isolated worker checkouts, candidate integration, read-only inspection and offline audit checks |
-| `src/app/teamwork-preflight.ts` | Read-only workspace discovery, handoff lookup and assignment ownership checks against Git snapshots |
-| `src/app/teamwork-replica.ts` | Incremental Teamwork history feed, legacy backfill and per-owner SQLite read replicas |
-| `src/app/teamwork-sync.ts` | Signed, bidirectional history exchange between paired devices |
-| `src/app/teamwork-control.ts` | Authenticated live conversation, per-role activity and thread actions routed to the executing node |
+| `src/app/federation-types.ts` | Cross-device, multi-runtime native session contract, capabilities, Spaces and Agent Identities |
+| `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
+| `src/app/federation-codex.ts` | Persistent JSON-RPC stdio adapter for native Codex App Server threads |
+| `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
+| `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
+| `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
+| `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |
+| `src/app/federation-spaces.ts` | Durable SQLite store for persistent Agent Identities, multi-role Collaboration Spaces, criteria, events and sync snapshots |
+| `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for cross-device federation |
+| `src/app/federation-audit.ts` | Durable 1:1 review state machine, correlated JSON verdicts, user questions and bounded rework (0–5) |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |
@@ -428,14 +429,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel-images.ts` | Validates panel image uploads, stores immutable local image references and restores images for conversation history |
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
-| `src/server/federation.ts` | Browser pairing, loopback request boundary and session coordination independent of open tabs |
-| `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores, execution sessions and Teamwork |
+| `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin coordinating local runtimes, peer routing, Spaces and reviews |
+| `src/server/federation-mcp.ts` | Built-in Streamable HTTP JSON-RPC 2.0 MCP Server exposing all 13 `rh_*` collaboration tools |
+| `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
 | `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
-| `src/client/bridge-team.tsx` | Bridge chat, model settings and assignment audit history |
-| `src/client/federation.tsx` | Native session picker, live chat, review settings and responses |
-| `src/client/federation.css` | Responsive native chat, role and audit panels |
-| `src/client/team-project-picker.tsx` | Browse the current Teamwork node’s directories and select a committed Git working tree |
+| `src/client/federation.tsx` | Unified Agent Federation workspace replacing Teamwork: Native Chats, Collaboration Spaces and Agents/Runtimes/MCP |
+| `src/client/federation.css` | Responsive styles for Native Chats, Collaboration Spaces and Runtime Capability Matrix |
 | `src/client/standalone-web.tsx` | The standalone browser entry mounting the management panel, local conversation, live workspace and debugging console |
 | `src/client/ui-slots.tsx` | First-class UI slot plugin registry (`BUILTIN_UI_VIEW_SLOTS`) and the Claw Personal Assistant window with one-way verbatim engineering handoff cards |
 | `src/client/scheduled-reviews.tsx` | Schedule, pause and resume recurring or one-time reviews |
@@ -529,12 +529,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/persona-ambient.spec.tsx` | Persona presets & prompt, sticker gallery file CRUD and marker/cooldown policy, persona learning extraction/dedupe, lunar/solar-term/weather/news ambient helpers, Assistant-only persona tools, and the 🎭 Persona/Sticker/Learning/Home-City workbench UI |
 | `tests/panel-draft.spec.ts` | Text and preference storage recovery, topic/path isolation, corrupt/unavailable storage and ordered image transactions; generic field drafts and the global input-draft safety net (save-on-type, refill-after-remount, programmatic-clear sync) |
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
-| `tests/bridge-team.spec.ts` | Bridge dispatch, version-bound independent audits, rework, recovery and role selection |
 | `tests/federation-audit.spec.ts` | Review correlation, restarts, invalidated results and rework budget |
-| `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting and reviewer controls |
+| `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |
 | `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
-| `tests/teamwork-sync.spec.ts` | Paired history backfill, pagination, reconnect, authorization and execution isolation |
-| `tests/teamwork-history-ui.spec.tsx` | Remote conversation discovery, in-place interaction, live role inspection and offline state |
+| `tests/federation-platform.spec.ts` | Cordis `dsh-federation` plugin, multi-runtime adapters (Codex/AGY/Claude/ChatGPT), 13-tool MCP Server and signed cross-device peer RPC |
 | `tests/conversations.spec.ts` | External conversation discovery, scope enforcement, pagination, formats and historical records |
 | `tests/native-gateway.spec.ts` | Rust gateway continuity, signed-build compatibility, rejected plugin profiles and cold recovery |
 | `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |

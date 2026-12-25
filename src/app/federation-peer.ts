@@ -1,0 +1,179 @@
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import {
+  sha256Hex,
+  signOperation,
+  validOperation,
+  type DeviceIdentityRecord,
+  type GroupClaim,
+  type PeerOperation,
+} from './device-group.ts'
+import type { NativeCreation, RuntimeId } from './federation-types.ts'
+import type { SpacesSyncSnapshot } from './federation-spaces.ts'
+
+const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'])
+const nativeIdSchema = z.string().min(1).max(200)
+
+export const peerCommandSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('index') }),
+  z.object({ kind: z.literal('models'), runtime: runtimeSchema.optional() }),
+  z.object({ kind: z.literal('view'), runtime: runtimeSchema, id: nativeIdSchema }),
+  z.object({
+    kind: z.literal('create'),
+    runtime: runtimeSchema,
+    options: z.object({
+      title: z.string().trim().min(1).max(250).optional(),
+      cwd: z.string().trim().min(1).max(4096).optional(),
+      provider: z.string().trim().min(1).max(250).optional(),
+      model: z.string().trim().min(1).max(250).optional(),
+      effort: z.string().trim().min(1).max(250).optional(),
+    }).strict(),
+  }),
+  z.object({
+    kind: z.literal('send'),
+    runtime: runtimeSchema,
+    id: nativeIdSchema,
+    text: z.string().trim().min(1).max(100000),
+    requestId: z.string().min(1).max(128),
+    mode: z.enum(['steer', 'queue']).default('queue'),
+  }),
+  z.object({ kind: z.literal('cancel'), runtime: runtimeSchema, id: nativeIdSchema }),
+  z.object({
+    kind: z.literal('watch'),
+    runtime: runtimeSchema,
+    ids: z.array(nativeIdSchema).max(64),
+  }),
+  z.object({ kind: z.literal('spaces_sync'), snapshot: z.unknown() }),
+])
+
+export type FederationPeerCommand = z.infer<typeof peerCommandSchema>
+type WireRequest = { prepare: string } | { command: FederationPeerCommand; nonce?: string }
+type Reply = { value: unknown } | { error: string }
+
+const DOMAIN = 'federation-peer-v1'
+const RECEIPT = 'federation-peer-receipt-v1'
+const isWrite = (cmd: FederationPeerCommand) =>
+  cmd.kind === 'create' || cmd.kind === 'send' || cmd.kind === 'cancel' || cmd.kind === 'watch'
+const digestOf = (cmd: FederationPeerCommand) => sha256Hex(JSON.stringify(cmd))
+
+export interface FederationPeerExecutor {
+  index(): Promise<unknown>
+  models(runtime?: RuntimeId): Promise<unknown>
+  view(runtime: RuntimeId, id: string): Promise<unknown>
+  create(runtime: RuntimeId, options: NativeCreation): Promise<unknown>
+  send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue'): Promise<void>
+  cancel(runtime: RuntimeId, id: string): Promise<void>
+  watch(runtime: RuntimeId, ids: string[]): Promise<void>
+  syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
+}
+
+/** Error indicating a remote Device Group peer could not be reached or did not acknowledge a signed RPC. */
+export class FederationPeerUnavailable extends Error {}
+
+/** Handles incoming ECDSA P-256 signed device-group RPCs with single-use challenge nonces for writes. */
+export class FederationPeerReceiver {
+  private challenges = new Map<string, { issuer: string; digest: string; until: number }>()
+
+  async receive(
+    identity: DeviceIdentityRecord,
+    members: GroupClaim[],
+    executor: FederationPeerExecutor,
+    envelope: Record<string, unknown>,
+  ): Promise<{ result: Reply; proof: PeerOperation } | undefined> {
+    const proof = envelope.proof as PeerOperation | undefined
+    const request = envelope.request as WireRequest | undefined
+    if (!proof || !request || !validOperation(proof, DOMAIN, [identity.deviceId, request], members.map(m => m.publicKeyB64))) {
+      return undefined
+    }
+    let result: Reply
+    try {
+      if ('prepare' in request) {
+        if (!/^[a-f0-9]{64}$/.test(request.prepare)) throw new Error('Invalid Federation operation digest')
+        for (const [k, v] of this.challenges) if (v.until < Date.now()) this.challenges.delete(k)
+        const nonce = randomUUID()
+        this.challenges.set(nonce, { issuer: proof.issuer, digest: request.prepare, until: Date.now() + 30_000 })
+        result = { value: nonce }
+      } else {
+        const command = peerCommandSchema.parse(request.command)
+        if (isWrite(command)) {
+          const nonce = request.nonce ?? ''
+          const check = this.challenges.get(nonce)
+          if (!check || check.issuer !== proof.issuer || check.until < Date.now() || check.digest !== digestOf(command)) {
+            throw new Error('Expired or mismatched Federation write challenge')
+          }
+          this.challenges.delete(nonce)
+        }
+        switch (command.kind) {
+          case 'index': result = { value: await executor.index() }; break
+          case 'models': result = { value: await executor.models(command.runtime) }; break
+          case 'view': result = { value: await executor.view(command.runtime, command.id) }; break
+          case 'create': result = { value: await executor.create(command.runtime, command.options) }; break
+          case 'send': await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode); result = { value: { ok: true } }; break
+          case 'cancel': await executor.cancel(command.runtime, command.id); result = { value: { ok: true } }; break
+          case 'watch': await executor.watch(command.runtime, command.ids); result = { value: { ok: true } }; break
+          case 'spaces_sync': result = { value: executor.syncSpaces(command.snapshot as SpacesSyncSnapshot) }; break
+        }
+      }
+    } catch (err) {
+      result = { error: err instanceof Error ? err.message : String(err) }
+    }
+    return { result, proof: signOperation(identity, proof.key, RECEIPT, result) }
+  }
+}
+
+export async function callFederationPeer<T = unknown>(
+  identity: DeviceIdentityRecord,
+  peer: GroupClaim,
+  endpoints: string[],
+  command: FederationPeerCommand,
+  signal?: AbortSignal,
+  onEndpoint?: (endpoint: string) => void,
+): Promise<T> {
+  const parsed = peerCommandSchema.parse(command)
+  const sendOnce = async (endpoint: string, request: WireRequest, cancel: AbortSignal) => {
+    const proof = signOperation(identity, randomUUID(), DOMAIN, [peer.deviceId, request])
+    const signals = [cancel, AbortSignal.timeout('nonce' in request ? 30_000 : 6_000)]
+    if (signal) signals.push(signal)
+    const response = await fetch(`${endpoint.replace(/\/+$/, '')}/orchestrator/standalone/federation/peer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      redirect: 'error',
+      body: JSON.stringify({ proof, request }),
+      signal: AbortSignal.any(signals),
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const data = await response.json() as { proof: PeerOperation; result: Reply }
+    if (data.proof?.key !== proof.key || !validOperation(data.proof, RECEIPT, data.result, [peer.publicKeyB64])) {
+      throw new Error('Invalid Federation peer response signature')
+    }
+    return { endpoint, result: data.result }
+  }
+
+  const write = isWrite(parsed)
+  const initial: WireRequest = write ? { prepare: digestOf(parsed) } : { command: parsed }
+  const probing = new AbortController()
+  const unique = [...new Set(endpoints.filter(ep => /^https?:\/\//i.test(ep)))]
+  const [first, ...rest] = unique
+  let accepted: Awaited<ReturnType<typeof sendOnce>>
+  try {
+    if (!first) throw new Error('No endpoint')
+    try { accepted = await sendOnce(first, initial, probing.signal) }
+    catch { accepted = await Promise.any(rest.map(ep => sendOnce(ep, initial, probing.signal))) }
+  } catch {
+    throw Object.assign(new FederationPeerUnavailable(`暂时无法连接设备 ${peer.deviceName}`), { notSent: true })
+  } finally {
+    probing.abort()
+  }
+  onEndpoint?.(accepted.endpoint)
+  if ('error' in accepted.result) throw new Error(accepted.result.error)
+  if (!write) return accepted.result.value as T
+  const nonce = z.uuid().parse(accepted.result.value)
+  let reply: Reply
+  try {
+    reply = (await sendOnce(accepted.endpoint, { command: parsed, nonce }, AbortSignal.timeout(30_000))).result
+  } catch {
+    throw new FederationPeerUnavailable(`尚未收到设备 ${peer.deviceName} 的投递回执，请先核对状态`)
+  }
+  if ('error' in reply) throw new Error(reply.error)
+  return reply.value as T
+}

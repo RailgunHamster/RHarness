@@ -1,7 +1,6 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { KV } from '../src/kv.ts'
 import { startStandaloneServer } from '../src/server/standalone.ts'
@@ -149,39 +148,4 @@ it('keeps read scopes on search, pagination and direct links, even when a client
   const eng = await (await request(base + '?limit=1', token('engineering-example'))).json()
   expect(eng.next).toBeTruthy()
   expect((await request(eng.next)).status).toBe(401)
-})
-
-it('reads durable workgroup conversations, reports and audit decisions without initiating recovery', async () => {
-  await get(base)
-  const db = new DatabaseSync(join(dir, 'bridge-teams.sqlite'))
-  const state = JSON.stringify({
-    id: 'old-team',
-    title: 'Audit',
-    root: '/project',
-    paused: false,
-    pending: [{ text: 'private payload' }],
-    jobs: [{ id: 'job', title: 'Build', stage: 'working' }],
-  })
-  try {
-    db.exec(
-      'CREATE TABLE teams(id TEXT PRIMARY KEY,state TEXT); CREATE TABLE events(seq INTEGER PRIMARY KEY,team TEXT,at TEXT,role TEXT,kind TEXT,job TEXT,text TEXT)',
-    )
-    db.prepare('INSERT INTO teams VALUES(?,?)').run('old-team', state)
-    const add = db.prepare('INSERT INTO events(team,at,role,kind,job,text) VALUES(?,?,?,?,?,?)')
-    add.run('old-team', date, 'user', 'message', '', 'start')
-    add.run('old-team', date, 'bridge', 'input', '', 'private payload')
-    add.run('old-team', date, 'worker', 'report', 'job', 'Ready')
-    add.run('old-team', date, 'auditor', 'accept', 'job', 'Verified')
-    const [item] = (await get(base + '?source=teamwork')).conversations
-    const a = await get(item.href + '?limit=1')
-    const b = await get(a.next)
-    const c = await get(b.next)
-    expect([a, b, c].map((p) => p.messages[0].text)).toEqual(['start', 'Ready', 'Verified'])
-    expect(c.next).toBeNull()
-    expect(c.jobs).toEqual([{ id: 'job', title: 'Build', stage: 'working' }])
-    expect((await get(item.href + '?q=ready&order=desc')).messages[0]).toMatchObject({ jobId: 'job', actor: 'worker' })
-    expect(db.prepare('SELECT state FROM teams').get()?.state).toBe(state)
-  } finally {
-    db.close()
-  }
 })

@@ -12,12 +12,7 @@ import { homedir, hostname } from 'node:os'
 import { basename, extname, join, relative, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
-import { BridgeTeams } from '../app/bridge-team.ts'
-import { DshConnector } from '../app/federation-dsh.ts'
-import { Federation, NativeBrowserSessions, nativeOperator } from './federation.ts'
-import { browseProjectDirectories } from '../app/bridge-repository.ts'
-import { exchangeTeamHistory, receiveTeamHistory } from '../app/teamwork-sync.ts'
-import { requestTeamOwner, TeamOwnerControl, TeamOwnerUnavailable } from '../app/teamwork-control.ts'
+import { Federation, federationPlugin } from './federation.ts'
 import { z } from 'zod'
 import { createStandaloneHost, type RegisteredToolSpec } from '../app/standalone-host.ts'
 import { queuedStickerId } from '../app/session-events.ts'
@@ -545,21 +540,13 @@ export function recoverStaleStateLock(stateDir: string): boolean {
   return false
 }
 
-const bridgeInput = z.object({ id:z.uuid(), text:z.string().trim().min(1) })
 export async function startStandaloneServer(options: StandaloneServerOptions = {}) {
   const port = options.port ?? (Number(process.env.DSH_SUPERAGENT_PORT ?? process.env.PORT ?? 4318) || 4318)
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
   const repoDir = resolve(options.repoDir ?? process.cwd())
   const liveAgents = options.liveAgents ?? true
-  let federation: Federation | undefined
-  const dshConnector = new DshConnector()
-  const nativeBrowsers = new NativeBrowserSessions(dshConnector)
-  let bridgeTeams: BridgeTeams | undefined
-  const teams = () => bridgeTeams ??= new BridgeTeams(stateDir, async req => {
-    if (options.driver) return options.driver(req)
-    if (!liveAgents) throw new Error('工作组需要可调用的模型')
-    return (await import('../app/local-drivers.ts')).runNativeModelTurn(req)
-  }, () => host.getCatalog(), () => Math.min(2, runtime.store.settings().executor.maxWorkers))
+  let federationFork: { dispose(): void } | undefined
+  const getFederation = () => (host.ctx as unknown as { get(key: string): Federation | undefined }).get('federation')
   const pullUrl = options.pullHub?.url ?? (liveAgents ? process.env.RHARNESS_PULL_HUB : undefined)
   let outboundStatus: 'connecting' | 'idle' | 'working' | 'retrying' = 'connecting'
   const outbound = pullUrl ? pullConfig(pullUrl, options.pullHub?.hubId ?? process.env.RHARNESS_PULL_HUB_ID ?? '') : undefined
@@ -1106,17 +1093,16 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     return [identity.publicKeyB64, ...(packet ? verifyAndExtractGroupMembers(packet).map(member => member.publicKeyB64) : [])]
   }
 
-  const teamMembers = () => {
+  const pairedGroupMembers = () => {
     const packet = runtime.store.get(KV.deviceGroup.packet)
     if (!packet) return []
     const self = runtime.store.get(KV.deviceGroup.identity)?.deviceId
     return verifyAndExtractGroupMembers(packet).filter(m => m.deviceId !== self)
   }
-  const teamEndpoints = (m: ReturnType<typeof teamMembers>[number]) =>
+  const peerEndpoints = (m: ReturnType<typeof pairedGroupMembers>[number]) =>
     [...new Set([...(m.endpoints.filter(ep => {
       try { return m.tailscaleIps?.includes(new URL(ep).hostname) } catch { return false }
     })), ...m.endpoints])].filter(ep => /^https?:\/\//i.test(ep))
-  const workingTeamEndpoints = new Map<string, string>()
   let eventStore: AssistantEvents | undefined
   const events = () => eventStore ??= new AssistantEvents(join(stateDir, 'assistant-events.sqlite'), {
     maxSnapshotsPerNode: () => getBackupCfg().storageSnapshots.maxPerNode,
@@ -1146,7 +1132,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
   const storage = new StorageService({ db: events, identity: storageIdentity, enabled: () => isPluginEnabled('dsh-storage-health'),
     additionalEvents: () => centralizedDiscovery() ? [] : discoveryNotices(true),
-    peers: () => teamMembers().map(m => ({ id:m.deviceId, name:m.deviceName, key:m.publicKeyB64, endpoints:teamEndpoints(m) })),
+    peers: () => pairedGroupMembers().map(m => ({ id:m.deviceId, name:m.deviceName, key:m.publicKeyB64, endpoints:peerEndpoints(m) })),
     once: (key,digest,run) => workspaceRecords().performOnce(key,digest,run),
     canDeliver: () => !!loadStandaloneFeishuCredentials()?.dmChatId,
     deliver: async (event: AssistantEvent) => {
@@ -1158,11 +1144,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const connectivity = new NodeConnectivity(
     () => runtime.store.get(KV.deviceGroup.identity) ?? getDeviceIdentity(),
     () => {
-      const paired = teamMembers()
+      const paired = pairedGroupMembers()
       const slugs = new Set(paired.map(m => m.deviceName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-') || m.deviceId.slice(0, 8)))
       const manual = (runtime.store.get(KV.nodes.registry) ?? []).filter(n => n.id !== 'local' && !slugs.has(n.id))
       return [
-        ...paired.map(m => ({ id: m.deviceId, name: m.deviceName, key: m.publicKeyB64, endpoints: diagnosticEndpoints(teamEndpoints(m)) })),
+        ...paired.map(m => ({ id: m.deviceId, name: m.deviceName, key: m.publicKeyB64, endpoints: diagnosticEndpoints(peerEndpoints(m)) })),
         ...manual.map(n => ({ id: 'manual:' + n.id, name: n.name, endpoints: diagnosticEndpoints([n.url, ...(n.endpoints ?? [])]) })),
       ]
     },
@@ -1171,31 +1157,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       return { queued: pools.reduce((sum, p) => sum + p.queued, 0), cooldownMs: Math.max(0, ...pools.map(p => p.cooldownMs)) }
     },
   )
-  const teamControl = new TeamOwnerControl()
-  const teamOrigins = () => teamMembers().map(m => ({ deviceId: m.deviceId, name: m.deviceName,
-    url: workingTeamEndpoints.get(m.deviceId) ?? teamEndpoints(m)[0] }))
-  const teamSyncStop = new AbortController()
-  const teamSyncJobs = new Map<string, Promise<void>>()
-  const syncTeamwork = () => {
-    if (teamSyncStop.signal.aborted) return
-    for (const peer of teamMembers()) {
-      if (teamSyncJobs.has(peer.deviceId)) continue
-      const sync = async () => {
-        const endpoints = teamEndpoints(peer)
-        const working = workingTeamEndpoints.get(peer.deviceId)
-        if (working && endpoints.includes(working)) endpoints.unshift(working)
-        for (const endpoint of new Set(endpoints)) {
-          if (teamSyncStop.signal.aborted) return
-          try {
-            await exchangeTeamHistory(getDeviceIdentity(), peer, teams().replica, endpoint, teamSyncStop.signal)
-            workingTeamEndpoints.set(peer.deviceId, endpoint)
-            return
-          } catch { /* Retry the other signed addresses, then the next scheduled round. */ }
-        }
-      }
-      teamSyncJobs.set(peer.deviceId, sync().finally(() => teamSyncJobs.delete(peer.deviceId)))
-    }
-  }
 
   const syncStickers = () => {
     if (stickerJob || stickerStop.signal.aborted || !runtime || isLocalDataCenter() || !isPluginEnabled('dsh-assistant-persona')) return stickerJob
@@ -1532,7 +1493,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const conversationHistory = new ConversationHistory(native)
   const discovery = new DiscoveryRouter({
     identity: storageIdentity, packet: () => runtime.store.get(KV.deviceGroup.packet),
-    save: packet => runtime.store.set(KV.deviceGroup.packet, packet), endpoints:teamEndpoints,
+    save: packet => runtime.store.set(KV.deviceGroup.packet, packet), endpoints: peerEndpoints,
     invoke: async (method,body,remote) => {
       if (method === 'discovery.notices') return discoveryNotices(remote)
       // A paired gateway can maintain subscriptions, but cannot browse or select files on the owner.
@@ -2698,7 +2659,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   const isNodeBusyForUpdate = (): { busy: boolean; reasons: string[] } => {
     const reasons: string[] = []
-    if (bridgeTeams?.busy) reasons.push('工作组正在执行')
     if (summarizeSessionLiveRun(ASSISTANT_SESSION_ID)) reasons.push('个人助理正在回复')
     if (pendingFeishuDmQueue.length > 0) reasons.push('飞书流式卡片正在输出')
     if (runtime && summarizeSessionLiveRun(runtime.masterId)) reasons.push('Eval 正在评估')
@@ -3194,7 +3154,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse) => {
-    const localNative = nativeOperator(req,actualPort)
     const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0]!.trim() : undefined
     const rawHost = forwardedHost || req.headers.host
     const localOperator = !forwardedHost && !req.headers['x-forwarded-for'] &&
@@ -3239,22 +3198,57 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     // 2. Standalone extensions (`/orchestrator/standalone/...`)
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
-      if (sub.startsWith('federation/')) {
-        if (!localNative) {sendJson(res,403,{error:'仅允许从本机同源 RHarness 访问原生会话'}); return}
-        if (!federation) {sendJson(res,503,{error:'原生会话服务未运行'}); return}
+      if (sub === 'mcp' && req.method === 'POST') {
+        const fed = getFederation()
+        if (!fed || !isPluginEnabled('dsh-federation')) { sendJson(res, 503, { error: 'RHarness MCP 服务未启用' }); return }
         try {
-          const data = req.method === 'POST' ? await readJsonBody(req,512 * 1024) : Object.fromEntries(url.searchParams)
-          const op = sub.slice('federation/'.length)
-          const response = await nativeBrowsers.admit(req,res,op,data)
-          sendJson(res,200,response ?? await federation.call(req.method ?? '',op,data))
+          const body = await readJsonBody(req, 1024 * 1024)
+          await fed.mcp.serveHttp(req, res, body)
         } catch (e) {
-          sendJson(res,400,{error:e instanceof z.ZodError ? '会话请求格式不正确' : e instanceof Error ? e.message : '会话操作失败'})
+          sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: e instanceof Error ? e.message : 'Invalid JSON' } })
+        }
+        return
+      }
+      if (sub === 'federation/peer' && req.method === 'POST') {
+        const fed = getFederation()
+        if (!fed) { sendJson(res, 503, { error: '原生协作服务未运行' }); return }
+        try {
+          const envelope = await readJsonBody(req, 16 * 1024 * 1024)
+          const reply = await fed.receivePeer(envelope)
+          sendJson(res, reply ? 200 : 403, reply ?? { error: '需要已配对设备组的签名凭证' })
+        } catch (e) {
+          sendJson(res, 400, { error: e instanceof Error ? e.message : '跨节点请求失败' })
+        }
+        return
+      }
+      if (sub.startsWith('federation/')) {
+        if (!sameOrigin(req, actualPort)) { sendJson(res, 403, { error: '仅允许从同源 RHarness 面板访问协作空间' }); return }
+        if (!isPluginEnabled('dsh-federation')) { sendJson(res, 404, { error: '协作空间插件已停用，请在插件中心启用' }); return }
+        const fed = getFederation()
+        if (!fed) { sendJson(res, 503, { error: '原生协作服务未运行' }); return }
+        try {
+          const data = req.method === 'POST' ? await readJsonBody(req, 512 * 1024) : Object.fromEntries(url.searchParams)
+          const op = sub.slice('federation/'.length)
+          if (req.method === 'POST' && op === 'pair') {
+            const { code } = z.object({ code: z.string().trim().toLowerCase().regex(/^[0-9a-f]{16}$/) }).strict().parse(data)
+            const ok = fed.registry ? (await fed.registry.dsh.redeem(code)).ok : false
+            if (!ok) throw new Error('配对码无效或已过期，请重新获取')
+            sendJson(res, 200, { ok: true })
+            return
+          }
+          if (req.method === 'POST' && op === 'unpair') {
+            sendJson(res, 200, { ok: true })
+            return
+          }
+          sendJson(res, 200, await fed.call(req.method ?? '', op, data))
+        } catch (e) {
+          sendJson(res, 400, { error: e instanceof z.ZodError ? '会话请求格式不正确' : e instanceof Error ? e.message : '会话操作失败' })
         }
         return
       }
       const isLanWorkerCall =
-        sub === 'network/peer' || sub === 'storage/peer' || sub === 'discovery/peer' ||
-        sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'bridge/replica' || sub === 'bridge/control' ||
+        sub === 'network/peer' || sub === 'storage/peer' || sub === 'discovery/peer' || sub === 'mcp' ||
+        sub === 'worker-node/execute' || sub === 'worker-node/pull' || sub === 'assistant/sticker-replica' || sub === 'federation/peer' ||
         sub === 'personal-skills/execute' ||
         sub === 'browser/status' ||
         sub === 'clawfeed/ingest' ||
@@ -3309,96 +3303,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         if (sub === 'conversations' || sub.startsWith('conversations/')) {
           await conversationHistory.serve(req, res, url, localOperator)
           return
-        }
-        if (sub === 'bridge/directories' && req.method === 'GET') {
-          const page = await browseProjectDirectories(repoDir, url.searchParams.get('path'), url.searchParams.get('locations') === '1')
-          sendJson(res, 200, { ...page, node: runtime.store.get(KV.deviceGroup.identity)?.deviceName ?? hostname() }); return
-        }
-        if (sub === 'bridge/replica' && req.method === 'POST') {
-          const envelope = await readJsonBody(req, 32 * 1024 * 1024)
-          const result = receiveTeamHistory(getDeviceIdentity(), teamMembers(), () => teams().replica, envelope)
-          if (!result) { sendJson(res, 403, { error: 'A paired Teamwork signature is required' }); return }
-          sendJson(res, 200, result); return
-        }
-        if (sub === 'bridge/control' && req.method === 'POST') {
-          const result = await teamControl.receive(getDeviceIdentity(), teamMembers(), teams, await readJsonBody(req, 132 * 1024))
-          if (!result) { sendJson(res, 403, { error: 'A paired Teamwork signature is required' }); return }
-          sendJson(res, 200, result); return
-        }
-        if (sub === 'bridge' && req.method === 'GET') {
-          const service = teams()
-          sendJson(res, 200, { threads: [...service.list(), ...service.replica.list(teamOrigins())], models: service.models }); return
-        }
-        const replicaRoute = /^bridge\/replicas\/([a-f\d]{64})\/([\da-f-]{36})(?:\/(activity|messages|pause|resume|jobs\/([\da-f-]{36})\/repository))?$/.exec(sub)
-        if (replicaRoute) {
-          const [, owner, id, action, job] = replicaRoute
-          const peer = teamMembers().find(m => m.deviceId === owner)
-          if (!peer || !id) { sendJson(res, 404, { error: '工作组节点不存在' }); return }
-          const endpoints = teamEndpoints(peer)
-          const working = workingTeamEndpoints.get(peer.deviceId)
-          if (working && endpoints.includes(working)) endpoints.unshift(working)
-          const origin = { deviceId: peer.deviceId, name: peer.deviceName }
-          const after = z.coerce.number().int().nonnegative().parse(url.searchParams.get('after') ?? 0)
-          let command: Parameters<typeof requestTeamOwner>[4]
-          if (req.method === 'GET' && !action && !url.searchParams.has('log')) command = { kind: 'detail', after }
-          else if (req.method === 'GET' && action === 'activity') command = { kind: 'activity',
-            role: z.enum(['bridge','worker','auditor']).parse(url.searchParams.get('role')), job: url.searchParams.get('job') || undefined,
-            before: z.coerce.number().int().positive().optional().parse(url.searchParams.get('before') ?? undefined) }
-          else if (req.method === 'POST' && action === 'messages') command = { kind: 'message', ...bridgeInput.parse(await readJsonBody(req)) }
-          else if (req.method === 'POST' && (action === 'pause' || action === 'resume')) command = { kind: action }
-          else if (req.method === 'PATCH' && !action) command = { kind: 'rename', title: z.string().parse((await readJsonBody(req)).title) }
-          else if (req.method === 'PATCH' && job) command = { kind: 'repository', job, repository: z.string().parse((await readJsonBody(req)).repository) }
-          else { sendJson(res, 404, { error: 'Unknown Teamwork operation' }); return }
-          try {
-            const result = await requestTeamOwner(getDeviceIdentity(), peer, endpoints, id, command, teamSyncStop.signal,
-              endpoint => workingTeamEndpoints.set(peer.deviceId, endpoint))
-            sendJson(res, 200, command.kind === 'detail' ? { ...result as object, origin, live: true } : result)
-          } catch (e) {
-            if (!(e instanceof TeamOwnerUnavailable)) throw e
-            const copy = command.kind === 'detail' && teams().replica.read(peer.deviceId, id, after)
-            if (copy) sendJson(res, 200, { ...copy, origin, live: false })
-            else sendJson(res, 503, { error: e.message })
-          }
-          return
-        }
-        if (sub === 'bridge/models' && req.method === 'PUT') {
-          sendJson(res, 200, await teams().configure(await readJsonBody(req))); return
-        }
-        if (sub === 'bridge' && req.method === 'POST') {
-          const b = bridgeInput.extend({ path: z.string().trim().min(1) }).parse(await readJsonBody(req))
-          const t=await teams().create(b.path,b.text,b.id)
-          sendJson(res, 201, teams().view(t.id)); return
-        }
-        const jobRepositoryRoute = /^bridge\/([\da-f-]{36})\/jobs\/([\da-f-]{36})\/repository$/.exec(sub)
-        if (jobRepositoryRoute && req.method === 'PATCH') {
-          const { repository } = z.object({repository: z.string().trim().min(1)}).parse(await readJsonBody(req))
-          await teams().retarget(jobRepositoryRoute[1]!, jobRepositoryRoute[2]!, repository)
-          sendJson(res, 200, teams().view(jobRepositoryRoute[1]!)); return
-        }
-        const teamRoute = /^bridge\/([\da-f-]{36})(?:\/(messages|pause|resume|activity))?$/.exec(sub)
-        if (teamRoute) {
-          const id = teamRoute[1]!, action = teamRoute[2]
-          if (!action && req.method === 'PATCH') {
-            const { title } = z.object({ title: z.string() }).parse(await readJsonBody(req))
-            sendJson(res, 200, teams().rename(id, title)); return
-          }
-          if (req.method === 'GET' && action === 'activity') {
-            const role = z.enum(['bridge','worker','auditor']).parse(url.searchParams.get('role'))
-            const before = z.coerce.number().int().positive().optional().parse(url.searchParams.get('before') ?? undefined)
-            sendJson(res, 200, teams().activity(id, role, url.searchParams.get('job') || undefined, before)); return
-          }
-          if (req.method === 'GET' && !action) {
-            const after = Number(url.searchParams.get('after') ?? 0)
-            sendJson(res, 200, { thread:teams().view(id), events:teams().events(id, Number.isSafeInteger(after) ? after : 0, url.searchParams.get('log') ?? undefined) }); return
-          }
-          if (req.method === 'POST' && action && action !== 'activity') {
-            if (action === 'messages') {
-              const b = bridgeInput.parse(await readJsonBody(req))
-              teams().message(id,b.text,b.id)
-            } else if (action === 'pause') teams().pause(id)
-            else teams().resume(id)
-            sendJson(res, 200, {id}); return
-          }
         }
 
         if (req.method === 'POST' && ['device-group/create','device-group/invite','device-group/join','device-group/retag'].includes(sub) && !localOperator) {
@@ -7672,12 +7576,19 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const pollStop = new AbortController()
-  if (liveAgents) federation = new Federation(stateDir, dshConnector)
-  const teamSyncTimer = liveAgents ? setInterval(syncTeamwork, 8000) : undefined
+  if (liveAgents) {
+    federationFork = host.ctx.plugin(federationPlugin, {
+      stateDir,
+      peers: {
+        identity: getDeviceIdentity,
+        members: pairedGroupMembers,
+        endpoints: peerEndpoints,
+        baseUrl: () => `http://127.0.0.1:${actualPort}`,
+      },
+    })
+  }
   const eventTimer = liveAgents ? setInterval(() => void storage.tick(),60_000) : undefined
   eventTimer?.unref()
-  teamSyncTimer?.unref()
-  if (liveAgents) syncTeamwork()
   const poll = outbound && createWorkerPoll(outbound, getDeviceIdentity, trustedPeers, receipts, runRemote)
   const pollLoop = poll && (async () => {
     let interval = 0
@@ -7705,20 +7616,18 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     config: layeredConfig,
     host,
     stop: async () => {
-      await federation?.close()
+      const fed = getFederation()
+      federationFork?.dispose()
+      await fed?.close()
       clearInterval(scheduleTimer)
       clearInterval(backupCheckTimer)
       clearTimeout(backupStartupTimer)
       layeredConfig.close()
       await discoveryTick
       await native.stop()
-      clearInterval(teamSyncTimer)
       clearInterval(eventTimer)
       await storage.close()
-      teamSyncStop.abort()
       connectivity.close()
-      await Promise.allSettled(teamSyncJobs.values())
-      await bridgeTeams?.close()
       pollStop.abort()
       await pollLoop
       clearInterval(stickerInterval)

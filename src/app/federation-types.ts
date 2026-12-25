@@ -1,12 +1,49 @@
 /** A runtime owns its conversations. RHarness connects only their public, top-level surface. */
+
+export type RuntimeId = 'dsh' | 'codex' | 'antigravity' | 'claude' | 'chatgpt'
+export type AgentRole = 'executor' | 'auditor' | 'designer' | 'advisor' | 'coordinator' | 'assistant'
+
+export interface RuntimeCapabilities {
+  list: boolean
+  history: boolean
+  streaming: boolean
+  send: boolean
+  steer: boolean
+  queue: boolean
+  cancel: boolean
+  create: boolean
+  nativeOpen: boolean
+  concurrentControl: boolean
+}
+
+export interface RuntimeStatus {
+  runtime: RuntimeId
+  label: string
+  deviceId: string
+  deviceName: string
+  available: boolean
+  detail?: string
+  url?: string
+  capabilities: RuntimeCapabilities
+  sessionCount: number
+}
+
 export interface NativeSession {
   id: string
+  nativeSessionId?: string
+  runtime?: RuntimeId
+  deviceId?: string
+  deviceName?: string
   title: string
   cwd?: string
   running: boolean
   model?: string
   url?: string
+  nativeHint?: string
+  updatedAt?: number
+  capabilities?: RuntimeCapabilities
 }
+
 export interface NativeMessage {
   seq: number
   role: 'user' | 'assistant'
@@ -16,6 +53,7 @@ export interface NativeMessage {
   requestId?: string
   final?: boolean
 }
+
 export interface NativeView extends NativeSession {
   messages: NativeMessage[]
   cursor: number
@@ -25,6 +63,7 @@ export interface NativeView extends NativeSession {
   lastEnd?: string
   hasMore?: boolean
 }
+
 export interface AuditConfig {
   executor: string
   auditor: string
@@ -32,26 +71,200 @@ export interface AuditConfig {
   auto: boolean
   maxReworks: number
 }
+
 export interface AuditState extends AuditConfig {
   phase: 'waiting' | 'reviewing' | 'reworking' | 'asked' | 'approved' | 'paused' | 'error'
   round: number
   question?: string
   log: { at: number; text: string }[]
 }
+
+export interface AgentIdentity {
+  id: string
+  name: string
+  role: AgentRole
+  deviceId: string
+  deviceName: string
+  runtime: RuntimeId
+  nativeSessionId: string
+  sessionRef: string
+  model?: string
+  cwd?: string
+  nativeUrl?: string
+  notes?: string
+  capabilities?: RuntimeCapabilities
+  createdAt: number
+  updatedAt: number
+}
+
+export interface SpaceCriterion {
+  id: string
+  text: string
+  status: 'pending' | 'met' | 'waived'
+  source: string
+  updatedAt: number
+}
+
+export interface SpaceParticipant {
+  sessionRef: string
+  deviceId: string
+  deviceName: string
+  runtime: RuntimeId
+  nativeSessionId: string
+  agentId?: string
+  name: string
+  role: AgentRole
+  model?: string
+  nativeUrl?: string
+}
+
+export interface SpaceRules {
+  autoReview: boolean
+  maxReworks: number
+  syncRequirements: boolean
+  askOnConflict: boolean
+}
+
+export type SpaceEventKind =
+  | 'created'
+  | 'role_joined'
+  | 'role_removed'
+  | 'criteria_updated'
+  | 'delivery_submitted'
+  | 'review_started'
+  | 'rework_requested'
+  | 'question_asked'
+  | 'user_answered'
+  | 'approved'
+  | 'message_relayed'
+  | 'help_requested'
+  | 'status_changed'
+  | 'error'
+
+export interface SpaceEvent {
+  id: string
+  at: number
+  kind: SpaceEventKind
+  actor: string
+  role?: AgentRole | 'user' | 'system'
+  sourceSessionRef?: string
+  sourceRuntime?: RuntimeId
+  text: string
+}
+
+export interface CollaborationSpace {
+  id: string
+  name: string
+  goal: string
+  cwd?: string
+  participants: SpaceParticipant[]
+  criteria: SpaceCriterion[]
+  rules: SpaceRules
+  phase: AuditState['phase']
+  round: number
+  question?: string
+  createdAt: number
+  updatedAt: number
+  events: SpaceEvent[]
+}
+
+export interface ChatGptAgentSummary {
+  id: string
+  name: string
+  workspaceAgentId: string
+  conversationKey: string
+  conversationUrl?: string
+  notes?: string
+}
+
+export interface NativeModel {
+  provider: string
+  id: string
+  name: string
+  efforts: string[]
+  runtime?: RuntimeId
+  deviceId?: string
+}
+
+export interface NativeCreation {
+  cwd?: string
+  title?: string
+  provider?: string
+  model?: string
+  effort?: string
+  runtime?: RuntimeId
+  deviceId?: string
+}
+
+export interface NativeDeviceInfo {
+  deviceId: string
+  deviceName: string
+  online: boolean
+  local: boolean
+}
+
 export interface NativeIndex {
   url: string
   pairing?: boolean
+  localDeviceId?: string
+  localDeviceName?: string
+  devices?: NativeDeviceInfo[]
+  runtimes?: RuntimeStatus[]
   sessions: NativeSession[]
   bindings: AuditState[]
+  spaces?: CollaborationSpace[]
+  agents?: AgentIdentity[]
+  mcp?: { url: string; tokenPreview: string; enabled: boolean }
+  chatgpt?: { configured: boolean; agents: ChatGptAgentSummary[] }
 }
-export interface NativeModel { provider: string; id: string; name: string; efforts: string[] }
-export interface NativeCreation { cwd?: string; title?: string; provider?: string; model?: string; effort?: string }
+
 export interface SessionConnector {
   index(): Promise<Omit<NativeIndex, 'bindings'>>
-  models(): Promise<{models: NativeModel[]}>
+  models(): Promise<{ models: NativeModel[] }>
   view(id: string): Promise<NativeView>
-  create(options: NativeCreation): Promise<{id: string}>
+  create(options: NativeCreation): Promise<{ id: string }>
   send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue'): Promise<void>
   cancel(id: string): Promise<void>
   watch(executors: string[]): Promise<void>
+  close?(): Promise<void> | void
+}
+
+export interface NativeRuntimeAdapter extends SessionConnector {
+  readonly runtime: RuntimeId
+  readonly label: string
+  readonly capabilities: RuntimeCapabilities
+  probe?(): Promise<{ available: boolean; detail?: string; url?: string }>
+}
+
+const VALID_RUNTIMES = new Set<string>(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'])
+
+export function isRuntimeId(value: string): value is RuntimeId {
+  return VALID_RUNTIMES.has(value)
+}
+
+export function encodeSessionRef(deviceId: string, runtime: RuntimeId, nativeSessionId: string): string {
+  return `${deviceId}:${runtime}:${nativeSessionId}`
+}
+
+export function decodeSessionRef(
+  ref: string,
+  defaultDeviceId?: string,
+  defaultRuntime: RuntimeId = 'dsh',
+): { deviceId: string; runtime: RuntimeId; nativeSessionId: string } | undefined {
+  const first = ref.indexOf(':')
+  if (first > 0) {
+    const second = ref.indexOf(':', first + 1)
+    if (second > first + 1) {
+      const deviceId = ref.slice(0, first)
+      const runtime = ref.slice(first + 1, second)
+      const nativeSessionId = ref.slice(second + 1)
+      if (deviceId && isRuntimeId(runtime) && nativeSessionId) {
+        return { deviceId, runtime, nativeSessionId }
+      }
+    }
+  }
+  if (defaultDeviceId && ref.trim()) {
+    return { deviceId: defaultDeviceId, runtime: defaultRuntime, nativeSessionId: ref.trim() }
+  }
+  return undefined
 }

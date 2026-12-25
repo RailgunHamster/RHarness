@@ -88,7 +88,7 @@ internal sealed class DiscoveryInputs(string dir, NodeStore store)
     {
         cancel.ThrowIfCancellationRequested();
         var parts = id.Split(':', 2);
-        if (parts.Length != 2 || parts[0] is not ("session" or "panel" or "teamwork")) throw new InvalidDataException("Unknown conversation");
+        if (parts.Length != 2 || parts[0] is not ("session" or "panel")) throw new InvalidDataException("Unknown conversation");
         var result = catalog.Read(parts[0], parts[1], null, 120, true, "") ?? throw new FileNotFoundException();
         var human = new List<SourceText>();
         foreach (var row in result.Messages)
@@ -106,7 +106,7 @@ internal sealed class DiscoveryInputs(string dir, NodeStore store)
         try
         {
             var since = DateTimeOffset.UtcNow.AddDays(-30);
-            var items = catalog.List(["panel","session","teamwork"], cancel)
+            var items = catalog.List(["panel","session"], cancel)
                 .Where(r => (bool?)r["unreadable"] != true && DateTimeOffset.TryParse(r.S("updatedAt"),out var at) && at >= since)
                 .OrderByDescending(r => r.S("updatedAt"),StringComparer.Ordinal).Take(251).ToList();
             Limited |= items.Count > 250;

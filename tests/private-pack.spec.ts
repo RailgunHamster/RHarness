@@ -86,12 +86,12 @@ describe('clean-room public deployment & external private pack isolation', () =>
 
     const visibleSlots = getEnabledUIViewSlots(plugins).map(s => s.id)
     expect(visibleSlots).not.toContain('rhtoolkit')
-    expect(visibleSlots).toEqual(['assistant', 'federation', 'workbench', 'bridge-team', 'memory-library', 'persona-ambient', 'plugin-center', 'live-inspector', 'pipeline', 'management'])
+    expect(visibleSlots).toEqual(['assistant', 'federation', 'workbench', 'memory-library', 'persona-ambient', 'plugin-center', 'live-inspector', 'pipeline', 'management'])
 
     // Views registering the same tab-bar name collapse into ONE top-level tab with members ordered inside.
     // In clean-room mode the SiYuan slot is unregistered, so the knowledge bar keeps memory + persona members.
     const cleanBars = groupUIViewSlotsIntoTabBars(getEnabledUIViewSlots(plugins))
-    expect(cleanBars.map(b => b.id)).toEqual(['assistant', 'federation', 'workbench', 'bridge-team', 'knowledge', 'plugin-center', 'live-inspector', 'pipeline', 'management'])
+    expect(cleanBars.map(b => b.id)).toEqual(['assistant', 'federation', 'workbench', 'knowledge', 'plugin-center', 'live-inspector', 'pipeline', 'management'])
     expect(cleanBars.find(b => b.id === 'knowledge')?.members.map(m => m.id)).toEqual(['memory-library', 'persona-ambient'])
     const fullBars = groupUIViewSlotsIntoTabBars(getEnabledUIViewSlots([
       ...plugins,
