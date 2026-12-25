@@ -57,6 +57,7 @@
  "test": "node scripts/build-managed.mjs && vitest run --test-timeout=15000",
  "check": "pnpm typecheck && pnpm test && pnpm build",
  "native:check": "pnpm build && python scripts/native-runtime.py check",
+ "native:core:test": "dotnet test native/tests/core/RHarness.Core.Tests.csproj --nologo",
  "native:start": "python scripts/native-runtime.py serve",
  "native:pack": "python scripts/native-runtime.py pack",
  "release": "pnpm check && node scripts/build-managed.mjs --install --cluster && node lib/standalone.js --publish-update",
