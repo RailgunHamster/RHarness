@@ -163,7 +163,7 @@ public static class PackagePaths
     {
         if (_cached is not null) return _cached;
         var directory = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        for (var depth = 0; depth < 6; depth++)
+        for (var depth = 0; depth < 12; depth++)
         {
             var manifest = Path.Combine(directory, "package.json");
             if (File.Exists(manifest))
