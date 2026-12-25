@@ -232,6 +232,42 @@ function CreateSpaceModal({ index, zh, close, created }: { index: NativeIndex; z
   </Modal>
 }
 
+function nativeSessionIdOf(s: { id: string; nativeSessionId?: string }): string {
+  if (s.nativeSessionId) return s.nativeSessionId
+  const first = s.id.indexOf(':')
+  if (first > 0) {
+    const second = s.id.indexOf(':', first + 1)
+    if (second > first + 1) return s.id.slice(second + 1)
+  }
+  return s.id
+}
+
+function sessionCtxAttrs(
+  s: { id: string; nativeSessionId?: string; runtime?: RuntimeId; url?: string; cwd?: string },
+  fallbackUrl?: string,
+) {
+  const nativeId = nativeSessionIdOf(s)
+  const rt = s.runtime ?? 'dsh'
+  const deepLink = s.url || (rt === 'codex' ? `codex://threads/${nativeId}` : rt === 'dsh' && fallbackUrl ? `${fallbackUrl}/#rh-session=${encodeURIComponent(nativeId)}` : '')
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+  const rharnessLink = origin ? `${origin}/#federation?session=${encodeURIComponent(s.id)}` : ''
+  return {
+    'data-ctx-session-ref': s.id,
+    'data-ctx-native-id': nativeId,
+    'data-ctx-runtime': RUNTIME_LABELS[rt],
+    ...(deepLink ? { 'data-ctx-deep-link': deepLink } : {}),
+    ...(rharnessLink ? { 'data-ctx-rharness-link': rharnessLink } : {}),
+    ...(s.cwd ? { 'data-ctx-cwd': s.cwd } : {}),
+  }
+}
+
+function parseSessionFromHash(): string {
+  if (typeof window === 'undefined') return ''
+  const match = /^#federation\?(.*)$/i.exec(window.location.hash)
+  if (!match) return ''
+  return new URLSearchParams(match[1]).get('session')?.trim() ?? ''
+}
+
 function History({ view, lang }: { view: NativeView; lang: Lang }) {
   const zh = lang === 'zh', feed = useRef<HTMLDivElement>(null)
   const [follow, setFollow] = useState(true)
@@ -246,13 +282,13 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
       {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
       {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
         {zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.'}</div>}
-      {view.messages.map(m => <article key={m.seq} data-role={m.role}>
+      {view.messages.map(m => <article key={m.seq} data-role={m.role} data-ctx-message-text={m.text}>
         <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
-        <Markdown text={m.text} idPrefix={`rf-${m.seq}`} />
+        <Markdown text={m.text} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
       </article>)}
-      {(view.running || view.live) && <article className="rf-live">
+      {(view.running || view.live) && <article className="rf-live" data-ctx-message-text={view.live}>
         <div className="rf-byline"><strong>{runtimeLabel}</strong><StateDot state="ongoing" />{view.live ? (zh ? '回复中' : 'Responding') : (zh ? '执行中' : 'Working')}</div>
-        {view.live && <Markdown text={view.live} idPrefix="rf-live" />}
+        {view.live && <Markdown text={view.live} idPrefix="rf-live" basePath={view.cwd} sourceNode={view.deviceName} />}
       </article>}
     </div>
     {!follow && <Button size="sm" className="rf-latest" variant="outline" icon={<Icon name="chevron-down" />} onClick={() => setFollow(true)}>
@@ -414,7 +450,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
         {!spaces.length && <p>{zh ? '还没有协作空间。点击上方按钮组合任意设备与平台的原生会话。' : 'No spaces yet. Create one to connect native sessions.'}</p>}
         {spaces.map(s => {
           const ph = phases[s.phase]
-          return <button type="button" key={s.id} aria-current={s.id === space?.id} className="rf-session" onClick={() => setActiveSpaceId(s.id)}>
+          return <button type="button" key={s.id} aria-current={s.id === space?.id} className="rf-session" data-ctx-space-id={s.id} onClick={() => setActiveSpaceId(s.id)}>
             <StateDot state={s.phase === 'reviewing' || s.phase === 'reworking' ? 'ongoing' : s.phase === 'approved' ? 'done' : s.phase === 'error' ? 'error' : 'idle'} />
             <span>{s.name}</span>
             <small>{ph[zh ? 0 : 1]} · {s.participants.length} {zh ? '位成员' : 'members'} · {zh ? `返工 ${s.round} 次` : `${s.round} reworks`}</small>
@@ -430,7 +466,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
         <p>{zh ? '把 DSH、Codex、Antigravity、Claude Code、ChatGPT 的真实会话编组成独立分工的协作团队。' : 'Combine real DSH, Codex, Antigravity, Claude and ChatGPT sessions into a collaborative space.'}</p>
         <Button variant="primary" icon={<Icon name="plus" />} onClick={() => setCreating(true)}>{zh ? '新建协作空间' : 'New space'}</Button>
       </div> : <>
-        <header className="rf-row">
+        <header className="rf-row" data-ctx-space-id={space.id}>
           <div className="rf-heading">
             <h2>{space.name}</h2>
             <small>{[space.cwd, `${space.participants.length} ${zh ? '位参与者' : 'participants'}`, zh ? `返工 ${space.round}/${space.rules.maxReworks}` : `Reworks ${space.round}/${space.rules.maxReworks}`].filter(Boolean).join(' · ')}</small>
@@ -450,7 +486,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
         </header>
 
         <div className="rf-participant-inline">
-          {space.participants.map(p => <Button key={p.sessionRef} size="sm" variant="outline" onClick={() => openChat(p.sessionRef)}>
+          {space.participants.map(p => <Button key={p.sessionRef} size="sm" variant="outline" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })} onClick={() => openChat(p.sessionRef)}>
             {ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name} ({RUNTIME_LABELS[p.runtime]})
           </Button>)}
         </div>
@@ -527,7 +563,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
           </div>
         </div>
         <strong className="rf-log-head">{zh ? '参与者' : 'Participants'}</strong>
-        {space.participants.map(p => <div key={p.sessionRef} className="rf-participant">
+        {space.participants.map(p => <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
           <div className="rf-participant-meta">
             <strong>{p.name}</strong>
             <div className="rf-chips">
@@ -658,7 +694,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
       <h2><Icon name="user" />{zh ? '持久智能体身份' : 'Persistent Agent Identities'}</h2>
       <p>{zh ? '把任意设备与平台的真实原生会话登记为带固定名称与角色的持久身份（如「技术总监」「UI 设计师」），可被多个协作空间复用。' : 'Register native sessions as reusable named Agent identities.'}</p>
       <div className="rf-agent-cards">
-        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form">
+        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form" {...sessionCtxAttrs({ id: ag.sessionRef, nativeSessionId: ag.nativeSessionId, runtime: ag.runtime, url: ag.nativeUrl, cwd: ag.cwd })}>
           <div className="rf-row">
             <strong>{ag.name}</strong>
             <span className="rf-badge" data-rt={ag.runtime}>{RUNTIME_LABELS[ag.runtime]}</span>
@@ -753,21 +789,37 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
 export type FederationMemory = { id?: string; paused?: boolean; drafts?: Map<string, string>; section?: Section; spaceId?: string }
 export function FederationView({ lang, memory }: { lang: Lang; memory?: FederationMemory }) {
   const zh = lang === 'zh'
-  const initialSection: Section = memory?.section ?? (/^#agents/i.test(window.location.hash) ? 'agents' : /^#spaces/i.test(window.location.hash) ? 'spaces' : 'chats')
+  const hashSession = parseSessionFromHash()
+  const initialSection: Section = hashSession ? 'chats' : (memory?.section ?? (/^#agents/i.test(window.location.hash) ? 'agents' : /^#spaces/i.test(window.location.hash) ? 'spaces' : 'chats'))
   const [section, setSection] = useState<Section>(initialSection)
-  const [id, setId] = useState(memory?.id ?? ''), [spaceId, setSpaceId] = useState(memory?.spaceId ?? '')
+  const [id, setId] = useState(hashSession || memory?.id || ''), [spaceId, setSpaceId] = useState(memory?.spaceId ?? '')
   const [query, setQuery] = useState(''), [deviceFilter, setDeviceFilter] = useState(''), [runtimeFilter, setRuntimeFilter] = useState('')
-  const [pane, setPane] = useState<Pane>('sessions'), [creating, setCreating] = useState(false)
+  const [pane, setPane] = useState<Pane>(hashSession ? 'chat' : 'sessions'), [creating, setCreating] = useState(false)
   const [refresh, setRefresh] = useState(0), [paused, setPaused] = useState(memory?.paused ?? false)
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState('')
   const [drafts, setDrafts] = useState(memory?.drafts ?? new Map<string, string>())
   useEffect(() => { if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId }) }, [memory, id, paused, drafts, section, spaceId])
+  useEffect(() => {
+    const onHash = () => {
+      const target = parseSessionFromHash()
+      if (target) { setId(target); setSection('chats'); setPane('chat'); setFailure('') }
+      else if (/^#agents/i.test(window.location.hash)) setSection('agents')
+      else if (/^#spaces/i.test(window.location.hash)) setSection('spaces')
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
   const [mode, setMode] = useState<Mode>('steer')
 
   const { data: index, error: indexError, stale: indexStale } = useSnapshot<NativeIndex>('index', refresh, paused)
   const { data: view, error: viewError, stale: viewStale } = useSnapshot<NativeView>(section === 'chats' && id && !index?.pairing ? `view?id=${encodeURIComponent(id)}` : '', refresh, paused)
 
-  const sessions = index?.sessions ?? [], draft = drafts.get(id) ?? ''
+  const uniqueSessions = (() => {
+    const map = new Map<string, NativeSession>()
+    for (const s of index?.sessions ?? []) if (!map.has(s.id)) map.set(s.id, s)
+    return [...map.values()]
+  })()
+  const sessions = uniqueSessions, draft = drafts.get(id) ?? ''
   const visible = sessions.filter(s => {
     if (deviceFilter && s.deviceId !== deviceFilter) return false
     if (runtimeFilter && (s.runtime ?? 'dsh') !== runtimeFilter) return false
@@ -865,7 +917,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
             {visible.map(s => {
               const running = s.id === view?.id ? view.running : s.running
               const rt = s.runtime ?? 'dsh'
-              return <button type="button" key={s.id} aria-current={s.id === id} className="rf-session" title={`${nameOf(s)}\n${s.cwd ?? s.id}`} onClick={() => open(s.id)}>
+              return <button type="button" key={s.id} aria-current={s.id === id} className="rf-session" title={`${nameOf(s)}\n${s.cwd ?? s.id}`} {...sessionCtxAttrs(s, index?.url)} onClick={() => open(s.id)}>
                 <StateDot state={running ? 'ongoing' : 'idle'} />
                 <span>{nameOf(s)}</span>
                 <small>{[RUNTIME_LABELS[rt], s.deviceName, s.model || s.cwd || s.id].filter(Boolean).join(' · ')}</small>
@@ -884,7 +936,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           </div>
         </aside>
 
-        <section className="rf-chat">
+        <section className="rf-chat" {...(active ? sessionCtxAttrs(active, index?.url) : {})}>
           {!id ? <div className="rf-empty"><Icon name="session" size={32} /><h2>{zh ? '跨平台原生会话' : 'Native AI Sessions'}</h2>
             <p>{zh ? '选择任意设备上的 DSH、Codex、Antigravity、Claude 或 ChatGPT 会话，在这里双向聊天，或将其编入协作空间。' : 'Select any native session across your devices to chat or form a collaboration space.'}</p></div> : <>
             <header className="rf-row">

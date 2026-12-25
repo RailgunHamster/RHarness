@@ -236,7 +236,7 @@ export function PanelConversation({
         ...topics,
       ]
 
-  return <section id="local-chat" className="dt-panel-conversation" data-draft-managed aria-labelledby="local-chat-title" hidden={!visible} style={!visible ? { display: 'none' } : undefined}>
+  return <section id="local-chat" className="dt-panel-conversation" data-draft-managed data-ctx-conversation-id={conversation} aria-labelledby="local-chat-title" hidden={!visible} style={!visible ? { display: 'none' } : undefined}>
     <div className="dt-chat-top">
       <div className="dt-live-head">
         <div className="dt-chat-head-title">
@@ -594,7 +594,7 @@ function ConversationForm({
         : (lang === 'zh' ? '发送文字或图片开始对话。' : 'Send text or images to start a conversation.')}</p>}
       {messages.map(message => {
         const receipt = !message.bot ? receipts[message.id] : undefined
-        return <article className="dt-panel-message" data-bot={!!message.bot} key={message.id}>
+        return <article className="dt-panel-message" data-bot={!!message.bot} data-ctx-message-text={message.text} key={message.id}>
           <div className="dt-session-reply-head">
             <strong>{message.bot ? (lang === 'zh' ? '助手' : 'Assistant') : message.sender}</strong>
             <div className="dt-msg-head-actions">

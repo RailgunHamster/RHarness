@@ -7,9 +7,10 @@ import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
-import { basename, extname, join, relative, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { Readable } from 'node:stream'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { Federation, federationPlugin } from './federation.ts'
@@ -7214,70 +7215,177 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           return
         }
 
-        if (req.method === 'GET' && sub === 'markdown/read') {
+        if (req.method === 'GET' && (sub === 'markdown/read' || sub === 'markdown/asset')) {
+          const isAsset = sub === 'markdown/asset'
           const rawPath = String(url.searchParams.get('path') ?? '').trim()
+          const rawBase = String(url.searchParams.get('base') ?? '').trim()
+          const nodeHint = String(url.searchParams.get('node') ?? '').trim().toLowerCase()
           const localOnly = url.searchParams.get('localOnly') === '1'
           if (!rawPath) {
-            sendJson(res, 400, { error: 'Markdown path is required' })
-            return
-          }
-          // Strip optional `#anchor` and `:line` suffixes
-          let cleanPath = rawPath.split('#')[0]!.trim()
-          let focusLine: number | undefined
-          const lineMatch = /^(.*\.md):(\d+)(?:-\d+)?$/i.exec(cleanPath)
-          if (lineMatch) {
-            cleanPath = lineMatch[1]!
-            focusLine = Number(lineMatch[2])
-          }
-          if (!/\.md$/i.test(cleanPath) || cleanPath.includes('..')) {
-            sendJson(res, 400, { error: 'Only safe .md document paths are allowed' })
+            sendJson(res, 400, { error: 'Path is required' })
             return
           }
 
-          // Direct SiYuan document virtual path: `siyuan/<instance>/<docId>.md`
-          const siyuanMatch = /^siyuan\/(siyuan|siyuan-rh)\/([0-9a-z-]+)\.md$/i.exec(cleanPath.replaceAll('\\', '/'))
-          if (siyuanMatch) {
-            const inst = siyuanMatch[1]!.toLowerCase()
-            const docId = siyuanMatch[2]!
-            const syOut = (await executePersonalSkillWithRemoteFallback(
-              'siyuan_read',
-              { instance: inst, id: docId },
-              getRegisteredNodes,
-            )) as { ok?: boolean; content?: string; hpath?: string; instanceLabel?: string; error?: string }
-            if (syOut?.ok && typeof syOut.content === 'string') {
-              const cleanContent = syOut.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '')
-              sendJson(res, 200, {
-                path: cleanPath,
-                resolvedPath: `${syOut.instanceLabel ?? inst}: ${syOut.hpath ?? docId}`,
-                title: syOut.hpath ? syOut.hpath.replace(/^\/+/, '') : docId,
-                content: cleanContent,
-                size: Buffer.byteLength(cleanContent, 'utf8'),
-                updatedAt: new Date().toISOString(),
-                sourceNode: syOut.instanceLabel ?? `tc:${inst}`,
-              })
+          const normalizeUserPath = (value: string): string => {
+            let s = value.trim()
+            if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim()
+            if (/^file:\/\//i.test(s)) {
+              s = s.replace(/^file:\/\//i, '')
+              if (/^\/[a-zA-Z]:[\\/]/.test(s)) s = s.slice(1)
+            }
+            try { s = decodeURIComponent(s) } catch {}
+            if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim()
+            return s.trim()
+          }
+
+          let cleanPath = rawPath.trim()
+          let focusLine: number | undefined
+          const hashMatch = /^([^#]+)#L(\d+)(?:-L?\d+)?$/i.exec(cleanPath)
+          if (hashMatch) {
+            cleanPath = hashMatch[1]!.trim()
+            focusLine = Number(hashMatch[2])
+          } else if (cleanPath.includes('#')) {
+            cleanPath = cleanPath.split('#')[0]!.trim()
+          }
+          cleanPath = normalizeUserPath(cleanPath)
+          const innerHash = /^([^#]+)#L(\d+)(?:-L?\d+)?$/i.exec(cleanPath)
+          if (innerHash) {
+            cleanPath = innerHash[1]!.trim()
+            focusLine = focusLine ?? Number(innerHash[2])
+          } else if (cleanPath.includes('#')) {
+            cleanPath = cleanPath.split('#')[0]!.trim()
+          }
+          const lineMatch = /^(.+?\.[a-z0-9]{1,12}):(\d+)(?:-\d+)?$/i.exec(cleanPath)
+          if (lineMatch) {
+            cleanPath = lineMatch[1]!
+            focusLine = focusLine ?? Number(lineMatch[2])
+          }
+
+          const cleanBase = rawBase ? normalizeUserPath(rawBase) : ''
+          const lowerBaseName = basename(cleanPath.replaceAll('\\', '/')).toLowerCase()
+          const forbiddenName =
+            lowerBaseName === '.env' ||
+            lowerBaseName.startsWith('.env.') ||
+            lowerBaseName === '.credentials.yaml' ||
+            lowerBaseName === 'id_rsa' ||
+            lowerBaseName === 'id_ed25519' ||
+            lowerBaseName === 'ntuser.dat' ||
+            lowerBaseName === 'passwd' ||
+            lowerBaseName === 'shadow' ||
+            /\.(?:pem|key|p12|pfx|token|sqlite|sqlite-wal|sqlite-shm|db)$/i.test(lowerBaseName)
+          if (forbiddenName) {
+            sendJson(res, 403, { error: 'Forbidden sensitive file path' })
+            return
+          }
+          if (!cleanBase && cleanPath.includes('..')) {
+            sendJson(res, 400, { error: 'Disallowed or unsafe document path' })
+            return
+          }
+
+          const READABLE_TEXT_EXTS = new Set([
+            '.md', '.markdown', '.txt', '.json', '.yaml', '.yml', '.toml', '.csv', '.tsv', '.log',
+            '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rs', '.cs', '.go', '.cpp', '.cc',
+            '.c', '.h', '.hpp', '.java', '.kt', '.css', '.scss', '.html', '.htm', '.xml', '.sql',
+            '.sh', '.ps1', '.bat', '.ini', '.cfg', '.conf',
+          ])
+          const ASSET_MIME: Record<string, string> = {
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+            '.svg': 'image/svg+xml',
+            '.bmp': 'image/bmp',
+            '.avif': 'image/avif',
+            '.ico': 'image/x-icon',
+            '.mp4': 'video/mp4',
+            '.webm': 'video/webm',
+            '.mov': 'video/quicktime',
+            '.m4v': 'video/mp4',
+            '.ogv': 'video/ogg',
+            '.mp3': 'audio/mpeg',
+            '.wav': 'audio/wav',
+            '.ogg': 'audio/ogg',
+            '.m4a': 'audio/mp4',
+            '.flac': 'audio/flac',
+            '.pdf': 'application/pdf',
+            '.md': 'text/markdown; charset=utf-8',
+            '.markdown': 'text/markdown; charset=utf-8',
+            '.txt': 'text/plain; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.csv': 'text/csv; charset=utf-8',
+            '.html': 'text/html; charset=utf-8',
+            '.xml': 'application/xml; charset=utf-8',
+            '.yaml': 'text/yaml; charset=utf-8',
+            '.yml': 'text/yaml; charset=utf-8',
+            '.log': 'text/plain; charset=utf-8',
+          }
+
+          const ext = extname(cleanPath).toLowerCase()
+          if (isAsset) {
+            if (!ASSET_MIME[ext]) {
+              sendJson(res, 400, { error: `不支持的媒体或附件格式：${ext || '(无扩展名)'}` })
               return
             }
-            sendJson(res, 404, { error: syOut?.error ?? `未找到思源文档：${docId}` })
-            return
+          } else {
+            if (!READABLE_TEXT_EXTS.has(ext)) {
+              sendJson(res, 400, { error: 'Only safe .md or text/code document paths are allowed' })
+              return
+            }
+          }
+
+          // Direct SiYuan document virtual path: `siyuan/<instance>/<docId>.md`
+          if (!isAsset) {
+            const siyuanMatch = /^siyuan\/(siyuan|siyuan-rh)\/([0-9a-z-]+)\.md$/i.exec(cleanPath.replaceAll('\\', '/'))
+            if (siyuanMatch) {
+              const inst = siyuanMatch[1]!.toLowerCase()
+              const docId = siyuanMatch[2]!
+              const syOut = (await executePersonalSkillWithRemoteFallback(
+                'siyuan_read',
+                { instance: inst, id: docId },
+                getRegisteredNodes,
+              )) as { ok?: boolean; content?: string; hpath?: string; instanceLabel?: string; error?: string }
+              if (syOut?.ok && typeof syOut.content === 'string') {
+                const cleanContent = syOut.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '')
+                sendJson(res, 200, {
+                  path: cleanPath,
+                  resolvedPath: `${syOut.instanceLabel ?? inst}: ${syOut.hpath ?? docId}`,
+                  title: syOut.hpath ? syOut.hpath.replace(/^\/+/, '') : docId,
+                  content: cleanContent,
+                  size: Buffer.byteLength(cleanContent, 'utf8'),
+                  updatedAt: new Date().toISOString(),
+                  sourceNode: syOut.instanceLabel ?? `tc:${inst}`,
+                })
+                return
+              }
+              sendJson(res, 404, { error: syOut?.error ?? `未找到思源文档：${docId}` })
+              return
+            }
           }
 
           const repoRoot = process.cwd()
           const normalized = cleanPath.replaceAll('\\', '/')
           const baseName = basename(normalized)
 
-          // Candidate local file locations in priority order
-          const localCandidates: string[] = [
+          const localCandidates: string[] = []
+          const winAbs = /^[a-zA-Z]:[\\/]/.test(cleanPath)
+          if (isAbsolute(cleanPath) || winAbs) {
+            localCandidates.push(cleanPath)
+          } else if (cleanBase) {
+            const baseDir = existsSync(cleanBase) && statSync(cleanBase).isDirectory() ? cleanBase : dirname(cleanBase)
+            localCandidates.push(resolve(baseDir, cleanPath))
+          }
+          localCandidates.push(
             cleanPath,
             resolve(repoRoot, cleanPath),
             resolve(stateDir, cleanPath),
             join(repoRoot, '.artifacts', baseName),
             join(repoRoot, 'docs', baseName),
-          ]
+          )
           const rharnessIdx = normalized.toLowerCase().indexOf('/rharness/')
           if (rharnessIdx >= 0) {
             const afterRharness = normalized.slice(rharnessIdx + '/rharness/'.length)
             localCandidates.unshift(resolve(repoRoot, afterRharness))
-            // Also map `remote-work/<slug>/.artifacts/<file>` <-> `work/<slug>/.artifacts/<file>`
             if (afterRharness.includes('/remote-work/')) {
               localCandidates.push(resolve(repoRoot, afterRharness.replace('/remote-work/', '/work/')))
             } else if (afterRharness.includes('/work/')) {
@@ -7285,59 +7393,126 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             }
           }
 
-          for (const candidate of localCandidates) {
+          for (const candidate of [...new Set(localCandidates)]) {
             try {
-              if (existsSync(candidate) && statSync(candidate).isFile()) {
-                const content = readFileSync(candidate, 'utf8')
-                const st = statSync(candidate)
-                const rel = relative(repoRoot, candidate).replaceAll('\\', '/')
-                sendJson(res, 200, {
-                  path: rel.startsWith('..') ? normalized : rel,
-                  resolvedPath: candidate.replaceAll('\\', '/'),
-                  title: (/^#\s+(.+)$/m.exec(content.slice(0, 1500))?.[1]?.trim()) || baseName,
-                  content,
-                  size: st.size,
-                  updatedAt: st.mtime.toISOString(),
-                  sourceNode: getDeviceIdentity().deviceName,
-                  ...(focusLine !== undefined ? { focusLine } : {}),
-                })
+              if (!existsSync(candidate)) continue
+              const st = statSync(candidate)
+              if (!st.isFile()) continue
+              if (isAsset) {
+                const mime = ASSET_MIME[ext]!
+                const headers: Record<string, string | number> = {
+                  'content-type': mime,
+                  'accept-ranges': 'bytes',
+                  'cache-control': 'private, max-age=30',
+                  'x-content-type-options': 'nosniff',
+                }
+                if (ext === '.svg' || ext === '.html') {
+                  headers['content-security-policy'] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
+                }
+                const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined
+                const rangeMatch = rangeHeader ? /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim()) : null
+                if (rangeMatch && st.size > 0) {
+                  let start = rangeMatch[1] ? Number(rangeMatch[1]) : 0
+                  let end = rangeMatch[2] ? Number(rangeMatch[2]) : st.size - 1
+                  if (!rangeMatch[1] && rangeMatch[2]) {
+                    const suffix = Number(rangeMatch[2])
+                    start = Math.max(0, st.size - suffix)
+                    end = st.size - 1
+                  }
+                  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size) {
+                    res.writeHead(416, { 'content-range': `bytes */${st.size}` })
+                    res.end()
+                    return
+                  }
+                  end = Math.min(end, st.size - 1)
+                  headers['content-range'] = `bytes ${start}-${end}/${st.size}`
+                  headers['content-length'] = end - start + 1
+                  res.writeHead(206, headers)
+                  createReadStream(candidate, { start, end }).pipe(res)
+                } else {
+                  headers['content-length'] = st.size
+                  res.writeHead(200, headers)
+                  createReadStream(candidate).pipe(res)
+                }
                 return
               }
+              if (st.size > 4 * 1024 * 1024) {
+                sendJson(res, 413, { error: '文档超过 4 MB 阅读上限，请使用资产链接下载查看' })
+                return
+              }
+              const content = readFileSync(candidate, 'utf8')
+              const rel = relative(repoRoot, candidate).replaceAll('\\', '/')
+              sendJson(res, 200, {
+                path: rel.startsWith('..') ? normalized : rel,
+                resolvedPath: candidate.replaceAll('\\', '/'),
+                title: (ext === '.md' || ext === '.markdown' ? (/^#\s+(.+)$/m.exec(content.slice(0, 1500))?.[1]?.trim()) : undefined) || baseName,
+                content,
+                ext,
+                size: st.size,
+                updatedAt: st.mtime.toISOString(),
+                sourceNode: getDeviceIdentity().deviceName,
+                ...(focusLine !== undefined ? { focusLine } : {}),
+              })
+              return
             } catch {}
           }
 
-          // Not found locally: if allowed, query online remote Worker Nodes
+          // Not found locally: query online remote Worker Nodes (prioritizing hinted node)
           if (!localOnly) {
-            const remoteNodes = getRegisteredNodes().filter(
-              n => n.id !== 'local' && n.status === 'online' && n.url !== 'local' && n.url !== '',
-            )
+            const remoteNodes = getRegisteredNodes()
+              .filter(n => n.id !== 'local' && n.status === 'online' && n.url !== 'local' && n.url !== '')
+              .sort((a, b) => {
+                const aHit = nodeHint && (a.name.toLowerCase().includes(nodeHint) || a.id.toLowerCase() === nodeHint) ? 1 : 0
+                const bHit = nodeHint && (b.name.toLowerCase().includes(nodeHint) || b.id.toLowerCase() === nodeHint) ? 1 : 0
+                return bHit - aHit
+              })
+            const qs = new URLSearchParams({ path: cleanPath, localOnly: '1' })
+            if (cleanBase) qs.set('base', cleanBase)
             for (const node of remoteNodes) {
               for (const ep of buildNodeCandidateEndpoints(node)) {
                 try {
                   const baseUrl = ep.replace(/\/+$/, '')
+                  const reqHeaders: Record<string, string> = { 'x-orchestrator-request': '1' }
+                  if (isAsset && typeof req.headers.range === 'string') reqHeaders.range = req.headers.range
                   const remoteRes = await fetch(
-                    `${baseUrl}/orchestrator/standalone/markdown/read?path=${encodeURIComponent(cleanPath)}&localOnly=1`,
+                    `${baseUrl}/orchestrator/standalone/${sub}?${qs.toString()}`,
                     {
-                      headers: { 'x-orchestrator-request': '1' },
-                      signal: AbortSignal.timeout(4500),
+                      headers: reqHeaders,
+                      signal: AbortSignal.timeout(isAsset ? 30_000 : 6_000),
                     },
                   )
-                  if (remoteRes.ok) {
+                  if (remoteRes.ok || remoteRes.status === 206) {
+                    if (isAsset) {
+                      const outHeaders: Record<string, string> = {
+                        'content-type': remoteRes.headers.get('content-type') ?? ASSET_MIME[ext]!,
+                        'accept-ranges': remoteRes.headers.get('accept-ranges') ?? 'bytes',
+                        'cache-control': 'private, max-age=30',
+                        'x-content-type-options': 'nosniff',
+                      }
+                      const cr = remoteRes.headers.get('content-range')
+                      const cl = remoteRes.headers.get('content-length')
+                      const csp = remoteRes.headers.get('content-security-policy')
+                      if (cr) outHeaders['content-range'] = cr
+                      if (cl) outHeaders['content-length'] = cl
+                      if (csp) outHeaders['content-security-policy'] = csp
+                      res.writeHead(remoteRes.status, outHeaders)
+                      if (remoteRes.body) {
+                        Readable.fromWeb(remoteRes.body as unknown as Parameters<typeof Readable.fromWeb>[0]).pipe(res)
+                      } else {
+                        res.end(Buffer.from(await remoteRes.arrayBuffer()))
+                      }
+                      return
+                    }
                     const data = await remoteRes.json() as {
                       path: string
                       resolvedPath: string
                       title: string
                       content: string
+                      ext?: string
                       size: number
                       updatedAt: string
                       sourceNode?: string
                     }
-                    // Cache a copy into local `.artifacts/` so future opens are local and instant
-                    try {
-                      const localArtDir = join(repoRoot, '.artifacts')
-                      mkdirSync(localArtDir, { recursive: true })
-                      writeFileSync(join(localArtDir, baseName), data.content, 'utf8')
-                    } catch {}
                     sendJson(res, 200, {
                       ...data,
                       sourceNode: data.sourceNode ?? node.name,
@@ -7350,7 +7525,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             }
           }
 
-          sendJson(res, 404, { error: `未找到 Markdown 文档：${cleanPath}` })
+          sendJson(res, 404, { error: `未找到文件：${cleanPath}` })
           return
         }
 

@@ -112,8 +112,16 @@ export class LocalRuntimeRegistry {
 
     const order: Record<RuntimeId, number> = { dsh: 1, codex: 2, antigravity: 3, claude: 4, chatgpt: 5 }
     runtimes.sort((a, b) => order[a.runtime] - order[b.runtime])
-    sessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-    return { url: dshUrl, runtimes, sessions }
+    const uniqueSessions = new Map<string, NativeSession>()
+    for (const s of sessions) {
+      const prev = uniqueSessions.get(s.id)
+      if (!prev || (s.updatedAt ?? 0) > (prev.updatedAt ?? 0) || (s.running && !prev.running)) {
+        uniqueSessions.set(s.id, s)
+      }
+    }
+    const deduped = [...uniqueSessions.values()]
+    deduped.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    return { url: dshUrl, runtimes, sessions: deduped }
   }
 
   async models(runtime?: RuntimeId): Promise<{ models: NativeModel[] }> {

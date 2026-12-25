@@ -174,4 +174,53 @@ describe('standalone server and multi-provider actors', () => {
       await srv.stop()
     }
   })
+
+  it('serves markdown documents with spaces/angle-brackets, streams local media assets with HTTP Range, and blocks secrets', async () => {
+    const stateDir = join(dir, 'md-assets-node')
+    const docsDir = join(dir, 'Unreal Projects', 'LTN')
+    mkdirSync(docsDir, { recursive: true })
+    const reportPath = join(docsDir, 'p0-report.md')
+    writeFileSync(reportPath, '# P0 Report\n\n![img](shot.png)\n', 'utf8')
+    const pngPath = join(docsDir, 'shot.png')
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+    writeFileSync(pngPath, pngBytes)
+    const mp4Path = join(docsDir, 'demo.mp4')
+    writeFileSync(mp4Path, Buffer.from('0123456789abcdef', 'utf8'))
+    const secretPath = join(docsDir, '.env')
+    writeFileSync(secretPath, 'SECRET=123\n', 'utf8')
+
+    const srv = await startStandaloneServer({ port: 0, host: '127.0.0.1', stateDir, liveAgents: false })
+    try {
+      const base = `http://127.0.0.1:${srv.port}/orchestrator/standalone`
+      // 1. Read markdown with angle brackets + spaces + #L1-L2
+      const readRes = await fetch(`${base}/markdown/read?path=${encodeURIComponent(`<${reportPath}>#L1-L2`)}`)
+      expect(readRes.status).toBe(200)
+      const readJson = await readRes.json() as { content: string; resolvedPath: string }
+      expect(readJson.content).toContain('# P0 Report')
+      expect(readJson.resolvedPath.replaceAll('\\', '/')).toBe(reportPath.replaceAll('\\', '/'))
+
+      // 2. Serve relative image asset using base=reportPath
+      const imgRes = await fetch(`${base}/markdown/asset?path=shot.png&base=${encodeURIComponent(reportPath)}`)
+      expect(imgRes.status).toBe(200)
+      expect(imgRes.headers.get('content-type')).toBe('image/png')
+      expect(Buffer.from(await imgRes.arrayBuffer())).toEqual(pngBytes)
+
+      // 3. Stream video asset with HTTP Range (206 Partial Content)
+      const rangeRes = await fetch(`${base}/markdown/asset?path=demo.mp4&base=${encodeURIComponent(reportPath)}`, {
+        headers: { Range: 'bytes=2-5' },
+      })
+      expect(rangeRes.status).toBe(206)
+      expect(rangeRes.headers.get('content-type')).toBe('video/mp4')
+      expect(rangeRes.headers.get('content-range')).toBe('bytes 2-5/16')
+      expect(await rangeRes.text()).toBe('2345')
+
+      // 4. Reject secret files on both read and asset endpoints
+      const secRead = await fetch(`${base}/markdown/read?path=${encodeURIComponent(secretPath)}`)
+      expect(secRead.status).toBe(403)
+      const secAsset = await fetch(`${base}/markdown/asset?path=${encodeURIComponent(secretPath)}`)
+      expect(secAsset.status).toBe(403)
+    } finally {
+      await srv.stop()
+    }
+  })
 })

@@ -1,6 +1,10 @@
-/** Lightweight parser for the Markdown subset used in reports and questions, plus plain-text URL linkification; never interprets raw HTML. */
+/** Lightweight parser for the Markdown subset used in reports, chats, and questions; never interprets raw HTML into DOM. */
 
-export type Inline = { kind: 'text' | 'bold' | 'code'; text: string } | { kind: 'link'; text: string; url: string }
+export type Inline =
+  | { kind: 'text' | 'bold' | 'italic' | 'strike' | 'code'; text: string }
+  | { kind: 'link'; text: string; url: string }
+  | { kind: 'image'; alt: string; src: string }
+
 export type Block =
   | { kind: 'heading'; level: number; text: string; line?: number }
   | { kind: 'paragraph'; text: string }
@@ -26,21 +30,93 @@ function shortUrl(url: string): string {
     const parsed = new URL(url)
     const path = parsed.pathname.length > 24 ? `${parsed.pathname.slice(0, 24)}…` : parsed.pathname
     return `${parsed.host}${path === '/' ? '' : path}`
-  } catch (error) { void error /* Not a URL after all; show it as written. */; return url }
+  } catch (error) {
+    void error /* Not a URL after all; show it as written. */
+    return url
+  }
 }
+
 /** Splits plain text into text and bare-URL link nodes, excluding trailing sentence punctuation from URLs. */
 export function linkify(text: string): Inline[] {
-  return text.split(/(https?:\/\/[^\s)，。]*[^\s)，。.,;:!?'"])/).filter(Boolean).map((part): Inline => /^https?:\/\//.test(part)
-    ? { kind: 'link', text: shortUrl(part), url: part } : { kind: 'text', text: part })
+  return text
+    .split(/(https?:\/\/[^\s)<>，。]*[^\s)<>，。.,;:!?'"])/)
+    .filter(Boolean)
+    .map((part): Inline => (/^https?:\/\//.test(part) ? { kind: 'link', text: shortUrl(part), url: part } : { kind: 'text', text: part }))
 }
+
+function stripDestination(raw: string): string {
+  const s = raw.trim()
+  if (s.startsWith('<') && s.endsWith('>')) return s.slice(1, -1).trim()
+  // Strip optional Markdown title: `path "title"` or `path 'title'`
+  const titled = /^(\S+)\s+(?:"[^"]*"|'[^']*')$/.exec(s)
+  return titled ? titled[1]! : s
+}
+
+function isSafeDestination(dest: string, allowDataImage = false): boolean {
+  const s = dest.trim()
+  if (!s) return false
+  // Windows drive path (e.g. C:/... or D:\...)
+  if (/^[a-zA-Z]:[\\/]/.test(s)) return true
+  if (/^(?:https?:\/\/|file:\/\/|mailto:|codex:\/\/|#)/i.test(s)) return true
+  if (allowDataImage && /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,/i.test(s)) return true
+  // Reject dangerous or unrecognized URI schemes (javascript:, data:text/html, vbscript:, etc.)
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return false
+  return true
+}
+
+/**
+ * Parses Markdown inline tokens: inline code, images `![alt](<dest>|dest)`, links `[label](<dest>|dest)`,
+ * safe HTML `<img src="...">` / `<video src="...">`, bold `**...**`, strikethrough `~~...~~`, and bare URLs.
+ */
 export function inlines(text: string): Inline[] {
-  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/).flatMap((part): Inline[] => {
-    if (/^\*\*[^*]+\*\*$/.test(part)) return [{ kind: 'bold', text: part.slice(2, -2) }]
-    if (/^`[^`]+`$/.test(part)) return [{ kind: 'code', text: part.slice(1, -1) }]
-    const link = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(part)
-    return link ? [{ kind: 'link', text: link[1]!, url: link[2]! }] : linkify(part)
-  })
+  const pattern =
+    /(`[^`]+`|!\[[^\]]*\]\((?:<[^>\n]+>|[^)\n]+)\)|\[[^\]]+\]\((?:<[^>\n]+>|[^)\n]+)\)|<(?:img|video)\b[^>]*\bsrc=["']([^"']+)["'][^>]*>(?:<\/video>)?|\*\*[^*\n]+\*\*|~~[^~\n]+~~)/gi
+  const out: Inline[] = []
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      out.push(...linkify(text.slice(lastIndex, match.index)))
+    }
+    const token = match[0]
+    if (token.startsWith('`') && token.endsWith('`')) {
+      out.push({ kind: 'code', text: token.slice(1, -1) })
+    } else if (token.startsWith('![')) {
+      const img = /^!\[([^\]]*)\]\((<[^>\n]+>|[^)\n]+)\)$/.exec(token)
+      const dest = img ? stripDestination(img[2]!) : ''
+      if (img && isSafeDestination(dest, true)) {
+        out.push({ kind: 'image', alt: img[1]!, src: dest })
+      } else {
+        out.push({ kind: 'text', text: token })
+      }
+    } else if (token.startsWith('[')) {
+      const link = /^\[([^\]]+)\]\((<[^>\n]+>|[^)\n]+)\)$/.exec(token)
+      const dest = link ? stripDestination(link[2]!) : ''
+      if (link && isSafeDestination(dest, false)) {
+        out.push({ kind: 'link', text: link[1]!, url: dest })
+      } else {
+        out.push({ kind: 'text', text: token })
+      }
+    } else if (/^<(?:img|video)\b/i.test(token)) {
+      const src = (match[2] ?? '').trim()
+      const alt = /\balt=["']([^"']*)["']/i.exec(token)?.[1] ?? ''
+      if (src && isSafeDestination(src, true)) out.push({ kind: 'image', alt, src })
+      else out.push({ kind: 'text', text: token })
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      out.push({ kind: 'bold', text: token.slice(2, -2) })
+    } else if (token.startsWith('~~') && token.endsWith('~~')) {
+      out.push({ kind: 'strike', text: token.slice(2, -2) })
+    } else {
+      out.push({ kind: 'text', text: token })
+    }
+    lastIndex = match.index + token.length
+  }
+  if (lastIndex < text.length) {
+    out.push(...linkify(text.slice(lastIndex)))
+  }
+  return out
 }
+
 export function markdownBlocks(text: string): Block[] {
   const blocks: Block[] = []
   let list: Extract<Block, { kind: 'list' }> | undefined
@@ -48,7 +124,7 @@ export function markdownBlocks(text: string): Block[] {
   let code: { language?: string; lines: string[] } | undefined
   const flushCode = () => {
     if (!code) return
-    blocks.push({ kind: 'code', ...code.language ? { language: code.language } : {}, text: code.lines.join('\n') })
+    blocks.push({ kind: 'code', ...(code.language ? { language: code.language } : {}), text: code.lines.join('\n') })
     code = undefined
   }
   // Always normalize CRLF (`\r\n`) and lone CR (`\r`) to `\n` so regexes using `.` and `$` match Windows files accurately.

@@ -71,12 +71,24 @@ it('reads bold, inline code and links, and shows a bare address by its host and 
 it('keeps a link to anything but a web address as text, and leaves the punctuation after a bare address out of it', () => {
   for (const text of ['[x](javascript:alert(1))', '[x](data:text/html,<b>hi</b>)']) {
     expect(inlines(text).every(part => part.kind === 'text')).toBe(true)
-    expect(inlines(text).map(part => part.text).join('')).toBe(text)
+    expect(inlines(text).map(part => (part.kind === 'text' ? part.text : '')).join('')).toBe(text)
   }
   expect(linkify('See https://example.com/a. Then (https://example.com/b) and https://example.com/c?')).toEqual([
     { kind: 'text', text: 'See ' }, { kind: 'link', text: 'example.com/a', url: 'https://example.com/a' }, { kind: 'text', text: '. Then (' },
     { kind: 'link', text: 'example.com/b', url: 'https://example.com/b' }, { kind: 'text', text: ') and ' },
     { kind: 'link', text: 'example.com/c', url: 'https://example.com/c' }, { kind: 'text', text: '?' }])
+})
+
+it('parses angle-bracketed local paths with spaces, images, and safe media tags', () => {
+  expect(inlines('[p0-report.md](<C:/Users/40608/Documents/Unreal Projects/LTN/rh/output/ecs/p0-report.md>)')).toEqual([
+    { kind: 'link', text: 'p0-report.md', url: 'C:/Users/40608/Documents/Unreal Projects/LTN/rh/output/ecs/p0-report.md' },
+  ])
+  expect(inlines('![preview](<C:/Users/40608/Unreal Projects/shot 1.png>)')).toEqual([
+    { kind: 'image', alt: 'preview', src: 'C:/Users/40608/Unreal Projects/shot 1.png' },
+  ])
+  expect(inlines('<video src="clips/demo.mp4"></video>')).toEqual([
+    { kind: 'image', alt: '', src: 'clips/demo.mp4' },
+  ])
 })
 
 it('parses GFM markdown tables into structured table blocks', () => {

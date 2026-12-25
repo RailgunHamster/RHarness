@@ -307,22 +307,29 @@ export class CodexConnector implements NativeRuntimeAdapter {
 
   async index() {
     const res = await this.rpc<{ data?: CodexThreadRow[] }>('thread/list', { limit: 60 })
-    const sessions: NativeSession[] = (res.data ?? [])
-      .filter(t => t.id && !t.parentThreadId)
-      .map(t => ({
-        id: t.id,
-        nativeSessionId: t.id,
-        runtime: 'codex',
-        title: (t.name?.trim() || t.preview?.trim() || `Codex · ${t.id.slice(0, 8)}`).slice(0, 120),
-        cwd: t.cwd ?? undefined,
-        model: t.model ?? undefined,
-        running: this.live.get(t.id)?.running || t.status?.type === 'active',
-        url: `codex://threads/${t.id}`,
-        nativeHint: 'Codex Desktop / CLI',
-        updatedAt: (t.updatedAt ?? t.createdAt ?? 0) * 1000,
-        capabilities: CODEX_CAPABILITIES,
-      }))
-    return { url: 'codex://', sessions }
+    const byId = new Map<string, NativeSession>()
+    for (const t of res.data ?? []) {
+      if (!t.id || t.parentThreadId) continue
+      const updatedAt = (t.updatedAt ?? t.createdAt ?? 0) * 1000
+      const running = this.live.get(t.id)?.running || t.status?.type === 'active'
+      const prev = byId.get(t.id)
+      if (!prev || updatedAt > (prev.updatedAt ?? 0) || (running && !prev.running)) {
+        byId.set(t.id, {
+          id: t.id,
+          nativeSessionId: t.id,
+          runtime: 'codex',
+          title: (t.name?.trim() || t.preview?.trim() || `Codex · ${t.id.slice(0, 8)}`).slice(0, 120),
+          cwd: t.cwd ?? undefined,
+          model: t.model ?? undefined,
+          running,
+          url: `codex://threads/${t.id}`,
+          nativeHint: 'Codex Desktop / CLI',
+          updatedAt,
+          capabilities: CODEX_CAPABILITIES,
+        })
+      }
+    }
+    return { url: 'codex://', sessions: [...byId.values()] }
   }
 
   async models() {
