@@ -1,5 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +8,7 @@ import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim }
 import { parseAgyConversationsList, parseAgyTranscript } from '../src/app/federation-antigravity.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
-import { projectCodexThread } from '../src/app/federation-codex.ts'
+import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
 import { createDeviceDirectory, listDeviceDirectories } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
@@ -354,4 +354,21 @@ it('browses and creates directories via fs/list and fs/mkdir, enforces multi-dim
   } finally {
     await fed.close()
   }
+})
+
+it('projects large Codex rollout jsonl tails rapidly with delivery detection', () => {
+  const dir = makeDir()
+  const rollout = join(dir, 'rollout-large.jsonl')
+  writeFileSync(rollout, [
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-12-24T16:10:00.000Z', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'UserMessage', content: [{ text: '实现热更新修复' }] } } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-12-24T16:11:00.000Z', payload: { type: 'item_completed', turn_id: 't1', item: { type: 'AgentMessage', text: '热更新已完成并通过验证。\n[RH:DELIVER]' } } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-12-24T16:11:01.000Z', payload: { type: 'task_complete', turn_id: 't1' } }),
+  ].join('\n') + '\n', 'utf8')
+  const view = projectCodexRolloutTail({ id: 'thread-big', name: 'RHTrade', cwd: 'D:\\git\\RHTrade' }, rollout)
+  expect(view.title).toBe('RHTrade')
+  expect(view.messages).toHaveLength(2)
+  expect(view.messages[0]?.role).toBe('user')
+  expect(view.messages[1]?.text).toContain('[RH:DELIVER]')
+  expect(view.delivered).toBe(view.messages[1]?.seq)
+  expect(view.lastEnd).toBe('completed')
 })

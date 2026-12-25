@@ -277,6 +277,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
     if (!path || paused) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    let consecutiveErrors = 0
     async function load() {
       let delay = path === 'index' ? 6000 : 2000
       try {
@@ -287,9 +288,20 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           if (path !== `view?id=${encodeURIComponent(data.id)}`) throw new Error('Session ID mismatch')
           if (data.running) delay = 850
         }
+        consecutiveErrors = 0
         setResult({ path, data, epoch: refresh })
       } catch (error) {
-        if (!controller.signal.aborted) setResult(old => ({ path, error: errorText(error), data: old.path === path ? old.data : undefined }))
+        if (!controller.signal.aborted) {
+          consecutiveErrors++
+          const msg = errorText(error)
+          setResult(old => {
+            const hasWarm = old.path === path && old.data !== undefined
+            if (hasWarm && consecutiveErrors < 2 && /timeout|aborted/i.test(msg)) {
+              return old
+            }
+            return { path, error: msg, data: hasWarm ? old.data : undefined }
+          })
+        }
       }
       if (!controller.signal.aborted && !path.startsWith('models')) timer = setTimeout(load, delay)
     }
@@ -1502,9 +1514,13 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
 
     {(error || paused) && <div className="rf-banner" role="alert">
       <div><strong>{paused ? (zh ? '已断开同步，各原生平台中的任务仍继续运行。' : 'Sync disconnected. Native tasks keep running.')
-        : (zh ? '连接失败，正在自动重试。' : 'Connection failed. Retrying automatically.')}</strong>
-        {!paused && <><div>{error}</div><div>{zh ? '请检查 RHarness 服务状态及本机 DSH 插件「RHarness 原生会话桥」、Codex 或 Antigravity CLI。'
-          : 'Check RHarness and local DSH (“RHarness 原生会话桥”), Codex, or Antigravity CLI.'}</div></>}</div>
+        : (!indexError && viewError
+          ? (zh ? '当前会话加载失败，正在自动重试。' : 'Failed to load this session. Retrying automatically.')
+          : (zh ? '连接失败，正在自动重试。' : 'Connection failed. Retrying automatically.'))}</strong>
+        {!paused && <><div>{error}</div><div>{!indexError && viewError
+          ? (zh ? '可切换其他会话，或在官方客户端中查看该超长历史会话。' : 'You can switch to another session or open this large session in its native client.')
+          : (zh ? '请检查 RHarness 服务状态及本机 DSH 插件「RHarness 原生会话桥」、Codex 或 Antigravity CLI。'
+            : 'Check RHarness and local DSH (“RHarness 原生会话桥”), Codex, or Antigravity CLI.')}</div></>}</div>
       <Button size="sm" variant="outline" onClick={() => { setPaused(false); reload() }}>{zh ? '重连' : 'Reconnect'}</Button>
     </div>}
     {failure && <div className="rf-banner" role="alert">{failure}<Button size="sm" onClick={() => setFailure('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
