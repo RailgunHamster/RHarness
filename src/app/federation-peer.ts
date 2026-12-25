@@ -44,6 +44,8 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     ids: z.array(nativeIdSchema).max(64),
   }),
   z.object({ kind: z.literal('spaces_sync'), snapshot: z.unknown() }),
+  z.object({ kind: z.literal('fs_list'), path: z.string().max(4096).optional(), showHidden: z.boolean().optional() }),
+  z.object({ kind: z.literal('fs_mkdir'), parent: z.string().trim().min(1).max(4096), name: z.string().trim().min(1).max(255) }),
 ])
 
 export type FederationPeerCommand = z.infer<typeof peerCommandSchema>
@@ -53,7 +55,7 @@ type Reply = { value: unknown } | { error: string }
 const DOMAIN = 'federation-peer-v1'
 const RECEIPT = 'federation-peer-receipt-v1'
 const isWrite = (cmd: FederationPeerCommand) =>
-  cmd.kind === 'create' || cmd.kind === 'send' || cmd.kind === 'cancel' || cmd.kind === 'watch'
+  cmd.kind === 'create' || cmd.kind === 'send' || cmd.kind === 'cancel' || cmd.kind === 'watch' || cmd.kind === 'fs_mkdir'
 const digestOf = (cmd: FederationPeerCommand) => sha256Hex(JSON.stringify(cmd))
 
 export interface FederationPeerExecutor {
@@ -65,6 +67,8 @@ export interface FederationPeerExecutor {
   cancel(runtime: RuntimeId, id: string): Promise<void>
   watch(runtime: RuntimeId, ids: string[]): Promise<void>
   syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
+  fsList?(path?: string, showHidden?: boolean): Promise<unknown>
+  fsMkdir?(parent: string, name: string): Promise<unknown>
 }
 
 /** Error indicating a remote Device Group peer could not be reached or did not acknowledge a signed RPC. */
@@ -112,6 +116,14 @@ export class FederationPeerReceiver {
           case 'cancel': await executor.cancel(command.runtime, command.id); result = { value: { ok: true } }; break
           case 'watch': await executor.watch(command.runtime, command.ids); result = { value: { ok: true } }; break
           case 'spaces_sync': result = { value: executor.syncSpaces(command.snapshot as SpacesSyncSnapshot) }; break
+          case 'fs_list':
+            if (!executor.fsList) throw new Error('远程设备不支持目录浏览')
+            result = { value: await executor.fsList(command.path, command.showHidden) }
+            break
+          case 'fs_mkdir':
+            if (!executor.fsMkdir) throw new Error('远程设备不支持新建目录')
+            result = { value: await executor.fsMkdir(command.parent, command.name) }
+            break
         }
       }
     } catch (err) {
@@ -132,7 +144,7 @@ export async function callFederationPeer<T = unknown>(
   const parsed = peerCommandSchema.parse(command)
   const sendOnce = async (endpoint: string, request: WireRequest, cancel: AbortSignal) => {
     const proof = signOperation(identity, randomUUID(), DOMAIN, [peer.deviceId, request])
-    const signals = [cancel, AbortSignal.timeout('nonce' in request ? 30_000 : 6_000)]
+    const signals = [cancel, AbortSignal.timeout('nonce' in request ? 30_000 : 4_000)]
     if (signal) signals.push(signal)
     const response = await fetch(`${endpoint.replace(/\/+$/, '')}/orchestrator/standalone/federation/peer`, {
       method: 'POST',

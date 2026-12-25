@@ -97,7 +97,38 @@
 .rf-participant { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; background: var(--rail); }
 .rf-participant-meta { display: grid; gap: 2px; min-width: 0; }
 .rf-participant-meta strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rf-participant-inline { display: flex; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); overflow-x: auto; background: var(--rail); }
+.rf-participant-inline { display: flex; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); overflow-x: auto; background: var(--rail); flex-wrap: wrap; }
+.rf-participant-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 10px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--line); }
+.rf-dir-input-row { display: flex; align-items: center; gap: 6px; }
+.rf-dir-input-row > :first-child { flex: 1; min-width: 0; }
+.rf-dir-modal { width: min(740px, calc(100vw - 32px)); }
+.rf-dir-browser { display: grid; gap: 10px; min-width: 0; }
+.rf-dir-device-select { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); color: var(--ink); font: inherit; font-size: 13px; }
+.rf-dir-pathbar { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 220px; }
+.rf-dir-pathbar > :first-child { flex: 1; min-width: 0; }
+.rf-dir-shortcuts { display: flex; flex-wrap: wrap; gap: 5px; }
+.rf-dir-chip { border: 1px solid var(--line); background: var(--rail); color: var(--ink); border-radius: 999px; padding: 3px 9px; font-size: 12px; cursor: pointer; font-family: inherit; }
+.rf-dir-chip:hover { border-color: var(--accent); color: var(--accent); }
+.rf-dir-chip[data-active='true'] { background: var(--wash); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.rf-dir-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.rf-dir-crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: 12px; min-width: 0; flex: 1; }
+.rf-dir-crumb-item { display: inline-flex; align-items: center; gap: 4px; }
+.rf-dir-crumb-item button { border: 0; background: transparent; color: var(--accent); cursor: pointer; padding: 2px 4px; border-radius: 5px; font: inherit; }
+.rf-dir-crumb-item button:hover { background: var(--wash); }
+.rf-dir-crumb-sep { color: var(--muted); }
+.rf-dir-mkdir { padding: 8px; border-radius: 8px; background: var(--rail); border: 1px solid var(--line); }
+.rf-dir-list { max-height: 310px; min-height: 140px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); padding: 4px; display: flex; flex-direction: column; gap: 2px; }
+.rf-dir-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.rf-dir-row:hover { background: var(--wash); color: var(--accent); }
+.rf-dir-icon { flex: none; }
+.rf-dir-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rf-dir-empty { padding: 28px 12px; text-align: center; color: var(--muted); font-size: 13px; }
+.rf-limits-box { display: grid; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--rail); border: 1px solid var(--line); }
+.rf-limits-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.rf-preset-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.rf-preset-btn { border: 1px solid var(--line); background: var(--dsw-alias-bg-layer-1); color: var(--muted); border-radius: 6px; padding: 2px 7px; font-size: 11px; cursor: pointer; font-family: inherit; }
+.rf-preset-btn:hover, .rf-preset-btn[data-active='true'] { border-color: var(--accent); color: var(--accent); background: var(--wash); font-weight: 600; }
+.rf-role-hint { font-size: 12px; color: var(--muted); line-height: 1.45; padding: 6px 8px; border-radius: 8px; background: var(--rail); border: 1px dashed var(--line); }
 @container federation (max-width: 860px) {
   .rf-tabs { display: block; }
   .rf-grid { grid-template-columns: minmax(0, 1fr); }

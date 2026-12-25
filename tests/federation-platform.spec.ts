@@ -9,6 +9,7 @@ import { parseAgyConversationsList, parseAgyTranscript } from '../src/app/federa
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexThread } from '../src/app/federation-codex.ts'
+import { createDeviceDirectory, listDeviceDirectories } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
 import { FederationSpaces } from '../src/app/federation-spaces.ts'
@@ -267,5 +268,90 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
     spacesB.close()
     server.closeAllConnections()
     server.close()
+  }
+})
+
+it('browses and creates directories via fs/list and fs/mkdir, enforces multi-dimensional rework limits, and consults extra roles', async () => {
+  const dir = makeDir()
+  const sub = createDeviceDirectory(dir, 'sample-project')
+  const listing = listDeviceDirectories(dir)
+  expect(listing.entries.some(e => e.name === 'sample-project' && e.path === sub.path)).toBe(true)
+
+  const sent: Array<{ id: string; text: string }> = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [
+        { id: 'exec-1', title: 'Exec', running: false, cwd: sub.path },
+        { id: 'audit-1', title: 'Audit', running: false },
+        { id: 'design-1', title: 'Design', running: false },
+        { id: 'coord-1', title: 'Coord', running: false },
+      ],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({
+      id, title: id, running: false, cursor: 1, live: '', pending: [],
+      messages: [{ seq: 1, role: 'assistant', text: '已提交第一版', at: Date.now(), turn: 1 }],
+    }),
+    create: async () => ({ id: 'new' }),
+    send: async (id, text) => { sent.push({ id, text }) },
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh, codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    // 1. Directory browser endpoint
+    const fsRes = await fed.call('GET', 'fs/list', { path: dir }) as { entries: Array<{ name: string }> }
+    expect(fsRes.entries.some(e => e.name === 'sample-project')).toBe(true)
+
+    // 2. Space with unlimited count + no-progress circuit breaker (2 repeated findings) + designer & coordinator
+    const created = await fed.call('POST', 'space-create', {
+      name: '熔断测试空间',
+      goal: '验证多维返工限制与角色联动',
+      cwd: sub.path,
+      participants: [
+        { sessionRef: 'local:dsh:exec-1', role: 'executor', name: 'Exec' },
+        { sessionRef: 'local:dsh:audit-1', role: 'auditor', name: 'Audit' },
+        { sessionRef: 'local:dsh:design-1', role: 'designer', name: 'Design' },
+        { sessionRef: 'local:dsh:coord-1', role: 'coordinator', name: 'Coord' },
+      ],
+      rules: {
+        autoReview: true,
+        maxReworks: 10,
+        unlimitedReworks: true,
+        maxDurationMinutes: 60,
+        maxNoProgressRounds: 2,
+        stopCondition: '禁止删除生产数据',
+        syncRequirements: true,
+      },
+    }) as { space: { id: string } }
+    const spaceId = created.space.id
+
+    // Adding a criterion triggers requirement sync to coordinator & designer
+    await fed.call('POST', 'space-action', { spaceId, action: 'add_criterion', text: '兼容 Linux 路径' })
+    expect(sent.some(s => s.id === 'coord-1' && s.text.includes('兼容 Linux 路径'))).toBe(true)
+    expect(sent.some(s => s.id === 'design-1' && s.text.includes('兼容 Linux 路径'))).toBe(true)
+
+    // One-click consult_role sends structured context brief to designer
+    await fed.call('POST', 'space-action', { spaceId, action: 'consult_role', sessionRef: 'local:dsh:design-1' })
+    expect(sent.some(s => s.id === 'design-1' && s.text.includes('[RH:CONSULT:') && s.text.includes('验证多维返工限制'))).toBe(true)
+
+    // Repeated identical rework finding triggers no-progress fuse on round 2 -> asked
+    const r1 = await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, decision: 'rework', text: '缺少单元测试' }) as { phase: string; round: number }
+    expect(r1.phase).toBe('reworking')
+    expect(r1.round).toBe(1)
+    const r2 = await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, decision: 'rework', text: '缺少单元测试' }) as { phase: string; question?: string }
+    expect(r2.phase).toBe('asked')
+    expect(r2.question).toContain('无进展熔断')
+  } finally {
+    await fed.close()
   }
 })

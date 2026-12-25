@@ -164,7 +164,7 @@ it('pairs distinct free main sessions, switches to the auditor and back, answers
   expect([...host.querySelectorAll<HTMLOptionElement>('.rf-audit option')].map(o => o.value)).toEqual(['', second.id])
   await fill('.rf-audit select', second.id); await fill('.rf-audit textarea', 'Check tests')
   await act(async () => host.querySelector<HTMLButtonElement>('[role=switch]')!.click())
-  await fill('.rf-audit label:last-of-type select', '3')
+  await fill('.rf-audit input[aria-label="max-reworks"]', '3')
   expect(host.querySelector('.rf-audit')?.textContent).toContain('[RH:DELIVER]')
   index.bindings.push({ ...config, phase: 'waiting', round: 0, log: [{ at: 1000, text: 'Review linked' }] })
   await click('绑定审计员')
@@ -305,4 +305,82 @@ it('renders angle-bracketed paths with spaces, inline images, videos, and PDF li
     .find(a => a.textContent?.includes('spec.pdf'))!
   expect(pdfLink.getAttribute('href')).toContain('/orchestrator/standalone/markdown/asset?')
   expect(pdfLink.getAttribute('href')).toContain('spec.pdf')
+})
+
+it('opens the cross-machine Web GUI directory browser in New Session and populates working directory', async () => {
+  index = {
+    url: 'http://localhost:3080',
+    localDeviceId: 'dev1',
+    devices: [
+      { deviceId: 'dev1', deviceName: 'RailgunHamster', online: true, local: true },
+      { deviceId: 'dev2', deviceName: 'tc-linux', online: true, local: false },
+    ],
+    sessions: [first],
+    bindings: [],
+  }
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'models')) return Response.json({ models: [] })
+    if (url.startsWith(server + 'fs/list')) {
+      const qs = new URL(url, location.href).searchParams
+      const dev = qs.get('deviceId') || 'dev1'
+      const p = qs.get('path') || (dev === 'dev2' ? '/home/ubuntu' : 'D:\\git')
+      return Response.json({
+        deviceId: dev,
+        deviceName: dev === 'dev2' ? 'tc-linux' : 'RailgunHamster',
+        platform: dev === 'dev2' ? 'linux' : 'win32',
+        path: p,
+        parent: dev === 'dev2' ? '/home' : 'D:\\',
+        roots: dev === 'dev2' ? ['/'] : ['C:\\', 'D:\\'],
+        quickPaths: [{ label: 'Repo', path: dev === 'dev2' ? '/home/ubuntu/repo' : 'D:\\git\\RHarness' }],
+        entries: [{ name: 'RHarness', path: dev === 'dev2' ? '/home/ubuntu/RHarness' : 'D:\\git\\RHarness', isGitRepo: true }],
+      })
+    }
+    if (req.method === 'POST') return Response.json({ id: 'new' })
+    throw new Error(url)
+  })
+  await mount()
+  await click('新建会话')
+  const browseBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('浏览'))!
+  await act(async () => { browseBtn.click() })
+  expect(document.querySelector('.rf-dir-list')?.textContent).toContain('RHarness')
+  const folderRow = document.querySelector<HTMLButtonElement>('.rf-dir-row')!
+  await act(async () => { folderRow.click() })
+  await click('选择此目录')
+  const inputs = [...document.querySelectorAll<HTMLInputElement>('[role=dialog] input')]
+  expect(inputs.some(i => i.value === 'D:\\git\\RHarness')).toBe(true)
+})
+
+it('supports flexible rework budgets (>5, unlimited, time limit, stop condition) and one-click role consult in Spaces', async () => {
+  index = {
+    url: 'http://localhost:3080',
+    sessions: [first, second],
+    bindings: [],
+    spaces: [{
+      id: 'space-1',
+      name: '架构协作',
+      goal: '重构 UI',
+      participants: [
+        { sessionRef: first.id, deviceId: 'local', deviceName: '本机', runtime: 'dsh', nativeSessionId: first.id, name: 'Exec', role: 'executor' },
+        { sessionRef: second.id, deviceId: 'local', deviceName: '本机', runtime: 'codex', nativeSessionId: second.id, name: 'Designer', role: 'designer' },
+      ],
+      criteria: [{ id: 'c1', text: '测试通过', status: 'pending', source: '用户', updatedAt: 1000 }],
+      rules: { autoReview: true, maxReworks: 12, maxDurationMinutes: 45, maxNoProgressRounds: 2, stopCondition: '涉及删库则询问我', syncRequirements: true, askOnConflict: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      events: [],
+    }],
+  }
+  await mount()
+  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
+  await act(async () => { spacesTab.click() })
+  expect(host.textContent).toContain('最多 12 次')
+  expect(host.textContent).toContain('限 45 分钟')
+  expect(host.textContent).toContain('同错 2 轮熔断')
+
+  const consultBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('审方案'))!
+  await act(async () => { consultBtn.click() })
+  expect(bodies('space-action')).toEqual([{ spaceId: 'space-1', action: 'consult_role', sessionRef: second.id }])
 })
