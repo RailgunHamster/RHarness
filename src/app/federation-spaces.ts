@@ -970,6 +970,21 @@ export class FederationSpaces {
     return out
   }
 
+  dismissEmptySession(sessionRef: string): void {
+    const now = Date.now()
+    this.db.prepare('INSERT INTO tombstones VALUES (?,?) ON CONFLICT(key) DO UPDATE SET deleted_at=excluded.deleted_at')
+      .run(`dismissed:${sessionRef}`, now)
+    this.db.prepare('DELETE FROM session_titles WHERE session_ref=?').run(sessionRef)
+  }
+
+  listDismissedSessions(): Set<string> {
+    const out = new Set<string>()
+    for (const row of this.db.prepare("SELECT key FROM tombstones WHERE key LIKE 'dismissed:%'").all() as Array<{ key: string }>) {
+      out.add(row.key.slice('dismissed:'.length))
+    }
+    return out
+  }
+
   setSessionTitle(sessionRef: string, rawTitle: string): { title: string; updatedAt: number } | undefined {
     const title = rawTitle.trim()
     const now = Date.now()

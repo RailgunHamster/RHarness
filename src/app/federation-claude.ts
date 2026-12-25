@@ -163,18 +163,22 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     if (!bin) throw Object.assign(new Error('本机未安装 Claude Code CLI'), { notSent: true })
     const scanned = await this.scanFiles()
     const sessions: NativeSession[] = [
-      ...[...this.drafts.values()].map(d => ({
-        id: d.id,
-        nativeSessionId: d.id,
-        runtime: 'claude' as const,
-        title: d.title,
-        cwd: d.cwd,
-        model: d.model,
-        running: this.active.has(d.id),
-        createdAt: d.createdAt,
-        updatedAt: d.messages.at(-1)?.at ?? d.createdAt,
-        capabilities: CLAUDE_CAPABILITIES,
-      })),
+      ...[...this.drafts.values()].map(d => {
+        const isPendingDraft = d.messages.length === 0 && !this.files.has(d.id)
+        return {
+          id: d.id,
+          nativeSessionId: d.id,
+          runtime: 'claude' as const,
+          title: d.title,
+          cwd: d.cwd,
+          model: d.model,
+          running: this.active.has(d.id),
+          createdAt: d.createdAt,
+          updatedAt: d.updatedAt ?? d.messages.at(-1)?.at ?? d.createdAt,
+          ...(isPendingDraft ? { empty: true } : {}),
+          capabilities: CLAUDE_CAPABILITIES,
+        }
+      }),
       ...scanned
         .filter(item => !this.drafts.has(item.id))
         .map(item => ({
@@ -357,6 +361,17 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       turn.abort.abort()
       this.active.delete(id)
     }
+  }
+
+  async deleteEmpty(id: string): Promise<void> {
+    if (this.active.has(id)) throw new Error('该会话正在运行中，无法删除')
+    const draft = this.drafts.get(id)
+    if (!draft) return
+    if (draft.messages.length > 0 || this.files.has(id)) {
+      throw new Error('仅允许删除尚未发过任何消息的空草稿')
+    }
+    this.drafts.delete(id)
+    this.persistDrafts()
   }
 
   async watch(executors: string[]): Promise<void> {

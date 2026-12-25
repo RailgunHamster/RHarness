@@ -1048,3 +1048,130 @@ it('toggles SelectMenu cleanly in CreateSession (target device) and surfaces cro
   const guardAlert = trackDlg.querySelector('.rf-bootstrap-guard [role="alert"]')
   expect(guardAlert?.textContent).toContain('设备「claw」上不存在目录')
 })
+
+it('shows delete-empty button and context menu item only for empty drafts/sessions and sends POST delete-empty', async () => {
+  const emptySession = { id: 'empty-1', title: 'Empty Draft', running: false, empty: true, runtime: 'antigravity' as const }
+  index = { url: 'http://localhost:3080', sessions: [first, emptySession], bindings: [] }
+  const deletedIds: string[] = []
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url === server + 'view?id=' + encodeURIComponent(first.id)) return Response.json(view())
+    if (url === server + 'view?id=' + encodeURIComponent(emptySession.id)) {
+      return Response.json({ ...emptySession, cursor: 0, live: '', pending: [], messages: [] })
+    }
+    if (url === server + 'delete-empty') {
+      const payload = JSON.parse(String(req?.body ?? '{}')) as { id: string }
+      deletedIds.push(payload.id)
+      index = { ...index, sessions: index.sessions.filter(s => s.id !== payload.id) }
+      return Response.json({ ok: true, id: payload.id })
+    }
+    return Response.json({ ok: true })
+  })
+
+  await act(async () => {
+    root.render(<>
+      <FederationView lang="zh" />
+      <GlobalContextMenu lang="zh" />
+    </>)
+  })
+
+  // Non-empty session hides trash button and context menu item
+  await selectSession('Implementation')
+  expect(host.querySelector('button[aria-label="删除空草稿"]')).toBeNull()
+  const nonEmptyRow = [...host.querySelectorAll<HTMLElement>('.rf-session')].find(el => el.textContent?.includes('Implementation'))!
+  await act(async () => { nonEmptyRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 })) })
+  expect(document.body.textContent).not.toContain('删除空草稿')
+  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+
+  // Empty session shows context menu item and header trash button
+  const emptyRow = [...host.querySelectorAll<HTMLElement>('.rf-session')].find(el => el.textContent?.includes('Empty Draft'))!
+  await act(async () => { emptyRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 })) })
+  expect(document.body.textContent).toContain('删除空草稿')
+  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+
+  await selectSession('Empty Draft')
+  const delBtn = host.querySelector<HTMLButtonElement>('button[aria-label="删除空草稿"]')!
+  expect(delBtn).toBeTruthy()
+  await act(async () => { delBtn.click() })
+  expect(deletedIds).toEqual(['empty-1'])
+  expect(host.querySelector('.rf-chat > header')).toBeNull()
+})
+
+it('resolves promoted Antigravity draft aliases and live DSH titles in track cards and Edit Track modal', async () => {
+  const execRef = 'dev1:dsh:session-ebc3495a-3f8e-4fbe-9241-1c9c7028121e'
+  const oldAgyRef = 'dev1:antigravity:agy-60b38ad1-c2dc-401a-99ff-6eb30da25447'
+  const newAgyRef = 'dev1:antigravity:d182effb-61d2-470b-8579-260a9fdde0b9'
+  window.localStorage.setItem('rharness:federation:nav-v2', JSON.stringify({
+    section: 'spaces',
+    spaceId: 'sp-alias',
+  }))
+  index = {
+    url: 'http://localhost:3080',
+    localDeviceId: 'dev1',
+    devices: [{ deviceId: 'dev1', deviceName: 'RailgunHamster', online: true, local: true }],
+    sessions: [
+      { id: execRef, runtime: 'dsh', deviceId: 'dev1', deviceName: 'RailgunHamster', title: 'RHarness · C#改造 · 执行者', running: false },
+      { id: newAgyRef, aliases: [oldAgyRef], runtime: 'antigravity', deviceId: 'dev1', deviceName: 'RailgunHamster', title: 'RHarness · C#改造 · 审计员', running: false },
+    ],
+    bindings: [],
+    spaces: [{
+      id: 'sp-alias',
+      name: 'RHarness',
+      goal: 'Self-bootstrap',
+      cwd: 'D:\\git\\RHarness',
+      participants: [],
+      tracks: [{
+        id: 'tr-alias',
+        name: 'C#改造',
+        goal: 'Migrate TS to C#',
+        cwd: 'D:\\git\\RHarness\\.rharness-worktrees\\c',
+        executor: {
+          sessionRef: execRef,
+          deviceId: 'dev1',
+          deviceName: 'RailgunHamster',
+          runtime: 'dsh',
+          nativeSessionId: 'session-ebc3495a-3f8e-4fbe-9241-1c9c7028121e',
+          name: 'DSH · session-',
+          role: 'executor',
+        },
+        auditors: [{
+          sessionRef: oldAgyRef,
+          deviceId: 'dev1',
+          deviceName: 'RailgunHamster',
+          runtime: 'antigravity',
+          nativeSessionId: 'agy-60b38ad1-c2dc-401a-99ff-6eb30da25447',
+          name: 'RHarness · C#改造 · 审计员',
+        }],
+        criteria: [],
+        rules: { autoReview: true, maxReworks: 5, syncRequirements: true, askOnConflict: true },
+        phase: 'waiting',
+        round: 0,
+        createdAt: 1000,
+        updatedAt: 1000,
+      }],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 5, syncRequirements: true, askOnConflict: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      events: [],
+    }],
+  }
+
+  await mount('zh')
+  // Track card replaces truncated placeholder "DSH · session-" with live title
+  const trackCard = host.querySelector('.rf-track-card')!
+  expect(trackCard.textContent).toContain('RHarness · C#改造 · 执行者')
+  expect(trackCard.textContent).not.toContain('DSH · session-')
+
+  // Edit Track modal resolves the old agy-* ref via alias to the friendly Antigravity name (never raw hex string)
+  await act(async () => { trackCard.querySelector<HTMLButtonElement>('.rf-menu-trigger')!.click() })
+  const editItem = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].find(b => b.textContent?.includes('编辑任务线'))!
+  await act(async () => { editItem.click() })
+  const dlg = document.querySelector('.rf-dialog')!
+  const audField = dlg.querySelector<HTMLButtonElement>('button[aria-label="auditor-session-0"]')!
+  expect(audField.textContent).toContain('Antigravity')
+  expect(audField.textContent).toContain('RHarness · C#改造 · 审计员')
+  expect(audField.textContent).not.toContain('agy-60b38ad1')
+})

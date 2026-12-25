@@ -374,6 +374,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       merged.set(key, {
         id: d.id,
         nativeSessionId: key,
+        ...(d.nativeId && d.nativeId !== d.id ? { aliases: [d.id] } : {}),
         runtime: 'antigravity',
         title: d.title,
         cwd: d.cwd,
@@ -382,6 +383,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
         nativeHint: isPendingDraft ? '草稿 · 发送首条消息后由 agy 正式落盘' : 'agy agentview',
         createdAt: d.createdAt,
         updatedAt: d.updatedAt ?? d.messages.at(-1)?.at ?? d.createdAt,
+        ...(isPendingDraft ? { empty: true } : {}),
         capabilities: this.capabilities,
       })
     }
@@ -643,6 +645,18 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       turn.abort.abort()
       this.active.delete(activeKey)
     }
+  }
+
+  async deleteEmpty(id: string): Promise<void> {
+    const draft = this.findDraft(id)
+    if (!draft) return
+    if (this.active.has(draft.id)) throw new Error('该会话正在运行中，无法删除')
+    if (draft.nativeId || draft.messages.length > 0) {
+      throw new Error('仅允许删除尚未发过任何消息的空草稿')
+    }
+    this.drafts.delete(draft.id)
+    this.persistDrafts()
+    this.cachedIndex = undefined
   }
 
   async watch(executors: string[]): Promise<void> {

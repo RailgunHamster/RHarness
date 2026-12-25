@@ -567,6 +567,22 @@ export class Federation {
     if (deviceId === self.deviceId || !this.peers) {
       const created = await this.registry!.create(runtime, cleanOpts)
       this.localIndexCache = undefined
+      if (cleanOpts.title || cleanOpts.cwd || cleanOpts.model) {
+        const decodedLocal = decodeSessionRef(created.id, self.deviceId, runtime)
+        this.lastKnownSessions.set(created.id, {
+          id: created.id,
+          nativeSessionId: decodedLocal?.nativeSessionId ?? created.id,
+          runtime,
+          deviceId: self.deviceId,
+          deviceName: self.deviceName,
+          title: cleanOpts.title?.trim() || '',
+          ...(cleanOpts.cwd ? { cwd: cleanOpts.cwd } : {}),
+          ...(cleanOpts.model ? { model: cleanOpts.model } : {}),
+          running: false,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        })
+      }
       return created
     }
     const peer = this.peers.members().find(m => m.deviceId === deviceId)
@@ -581,7 +597,23 @@ export class Federation {
     )
     this.peerIndexCache.delete(peer.deviceId)
     const decoded = decodeSessionRef(created.id, peer.deviceId, runtime)
-    return { id: encodeSessionRef(peer.deviceId, runtime, decoded?.nativeSessionId ?? created.id) }
+    const fullRef = encodeSessionRef(peer.deviceId, runtime, decoded?.nativeSessionId ?? created.id)
+    if (cleanOpts.title || cleanOpts.cwd || cleanOpts.model) {
+      this.lastKnownSessions.set(fullRef, {
+        id: fullRef,
+        nativeSessionId: decoded?.nativeSessionId ?? created.id,
+        runtime,
+        deviceId: peer.deviceId,
+        deviceName: peer.deviceName,
+        title: cleanOpts.title?.trim() || '',
+        ...(cleanOpts.cwd ? { cwd: cleanOpts.cwd } : {}),
+        ...(cleanOpts.model ? { model: cleanOpts.model } : {}),
+        running: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      })
+    }
+    return { id: fullRef }
   }
 
   private updateWatch() {
@@ -679,6 +711,10 @@ export class Federation {
       },
       send: (runtime, id, text, requestId, mode) => this.registry!.send(runtime, id, text, requestId, mode),
       cancel: (runtime, id) => this.registry!.cancel(runtime, id),
+      deleteEmpty: async (runtime, id) => {
+        await this.registry!.deleteEmpty(runtime, id)
+        this.localIndexCache = undefined
+      },
       rename: (runtime, id, title) => this.registry!.rename(runtime, id, title),
       watch: (runtime, ids) => this.registry!.adapter(runtime).watch(ids),
       syncSpaces: incoming => {
@@ -789,10 +825,67 @@ export class Federation {
     }
   }
 
+  private async deleteEmptySession(ref: string): Promise<{ ok: true; id: string }> {
+    const canonicalRef = this.legacyConnector
+      ? ref
+      : (() => {
+          const t = this.resolveTarget(ref)
+          return encodeSessionRef(t.deviceId, t.runtime, t.nativeId)
+        })()
+    const inSpace = this.spaces.listSpaces().some(s =>
+      s.participants.some(p => p.sessionRef === canonicalRef || p.sessionRef === ref) ||
+      (s.tracks ?? []).some(t =>
+        t.executor.sessionRef === canonicalRef ||
+        t.executor.sessionRef === ref ||
+        t.auditors.some(a => a.sessionRef === canonicalRef || a.sessionRef === ref),
+      ),
+    )
+    const inBinding = this.audit.list().some(b =>
+      b.executor === canonicalRef || b.executor === ref || b.auditor === canonicalRef || b.auditor === ref,
+    )
+    if (inSpace || inBinding) {
+      throw new Error('该空会话已绑定在协作空间或审计关系中，请先移出后再删除')
+    }
+    const view = await this.viewSession(ref)
+    if (view.running) throw new Error('该会话正在运行中，无法删除')
+    if (view.messages.length > 0 || view.live.trim()) {
+      throw new Error('仅允许删除尚未发过任何消息的空草稿 / 空会话')
+    }
+    if (!this.legacyConnector) {
+      const target = this.resolveTarget(ref)
+      if (target.local) {
+        await this.registry!.deleteEmpty(target.runtime, target.nativeId)
+      } else {
+        await callFederationPeer(
+          this.peers!.identity(),
+          target.peer!,
+          this.endpointsFor(target.peer!),
+          { kind: 'delete_empty', runtime: target.runtime, id: target.nativeId },
+          undefined,
+          ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+        )
+      }
+    }
+    this.spaces.dismissEmptySession(canonicalRef)
+    this.lastKnownSessions.delete(canonicalRef)
+    this.lastKnownSessions.delete(ref)
+    this.localIndexCache = undefined
+    this.peerIndexCache.clear()
+    this.schedulePeerSync()
+    return { ok: true, id: canonicalRef }
+  }
+
   private async aggregatedIndex(): Promise<NativeIndex> {
     if (this.legacyConnector) {
       const legacy = await this.legacyConnector.index()
-      return { ...legacy, sessions: legacy.sessions.map(s => this.applyTitleOverride(s)), bindings: this.audit.list(), spaces: this.spaces.listSpaces(), agents: this.spaces.listAgents() }
+      const dismissed = this.spaces.listDismissedSessions()
+      return {
+        ...legacy,
+        sessions: legacy.sessions.filter(s => !dismissed.has(s.id)).map(s => this.applyTitleOverride(s)),
+        bindings: this.audit.list(),
+        spaces: this.spaces.listSpaces(),
+        agents: this.spaces.listAgents(),
+      }
     }
     const self = this.localDevice()
     const localRes = await this.fetchLocalIndex()
@@ -843,7 +936,10 @@ export class Federation {
         uniqueSessions.set(s.id, s)
       }
     }
-    const dedupedSessions = [...uniqueSessions.values()].map(s => this.applyTitleOverride(s))
+    const dismissed = this.spaces.listDismissedSessions()
+    const dedupedSessions = [...uniqueSessions.values()]
+      .filter(s => !dismissed.has(s.id))
+      .map(s => this.applyTitleOverride(s))
     for (const s of dedupedSessions) this.lastKnownSessions.set(s.id, s)
     dedupedSessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
 
@@ -1000,13 +1096,15 @@ export class Federation {
     const known = this.lastKnownSessions.get(canonicalRef) ?? this.lastKnownSessions.get(input.sessionRef)
     const peer = this.peers?.members().find(m => m.deviceId === decoded.deviceId)
     const deviceName = known?.deviceName ?? (decoded.deviceId === self.deviceId ? self.deviceName : peer?.deviceName ?? decoded.deviceId.slice(0, 8))
+    const fallbackShort = decoded.nativeSessionId.replace(/^session-/, '').slice(0, 8)
+    const resolvedTitle = input.name?.trim() || known?.title?.trim() || `${decoded.runtime.toUpperCase()} · ${fallbackShort}`
     return {
       sessionRef: canonicalRef,
       deviceId: decoded.deviceId,
       deviceName,
       runtime: decoded.runtime,
       nativeSessionId: decoded.nativeSessionId,
-      name: input.name?.trim() || known?.title || `${decoded.runtime.toUpperCase()} · ${decoded.nativeSessionId.slice(0, 8)}`,
+      name: resolvedTitle,
       role: input.role,
       model: known?.model,
       nativeUrl: known?.url,
@@ -1563,6 +1661,7 @@ export class Federation {
             (idx.spaces ?? []).map(s => `${s.id}:${s.updatedAt}:${s.phase}:${s.round}`).join(','),
             idx.bindings.map(b => `${b.executor}:${b.phase}:${b.round}:${b.log.length}`).join(','),
             Object.entries(this.spaces.listSessionTitles()).map(([k, v]) => `${k}:${v.updatedAt}`).join(','),
+            this.spaces.listDismissedSessions().size,
           ].join('|')
           if (sig !== lastSig) {
             lastSig = sig
@@ -1625,6 +1724,7 @@ export class Federation {
         const r = renameSchema.parse(data)
         return this.renameSession(r.id, r.title)
       }
+      case 'delete-empty': return this.deleteEmptySession(z.object({ id: sessionRefSchema }).strict().parse(data).id)
       case 'cancel': await this.cancelSession(z.object({ id: sessionRefSchema }).strict().parse(data).id); break
       case 'bind': {
         const cfg = binding.parse(data)

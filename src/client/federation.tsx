@@ -1162,10 +1162,36 @@ function TrackEditorModal({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
+  const findSessionByRef = (list: NativeSession[], ref: string) =>
+    list.find(s => s.id === ref || s.aliases?.includes(ref))
+  const isTruncatedPlaceholder = (n?: string) => !n || /^(?:DSH|CODEX|ANTIGRAVITY|CURSOR|CLAUDE|CHATGPT)\s*·\s*(?:session-|agy-)?$/i.test(n.trim())
   const allSessions = (() => {
     const map = new Map<string, NativeSession>()
     for (const s of [...createdLocally, ...index.sessions]) if (!map.has(s.id)) map.set(s.id, s)
-    return [...map.values()]
+    const list = [...map.values()]
+    if (track) {
+      const members = [
+        { sessionRef: track.executor.sessionRef, nativeSessionId: track.executor.nativeSessionId, runtime: track.executor.runtime, deviceId: track.executor.deviceId, deviceName: track.executor.deviceName, name: track.executor.name, model: track.executor.model },
+        ...track.auditors.map(a => ({ sessionRef: a.sessionRef, nativeSessionId: a.nativeSessionId, runtime: a.runtime, deviceId: a.deviceId, deviceName: a.deviceName, name: a.name, model: a.model })),
+      ]
+      for (const m of members) {
+        if (!findSessionByRef(list, m.sessionRef)) {
+          const synthetic: NativeSession = {
+            id: m.sessionRef,
+            nativeSessionId: m.nativeSessionId,
+            runtime: m.runtime,
+            deviceId: m.deviceId,
+            deviceName: m.deviceName,
+            title: m.name,
+            model: m.model,
+            running: false,
+          }
+          map.set(synthetic.id, synthetic)
+          list.push(synthetic)
+        }
+      }
+    }
+    return list
   })()
   const existingExecutors = new Set(index.bindings.map(b => b.executor))
   const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
@@ -1222,10 +1248,23 @@ function TrackEditorModal({
     if (busy || !name.trim() || !executor) return
     setBusy(true); setError('')
     try {
+      const resolveRefPayload = (ref: string, fallbackName?: string) => {
+        const hit = findSessionByRef(allSessions, ref)
+        const canonicalId = hit?.id ?? ref
+        const title = hit?.title?.trim()
+        const resolvedName = title && !isTruncatedPlaceholder(title)
+          ? title
+          : (fallbackName && !isTruncatedPlaceholder(fallbackName) ? fallbackName : undefined)
+        return { sessionRef: canonicalId, ...(resolvedName ? { name: resolvedName } : {}) }
+      }
       const cleanAuditors = auditors
         .filter(a => a.sessionRef && a.sessionRef !== executor)
+        .map(a => {
+          const prevAud = track?.auditors.find(x => x.sessionRef === a.sessionRef)
+          const base = resolveRefPayload(a.sessionRef, prevAud?.name)
+          return { ...base, ...(a.focus.trim() ? { focus: a.focus.trim() } : {}) }
+        })
         .filter((a, i, arr) => arr.findIndex(x => x.sessionRef === a.sessionRef) === i)
-        .map(a => ({ sessionRef: a.sessionRef, ...(a.focus.trim() ? { focus: a.focus.trim() } : {}) }))
       const rules = {
         autoReview,
         maxReworks: limits.maxReworks,
@@ -1234,6 +1273,7 @@ function TrackEditorModal({
         maxNoProgressRounds: limits.maxNoProgressRounds,
         stopCondition: limits.stopCondition.trim(),
       }
+      const execPayload = resolveRefPayload(executor, track?.executor.sessionRef === executor ? track.executor.name : undefined)
       const ok = await post('space-action', track ? {
         spaceId: space.id,
         action: 'update_track',
@@ -1242,7 +1282,7 @@ function TrackEditorModal({
         name: name.trim(),
         goal: goal.trim() || space.goal,
         cwd: cwd.trim(),
-        executor: { sessionRef: executor },
+        executor: execPayload,
         auditors: cleanAuditors,
         rules,
       } : {
@@ -1252,7 +1292,7 @@ function TrackEditorModal({
         name: name.trim(),
         ...(goal.trim() ? { goal: goal.trim() } : {}),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        executor: { sessionRef: executor },
+        executor: execPayload,
         auditors: cleanAuditors,
         criteria: criteriaText.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
         rules,
@@ -1792,7 +1832,7 @@ function nativeSessionIdOf(s: { id: string; nativeSessionId?: string }): string 
 }
 
 function sessionCtxAttrs(
-  s: { id: string; title?: string; nativeSessionId?: string; runtime?: RuntimeId; url?: string; cwd?: string },
+  s: { id: string; title?: string; nativeSessionId?: string; runtime?: RuntimeId; url?: string; cwd?: string; empty?: boolean },
   fallbackUrl?: string,
 ) {
   const nativeId = nativeSessionIdOf(s)
@@ -1805,6 +1845,7 @@ function sessionCtxAttrs(
     ...(s.title ? { 'data-ctx-session-title': s.title } : {}),
     'data-ctx-native-id': nativeId,
     'data-ctx-runtime': RUNTIME_LABELS[rt],
+    ...(s.empty ? { 'data-ctx-empty': 'true' } : {}),
     ...(deepLink ? { 'data-ctx-deep-link': deepLink } : {}),
     ...(rharnessLink ? { 'data-ctx-rharness-link': rharnessLink } : {}),
     ...(s.cwd ? { 'data-ctx-cwd': s.cwd } : {}),
@@ -2799,6 +2840,15 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           : 'all'
   const [relayTarget, setRelayTarget] = usePersistedState<string>(`fed:space-target-v2:${spaceKey}`, defaultRelayTarget)
   const [spaceRefPickerOpen, setSpaceRefPickerOpen] = useState(false)
+  const resolveLiveSession = (ref: string) =>
+    index.sessions.find(s => s.id === ref || s.aliases?.includes(ref))
+  const liveMemberName = (ref: string, fallbackName: string) => {
+    const live = resolveLiveSession(ref)
+    const liveTitle = live?.title?.trim()
+    const isPlaceholder = /^(?:DSH|CODEX|ANTIGRAVITY|CURSOR|CLAUDE|CHATGPT)\s*·\s*(?:session-|agy-)?$/i.test(fallbackName.trim())
+    if (liveTitle && (isPlaceholder || !fallbackName.trim())) return liveTitle
+    return fallbackName || liveTitle || ref
+  }
   const relayTargetOptions: SelectMenuOption[] = space ? [
     ...(tracks.length > 1 || (hasExecutors && tracks.length === 0) ? [{
       value: 'executor',
@@ -2806,14 +2856,14 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     }] : []),
     ...tracks.map(t => ({
       value: t.executor.sessionRef,
-      label: `@${t.name} · ${zh ? '执行' : 'Exec'} ${t.executor.name}`,
+      label: `@${t.name} · ${zh ? '执行' : 'Exec'} ${liveMemberName(t.executor.sessionRef, t.executor.name)}`,
     })),
     ...sharedRoles.map(p => ({
       value: p.sessionRef,
-      label: `@${ROLE_LABELS[p.role][zh ? 0 : 1]} · ${p.name}`,
+      label: `@${ROLE_LABELS[p.role][zh ? 0 : 1]} · ${liveMemberName(p.sessionRef, p.name)}`,
     })),
     ...tracks.flatMap(t =>
-      t.auditors.map(a => ({ value: a.sessionRef, label: `@${t.name} · ${zh ? '审计' : 'Audit'} ${a.name}` })),
+      t.auditors.map(a => ({ value: a.sessionRef, label: `@${t.name} · ${zh ? '审计' : 'Audit'} ${liveMemberName(a.sessionRef, a.name)}` })),
     ),
     ...(tracks.length === 1 ? [{
       value: 'executor',
@@ -3190,26 +3240,30 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                   {tr.goal && tr.goal !== space.goal && <p style={{ color: 'var(--ink)' }}>{tr.goal}</p>}
                   {tr.cwd && tr.cwd !== space.cwd && <small title={tr.cwd}>{/[\\/]\.rharness-worktrees[\\/]/i.test(tr.cwd) ? '🌿 ' : '📁 '}{tr.cwd}</small>}
 
-                  <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: tr.executor.name, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
-                    <div className="rf-track-role-info">
-                      <span className="rf-badge">{zh ? '执行' : 'Exec'}</span>
-                      <span className="rf-badge" data-rt={tr.executor.runtime}>{RUNTIME_LABELS[tr.executor.runtime]}</span>
-                      <strong title={tr.executor.name}>{tr.executor.name}</strong>
-                      <small>{tr.executor.deviceName}</small>
+                  {(() => {
+                    const execName = liveMemberName(tr.executor.sessionRef, tr.executor.name)
+                    return <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: execName, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
+                      <div className="rf-track-role-info">
+                        <span className="rf-badge">{zh ? '执行' : 'Exec'}</span>
+                        <span className="rf-badge" data-rt={tr.executor.runtime}>{RUNTIME_LABELS[tr.executor.runtime]}</span>
+                        <strong title={execName}>{execName}</strong>
+                        <small>{tr.executor.deviceName}</small>
+                      </div>
+                      <Button size="sm" variant="outline" onClick={() => openChat(tr.executor.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
                     </div>
-                    <Button size="sm" variant="outline" onClick={() => openChat(tr.executor.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
-                  </div>
+                  })()}
 
                   <div className="rf-track-auditors">
                     {!tr.auditors.length && <small>{zh ? '未绑定审计员（可在编辑任务线中添加 1 位或多位审计员）' : 'No auditor bound'}</small>}
                     {tr.auditors.map(aud => {
                       const liveB = bindingByPair.get(`${tr.executor.sessionRef}\0${aud.sessionRef}`)
                       const aPhase = liveB ? phases[liveB.phase] : undefined
-                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, title: aud.name, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl })}>
+                      const audName = liveMemberName(aud.sessionRef, aud.name)
+                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, title: audName, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl })}>
                         <div className="rf-track-role-info">
                           <span className="rf-badge">{zh ? '审计' : 'Audit'}</span>
                           <span className="rf-badge" data-rt={aud.runtime}>{RUNTIME_LABELS[aud.runtime]}</span>
-                          <strong title={aud.name}>{aud.name}</strong>
+                          <strong title={audName}>{audName}</strong>
                           {aud.focus && <span className="rf-badge">{aud.focus}</span>}
                           {aPhase && <Tag tone={aPhase[2]}>{aPhase[zh ? 0 : 1]}</Tag>}
                         </div>
@@ -3860,6 +3914,16 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       window.removeEventListener('keydown', onKey)
     }
   }, [navOpen])
+  const deleteEmptyRef = useRef<(targetRef: string) => Promise<void>>(async () => {})
+  useEffect(() => {
+    const onDeleteEmptyEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ sessionRef?: string }>).detail
+      if (!detail?.sessionRef) return
+      void deleteEmptyRef.current(detail.sessionRef)
+    }
+    window.addEventListener('rharness:delete-empty-session', onDeleteEmptyEvent)
+    return () => window.removeEventListener('rharness:delete-empty-session', onDeleteEmptyEvent)
+  }, [])
   useEffect(() => {
     const onRenameEvent = (e: Event) => {
       const detail = (e as CustomEvent<{ sessionRef?: string; title?: string }>).detail
@@ -3942,6 +4006,42 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     } catch (e) { setFailure(errorText(e)) }
     finally { setRenameBusy(false) }
   }
+  const isActiveEmpty = Boolean(view && view.id === id && !view.running && view.messages.length === 0 && !view.live.trim())
+  const deleteEmptySession = async (targetRef: string) => {
+    if (!targetRef || busy) return
+    setBusy(true); setFailure('')
+    try {
+      await standaloneFetch(api + 'delete-empty', 'POST', { id: targetRef }, AbortSignal.timeout(30000))
+      setDrafts(old => {
+        if (!old.has(targetRef)) return old
+        const next = new Map(old)
+        next.delete(targetRef)
+        return next
+      })
+      setChatRefsById(prev => {
+        if (!(targetRef in prev)) return prev
+        const next = { ...prev }
+        delete next[targetRef]
+        return next
+      })
+      setChatModesById(prev => {
+        if (!(targetRef in prev)) return prev
+        const next = { ...prev }
+        delete next[targetRef]
+        return next
+      })
+      if (targetRef === id) {
+        setId('')
+        setPane('sessions')
+        setSearchOpen(false)
+        setSearchText('')
+        setNavOpen(false)
+      }
+      reload()
+    } catch (e) { setFailure(errorText(e)) }
+    finally { setBusy(false) }
+  }
+  deleteEmptyRef.current = deleteEmptySession
   const chatMention = useMentionComposer({
     sessions,
     excludeId: id,
@@ -4056,7 +4156,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
             {visible.map(s => {
               const running = s.id === view?.id ? view.running : s.running
               const rt = s.runtime ?? 'dsh'
-              return <button type="button" key={s.id} aria-current={s.id === id} className="rf-session" title={`${nameOf(s)}\n${s.cwd ?? s.id}`} {...sessionCtxAttrs(s, index?.url)} onClick={() => open(s.id)}>
+              return <button type="button" key={s.id} aria-current={s.id === id} className="rf-session" title={`${nameOf(s)}\n${s.cwd ?? s.id}`} {...sessionCtxAttrs({ ...s, empty: Boolean(s.empty || (s.id === view?.id && isActiveEmpty)) }, index?.url)} onClick={() => open(s.id)}>
                 <StateDot state={running ? 'ongoing' : 'idle'} />
                 <span>{nameOf(s)}</span>
                 <small>{[RUNTIME_LABELS[rt], s.deviceName, s.model || s.cwd || s.id].filter(Boolean).join(' · ')}</small>
@@ -4075,7 +4175,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           </div>
         </aside>
 
-        <section className="rf-chat" {...(active ? sessionCtxAttrs(active, index?.url) : {})} onKeyDown={e => {
+        <section className="rf-chat" {...(active ? sessionCtxAttrs({ ...active, empty: isActiveEmpty }, index?.url) : {})} onKeyDown={e => {
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && id && view) {
             e.preventDefault()
             setSearchOpen(true)
@@ -4106,6 +4206,18 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   icon={<Icon name="edit" size={13} />}
                   onClick={() => openRename(id, active ? nameOf(active) : '')}
                 />
+                {isActiveEmpty && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="rf-rename-btn"
+                    aria-label={zh ? '删除空草稿' : 'Delete empty draft'}
+                    title={zh ? '删除此尚未发过消息的空草稿 / 空会话' : 'Delete this empty draft'}
+                    disabled={busy}
+                    icon={<Icon name="trash" size={13} />}
+                    onClick={() => void deleteEmptySession(id)}
+                  />
+                )}
                 <Button
                   size="sm"
                   variant="ghost"

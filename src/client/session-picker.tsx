@@ -427,7 +427,28 @@ export function SessionPickerField({
   ariaLabel?: string
 }) {
   const [open, setOpen] = useState(false)
-  const selected = useMemo(() => sessions.find(s => s.id === value), [sessions, value])
+  const selected = useMemo(
+    () => sessions.find(s => s.id === value || s.aliases?.includes(value)),
+    [sessions, value],
+  )
+  const fallbackRef = useMemo(() => {
+    if (!value || selected) return undefined
+    const first = value.indexOf(':')
+    if (first > 0) {
+      const second = value.indexOf(':', first + 1)
+      if (second > first + 1) {
+        const rtPart = value.slice(first + 1, second)
+        const nativePart = value.slice(second + 1)
+        if (rtPart in RUNTIME_LABELS) {
+          return {
+            rt: rtPart as RuntimeId,
+            shortId: nativePart.replace(/^(?:session|agy)-/, '').slice(0, 12),
+          }
+        }
+      }
+    }
+    return { rt: undefined, shortId: value.length > 24 ? `${value.slice(0, 12)}…` : value }
+  }, [value, selected])
   const rt = selected?.runtime ?? 'dsh'
 
   return (
@@ -447,9 +468,10 @@ export function SessionPickerField({
             <strong>{sessionTitle(selected)}</strong>
             <small>{[selected.deviceName, selected.cwd ? folderBasename(selected.cwd) : selected.model, relativeTime(selected.updatedAt ?? selected.createdAt, lang)].filter(Boolean).join(' · ')}</small>
           </span>
-        ) : value ? (
+        ) : fallbackRef ? (
           <span className="rf-sp-field-main">
-            <strong>{value}</strong>
+            {fallbackRef.rt && <span className="rf-badge" data-rt={fallbackRef.rt}>{RUNTIME_LABELS[fallbackRef.rt]}</span>}
+            <strong title={value}>{fallbackRef.rt ? `${RUNTIME_LABELS[fallbackRef.rt]} · ${fallbackRef.shortId}` : fallbackRef.shortId}</strong>
           </span>
         ) : (
           <span className="rf-sp-field-main"><small>{placeholder}</small></span>

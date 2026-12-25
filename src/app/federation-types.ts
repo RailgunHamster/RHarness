@@ -31,6 +31,7 @@ export interface RuntimeStatus {
 export interface NativeSession {
   id: string
   nativeSessionId?: string
+  aliases?: string[]
   runtime?: RuntimeId
   deviceId?: string
   deviceName?: string
@@ -42,6 +43,7 @@ export interface NativeSession {
   nativeHint?: string
   createdAt?: number
   updatedAt?: number
+  empty?: boolean
   capabilities?: RuntimeCapabilities
 }
 
@@ -345,6 +347,7 @@ export interface NativeRuntimeAdapter extends SessionConnector {
   readonly capabilities: RuntimeCapabilities
   probe?(): Promise<{ available: boolean; detail?: string; url?: string }>
   rename?(id: string, title: string): Promise<void>
+  deleteEmpty?(id: string): Promise<void>
 }
 
 const VALID_RUNTIMES = new Set<string>(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])

@@ -468,6 +468,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
 
     const merged = new Map<string, NativeSession>()
     for (const d of this.drafts.values()) {
+      const isPendingDraft = d.messages.length === 0 && !this.fileMap.has(d.id)
       merged.set(d.id, {
         id: d.id,
         nativeSessionId: d.id,
@@ -476,9 +477,10 @@ export class CursorConnector implements NativeRuntimeAdapter {
         ...(d.cwd ? { cwd: d.cwd } : {}),
         ...(d.model ? { model: d.model } : {}),
         running: this.active.has(d.id),
-        nativeHint: 'Cursor Agent CLI',
+        nativeHint: isPendingDraft ? '草稿 · 发送首条消息后正式落盘' : 'Cursor Agent CLI',
         createdAt: d.createdAt,
         updatedAt: d.updatedAt,
+        ...(isPendingDraft ? { empty: true } : {}),
         capabilities: caps,
       })
     }
@@ -736,6 +738,18 @@ export class CursorConnector implements NativeRuntimeAdapter {
   async cancel(id: string): Promise<void> {
     this.active.get(id)?.abort.abort()
     this.active.delete(id)
+  }
+
+  async deleteEmpty(id: string): Promise<void> {
+    if (this.active.has(id)) throw new Error('该会话正在运行中，无法删除')
+    const draft = this.drafts.get(id)
+    if (!draft) return
+    if (draft.messages.length > 0 || this.fileMap.has(id)) {
+      throw new Error('仅允许删除尚未发过任何消息的空草稿')
+    }
+    this.drafts.delete(id)
+    this.persistDrafts()
+    this.cachedIndex = undefined
   }
 
   async watch(ids: string[]): Promise<void> {
