@@ -10,6 +10,7 @@ import type {
   NativeSession,
   NativeView,
   RuntimeId,
+  SpaceTrack,
 } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag, useFollowOnResize } from './controls.tsx'
 import { DirectoryInput } from './directory-picker.tsx'
@@ -620,6 +621,203 @@ function CreateSession({
   </Modal>
 }
 
+interface TrackDraft {
+  name: string
+  goal: string
+  cwd: string
+  executor: string
+  auditors: Array<{ sessionRef: string; focus: string }>
+  criteriaText: string
+}
+
+function emptyTrackDraft(index = 1): TrackDraft {
+  return { name: `任务线 ${index}`, goal: '', cwd: '', executor: '', auditors: [{ sessionRef: '', focus: '' }], criteriaText: '' }
+}
+
+function TrackEditorModal({
+  index,
+  space,
+  track,
+  zh,
+  close,
+  saved,
+  reload,
+  onOpenAgents,
+  post,
+}: {
+  index: NativeIndex
+  space: CollaborationSpace
+  track?: SpaceTrack
+  zh: boolean
+  close: () => void
+  saved: () => void
+  reload: () => void
+  onOpenAgents?: () => void
+  post: Post
+}) {
+  const [name, setName] = useState(track?.name ?? `${zh ? '任务线' : 'Track'} ${(space.tracks?.length ?? 0) + 1}`)
+  const [goal, setGoal] = useState(track?.goal && track.goal !== space.goal ? track.goal : '')
+  const [cwd, setCwd] = useState(track?.cwd ?? space.cwd ?? '')
+  const [executor, setExecutor] = useState(track?.executor.sessionRef ?? '')
+  const [auditors, setAuditors] = useState<Array<{ sessionRef: string; focus: string }>>(
+    track?.auditors.length
+      ? track.auditors.map(a => ({ sessionRef: a.sessionRef, focus: a.focus ?? '' }))
+      : [{ sessionRef: '', focus: '' }],
+  )
+  const [criteriaText, setCriteriaText] = useState('')
+  const [autoReview, setAutoReview] = useState(track?.rules.autoReview ?? space.rules.autoReview)
+  const [limits, setLimits] = useState<ReworkLimitsValue>({
+    maxReworks: track?.rules.maxReworks ?? space.rules.maxReworks,
+    unlimitedReworks: Boolean(track?.rules.unlimitedReworks ?? space.rules.unlimitedReworks),
+    maxDurationMinutes: track?.rules.maxDurationMinutes ?? space.rules.maxDurationMinutes ?? 0,
+    maxNoProgressRounds: track?.rules.maxNoProgressRounds ?? space.rules.maxNoProgressRounds ?? 0,
+    stopCondition: track?.rules.stopCondition ?? space.rules.stopCondition ?? '',
+  })
+  const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
+  const [creatingFor, setCreatingFor] = useState<{ kind: 'executor' | 'auditor'; index?: number } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const allSessions = (() => {
+    const map = new Map<string, NativeSession>()
+    for (const s of [...createdLocally, ...index.sessions]) if (!map.has(s.id)) map.set(s.id, s)
+    return [...map.values()]
+  })()
+  const existingExecutors = new Set(index.bindings.map(b => b.executor))
+  const optionLabel = (s: NativeSession) =>
+    `${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}${s.model ? ` (${s.model})` : ''}`
+  const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
+
+  const handleCreatedInline = (newId: string, meta?: { title: string; runtime: RuntimeId; deviceId?: string; deviceName?: string; cwd?: string; model?: string }) => {
+    const synthetic: NativeSession = {
+      id: newId, title: meta?.title || newId, runtime: meta?.runtime ?? 'dsh',
+      deviceId: meta?.deviceId, deviceName: meta?.deviceName, cwd: meta?.cwd, model: meta?.model, running: false,
+    }
+    setCreatedLocally(prev => [synthetic, ...prev.filter(x => x.id !== newId)])
+    if (creatingFor?.kind === 'executor') setExecutor(newId)
+    else if (creatingFor?.kind === 'auditor' && creatingFor.index !== undefined) {
+      const idx = creatingFor.index
+      setAuditors(list => list.map((a, i) => i === idx ? { ...a, sessionRef: newId } : a))
+    }
+    setCreatingFor(null)
+    reload()
+  }
+
+  async function submit() {
+    if (busy || !name.trim() || !executor) return
+    setBusy(true); setError('')
+    try {
+      const cleanAuditors = auditors
+        .filter(a => a.sessionRef && a.sessionRef !== executor)
+        .filter((a, i, arr) => arr.findIndex(x => x.sessionRef === a.sessionRef) === i)
+        .map(a => ({ sessionRef: a.sessionRef, ...(a.focus.trim() ? { focus: a.focus.trim() } : {}) }))
+      const rules = {
+        autoReview,
+        maxReworks: limits.maxReworks,
+        unlimitedReworks: limits.unlimitedReworks,
+        maxDurationMinutes: limits.maxDurationMinutes,
+        maxNoProgressRounds: limits.maxNoProgressRounds,
+        stopCondition: limits.stopCondition.trim(),
+      }
+      const ok = await post('space-action', track ? {
+        spaceId: space.id,
+        action: 'update_track',
+        trackId: track.id,
+        name: name.trim(),
+        goal: goal.trim() || space.goal,
+        cwd: cwd.trim(),
+        executor: { sessionRef: executor },
+        auditors: cleanAuditors,
+        rules,
+      } : {
+        spaceId: space.id,
+        action: 'add_track',
+        name: name.trim(),
+        ...(goal.trim() ? { goal: goal.trim() } : {}),
+        ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
+        executor: { sessionRef: executor },
+        auditors: cleanAuditors,
+        criteria: criteriaText.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+        rules,
+      })
+      if (ok) saved()
+      else setBusy(false)
+    } catch (e) { setError(errorText(e)); setBusy(false) }
+  }
+
+  return <>
+    <Modal open title={track ? (zh ? `编辑任务线：${track.name}` : `Edit track: ${track.name}`) : (zh ? '新增并行任务线' : 'Add parallel task track')}
+      closeLabel={zh ? '关闭' : 'Close'} onClose={() => { if (!busy) close() }} className="rf-dialog">
+      <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
+        <label>{zh ? '任务线名称' : 'Track name'}<Input required placeholder={zh ? '例如：ECS 核心 / 渲染管线 / 编辑器 UI' : 'e.g. ECS Core'} value={name} onChange={e => setName(e.target.value)} /></label>
+        <label>{zh ? '子目标（可选，留空继承空间总目标）' : 'Sub-goal (optional)'}<textarea rows={2} placeholder={space.goal} value={goal} onChange={e => setGoal(e.target.value)} /></label>
+        <label>{zh ? '工作目录（可选，默认继承空间目录）' : 'Working directory (optional)'}
+          <DirectoryInput value={cwd} onChange={setCwd} placeholder={space.cwd || 'D:\\git\\...'} zh={zh} deviceId={execDeviceId} devices={index.devices} />
+        </label>
+        <label>{zh ? '执行者会话' : 'Executor session'}
+          <div className="rf-select-with-new">
+            <select required value={executor} onChange={e => setExecutor(e.target.value)}>
+              <option value="">{zh ? '选择执行者会话' : 'Select executor'}</option>
+              {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+            </select>
+            <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'executor' })}>
+              {zh ? '＋ 新建' : '+ New'}
+            </Button>
+          </div>
+        </label>
+        <div className="rf-form" style={{ gap: 6 }}>
+          <div className="rf-row">
+            <strong>{zh ? '独立审计员（支持 1 对 1 或 1 对 N，可复用公共审计员）' : 'Auditors (1:1 or 1:N)'}</strong>
+            <Button type="button" size="sm" variant="outline" onClick={() => setAuditors(list => [...list, { sessionRef: '', focus: '' }])}>
+              {zh ? '＋ 加审计员' : '+ Add auditor'}
+            </Button>
+          </div>
+          {auditors.map((aud, idx) => <div key={idx} className="rf-track-draft">
+            <div className="rf-select-with-new">
+              <select value={aud.sessionRef} onChange={e => setAuditors(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
+                <option value="">{zh ? '暂不绑定审计员' : 'None'}</option>
+                {allSessions.filter(s => s.id !== executor && (!existingExecutors.has(s.id) || s.id === aud.sessionRef)).map(s =>
+                  <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+              </select>
+              <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'auditor', index: idx })}>
+                {zh ? '＋ 新建' : '+ New'}
+              </Button>
+              {auditors.length > 1 && <Button type="button" size="sm" onClick={() => setAuditors(list => list.filter((_, i) => i !== idx))}>×</Button>}
+            </div>
+            <Input
+              placeholder={zh ? '审计侧重点（可选，如：功能正确性 / 性能与内存 / 安全合规）' : 'Focus area (optional)'}
+              value={aud.focus}
+              onChange={e => setAuditors(list => list.map((x, i) => i === idx ? { ...x, focus: e.target.value } : x))}
+            />
+          </div>)}
+        </div>
+        {!track && <label>{zh ? '本任务线专属验收标准（每行一条，自动继承空间全局约束）' : 'Track-specific criteria (one per line)'}
+          <textarea rows={2} placeholder={zh ? '例如：单测全绿\n无新增编译警告' : 'All unit tests pass'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
+        </label>}
+        <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Auto review & rework'}</strong><Switch label="track-auto" checked={autoReview} onChange={setAutoReview} /></div>
+        {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
+        {error && <p role="alert">{error}</p>}
+        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !executor}>
+          {busy ? (zh ? '保存中…' : 'Saving…') : track ? (zh ? '保存任务线' : 'Save track') : (zh ? '加入任务线' : 'Add track')}
+        </Button>
+      </form>
+    </Modal>
+    {creatingFor && (
+      <CreateSession
+        index={index}
+        zh={zh}
+        initialCwd={cwd || space.cwd}
+        initialDeviceId={execDeviceId}
+        initialRole={creatingFor.kind === 'executor' ? 'executor' : 'auditor'}
+        initialTitle={`${space.name} · ${name.trim()} · ${creatingFor.kind === 'executor' ? (zh ? '执行者' : 'Executor') : (zh ? '审计员' : 'Auditor')}`}
+        close={() => setCreatingFor(null)}
+        created={handleCreatedInline}
+        onOpenAgents={onOpenAgents}
+      />
+    )}
+  </>
+}
+
 function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   index: NativeIndex
   zh: boolean
@@ -631,11 +829,15 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   const [name, setName] = useState('')
   const [goal, setGoal] = useState('')
   const [cwd, setCwd] = useState('')
-  const [executor, setExecutor] = useState('')
-  const [auditor, setAuditor] = useState('')
+  const [tracks, setTracks] = useState<TrackDraft[]>([emptyTrackDraft(1)])
   const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>([])
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
-  const [creatingFor, setCreatingFor] = useState<{ kind: 'executor' | 'auditor' | 'extra'; index?: number; role: AgentRole } | null>(null)
+  const [creatingFor, setCreatingFor] = useState<
+    | { kind: 'track-exec'; trackIdx: number }
+    | { kind: 'track-auditor'; trackIdx: number; audIdx: number }
+    | { kind: 'extra'; index: number; role: AgentRole }
+    | null
+  >(null)
   const [criteriaText, setCriteriaText] = useState('')
   const [autoReview, setAutoReview] = useState(true)
   const [limits, setLimits] = useState<ReworkLimitsValue>({
@@ -653,9 +855,11 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
     for (const s of [...createdLocally, ...index.sessions]) if (!map.has(s.id)) map.set(s.id, s)
     return [...map.values()]
   })()
+  const existingExecutors = new Set(index.bindings.map(b => b.executor))
   const optionLabel = (s: NativeSession) =>
     `${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}${s.model ? ` (${s.model})` : ''}`
-  const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
+  const primaryExecId = tracks.find(t => t.executor)?.executor
+  const execDeviceId = allSessions.find(s => s.id === primaryExecId)?.deviceId ?? index.localDeviceId
 
   const handleCreatedInline = (newId: string, meta?: { title: string; runtime: RuntimeId; deviceId?: string; deviceName?: string; cwd?: string; model?: string }) => {
     const synthetic: NativeSession = {
@@ -669,9 +873,15 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
       running: false,
     }
     setCreatedLocally(prev => [synthetic, ...prev.filter(x => x.id !== newId)])
-    if (creatingFor?.kind === 'executor') setExecutor(newId)
-    else if (creatingFor?.kind === 'auditor') setAuditor(newId)
-    else if (creatingFor?.kind === 'extra' && creatingFor.index !== undefined) {
+    if (creatingFor?.kind === 'track-exec') {
+      const ti = creatingFor.trackIdx
+      setTracks(list => list.map((t, i) => i === ti ? { ...t, executor: newId } : t))
+    } else if (creatingFor?.kind === 'track-auditor') {
+      const { trackIdx, audIdx } = creatingFor
+      setTracks(list => list.map((t, i) => i === trackIdx
+        ? { ...t, auditors: t.auditors.map((a, j) => j === audIdx ? { ...a, sessionRef: newId } : a) }
+        : t))
+    } else if (creatingFor?.kind === 'extra') {
       const targetIdx = creatingFor.index
       setExtras(list => list.map((x, i) => i === targetIdx ? { ...x, sessionRef: newId } : x))
     }
@@ -680,20 +890,30 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   }
 
   async function submit() {
-    if (busy || !name.trim() || !goal.trim() || !executor) return
+    if (busy || !name.trim() || !goal.trim()) return
     setBusy(true); setError('')
     try {
-      const participants = [
-        { sessionRef: executor, role: 'executor' as AgentRole },
-        ...(auditor && auditor !== executor ? [{ sessionRef: auditor, role: 'auditor' as AgentRole }] : []),
-        ...extras.filter(x => x.sessionRef && x.sessionRef !== executor && x.sessionRef !== auditor),
-      ]
+      const validTracks = tracks
+        .filter(t => t.executor)
+        .map((t, idx) => ({
+          name: t.name.trim() || `${zh ? '任务线' : 'Track'} ${idx + 1}`,
+          ...(t.goal.trim() ? { goal: t.goal.trim() } : {}),
+          ...(t.cwd.trim() ? { cwd: t.cwd.trim() } : {}),
+          executor: { sessionRef: t.executor },
+          auditors: t.auditors
+            .filter(a => a.sessionRef && a.sessionRef !== t.executor)
+            .filter((a, i, arr) => arr.findIndex(x => x.sessionRef === a.sessionRef) === i)
+            .map(a => ({ sessionRef: a.sessionRef, ...(a.focus.trim() ? { focus: a.focus.trim() } : {}) })),
+          criteria: t.criteriaText.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+        }))
+      const participants = extras.filter(x => x.sessionRef)
       const criteria = criteriaText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
       const res = await standaloneFetch<{ ok: boolean; space: CollaborationSpace }>(api + 'space-create', 'POST', {
         name: name.trim(),
         goal: goal.trim(),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
         participants,
+        tracks: validTracks,
         criteria,
         rules: {
           autoReview,
@@ -711,70 +931,93 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   }
 
   return <>
-    <Modal open title={zh ? '新建协作空间' : 'New collaboration space'} closeLabel={zh ? '关闭' : 'Close'}
+    <Modal open title={zh ? '新建协作空间（项目 / 分组级）' : 'New collaboration space'} closeLabel={zh ? '关闭' : 'Close'}
       onClose={() => { if (!busy) close() }} className="rf-dialog">
       <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
-        <label>{zh ? '空间名称' : 'Space name'}<Input required placeholder={zh ? '例如：RHarness 前端重构' : 'Example: Frontend redesign'} value={name} onChange={e => setName(e.target.value)} /></label>
-        <label>{zh ? '任务目标' : 'Goal'}<textarea required rows={3} placeholder={zh ? '描述本次需要交付的完整目标' : 'Describe the full deliverable'} value={goal} onChange={e => setGoal(e.target.value)} /></label>
-        <label>{zh ? '工作目录（可选）' : 'Working directory (optional)'}
-          <DirectoryInput
-            value={cwd}
-            onChange={setCwd}
-            placeholder="D:\git\..."
-            zh={zh}
-            deviceId={execDeviceId}
-            devices={index.devices}
-          />
+        <label>{zh ? '空间名称（项目或自定义分组）' : 'Space name (project / group)'}<Input required placeholder={zh ? '例如：rhengine / 渲染管线重构' : 'Example: rhengine'} value={name} onChange={e => setName(e.target.value)} /></label>
+        <label>{zh ? '空间总目标' : 'Overall goal'}<textarea required rows={2} placeholder={zh ? '描述该项目或专题的整体目标，下属任务线自动继承' : 'Describe the shared project goal'} value={goal} onChange={e => setGoal(e.target.value)} /></label>
+        <label>{zh ? '默认工作目录（可选）' : 'Default working directory (optional)'}
+          <DirectoryInput value={cwd} onChange={setCwd} placeholder="D:\git\..." zh={zh} deviceId={execDeviceId} devices={index.devices} />
         </label>
-        <label>{zh ? '执行者（选择已有会话，或直接新建）' : 'Executor session'}
-          <div className="rf-select-with-new">
-            <select required value={executor} onChange={e => setExecutor(e.target.value)}>
-              <option value="">{zh ? '选择执行会话' : 'Select executor session'}</option>
-              {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-            </select>
-            <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'executor', role: 'executor' })}>
-              {zh ? '＋ 新建' : '+ New'}
+
+        <div className="rf-form" style={{ gap: 8 }}>
+          <div className="rf-row">
+            <strong>{zh ? '并行任务线（可建 N 个 1 对 1 或 M 个 1 对 N，也可建好空间后再加）' : 'Parallel task tracks'}</strong>
+            <Button type="button" size="sm" variant="outline" onClick={() => setTracks(list => [...list, emptyTrackDraft(list.length + 1)])}>
+              {zh ? '＋ 新增任务线' : '+ Add track'}
             </Button>
           </div>
-        </label>
-        <label>{zh ? '独立审计员（可选，交付时自动验收）' : 'Independent auditor (optional)'}
-          <div className="rf-select-with-new">
-            <select value={auditor} onChange={e => setAuditor(e.target.value)}>
-              <option value="">{zh ? '暂不绑定审计员' : 'None'}</option>
-              {allSessions.filter(s => s.id !== executor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
-            </select>
-            <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'auditor', role: 'auditor' })}>
-              {zh ? '＋ 新建' : '+ New'}
-            </Button>
-          </div>
-        </label>
+          {tracks.map((tr, ti) => <div key={ti} className="rf-track-draft">
+            <div className="rf-row">
+              <Input placeholder={zh ? `任务线 ${ti + 1} 名称（如：ECS 核心）` : `Track ${ti + 1} name`} value={tr.name}
+                onChange={e => setTracks(list => list.map((x, i) => i === ti ? { ...x, name: e.target.value } : x))} />
+              {tracks.length > 0 && <Button type="button" size="sm" onClick={() => setTracks(list => list.filter((_, i) => i !== ti))}>{zh ? '移除' : 'Remove'}</Button>}
+            </div>
+            <Input placeholder={zh ? '子目标（可选，留空沿用空间总目标）' : 'Sub-goal (optional)'} value={tr.goal}
+              onChange={e => setTracks(list => list.map((x, i) => i === ti ? { ...x, goal: e.target.value } : x))} />
+            <div className="rf-select-with-new">
+              <select value={tr.executor} onChange={e => setTracks(list => list.map((x, i) => i === ti ? { ...x, executor: e.target.value } : x))}>
+                <option value="">{zh ? '选择执行者会话（留空则忽略本条草稿）' : 'Select executor session'}</option>
+                {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+              </select>
+              <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'track-exec', trackIdx: ti })}>
+                {zh ? '＋ 新建' : '+ New'}
+              </Button>
+            </div>
+            {tr.auditors.map((aud, ai) => <div key={ai} className="rf-form" style={{ gap: 4 }}>
+              <div className="rf-select-with-new">
+                <select value={aud.sessionRef} onChange={e => setTracks(list => list.map((x, i) => i === ti
+                  ? { ...x, auditors: x.auditors.map((a, j) => j === ai ? { ...a, sessionRef: e.target.value } : a) } : x))}>
+                  <option value="">{zh ? `审计员 ${ai + 1}（可选，可跨线复用）` : `Auditor ${ai + 1} (optional)`}</option>
+                  {allSessions.filter(s => s.id !== tr.executor && !existingExecutors.has(s.id)).map(s =>
+                    <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+                </select>
+                <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'track-auditor', trackIdx: ti, audIdx: ai })}>
+                  {zh ? '＋ 新建' : '+ New'}
+                </Button>
+                {tr.auditors.length > 1 && <Button type="button" size="sm" onClick={() => setTracks(list => list.map((x, i) => i === ti
+                  ? { ...x, auditors: x.auditors.filter((_, j) => j !== ai) } : x))}>×</Button>}
+              </div>
+              {aud.sessionRef && <Input placeholder={zh ? '审计侧重点（可选，如：逻辑与单测 / 架构与性能）' : 'Focus (optional)'} value={aud.focus}
+                onChange={e => setTracks(list => list.map((x, i) => i === ti
+                  ? { ...x, auditors: x.auditors.map((a, j) => j === ai ? { ...a, focus: e.target.value } : a) } : x))} />}
+            </div>)}
+            <div className="rf-row">
+              <Button type="button" size="sm" variant="ghost" onClick={() => setTracks(list => list.map((x, i) => i === ti
+                ? { ...x, auditors: [...x.auditors, { sessionRef: '', focus: '' }] } : x))}>
+                {zh ? '＋ 给此任务线再加 1 位审计员（1 对 N）' : '+ Add another auditor (1:N)'}
+              </Button>
+            </div>
+          </div>)}
+        </div>
+
         {extras.map((item, idx) => <div key={idx} className="rf-form" style={{ gap: 4 }}>
           <div className="rf-row">
             <select value={item.role} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: e.target.value as AgentRole } : x))}>
               {(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
             </select>
             <select value={item.sessionRef} onChange={e => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: e.target.value } : x))}>
-              <option value="">{zh ? '选择会话' : 'Select session'}</option>
-              {allSessions.filter(s => s.id !== executor && s.id !== auditor).map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
+              <option value="">{zh ? '选择空间公共角色会话' : 'Select shared role session'}</option>
+              {allSessions.map(s => <option key={s.id} value={s.id}>{optionLabel(s)}</option>)}
             </select>
             <Button type="button" size="sm" variant="outline" onClick={() => setCreatingFor({ kind: 'extra', index: idx, role: item.role })}>
               {zh ? '＋ 新建' : '+ New'}
             </Button>
-            <Button size="sm" onClick={() => setExtras(list => list.filter((_, i) => i !== idx))}>{zh ? '移除' : 'Remove'}</Button>
+            <Button type="button" size="sm" onClick={() => setExtras(list => list.filter((_, i) => i !== idx))}>{zh ? '移除' : 'Remove'}</Button>
           </div>
           <small>{ROLE_DESCRIPTIONS[item.role][zh ? 0 : 1]}</small>
         </div>)}
-        <Button size="sm" variant="outline" onClick={() => setExtras(list => [...list, { sessionRef: '', role: 'designer' }])}>
-          {zh ? '＋ 添加其他角色（设计师 / 顾问 / 协调员 / 助理）' : '+ Add participant role'}
+        <Button type="button" size="sm" variant="outline" onClick={() => setExtras(list => [...list, { sessionRef: '', role: 'designer' }])}>
+          {zh ? '＋ 添加空间公共角色（跨任务线设计师 / 协调员 / 顾问 / 助理）' : '+ Add shared space role'}
         </Button>
-        <label>{zh ? '初始验收标准（每行一条，可随时增删或由审计员通过 MCP 更新）' : 'Acceptance criteria (one per line)'}
-          <textarea rows={3} placeholder={zh ? '核对测试全部通过\n保留已有配置与历史数据' : 'All tests pass\nPreserve existing data'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
+        <label>{zh ? '空间全局约束 / 共享验收标准（每行一条，所有任务线自动继承）' : 'Global space criteria (inherited by all tracks)'}
+          <textarea rows={2} placeholder={zh ? '核对测试全部通过\n不破坏既有公开 ABI / 存档格式' : 'All tests pass\nPreserve existing APIs'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
         </label>
-        <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Automatic review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
+        <div className="rf-row"><strong>{zh ? '默认自动审计与返工控制' : 'Default auto review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
         {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
         {error && <p role="alert">{error}</p>}
-        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !goal.trim() || !executor}>
-          {busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '开始协作' : 'Create space')}
+        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !goal.trim()}>
+          {busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '创建协作空间' : 'Create space')}
         </Button>
       </form>
     </Modal>
@@ -784,8 +1027,10 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
         zh={zh}
         initialCwd={cwd}
         initialDeviceId={execDeviceId}
-        initialRole={creatingFor.role}
-        initialTitle={name.trim() ? `${name.trim()} · ${ROLE_LABELS[creatingFor.role][zh ? 0 : 1]}` : ''}
+        initialRole={creatingFor.kind === 'track-exec' ? 'executor' : creatingFor.kind === 'track-auditor' ? 'auditor' : creatingFor.role}
+        initialTitle={name.trim()
+          ? `${name.trim()} · ${creatingFor.kind === 'track-exec' ? (tracks[creatingFor.trackIdx]?.name || '执行者') : creatingFor.kind === 'track-auditor' ? `${tracks[creatingFor.trackIdx]?.name || ''} 审计员` : ROLE_LABELS[creatingFor.role][zh ? 0 : 1]}`
+          : ''}
         close={() => setCreatingFor(null)}
         created={handleCreatedInline}
         onOpenAgents={onOpenAgents}
@@ -988,21 +1233,35 @@ function History({ view, lang }: { view: NativeView; lang: Lang }) {
 
 type Post = (endpoint: string, body: object) => Promise<boolean>
 
-function Decision({ binding, zh, disabled, post }: { binding: AuditState; zh: boolean; disabled: boolean; post: Post }) {
+function Decision({ binding, includeAuditor = false, zh, disabled, post }: {
+  binding: AuditState; includeAuditor?: boolean; zh: boolean; disabled: boolean; post: Post
+}) {
   const [text, setText] = useState('')
   return <div className="rf-decision rf-form">
-    <Markdown text={binding.question!} idPrefix="rf-question" />
+    <Markdown text={binding.question!} idPrefix={`rf-question-${binding.auditor.slice(-6)}`} />
     <textarea rows={3} aria-label={zh ? '你的决定' : 'Your decision'} value={text} onChange={e => setText(e.target.value)} />
-    <Button variant="primary" disabled={disabled || !text.trim()} onClick={() => void post('action', { executor: binding.executor, action: 'answer', text: text.trim() })}>
+    <Button variant="primary" disabled={disabled || !text.trim()} onClick={() => void post('action', {
+      executor: binding.executor,
+      ...(includeAuditor ? { auditor: binding.auditor } : {}),
+      action: 'answer',
+      text: text.trim(),
+    })}>
       {zh ? '提交决定' : 'Send decision'}</Button>
   </div>
+}
+
+function findLinkedSpace(index: NativeIndex, sessionId: string): CollaborationSpace | undefined {
+  return index.spaces?.find(s =>
+    s.participants.some(p => p.sessionRef === sessionId) ||
+    (s.tracks ?? []).some(t => t.executor.sessionRef === sessionId || t.auditors.some(a => a.sessionRef === sessionId)),
+  )
 }
 
 function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgents, reload, post }: {
   id: string; index: NativeIndex; lang: Lang; disabled: boolean; idle: boolean; open: (id: string) => void; openSpace: (spaceId: string) => void; openAgents?: () => void; reload?: () => void; post: Post
 }) {
   const zh = lang === 'zh'
-  const [auditor, setAuditor] = useState(''), [prompt, setPrompt] = useState('')
+  const [auditor, setAuditor] = useState(''), [prompt, setPrompt] = useState(''), [focus, setFocus] = useState('')
   const [creatingAuditor, setCreatingAuditor] = useState(false)
   const [createdAuditors, setCreatedAuditors] = useState<NativeSession[]>([])
   const [auto, setAuto] = useState(false)
@@ -1013,20 +1272,28 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     maxNoProgressRounds: 0,
     stopCondition: '',
   })
-  const [confirm, setConfirm] = useState(false), [editing, setEditing] = useState('')
-  const binding = index.bindings.find(b => b.executor === id || b.auditor === id)
-  const linkedSpace = index.spaces?.find(s => s.participants.some(p => p.sessionRef === id))
-  const currentSession = index.sessions.find(s => s.id === id)
+  const [confirmAuditor, setConfirmAuditor] = useState<string | null>(null)
+  const [editing, setEditing] = useState('')
+  const [addingExtra, setAddingExtra] = useState(false)
 
-  if (!binding || (binding.executor === id && editing === binding.auditor)) {
-    const occupied = new Set(index.bindings.flatMap(b => [b.executor, b.auditor]))
+  const execBindings = index.bindings.filter(b => b.executor === id)
+  const auditBindings = index.bindings.filter(b => b.auditor === id)
+  const linkedSpace = findLinkedSpace(index, id)
+  const currentSession = index.sessions.find(s => s.id === id)
+  const editingBinding = editing ? execBindings.find(b => b.auditor === editing) : undefined
+
+  const showForm = (!execBindings.length && !auditBindings.length) || Boolean(editingBinding) || addingExtra
+
+  if (showForm) {
+    const existingExecutors = new Set(index.bindings.map(b => b.executor))
+    const alreadyBoundAuditors = new Set(execBindings.map(b => b.auditor))
     const mergedSessions = (() => {
       const m = new Map<string, NativeSession>()
       for (const s of [...createdAuditors, ...index.sessions]) if (!m.has(s.id)) m.set(s.id, s)
       return [...m.values()]
     })()
-    const options = mergedSessions.filter(s => s.id !== id && !occupied.has(s.id))
-    const target = binding?.auditor ?? options.find(s => s.id === auditor)?.id
+    const options = mergedSessions.filter(s => s.id !== id && !existingExecutors.has(s.id) && !alreadyBoundAuditors.has(s.id))
+    const target = editingBinding?.auditor ?? options.find(s => s.id === auditor)?.id
     const autoLabel = zh ? '自动审计与返工' : 'Automatic review & rework'
     return <>
       <form className="rf-form" onSubmit={async e => {
@@ -1035,6 +1302,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           executor: id,
           auditor: target!,
           prompt: prompt.trim(),
+          ...(focus.trim() ? { focus: focus.trim() } : {}),
           auto,
           maxReworks: auto ? limits.maxReworks : 0,
           ...(auto && limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
@@ -1042,15 +1310,22 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           ...(auto && limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
           ...(auto && limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
         }
-        if (target && !disabled && await post('bind', payload)) setEditing('')
+        if (target && !disabled && await post('bind', payload)) {
+          setEditing('')
+          setAddingExtra(false)
+          setAuditor('')
+          setFocus('')
+        }
       }}>
         {linkedSpace && <div className="rf-peer">
           <small>{zh ? '所属协作空间' : 'Space'}</small>
           <strong>{linkedSpace.name}</strong>
           <Button size="sm" variant="outline" onClick={() => openSpace(linkedSpace.id)}>{zh ? '打开协作空间' : 'Open space'}</Button>
         </div>}
-        {binding ? <p>{zh ? '保存后将作废上次审计结论。' : 'Saving will invalidate the previous review.'}</p> : <>
-          <p>{zh ? '当前会话负责执行。可跨平台、跨设备选择或直接新建一个主会话作为独立审计员。' : 'This session does the work. Choose or create another main session across any runtime or device as auditor.'}</p>
+        {editingBinding ? <p>{zh ? '保存后将作废上次审计结论。' : 'Saving will invalidate the previous review.'}</p> : <>
+          <p>{addingExtra
+            ? (zh ? '追加独立审计员（1 对 N），交付时将并行送审，也可复用其他任务的公共审计员。' : 'Add another independent auditor (1:N).')
+            : (zh ? '当前会话负责执行。可跨平台、跨设备绑定 1 位或多位独立审计员（1 对 1 / 1 对 N）。' : 'This session does the work. Bind one or more independent auditors (1:1 or 1:N).')}</p>
           <label>{zh ? '审计员' : 'Auditor'}
             <div className="rf-select-with-new">
               <select value={target ?? ''} onChange={e => setAuditor(e.target.value)}>
@@ -1062,8 +1337,13 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
               </Button>
             </div>
           </label>
-          {!options.length && <p>{zh ? '暂无其他未绑定的会话，可点击右侧「＋ 新建」直接创建。' : 'No other unbound session. Click "+ New" to create one.'}</p>}
+          {!options.length && <p>{zh ? '暂无其他可选审计员会话，可点击右侧「＋ 新建」直接创建。' : 'No other available session. Click "+ New" to create one.'}</p>}
         </>}
+        {(addingExtra || execBindings.length > 0 || focus) && (
+          <label>{zh ? '审计侧重点（可选，1 对 N 时区分职责）' : 'Auditor focus (optional)'}
+            <Input placeholder={zh ? '例如：代码正确性与测试 / 性能与架构安全' : 'e.g. Correctness & tests / Performance'} value={focus} onChange={e => setFocus(e.target.value)} />
+          </label>
+        )}
         <label>{zh ? '补充审核要求' : 'Extra review criteria'}<textarea rows={4} placeholder={zh ? '例如：核对测试结果与回滚步骤' : 'Example: check tests and rollback steps'}
           value={prompt} onChange={e => setPrompt(e.target.value)} /></label>
         <p>{zh ? '送审会把本轮用户原文（含中途引导）、交付答复和审核要求发往所选会话及其模型服务。' : 'Review shares this turn’s user messages, delivery and criteria with the selected session and its model provider.'}</p>
@@ -1071,8 +1351,8 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
         <p>{auto ? (zh ? '执行者在交付末尾单独写一行 [RH:DELIVER]（或调用 MCP rh_submit_delivery）才会触发审计。' : 'Only a final line of [RH:DELIVER] triggers review, not ordinary chat.')
           : (zh ? '仅手动提交验收，不自动返工。' : 'Submit for review manually. No automatic rework.')}</p>
         {auto && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
-        <Button variant="primary" type="submit" disabled={!target || disabled}>{binding ? (zh ? '保存设置' : 'Save changes') : (zh ? '绑定审计员' : 'Bind auditor')}</Button>
-        {binding && <Button onClick={() => setEditing('')}>{zh ? '取消' : 'Cancel'}</Button>}
+        <Button variant="primary" type="submit" disabled={!target || disabled}>{editingBinding ? (zh ? '保存设置' : 'Save changes') : (zh ? '绑定审计员' : 'Bind auditor')}</Button>
+        {(editingBinding || addingExtra) && <Button onClick={() => { setEditing(''); setAddingExtra(false) }}>{zh ? '取消' : 'Cancel'}</Button>}
       </form>
       {creatingAuditor && (
         <CreateSession
@@ -1103,55 +1383,114 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
       )}
     </>
   }
-  const { executor, phase, question, round, log } = binding
-  const reviewing = id === binding.auditor, other = reviewing ? executor : binding.auditor
-  const peer = index.sessions.find(s => s.id === other)
-  const status = phases[phase]
-  const action = (action: 'submit' | 'pause' | 'resume' | 'unbind') => post('action', { executor, action })
+
+  // Current session is an auditor reviewing 1 or M executors
+  if (auditBindings.length && !execBindings.length) {
+    return <div className="rf-form">
+      {linkedSpace && <div className="rf-peer">
+        <small>{zh ? '所属协作空间' : 'Space'}</small>
+        <strong>{linkedSpace.name}</strong>
+        <Button size="sm" variant="outline" onClick={() => openSpace(linkedSpace.id)}>{zh ? '打开协作空间' : 'Open space'}</Button>
+      </div>}
+      {auditBindings.length > 1 && <small>{zh ? `当前作为共享审计员，共负责 ${auditBindings.length} 位执行者` : `Auditing ${auditBindings.length} executors`}</small>}
+      {auditBindings.map(b => {
+        const peer = index.sessions.find(s => s.id === b.executor)
+        const status = phases[b.phase]
+        const multiForExec = index.bindings.filter(x => x.executor === b.executor).length > 1
+        return <div key={`${b.executor}:${b.auditor}`} className={auditBindings.length > 1 ? 'rf-audit-card' : 'rf-form'}>
+          <div className="rf-row"><Tag tone={status[2]}>{status[zh ? 0 : 1]}</Tag><small>{zh ? `返工 ${b.round} 次` : `${b.round} reworks`}</small></div>
+          <div className="rf-peer">
+            <small>{zh ? '执行者' : 'Executor'}{b.focus ? ` · ${b.focus}` : ''}</small>
+            <strong>{peer ? nameOf(peer) : b.executor}</strong>
+            <Button size="sm" variant="outline" icon={<Icon name="chevron-left" />} onClick={() => open(b.executor)}>
+              {zh ? '返回执行会话' : 'Back to executor'}</Button>
+          </div>
+          {b.phase === 'asked' && b.question && <Decision key={`${b.auditor}:${b.round}:${b.question}`} binding={b} includeAuditor={multiForExec} zh={zh} disabled={disabled} post={post} />}
+          <p>{b.auto ? (zh ? `自动审计 · ${formatReworkLimits(b, zh)}` : `Automatic review · ${formatReworkLimits(b, zh)}`)
+            : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
+          {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
+          <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
+          {b.log.length ? <ol className="rf-log">{[...b.log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
+            <time>{timestamp(item.at, lang)}</time><div>{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
+        </div>
+      })}
+    </div>
+  }
+
+  // Current session is an executor with 1 (1:1) or N (1:N) auditors
+  const isMulti = execBindings.length > 1
   return <div className="rf-form">
     {linkedSpace && <div className="rf-peer">
       <small>{zh ? '所属协作空间' : 'Space'}</small>
       <strong>{linkedSpace.name}</strong>
       <Button size="sm" variant="outline" onClick={() => openSpace(linkedSpace.id)}>{zh ? '打开协作空间' : 'Open space'}</Button>
     </div>}
-    <div className="rf-row"><Tag tone={status[2]}>{status[zh ? 0 : 1]}</Tag><small>{zh ? `返工 ${round} 次` : `${round} reworks`}</small></div>
-    <div className="rf-peer">
-      <small>{reviewing ? (zh ? '执行者' : 'Executor') : (zh ? '审计员' : 'Auditor')}</small><strong>{peer ? nameOf(peer) : other}</strong>
-      <Button size="sm" variant="outline" icon={<Icon name={reviewing ? 'chevron-left' : 'message'} />} onClick={() => open(other)}>
-        {reviewing ? (zh ? '返回执行会话' : 'Back to executor') : (zh ? '与审计员交流' : 'Chat with auditor')}</Button>
-    </div>
-    {phase === 'asked' && question && <Decision key={`${round}:${question}`} binding={binding} zh={zh} disabled={disabled} post={post} />}
-    <p>{binding.auto ? (zh ? `自动审计 · ${formatReworkLimits(binding, zh)}` : `Automatic review · ${formatReworkLimits(binding, zh)}`)
-      : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
-    {binding.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发审计。' : 'Only a final [RH:DELIVER] line triggers review.'}</p>}
-    {binding.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{binding.prompt}</p></details>}
-    {!reviewing && <>
-      <Button variant="outline" size="sm" disabled={disabled} icon={<Icon name="settings" />} onClick={() => {
-        setPrompt(binding.prompt)
-        setAuto(binding.auto)
-        setLimits({
-          maxReworks: binding.maxReworks,
-          unlimitedReworks: Boolean(binding.unlimitedReworks),
-          maxDurationMinutes: binding.maxDurationMinutes ?? 0,
-          maxNoProgressRounds: binding.maxNoProgressRounds ?? 0,
-          stopCondition: binding.stopCondition ?? '',
-        })
-        setEditing(binding.auditor)
-      }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
-      <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(phase)} onClick={() => void action('submit')}>
-        {zh ? '提交验收' : 'Submit for review'}</Button>
-      <div className="rf-row">
-        <Button size="sm" disabled={disabled} icon={<Icon name={phase === 'paused' ? 'play' : 'pause'} />} onClick={() => void action(phase === 'paused' ? 'resume' : 'pause')}>
-          {phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}</Button>
-        <Button size="sm" disabled={disabled} onClick={() => setConfirm(true)}>{zh ? '解除绑定' : 'Unbind'}</Button>
+    {isMulti && <div className="rf-row">
+      <small>{zh ? `1 对 ${execBindings.length} 独立审计` : `1:${execBindings.length} review`}</small>
+      <Button size="sm" variant="primary" disabled={disabled || !idle} onClick={() => void post('action', { executor: id, action: 'submit' })}>
+        {zh ? '全部提交验收' : 'Submit all'}
+      </Button>
+    </div>}
+    {execBindings.map(b => {
+      const peer = index.sessions.find(s => s.id === b.auditor)
+      const status = phases[b.phase]
+      const act = (action: 'submit' | 'pause' | 'resume' | 'unbind') =>
+        post('action', { executor: b.executor, ...(isMulti ? { auditor: b.auditor } : {}), action })
+      return <div key={`${b.executor}:${b.auditor}`} className={isMulti ? 'rf-audit-card' : 'rf-form'}>
+        <div className="rf-row">
+          <Tag tone={status[2]}>{status[zh ? 0 : 1]}</Tag>
+          {b.focus && <span className="rf-badge">{b.focus}</span>}
+          <small>{zh ? `返工 ${b.round} 次` : `${b.round} reworks`}</small>
+        </div>
+        <div className="rf-peer">
+          <small>{zh ? '审计员' : 'Auditor'}</small><strong>{peer ? nameOf(peer) : b.auditor}</strong>
+          <Button size="sm" variant="outline" icon={<Icon name="message" />} onClick={() => open(b.auditor)}>
+            {zh ? '与审计员交流' : 'Chat with auditor'}</Button>
+        </div>
+        {b.phase === 'asked' && b.question && <Decision key={`${b.auditor}:${b.round}:${b.question}`} binding={b} includeAuditor={isMulti} zh={zh} disabled={disabled} post={post} />}
+        <p>{b.auto ? (zh ? `自动审计 · ${formatReworkLimits(b, zh)}` : `Automatic review · ${formatReworkLimits(b, zh)}`)
+          : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
+        {b.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发审计。' : 'Only a final [RH:DELIVER] line triggers review.'}</p>}
+        {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
+        <Button variant="outline" size="sm" disabled={disabled} icon={<Icon name="settings" />} onClick={() => {
+          setPrompt(b.prompt)
+          setFocus(b.focus ?? '')
+          setAuto(b.auto)
+          setLimits({
+            maxReworks: b.maxReworks,
+            unlimitedReworks: Boolean(b.unlimitedReworks),
+            maxDurationMinutes: b.maxDurationMinutes ?? 0,
+            maxNoProgressRounds: b.maxNoProgressRounds ?? 0,
+            stopCondition: b.stopCondition ?? '',
+          })
+          setEditing(b.auditor)
+        }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
+        <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(b.phase)} onClick={() => void act('submit')}>
+          {zh ? '提交验收' : 'Submit for review'}</Button>
+        <div className="rf-row">
+          <Button size="sm" disabled={disabled} icon={<Icon name={b.phase === 'paused' ? 'play' : 'pause'} />} onClick={() => void act(b.phase === 'paused' ? 'resume' : 'pause')}>
+            {b.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}</Button>
+          <Button size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b.auditor)}>{zh ? '解除绑定' : 'Unbind'}</Button>
+        </div>
+        <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
+        {b.log.length ? <ol className="rf-log">{[...b.log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
+          <time>{timestamp(item.at, lang)}</time><div>{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
       </div>
-      <Modal open={confirm} title={zh ? '解除审计员绑定？' : 'Unbind this auditor?'} closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog"
-        onClose={() => setConfirm(false)} footer={<><Button onClick={() => setConfirm(false)}>{zh ? '取消' : 'Cancel'}</Button>
-          <Button variant="primary" disabled={disabled} onClick={() => { setConfirm(false); void action('unbind') }}>{zh ? '确认解除' : 'Confirm unbind'}</Button></>} />
-    </>}
-    <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
-    {log.length ? <ol className="rf-log">{[...log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
-      <time>{timestamp(item.at, lang)}</time><div>{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
+    })}
+    <Button size="sm" variant="outline" disabled={disabled} onClick={() => {
+      setAuditor('')
+      setPrompt('')
+      setFocus('')
+      setAuto(true)
+      setAddingExtra(true)
+    }}>{zh ? '＋ 追加审计员（1 对 N）' : '+ Add auditor (1:N)'}</Button>
+    <Modal open={confirmAuditor !== null} title={zh ? '解除审计员绑定？' : 'Unbind this auditor?'} closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog"
+      onClose={() => setConfirmAuditor(null)} footer={<><Button onClick={() => setConfirmAuditor(null)}>{zh ? '取消' : 'Cancel'}</Button>
+        <Button variant="primary" disabled={disabled} onClick={() => {
+          const targetAud = confirmAuditor
+          setConfirmAuditor(null)
+          if (targetAud) void post('action', { executor: id, ...(isMulti ? { auditor: targetAud } : {}), action: 'unbind' })
+        }}>{zh ? '确认解除' : 'Confirm unbind'}</Button></>} />
   </div>
 }
 
@@ -1189,12 +1528,16 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const space = spaces.find(s => s.id === activeSpaceId) ?? spaces[0]
   const [creating, setCreating] = useState(false)
   const [creatingMember, setCreatingMember] = useState(false)
+  const [addingTrack, setAddingTrack] = useState(false)
+  const [editingTrack, setEditingTrack] = useState<SpaceTrack | null>(null)
   const [relayTarget, setRelayTarget] = useState('all')
   const [relayText, setRelayText] = useState('')
   const [newCriterion, setNewCriterion] = useState('')
+  const [trackCriteriaInputs, setTrackCriteriaInputs] = useState<Record<string, string>>({})
+  const [trackAnswers, setTrackAnswers] = useState<Record<string, string>>({})
   const [answerText, setAnswerText] = useState('')
   const [addRef, setAddRef] = useState('')
-  const [addRole, setAddRole] = useState<AgentRole>('advisor')
+  const [addRole, setAddRole] = useState<AgentRole>('designer')
   const [busy, setBusy] = useState(false)
   const [editingRules, setEditingRules] = useState(false)
   const [spaceAuto, setSpaceAuto] = useState(true)
@@ -1208,6 +1551,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
   useEffect(() => {
     setEditingRules(false)
+    setRelayTarget('all')
   }, [space?.id])
 
   const openRulesEditor = () => {
@@ -1229,6 +1573,18 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     finally { setBusy(false) }
   }
 
+  const bindingByPair = new Map<string, AuditState>()
+  for (const b of index.bindings) bindingByPair.set(`${b.executor}\0${b.auditor}`, b)
+
+  const tracks = space?.tracks ?? []
+  const sharedRoles = (space?.participants ?? []).filter(p => p.role !== 'executor' && p.role !== 'auditor')
+  const spaceStats = (() => {
+    const approved = tracks.filter(t => t.phase === 'approved').length
+    const asked = tracks.filter(t => t.phase === 'asked').length
+    const active = tracks.filter(t => t.phase === 'reviewing' || t.phase === 'reworking').length
+    return { approved, asked, active }
+  })()
+
   return <div className="rf-grid" data-pane="chat" data-audit-open={sidebarOpen ? 'true' : 'false'}>
     <aside className="rf-sessions">
       <header className="rf-row">
@@ -1237,13 +1593,22 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
       </header>
       <Button variant="primary" icon={<Icon name="plus" />} onClick={() => setCreating(true)}>{zh ? '新建协作空间' : 'New space'}</Button>
       <div className="rf-list">
-        {!spaces.length && <p>{zh ? '还没有协作空间。点击上方按钮组合任意设备与平台的原生会话。' : 'No spaces yet. Create one to connect native sessions.'}</p>}
+        {!spaces.length && <p>{zh ? '还没有协作空间。按项目或专题创建空间，在内部编排 N 个 1 对 1 或 M 个 1 对 N 并行任务线。' : 'No spaces yet. Create a project-level space with parallel task tracks.'}</p>}
         {spaces.map(s => {
           const ph = phases[s.phase]
+          const trCount = s.tracks?.length ?? 0
+          const trApproved = (s.tracks ?? []).filter(t => t.phase === 'approved').length
+          const trAsked = (s.tracks ?? []).filter(t => t.phase === 'asked').length
+          const summary = trCount
+            ? [
+                `${trCount} ${zh ? '条任务线' : 'tracks'}`,
+                trAsked ? `${trAsked} ${zh ? '待拍板' : 'need decision'}` : `${trApproved}/${trCount} ${zh ? '通过' : 'done'}`,
+              ].join(' · ')
+            : `${ph[zh ? 0 : 1]} · ${s.participants.length} ${zh ? '位成员' : 'members'}`
           return <button type="button" key={s.id} aria-current={s.id === space?.id} className="rf-session" data-ctx-space-id={s.id} onClick={() => setActiveSpaceId(s.id)}>
             <StateDot state={s.phase === 'reviewing' || s.phase === 'reworking' ? 'ongoing' : s.phase === 'approved' ? 'done' : s.phase === 'error' ? 'error' : 'idle'} />
             <span>{s.name}</span>
-            <small>{ph[zh ? 0 : 1]} · {s.participants.length} {zh ? '位成员' : 'members'} · {zh ? `返工 ${s.round} 次` : `${s.round} reworks`}</small>
+            <small>{summary}</small>
           </button>
         })}
       </div>
@@ -1252,19 +1617,29 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     <section className="rf-chat">
       {!space ? <div className="rf-empty">
         <Icon name="team" size={32} />
-        <h2>{zh ? '跨平台智能体协作空间' : 'Cross-platform Agent Spaces'}</h2>
-        <p>{zh ? '把 DSH、Codex、Antigravity、Claude Code、ChatGPT 的真实会话编组成独立分工的协作团队。' : 'Combine real DSH, Codex, Antigravity, Claude and ChatGPT sessions into a collaborative space.'}</p>
+        <h2>{zh ? '项目 / 分组级协作空间' : 'Project-level Agent Spaces'}</h2>
+        <p>{zh ? '按项目或自定义专题划定协作空间：共享总目标、全局约束与公共架构/协调角色，在空间内并行管理 N 条 1 对 1 或 1 对 N 任务线。' : 'Organize parallel 1:1 or 1:N tracks under one shared project space.'}</p>
         <Button variant="primary" icon={<Icon name="plus" />} onClick={() => setCreating(true)}>{zh ? '新建协作空间' : 'New space'}</Button>
       </div> : <>
         <header className="rf-row" data-ctx-space-id={space.id}>
           <div className="rf-heading">
             <h2>{space.name}</h2>
-            <small>{[space.cwd, `${space.participants.length} ${zh ? '位参与者' : 'participants'}`, `${zh ? '返工' : 'Reworks'} ${space.round} · ${formatReworkLimits(space.rules, zh)}`].filter(Boolean).join(' · ')}</small>
+            <small>{[
+              space.cwd,
+              `${tracks.length} ${zh ? '条任务线' : 'tracks'}`,
+              tracks.length ? `${spaceStats.approved}/${tracks.length} ${zh ? '已通过' : 'approved'}` : undefined,
+              spaceStats.asked ? `${spaceStats.asked} ${zh ? '待拍板' : 'need decision'}` : undefined,
+              spaceStats.active ? `${spaceStats.active} ${zh ? '审改中' : 'active'}` : undefined,
+              sharedRoles.length ? `${sharedRoles.length} ${zh ? '位公共角色' : 'shared roles'}` : undefined,
+            ].filter(Boolean).join(' · ')}</small>
           </div>
           <Tag tone={phases[space.phase][2]}>{phases[space.phase][zh ? 0 : 1]}</Tag>
           <div className="rf-actions">
-            <Button size="sm" variant="primary" disabled={busy || space.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit' })}>
-              {zh ? '提交验收' : 'Submit review'}
+            <Button size="sm" variant="primary" icon={<Icon name="plus" />} disabled={busy} onClick={() => setAddingTrack(true)}>
+              {zh ? '新增任务线' : 'Add track'}
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy || space.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit' })}>
+              {tracks.length > 1 ? (zh ? '全部验收' : 'Review all') : (zh ? '提交验收' : 'Submit review')}
             </Button>
             <Button size="sm" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: space.phase === 'paused' ? 'resume' : 'pause' })}>
               {space.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}
@@ -1273,13 +1648,14 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               {zh ? '删除' : 'Delete'}
             </Button>
             <Button size="sm" variant="outline" onClick={() => setSidebarOpen(!sidebarOpen)}>
-              {sidebarOpen ? (zh ? '收起侧栏 ▸' : 'Hide info ▸') : (zh ? '◂ 目标与成员' : '◂ Goal & roles')}
+              {sidebarOpen ? (zh ? '收起侧栏 ▸' : 'Hide info ▸') : (zh ? '◂ 全局约束与公共角色' : '◂ Goal & roles')}
             </Button>
           </div>
         </header>
 
-        <div className="rf-participant-inline">
-          {space.participants.map(p => {
+        {sharedRoles.length > 0 && <div className="rf-participant-inline">
+          <small style={{ alignSelf: 'center', marginRight: 4 }}>{zh ? '空间公共角色：' : 'Shared roles:'}</small>
+          {sharedRoles.map(p => {
             const consultLabel = ROLE_CONSULT_LABELS[p.role]
             return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
               <Button size="sm" variant="ghost" onClick={() => openChat(p.sessionRef)}>
@@ -1298,20 +1674,149 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               )}
             </div>
           })}
-        </div>
+        </div>}
 
-        <div className="rf-thread">
-          <div className="rf-history">
-            {space.phase === 'asked' && space.question && <div className="rf-decision rf-form" style={{ marginBottom: 16 }}>
-              <strong>{zh ? '审计员需要你的决策' : 'Decision needed'}</strong>
-              <Markdown text={space.question} idPrefix={`sp-q-${space.id}`} />
-              <textarea rows={2} value={answerText} onChange={e => setAnswerText(e.target.value)} placeholder={zh ? '输入明确决定，提交后将继续验收' : 'Enter your decision'} />
-              <Button variant="primary" disabled={busy || !answerText.trim()} onClick={async () => {
-                if (await runAction({ spaceId: space.id, action: 'answer', text: answerText.trim() })) setAnswerText('')
-              }}>{zh ? '提交决定' : 'Send decision'}</Button>
-            </div>}
+        <div className="rf-space-body">
+          {!tracks.length && space.phase === 'asked' && space.question && <div className="rf-decision rf-form">
+            <strong>{zh ? '审计员需要你的决策' : 'Decision needed'}</strong>
+            <Markdown text={space.question} idPrefix={`sp-q-${space.id}`} />
+            <textarea rows={2} value={answerText} onChange={e => setAnswerText(e.target.value)} placeholder={zh ? '输入明确决定，提交后将继续验收' : 'Enter your decision'} />
+            <Button variant="primary" disabled={busy || !answerText.trim()} onClick={async () => {
+              if (await runAction({ spaceId: space.id, action: 'answer', text: answerText.trim() })) setAnswerText('')
+            }}>{zh ? '提交决定' : 'Send decision'}</Button>
+          </div>}
+
+          <div className="rf-tracks-head">
+            <h3>{zh ? `并行任务线总览 (${tracks.length})` : `Parallel task tracks (${tracks.length})`}</h3>
+            <small>{zh ? '每条线独立执行 1 对 1 或 1 对 N 自动审计闭环，同时共享空间总目标与全局约束' : 'Each track runs an independent 1:1 or 1:N review loop under shared space constraints'}</small>
+          </div>
+
+          {!tracks.length ? (
+            <div className="rf-card rf-form" style={{ textAlign: 'center', padding: 20 }}>
+              <p>{zh ? '当前空间还没有并行任务线。点击「新增任务线」添加第 1 条执行者 ↔ 审计员队伍。' : 'No tracks yet. Click "Add track" to add an executor/auditor squad.'}</p>
+              <div>
+                <Button size="sm" variant="primary" icon={<Icon name="plus" />} onClick={() => setAddingTrack(true)}>
+                  {zh ? '新增任务线' : 'Add track'}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="rf-tracks-grid">
+              {tracks.map(tr => {
+                const tPhase = phases[tr.phase]
+                const critInput = trackCriteriaInputs[tr.id] ?? ''
+                const ansInput = trackAnswers[tr.id] ?? ''
+                return <div key={tr.id} className="rf-track-card" data-phase={tr.phase}>
+                  <div className="rf-row">
+                    <div className="rf-heading" style={{ minWidth: 0 }}>
+                      <h3 title={tr.name}>{tr.name}</h3>
+                      <small>{[
+                        tr.auditors.length > 1 ? `1 对 ${tr.auditors.length}` : tr.auditors.length === 1 ? '1 对 1' : (zh ? '仅执行' : 'No auditor'),
+                        `${zh ? '返工' : 'Reworks'} ${tr.round}`,
+                        tr.rules.autoReview ? formatReworkLimits(tr.rules, zh) : (zh ? '手动验收' : 'Manual'),
+                      ].join(' · ')}</small>
+                    </div>
+                    <Tag tone={tPhase[2]}>{tPhase[zh ? 0 : 1]}</Tag>
+                  </div>
+
+                  {tr.goal && tr.goal !== space.goal && <p style={{ color: 'var(--ink)' }}>{tr.goal}</p>}
+                  {tr.cwd && tr.cwd !== space.cwd && <small title={tr.cwd}>📁 {tr.cwd}</small>}
+
+                  <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
+                    <div className="rf-track-role-info">
+                      <span className="rf-badge">{zh ? '执行' : 'Exec'}</span>
+                      <span className="rf-badge" data-rt={tr.executor.runtime}>{RUNTIME_LABELS[tr.executor.runtime]}</span>
+                      <strong title={tr.executor.name}>{tr.executor.name}</strong>
+                      <small>{tr.executor.deviceName}</small>
+                    </div>
+                    <Button size="sm" variant="outline" onClick={() => openChat(tr.executor.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
+                  </div>
+
+                  <div className="rf-track-auditors">
+                    {!tr.auditors.length && <small>{zh ? '未绑定审计员（可在编辑任务线中添加 1 位或多位审计员）' : 'No auditor bound'}</small>}
+                    {tr.auditors.map(aud => {
+                      const liveB = bindingByPair.get(`${tr.executor.sessionRef}\0${aud.sessionRef}`)
+                      const aPhase = liveB ? phases[liveB.phase] : undefined
+                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl })}>
+                        <div className="rf-track-role-info">
+                          <span className="rf-badge">{zh ? '审计' : 'Audit'}</span>
+                          <span className="rf-badge" data-rt={aud.runtime}>{RUNTIME_LABELS[aud.runtime]}</span>
+                          <strong title={aud.name}>{aud.name}</strong>
+                          {aud.focus && <span className="rf-badge">{aud.focus}</span>}
+                          {aPhase && <Tag tone={aPhase[2]}>{aPhase[zh ? 0 : 1]}</Tag>}
+                        </div>
+                        <Button size="sm" variant="outline" onClick={() => openChat(aud.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
+                      </div>
+                    })}
+                  </div>
+
+                  {tr.phase === 'asked' && tr.question && <div className="rf-decision rf-form">
+                    <strong>{zh ? '本任务线待你拍板' : 'Decision needed for this track'}</strong>
+                    <Markdown text={tr.question} idPrefix={`tr-q-${tr.id}`} />
+                    <textarea rows={2} value={ansInput} onChange={e => setTrackAnswers(prev => ({ ...prev, [tr.id]: e.target.value }))} placeholder={zh ? '输入明确决定后继续验收' : 'Enter decision'} />
+                    <Button size="sm" variant="primary" disabled={busy || !ansInput.trim()} onClick={async () => {
+                      if (await runAction({ spaceId: space.id, action: 'answer', trackId: tr.id, ...(tr.questionAuditor ? { auditor: tr.questionAuditor } : {}), text: ansInput.trim() })) {
+                        setTrackAnswers(prev => ({ ...prev, [tr.id]: '' }))
+                      }
+                    }}>{zh ? '提交决定' : 'Send decision'}</Button>
+                  </div>}
+
+                  <details open={tr.criteria.length > 0}>
+                    <summary style={{ fontSize: 12, cursor: 'pointer', color: 'var(--accent)' }}>
+                      {zh ? `任务线专属标准 (${tr.criteria.length})` : `Track criteria (${tr.criteria.length})`}
+                    </summary>
+                    <div className="rf-form" style={{ marginTop: 6, gap: 6 }}>
+                      {tr.criteria.length > 0 && <ul className="rf-criteria">
+                        {tr.criteria.map(c => <li key={c.id} data-status={c.status}>
+                          <button type="button" onClick={() => {
+                            const next = c.status === 'pending' ? 'met' : c.status === 'met' ? 'waived' : 'pending'
+                            void runAction({ spaceId: space.id, action: 'update_track_criterion', trackId: tr.id, criterionId: c.id, status: next })
+                          }}>{c.status === 'met' ? '✓' : c.status === 'waived' ? '⊘' : '○'}</button>
+                          <div style={{ flex: 1 }}><span>{c.text}</span></div>
+                          <button type="button" onClick={() => void runAction({ spaceId: space.id, action: 'remove_track_criterion', trackId: tr.id, criterionId: c.id })}>×</button>
+                        </li>)}
+                      </ul>}
+                      <div className="rf-row">
+                        <Input placeholder={zh ? '追加本线标准…' : 'Add track criterion…'} value={critInput}
+                          onChange={e => setTrackCriteriaInputs(prev => ({ ...prev, [tr.id]: e.target.value }))} />
+                        <Button size="sm" disabled={busy || !critInput.trim()} onClick={async () => {
+                          if (await runAction({ spaceId: space.id, action: 'add_track_criterion', trackId: tr.id, text: critInput.trim() })) {
+                            setTrackCriteriaInputs(prev => ({ ...prev, [tr.id]: '' }))
+                          }
+                        }}>{zh ? '加' : 'Add'}</Button>
+                      </div>
+                    </div>
+                  </details>
+
+                  <div className="rf-row" style={{ flexWrap: 'wrap', borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+                    <div className="rf-chips">
+                      <Button size="sm" variant="primary" disabled={busy || tr.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit', trackId: tr.id })}>
+                        {zh ? '提交验收' : 'Submit'}
+                      </Button>
+                      <Button size="sm" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: tr.phase === 'paused' ? 'resume' : 'pause', trackId: tr.id })}>
+                        {tr.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}
+                      </Button>
+                      {sharedRoles[0] && (
+                        <Button size="sm" variant="outline" disabled={busy} title={zh ? `邀请 ${sharedRoles[0].name} 聚焦诊断此任务线` : 'Consult shared role'}
+                          onClick={() => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: sharedRoles[0]!.sessionRef, trackId: tr.id })}>
+                          ⚡ {sharedRoles[0].name}
+                        </Button>
+                      )}
+                    </div>
+                    <div className="rf-actions">
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditingTrack(tr)}>{zh ? '编辑' : 'Edit'}</Button>
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'remove_track', trackId: tr.id })}>{zh ? '移出' : 'Remove'}</Button>
+                    </div>
+                  </div>
+                </div>
+              })}
+            </div>
+          )}
+
+          <div className="rf-events-box">
+            <strong>{zh ? `空间正式协作动态 (${space.events.length})` : `Collaboration timeline (${space.events.length})`}</strong>
             <ol className="rf-log">
-              {[...space.events].reverse().map(ev => <li key={ev.id}>
+              {[...space.events].reverse().slice(0, 40).map(ev => <li key={ev.id}>
                 <div className="rf-byline">
                   <strong>{ev.actor}</strong>
                   {ev.sourceRuntime && <span className="rf-badge" data-rt={ev.sourceRuntime}>{RUNTIME_LABELS[ev.sourceRuntime]}</span>}
@@ -1328,11 +1833,16 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           if (!relayText.trim() || busy) return
           if (await runAction({ spaceId: space.id, action: 'relay', target: relayTarget, text: relayText.trim() })) setRelayText('')
         }}>
-          <textarea rows={2} placeholder={zh ? '发送正式协作指令（将写入协作动态并转发至目标原生会话）' : 'Send formal collaboration instruction'} value={relayText} onChange={e => setRelayText(e.target.value)} />
+          <textarea rows={2} placeholder={zh ? '发送正式协作指令（可 @全空间、@指定任务线 或 @单个成员，将同步转发至对应原生会话）' : 'Send formal collaboration instruction'} value={relayText} onChange={e => setRelayText(e.target.value)} />
           <div className="rf-row">
             <select aria-label="target" value={relayTarget} onChange={e => setRelayTarget(e.target.value)}>
-              <option value="all">{zh ? '@所有人' : '@All'}</option>
-              {space.participants.map(p => <option key={p.sessionRef} value={p.sessionRef}>@{ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name}</option>)}
+              <option value="all">{zh ? '@全空间所有成员' : '@All space members'}</option>
+              {tracks.map(t => <option key={`track:${t.id}`} value={`track:${t.id}`}>{zh ? `@任务线：${t.name}（执行+审计）` : `@Track: ${t.name}`}</option>)}
+              {sharedRoles.map(p => <option key={p.sessionRef} value={p.sessionRef}>@{ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name}</option>)}
+              {tracks.flatMap(t => [
+                <option key={`e:${t.id}:${t.executor.sessionRef}`} value={t.executor.sessionRef}>@{t.name} · {zh ? '执行' : 'Exec'} {t.executor.name}</option>,
+                ...t.auditors.map(a => <option key={`a:${t.id}:${a.sessionRef}`} value={a.sessionRef}>@{t.name} · {zh ? '审计' : 'Audit'} {a.name}</option>),
+              ])}
             </select>
             <div className="rf-actions">
               <Button type="submit" variant="primary" disabled={busy || !relayText.trim()} icon={<Icon name="send" />}>{zh ? '发送协作指令' : 'Send'}</Button>
@@ -1343,14 +1853,14 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     </section>
 
     <aside className="rf-audit">
-      <h2><Icon name="shield" />{zh ? '目标与验收标准' : 'Goal & Criteria'}</h2>
-      {!space ? <p>{zh ? '选择或创建一个协作空间后，可在此管理目标、验收标准与参与者角色。' : 'Select or create a space to manage goals, criteria and roles.'}</p> : <div className="rf-form">
+      <h2><Icon name="shield" />{zh ? '全局约束与公共角色' : 'Global Rules & Roles'}</h2>
+      {!space ? <p>{zh ? '选择或创建一个协作空间后，可在此管理空间总目标、全局约束与跨任务线公共角色。' : 'Select or create a space to manage shared goals, global criteria, and shared roles.'}</p> : <div className="rf-form">
         <div className="rf-card">
-          <small>{zh ? '原始目标' : 'Goal'}</small>
+          <small>{zh ? '空间总目标' : 'Space goal'}</small>
           <p style={{ color: 'var(--ink)', marginTop: 4 }}>{space.goal}</p>
         </div>
         <div>
-          <strong style={{ fontSize: 13 }}>{zh ? '验收标准' : 'Acceptance criteria'}</strong>
+          <strong style={{ fontSize: 13 }}>{zh ? '空间全局约束（全部任务线继承）' : 'Global criteria (all tracks inherit)'}</strong>
           <ul className="rf-criteria" style={{ marginTop: 8 }}>
             {space.criteria.map(c => <li key={c.id} data-status={c.status}>
               <button type="button" title={zh ? '切换状态' : 'Cycle status'} onClick={() => {
@@ -1365,7 +1875,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             </li>)}
           </ul>
           <div className="rf-row" style={{ marginTop: 8 }}>
-            <Input placeholder={zh ? '新增验收标准…' : 'Add criterion…'} value={newCriterion} onChange={e => setNewCriterion(e.target.value)} />
+            <Input placeholder={zh ? '新增全局约束…' : 'Add global criterion…'} value={newCriterion} onChange={e => setNewCriterion(e.target.value)} />
             <Button size="sm" disabled={busy || !newCriterion.trim()} onClick={async () => {
               if (await runAction({ spaceId: space.id, action: 'add_criterion', text: newCriterion.trim() })) setNewCriterion('')
             }}>{zh ? '添加' : 'Add'}</Button>
@@ -1373,7 +1883,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
         </div>
         <div className="rf-card">
           <div className="rf-row">
-            <small>{zh ? '返工与熔断规则' : 'Rework & stop rules'}</small>
+            <small>{zh ? '默认返工与熔断规则' : 'Default rework & stop rules'}</small>
             {!editingRules && <Button size="sm" variant="outline" onClick={openRulesEditor}>{zh ? '编辑规则' : 'Edit'}</Button>}
           </div>
           {!editingRules ? (
@@ -1406,8 +1916,9 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             </div>
           )}
         </div>
-        <strong className="rf-log-head">{zh ? '参与者' : 'Participants'}</strong>
-        {space.participants.map(p => {
+        <strong className="rf-log-head">{zh ? '空间公共角色（跨任务线统筹）' : 'Shared space roles'}</strong>
+        {!sharedRoles.length && <p>{zh ? '可添加架构师/设计师、协调员、顾问或助理，横跨空间内全部任务线协助把关。' : 'Add shared roles across all tracks in this space.'}</p>}
+        {sharedRoles.map(p => {
           const consultLabel = ROLE_CONSULT_LABELS[p.role]
           return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
             <div className="rf-participant-meta">
@@ -1425,19 +1936,19 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                 </Button>
               )}
               <Button size="sm" variant="outline" onClick={() => openChat(p.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
-              {space.participants.length > 1 && <Button size="sm" onClick={() => void runAction({ spaceId: space.id, action: 'remove_participant', sessionRef: p.sessionRef })}>×</Button>}
+              <Button size="sm" onClick={() => void runAction({ spaceId: space.id, action: 'remove_participant', sessionRef: p.sessionRef })}>×</Button>
             </div>
           </div>
         })}
         <div className="rf-form">
           <select value={addRole} onChange={e => setAddRole(e.target.value as AgentRole)}>
-            {(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
+            {(['designer', 'coordinator', 'advisor', 'assistant'] as AgentRole[]).map(r => <option key={r} value={r}>{ROLE_LABELS[r][zh ? 0 : 1]}</option>)}
           </select>
           <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
           <div className="rf-select-with-new">
             <select value={addRef} onChange={e => setAddRef(e.target.value)}>
-              <option value="">{zh ? '添加已有会话到空间…' : 'Add existing session…'}</option>
-              {index.sessions.filter(s => !space.participants.some(p => p.sessionRef === s.id)).map(s =>
+              <option value="">{zh ? '添加公共角色会话…' : 'Add shared role session…'}</option>
+              {index.sessions.filter(s => !sharedRoles.some(p => p.sessionRef === s.id)).map(s =>
                 <option key={s.id} value={s.id}>{`${s.deviceName ? `[${s.deviceName}] ` : ''}${RUNTIME_LABELS[s.runtime ?? 'dsh']} · ${nameOf(s)}`}</option>)}
             </select>
             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setCreatingMember(true)}>
@@ -1452,6 +1963,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     </aside>
 
     {creating && <CreateSpaceModal index={index} zh={zh} close={() => setCreating(false)} created={id => { setCreating(false); setActiveSpaceId(id); reload() }} reload={reload} onOpenAgents={openAgents} />}
+    {addingTrack && space && <TrackEditorModal index={index} space={space} zh={zh} close={() => setAddingTrack(false)} saved={() => { setAddingTrack(false); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
+    {editingTrack && space && <TrackEditorModal index={index} space={space} track={editingTrack} zh={zh} close={() => setEditingTrack(null)} saved={() => { setEditingTrack(null); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {creatingMember && space && (
       <CreateSession
         index={index}

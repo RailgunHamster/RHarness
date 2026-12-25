@@ -382,3 +382,106 @@ it('projects large Codex rollout jsonl tails rapidly with delivery detection', (
   expect(view.delivered).toBe(view.messages[1]?.seq)
   expect(view.lastEnd).toBe('completed')
 })
+
+it('supports project-level spaces with N parallel tracks (1:1 and 1:N with shared auditor), track relay, and MCP track_id', async () => {
+  const dir = makeDir()
+  const sent: Array<{ id: string; text: string }> = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [
+        { id: 'exec-ecs', title: 'ECS 执行者', running: false },
+        { id: 'exec-render', title: 'Render 执行者', running: false },
+        { id: 'audit-shared', title: '总审计员', running: false },
+        { id: 'audit-perf', title: '性能审计员', running: false },
+        { id: 'arch-1', title: '总架构师', running: false },
+      ],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({
+      id, title: id, running: false, cursor: 1, live: '', pending: [],
+      messages: [{ seq: 1, role: 'assistant', text: `${id} 最新交付物`, at: Date.now(), turn: 1 }],
+    }),
+    create: async () => ({ id: 'new' }),
+    send: async (id, text) => { sent.push({ id, text }) },
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    await fed.call('GET', 'index', {})
+    const created = await fed.call('POST', 'space-create', {
+      name: 'rhengine',
+      goal: '并行推进引擎 6 大核心模块',
+      participants: [{ sessionRef: 'local:dsh:arch-1', role: 'designer', name: '总架构师' }],
+      criteria: ['保持 ABI 兼容'],
+      tracks: [
+        {
+          name: 'ECS 核心',
+          goal: '完成 Archetype 查询优化',
+          executor: { sessionRef: 'local:dsh:exec-ecs', name: 'ECS 执行者' },
+          auditors: [{ sessionRef: 'local:dsh:audit-shared', name: '总审计员', focus: '逻辑与单测' }],
+          criteria: ['ECS 单测全绿'],
+        },
+        {
+          name: '渲染管线',
+          goal: '接入 FrameGraph',
+          executor: { sessionRef: 'local:dsh:exec-render', name: 'Render 执行者' },
+          auditors: [
+            { sessionRef: 'local:dsh:audit-shared', name: '总审计员', focus: '正确性' },
+            { sessionRef: 'local:dsh:audit-perf', name: '性能审计员', focus: '帧耗时与显存' },
+          ],
+          criteria: ['1080p 帧率 > 120fps'],
+        },
+      ],
+    }) as { space: { id: string; tracks: Array<{ id: string; name: string }> } }
+
+    const spaceId = created.space.id
+    const [trackEcs, trackRender] = created.space.tracks
+    expect(created.space.tracks).toHaveLength(2)
+
+    // Verify underlying audit bindings created all 3 pairs (1:1 on ECS + 1:2 on Render, reusing audit-shared!)
+    const idx = await fed.call('GET', 'index', {}) as { bindings: Array<{ executor: string; auditor: string; prompt: string; focus?: string }> }
+    expect(idx.bindings).toHaveLength(3)
+    expect(idx.bindings.every(b => b.prompt.includes('保持 ABI 兼容'))).toBe(true)
+    expect(idx.bindings.find(b => b.auditor === 'local:dsh:audit-perf')?.focus).toBe('帧耗时与显存')
+
+    // @track:<id> relay only sends to that track's executor & auditors
+    sent.length = 0
+    await fed.call('POST', 'space-action', { spaceId, action: 'relay', target: `track:${trackRender!.id}`, text: '统一使用 Vulkan 1.3' })
+    expect(sent.map(s => s.id).sort()).toEqual(['audit-perf', 'audit-shared', 'exec-render'])
+
+    // Track-scoped consult_role sends overview + focused track delivery to shared architect
+    sent.length = 0
+    await fed.call('POST', 'space-action', { spaceId, action: 'consult_role', sessionRef: 'local:dsh:arch-1', trackId: trackEcs!.id })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.id).toBe('arch-1')
+    expect(sent[0]?.text).toContain('聚焦任务线：ECS 核心')
+    expect(sent[0]?.text).toContain('渲染管线')
+
+    // MCP track-scoped delivery & verdict keep tracks independent and aggregate space phase
+    await fed.mcp.callTool('rh_submit_delivery', { space_id: spaceId, track_id: trackEcs!.id, summary: 'ECS 优化完成' })
+    await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, track_id: trackEcs!.id, decision: 'approve', text: 'ECS 达标' })
+    await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, track_id: trackRender!.id, decision: 'ask_user', text: '确认是否启用 RayQuery?' })
+
+    const progress = await fed.mcp.callTool('rh_get_progress', { space_id: spaceId }) as {
+      phase: string
+      tracks: Array<{ id: string; phase: string; question?: string }>
+    }
+    expect(progress.phase).toBe('asked')
+    expect(progress.tracks.find(t => t.id === trackEcs!.id)?.phase).toBe('approved')
+    expect(progress.tracks.find(t => t.id === trackRender!.id)?.phase).toBe('asked')
+    expect(progress.tracks.find(t => t.id === trackRender!.id)?.question).toContain('RayQuery')
+  } finally {
+    await fed.close()
+  }
+})

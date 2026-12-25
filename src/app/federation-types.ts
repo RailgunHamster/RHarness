@@ -68,6 +68,7 @@ export interface AuditConfig {
   executor: string
   auditor: string
   prompt: string
+  focus?: string
   auto: boolean
   maxReworks: number
   unlimitedReworks?: boolean
@@ -138,6 +139,9 @@ export type SpaceEventKind =
   | 'created'
   | 'role_joined'
   | 'role_removed'
+  | 'track_added'
+  | 'track_updated'
+  | 'track_removed'
   | 'criteria_updated'
   | 'delivery_submitted'
   | 'review_started'
@@ -149,6 +153,38 @@ export type SpaceEventKind =
   | 'help_requested'
   | 'status_changed'
   | 'error'
+
+export interface SpaceTrackAuditor {
+  sessionRef: string
+  deviceId: string
+  deviceName: string
+  runtime: RuntimeId
+  nativeSessionId: string
+  name: string
+  focus?: string
+  model?: string
+  nativeUrl?: string
+}
+
+export interface SpaceTrack {
+  id: string
+  name: string
+  goal: string
+  cwd?: string
+  executor: SpaceParticipant
+  auditors: SpaceTrackAuditor[]
+  criteria: SpaceCriterion[]
+  rules: SpaceRules
+  phase: AuditState['phase']
+  round: number
+  cycleStartedAt?: number
+  lastFindingDigest?: string
+  consecutiveSameFindings?: number
+  question?: string
+  questionAuditor?: string
+  createdAt: number
+  updatedAt: number
+}
 
 export interface SpaceEvent {
   id: string
@@ -167,6 +203,7 @@ export interface CollaborationSpace {
   goal: string
   cwd?: string
   participants: SpaceParticipant[]
+  tracks?: SpaceTrack[]
   criteria: SpaceCriterion[]
   rules: SpaceRules
   phase: AuditState['phase']

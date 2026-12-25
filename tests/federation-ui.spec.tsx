@@ -483,3 +483,56 @@ it('collapses the right collaboration panel by default, supports in-chat search 
   expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('true')
   expect(host.querySelector('.rf-history')?.textContent).toContain('第一个问题：修复滚动条')
 })
+
+it('renders 1:N auditors in native chat panel and multi-track project spaces in Spaces view', async () => {
+  const third = { id: 'perf-auditor', title: 'Perf Auditor', cwd: '/work/c', running: false }
+  index.sessions.push(third)
+  index.bindings.push(
+    { executor: first.id, auditor: second.id, auto: true, prompt: 'Logic', focus: '功能测试', maxReworks: 2, phase: 'approved', round: 0, log: [] },
+    { executor: first.id, auditor: third.id, auto: true, prompt: 'Perf', focus: '性能审计', maxReworks: 2, phase: 'reviewing', round: 1, log: [] },
+  )
+  index.spaces = [{
+    id: 'sp-rhengine',
+    name: 'rhengine',
+    goal: '并行推进引擎模块',
+    cwd: 'D:\\git\\rhengine',
+    participants: [{
+      sessionRef: 'arch-1', deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: 'arch-1', name: '总架构师', role: 'designer',
+    }],
+    tracks: [
+      {
+        id: 'tr-ecs', name: 'ECS 核心', goal: '查询优化',
+        executor: { sessionRef: first.id, deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: first.id, name: 'Implementation', role: 'executor' },
+        auditors: [
+          { sessionRef: second.id, deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: second.id, name: 'Reviewer', focus: '功能测试' },
+          { sessionRef: third.id, deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: third.id, name: 'Perf Auditor', focus: '性能审计' },
+        ],
+        criteria: [{ id: 'c1', text: '单测全绿', status: 'pending', source: '用户', updatedAt: 1000 }],
+        rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+        phase: 'reviewing', round: 1, createdAt: 1000, updatedAt: 1000,
+      },
+    ],
+    criteria: [{ id: 'g1', text: 'ABI 兼容', status: 'pending', source: '用户', updatedAt: 1000 }],
+    rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+    phase: 'reviewing', round: 1, createdAt: 1000, updatedAt: 1000, events: [],
+  }]
+
+  await mount()
+  await selectSession('Implementation')
+  // 1:N audit panel displays both auditors and submit-all button
+  expect(host.querySelector('.rf-audit')?.textContent).toContain('1 对 2 独立审计')
+  expect(host.querySelector('.rf-audit')?.textContent).toContain('功能测试')
+  expect(host.querySelector('.rf-audit')?.textContent).toContain('性能审计')
+  expect(button('全部提交验收')).toBeTruthy()
+  expect(button('＋ 追加审计员（1 对 N）')).toBeTruthy()
+
+  // Switch to Spaces view and verify project-level multi-track command center
+  await click('协作空间 (1)')
+  expect(host.querySelectorAll('.rf-track-card')).toHaveLength(1)
+  expect(host.querySelector('.rf-track-card')?.textContent).toContain('ECS 核心')
+  expect(host.querySelector('.rf-track-card')?.textContent).toContain('1 对 2')
+  expect(host.querySelector('.rf-track-card')?.textContent).toContain('功能测试')
+  expect(host.querySelector('.rf-track-card')?.textContent).toContain('性能审计')
+  expect([...host.querySelectorAll<HTMLOptionElement>('.rf-compose select[aria-label=target] option')].map(o => o.value))
+    .toContain('track:tr-ecs')
+})
