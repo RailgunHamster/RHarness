@@ -341,6 +341,7 @@ export interface NativeRuntimeAdapter extends SessionConnector {
   readonly label: string
   readonly capabilities: RuntimeCapabilities
   probe?(): Promise<{ available: boolean; detail?: string; url?: string }>
+  rename?(id: string, title: string): Promise<void>
 }
 
 const VALID_RUNTIMES = new Set<string>(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'])

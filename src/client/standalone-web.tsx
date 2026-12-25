@@ -2837,6 +2837,23 @@ export function StandaloneRoot() {
   const approvalButton = <WorkspaceApprovalButton count={pendingApprovals.length} lang={lang}
     onClick={() => setWorkspaceSelection(pendingApprovals[0]?.id ?? '')} />
   const [scheduleOpen, setScheduleOpen] = useState(false)
+  const runtimeMenuRef = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const el = runtimeMenuRef.current
+      if (el?.open && !el.contains(e.target as Node)) el.open = false
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      const el = runtimeMenuRef.current
+      if (e.key === 'Escape' && el?.open) el.open = false
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [])
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [diagnostics, setDiagnostics] = useState<{ build: string; platform: string; nodeVersion: string; protocol: number; outbound?: 'connecting' | 'idle' | 'working' | 'retrying'; probes: Record<string, { provider: string; model: string; passed: boolean; ms: number }>; models: { role: string; provider?: string; model?: string; available: boolean }[]; browserConnected: boolean; browserPaused: boolean; lastReceipt: { state: string; at: string } | null; modelQueue: { running: number; queued: number; cooldownMs: number }[] }>()
   const diagnosticExport = diagnostics && JSON.stringify({
@@ -3159,7 +3176,7 @@ export function StandaloneRoot() {
         <div className="dt-workspace-tabs" role="tablist" aria-orientation={mobile ? 'horizontal' : 'vertical'} onKeyDown={moveTabFocus} aria-label={lang === 'zh' ? '工作台视图模式' : 'Workspace view mode'}>
           {tabBarGroups.filter(group => !mobile || primaryViews.has(group.id)).map(group => renderView(group))}
         </div>
-        {mobile && <button type="button" className="dt-nav-more" aria-haspopup="dialog" aria-expanded={moreOpen} data-active={secondaryActive} onClick={() => setMoreOpen(true)}>
+        {mobile && <button type="button" className="dt-nav-more" aria-haspopup="dialog" aria-expanded={moreOpen} data-active={secondaryActive} onClick={() => setMoreOpen(v => !v)}>
           <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">{[4, 10, 16].map(cx => <circle key={cx} cx={cx} cy="10" r="1.6" />)}</svg>
           {moreLabel}
         </button>}
@@ -3182,7 +3199,7 @@ export function StandaloneRoot() {
           </button>)}
         </div>
         <PalettePicker layout={layout} lang={lang} />
-        <details className="dt-runtime-menu">
+        <details ref={runtimeMenuRef} className="dt-runtime-menu">
           <summary aria-label={lang === 'zh' ? '运行配置' : 'Runtime'}><Icon name="settings" />{!mobile && (lang === 'zh' ? '运行配置' : 'Runtime')}</summary>
           <div className="dt-model-pills" aria-label={lang === 'zh' ? '当前模型与并发状态' : 'Active models and concurrency'}>
           {isProfilesPluginEnabled && profilesList.length > 0 && <div className="dt-mode-switcher" role="group" aria-label={lang === 'zh' ? '快速切换模型配置组' : 'Quick switch model profile'}>

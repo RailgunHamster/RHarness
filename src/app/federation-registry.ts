@@ -198,6 +198,11 @@ export class LocalRuntimeRegistry {
     await this.adapter(runtime).cancel(nativeId)
   }
 
+  async rename(runtime: RuntimeId, nativeId: string, title: string): Promise<void> {
+    const adapter = this.adapter(runtime)
+    if (adapter.rename) await adapter.rename(nativeId, title)
+  }
+
   async watch(byRuntime: Map<RuntimeId, string[]>) {
     await Promise.all(
       [...this.adapters.entries()].map(([rt, adapter]) =>

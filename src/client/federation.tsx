@@ -15,6 +15,7 @@ import type {
 import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } from './controls.tsx'
 import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
+import { readPersistedState, usePersistedState, useTextDraft, writePersistedState } from './panel-draft.ts'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
 import styles from './federation.css?raw'
 
@@ -277,6 +278,7 @@ interface PersistedFederationNav {
   id?: string
   spaceId?: string
   pane?: Pane
+  query?: string
   deviceFilter?: string
   runtimeFilter?: string
   auditOpen?: boolean
@@ -325,16 +327,16 @@ function ActionMenu({ label, items }: { label: string; items: ActionMenuItem[] }
   const wrapRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!open) return
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (!wrapRef.current?.contains(e.target as Node)) setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false)
     }
-    window.addEventListener('mousedown', onDown)
+    document.addEventListener('pointerdown', onDown)
     window.addEventListener('keydown', onKey)
     return () => {
-      window.removeEventListener('mousedown', onDown)
+      document.removeEventListener('pointerdown', onDown)
       window.removeEventListener('keydown', onKey)
     }
   }, [open])
@@ -372,6 +374,382 @@ function ActionMenu({ label, items }: { label: string; items: ActionMenuItem[] }
       )}
     </div>
   )
+}
+
+type SelectMenuOption = { value: string; label: string }
+
+function SelectMenu({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  className,
+  direction = 'down',
+  title,
+}: {
+  value: string
+  options: SelectMenuOption[]
+  onChange: (next: string) => void
+  ariaLabel: string
+  className?: string
+  direction?: 'down' | 'up'
+  title?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const [activeIdx, setActiveIdx] = useState(0)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const selected = options.find(o => o.value === value) ?? options[0]
+
+  useEffect(() => {
+    if (!open) return
+    const idx = options.findIndex(o => o.value === value)
+    setActiveIdx(idx >= 0 ? idx : 0)
+    const onDown = (e: PointerEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open, value, options.length])
+
+  return (
+    <div className={`rf-select-wrap${className ? ` ${className}` : ''}`} ref={wrapRef}>
+      <button
+        type="button"
+        role="combobox"
+        className="rf-select-trigger"
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        data-value={value}
+        title={title ?? selected?.label}
+        onClick={() => setOpen(v => !v)}
+        onKeyDown={e => {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            if (!open) setOpen(true)
+            else setActiveIdx(i => (i + 1) % Math.max(1, options.length))
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            if (!open) setOpen(true)
+            else setActiveIdx(i => (i - 1 + Math.max(1, options.length)) % Math.max(1, options.length))
+          } else if (e.key === 'Enter' && open) {
+            e.preventDefault()
+            const opt = options[activeIdx]
+            if (opt) { onChange(opt.value); setOpen(false) }
+          } else if (e.key === 'Escape' && open) {
+            e.preventDefault()
+            setOpen(false)
+          }
+        }}
+      >
+        <span>{selected?.label ?? ''}</span>
+        <Icon name="chevron-down" size={12} />
+      </button>
+      {open && (
+        <div className="rf-select-popover" data-dir={direction} role="listbox" aria-label={ariaLabel}>
+          {options.map((opt, idx) => (
+            <button
+              key={opt.value || '__empty__'}
+              type="button"
+              role="option"
+              aria-selected={opt.value === value}
+              data-active={idx === activeIdx ? 'true' : undefined}
+              className="rf-select-option"
+              onMouseEnter={() => setActiveIdx(idx)}
+              onClick={() => { onChange(opt.value); setOpen(false) }}
+            >
+              <span>{opt.label}</span>
+              {opt.value === value && <span aria-hidden="true">✓</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+const MAX_ATTACHED_REFS = 5
+
+function matchMentionQuery(text: string, caret: number): { start: number; end: number; query: string } | null {
+  const before = text.slice(0, caret)
+  const m = /(?:^|\s)(@([^\s@]*))$/.exec(before)
+  if (!m) return null
+  const token = m[1]!
+  return { start: caret - token.length, end: caret, query: m[2] ?? '' }
+}
+
+function ReferenceChips({
+  refs,
+  sessions,
+  onRemove,
+  zh,
+}: {
+  refs: string[]
+  sessions: NativeSession[]
+  onRemove: (ref: string) => void
+  zh: boolean
+}) {
+  if (!refs.length) return null
+  const byId = new Map<string, NativeSession>()
+  for (const s of sessions) byId.set(s.id, s)
+  return (
+    <div className="rf-ref-chips" aria-label={zh ? '已引用的对话' : 'Referenced conversations'}>
+      {refs.map(ref => {
+        const s = byId.get(ref)
+        const rt = s?.runtime ?? 'dsh'
+        const label = s ? nameOf(s) : ref
+        return (
+          <span key={ref} className="rf-ref-chip" title={ref}>
+            <span>@</span>
+            <span className="rf-badge" data-rt={rt}>{RUNTIME_LABELS[rt]}</span>
+            <span>{s?.deviceName ? `${s.deviceName} · ` : ''}{label}</span>
+            <button
+              type="button"
+              aria-label={zh ? `移除引用 ${label}` : `Remove reference ${label}`}
+              onClick={() => onRemove(ref)}
+            >
+              ×
+            </button>
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+function MentionPopover({
+  sessions,
+  attachedRefs,
+  query,
+  showSearch,
+  onQueryChange,
+  activeIdx,
+  setActiveIdx,
+  onPick,
+  zh,
+}: {
+  sessions: NativeSession[]
+  attachedRefs: string[]
+  query: string
+  showSearch: boolean
+  onQueryChange: (q: string) => void
+  activeIdx: number
+  setActiveIdx: (i: number) => void
+  onPick: (session: NativeSession) => void
+  zh: boolean
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (showSearch) inputRef.current?.focus()
+  }, [showSearch])
+  const attachedSet = new Set(attachedRefs)
+  return (
+    <div className="rf-mention-popover" role="listbox" aria-label={zh ? '引用其他对话' : 'Reference conversation'}>
+      {showSearch && (
+        <input
+          ref={inputRef}
+          type="search"
+          className="rf-mention-search"
+          placeholder={zh ? '搜索标题、设备或目录…' : 'Search title, device or folder…'}
+          value={query}
+          onChange={e => { onQueryChange(e.target.value); setActiveIdx(0) }}
+          onKeyDown={e => {
+            if (e.key === 'ArrowDown' && sessions.length) {
+              e.preventDefault(); setActiveIdx((activeIdx + 1) % sessions.length)
+            } else if (e.key === 'ArrowUp' && sessions.length) {
+              e.preventDefault(); setActiveIdx((activeIdx - 1 + sessions.length) % sessions.length)
+            } else if (e.key === 'Enter' && sessions[activeIdx]) {
+              e.preventDefault(); onPick(sessions[activeIdx]!)
+            }
+          }}
+        />
+      )}
+      <div className="rf-mention-list">
+        {!sessions.length ? (
+          <div className="rf-mention-empty">{zh ? '没有匹配的对话' : 'No matching conversations'}</div>
+        ) : sessions.slice(0, 30).map((s, idx) => {
+          const rt = s.runtime ?? 'dsh'
+          const already = attachedSet.has(s.id)
+          return (
+            <button
+              key={s.id}
+              type="button"
+              role="option"
+              aria-selected={idx === activeIdx}
+              data-active={idx === activeIdx ? 'true' : undefined}
+              className="rf-mention-item"
+              disabled={already || (!already && attachedRefs.length >= MAX_ATTACHED_REFS)}
+              onMouseEnter={() => setActiveIdx(idx)}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => onPick(s)}
+            >
+              <span className="rf-badge" data-rt={rt}>{RUNTIME_LABELS[rt]}</span>
+              <span>{nameOf(s)}{already ? (zh ? '（已引用）' : ' (added)') : ''}</span>
+              <small>{[s.deviceName, s.cwd].filter(Boolean).join(' · ')}</small>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+function useMentionComposer({
+  sessions,
+  excludeId,
+  text,
+  setText,
+  attachedRefs,
+  setAttachedRefs,
+}: {
+  sessions: NativeSession[]
+  excludeId?: string
+  text: string
+  setText: (next: string) => void
+  attachedRefs: string[]
+  setAttachedRefs: (next: string[]) => void
+}) {
+  const wrapRef = useRef<HTMLFormElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const [buttonOpen, setButtonOpen] = useState(false)
+  const [buttonQuery, setButtonQuery] = useState('')
+  const [inlineMatch, setInlineMatch] = useState<{ start: number; end: number; query: string } | null>(null)
+  const [dismissedStart, setDismissedStart] = useState<number | null>(null)
+  const [activeIdx, setActiveIdx] = useState(0)
+
+  const open = buttonOpen || inlineMatch !== null
+  const query = buttonOpen ? buttonQuery : (inlineMatch?.query ?? '')
+  const candidates = (() => {
+    const q = query.trim().toLowerCase()
+    return sessions.filter(s => {
+      if (excludeId && s.id === excludeId) return false
+      if (!q) return true
+      return [s.title, s.deviceName, s.cwd, s.runtime, s.id].join(' ').toLowerCase().includes(q)
+    })
+  })()
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: PointerEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) {
+        setButtonOpen(false)
+        setInlineMatch(null)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (inlineMatch) setDismissedStart(inlineMatch.start)
+        setButtonOpen(false)
+        setInlineMatch(null)
+      }
+    }
+    document.addEventListener('pointerdown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open, inlineMatch])
+
+  const syncInline = (nextText: string, caret: number | null) => {
+    if (caret === null) { setInlineMatch(null); return }
+    const hit = matchMentionQuery(nextText, caret)
+    if (!hit) {
+      setInlineMatch(null)
+      setDismissedStart(null)
+      return
+    }
+    if (dismissedStart === hit.start) {
+      setInlineMatch(null)
+      return
+    }
+    setInlineMatch(hit)
+    setActiveIdx(0)
+  }
+
+  const pick = (session: NativeSession) => {
+    if (!attachedRefs.includes(session.id) && attachedRefs.length < MAX_ATTACHED_REFS) {
+      setAttachedRefs([...attachedRefs, session.id])
+    }
+    if (inlineMatch) {
+      const next = (text.slice(0, inlineMatch.start) + text.slice(inlineMatch.end)).replace(/[ \t]{2,}/g, ' ')
+      setText(next)
+      const nextCaret = inlineMatch.start
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus()
+        try { textareaRef.current?.setSelectionRange(nextCaret, nextCaret) } catch {}
+      })
+    } else {
+      requestAnimationFrame(() => textareaRef.current?.focus())
+    }
+    setButtonOpen(false)
+    setButtonQuery('')
+    setInlineMatch(null)
+    setDismissedStart(null)
+  }
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    if (!open) return false
+    if (e.key === 'ArrowDown' && candidates.length) {
+      e.preventDefault(); setActiveIdx(i => (i + 1) % Math.min(30, candidates.length)); return true
+    }
+    if (e.key === 'ArrowUp' && candidates.length) {
+      e.preventDefault(); setActiveIdx(i => (i - 1 + Math.min(30, candidates.length)) % Math.min(30, candidates.length)); return true
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && candidates[activeIdx]) {
+      e.preventDefault(); pick(candidates[activeIdx]!); return true
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      if (inlineMatch) setDismissedStart(inlineMatch.start)
+      setButtonOpen(false)
+      setInlineMatch(null)
+      return true
+    }
+    return false
+  }
+
+  const toggleButton = () => {
+    if (open) {
+      setButtonOpen(false)
+      setInlineMatch(null)
+      setButtonQuery('')
+    } else {
+      setButtonOpen(true)
+      setButtonQuery('')
+      setActiveIdx(0)
+    }
+  }
+
+  const closeAll = () => {
+    setButtonOpen(false)
+    setInlineMatch(null)
+    setButtonQuery('')
+  }
+
+  return {
+    wrapRef,
+    textareaRef,
+    open,
+    buttonOpen,
+    query,
+    setButtonQuery,
+    candidates,
+    activeIdx,
+    setActiveIdx,
+    syncInline,
+    pick,
+    handleKeyDown,
+    toggleButton,
+    closeAll,
+  }
 }
 
 // Each endpoint returns a complete snapshot. Never append a partial reply or let a slow
@@ -517,20 +895,39 @@ function CreateSession({
   initialRole?: AgentRole
   onOpenAgents?: () => void
 }) {
+  const standalone = !initialTitle && !initialRole
+  const savedDraft = useRef(standalone ? readPersistedState<{
+    deviceId?: string
+    runtime?: RuntimeId
+    title?: string
+    cwd?: string
+    choice?: string
+    effort?: string
+    approvalPolicy?: NonNullable<NativeCreation['approvalPolicy']> | ''
+    sandbox?: NonNullable<NativeCreation['sandbox']> | ''
+    permissionMode?: NonNullable<NativeCreation['permissionMode']> | ''
+    systemPrompt?: string
+  }>('fed:create-session-draft') : undefined).current
   const devices = index?.devices?.filter(d => d.online) ?? []
-  const [deviceId, setDeviceId] = useState(initialDeviceId || index?.localDeviceId || '')
-  const [runtime, setRuntime] = useState<RuntimeId>('dsh')
+  const [deviceId, setDeviceId] = useState(initialDeviceId || savedDraft?.deviceId || index?.localDeviceId || '')
+  const [runtime, setRuntime] = useState<RuntimeId>(savedDraft?.runtime ?? 'dsh')
   const modelQuery = deviceId || runtime !== 'dsh'
     ? `models?${new URLSearchParams({ ...(deviceId ? { deviceId } : {}), runtime }).toString()}`
     : 'models'
   const { data, error: modelError } = useSnapshot<Models>(modelQuery)
-  const [title, setTitle] = useState(initialTitle ?? '')
-  const [cwd, setCwd] = useState(initialCwd ?? '')
-  const [choice, setChoice] = useState(''), [effort, setEffort] = useState('')
-  const [approvalPolicy, setApprovalPolicy] = useState<NonNullable<NativeCreation['approvalPolicy']> | ''>('')
-  const [sandbox, setSandbox] = useState<NonNullable<NativeCreation['sandbox']> | ''>('')
-  const [permissionMode, setPermissionMode] = useState<NonNullable<NativeCreation['permissionMode']> | ''>('')
-  const [systemPrompt, setSystemPrompt] = useState('')
+  const [title, setTitle] = useState(initialTitle ?? savedDraft?.title ?? '')
+  const [cwd, setCwd] = useState(initialCwd ?? savedDraft?.cwd ?? '')
+  const [choice, setChoice] = useState(savedDraft?.choice ?? ''), [effort, setEffort] = useState(savedDraft?.effort ?? '')
+  const [approvalPolicy, setApprovalPolicy] = useState<NonNullable<NativeCreation['approvalPolicy']> | ''>(savedDraft?.approvalPolicy ?? '')
+  const [sandbox, setSandbox] = useState<NonNullable<NativeCreation['sandbox']> | ''>(savedDraft?.sandbox ?? '')
+  const [permissionMode, setPermissionMode] = useState<NonNullable<NativeCreation['permissionMode']> | ''>(savedDraft?.permissionMode ?? '')
+  const [systemPrompt, setSystemPrompt] = useState(savedDraft?.systemPrompt ?? '')
+  useEffect(() => {
+    if (!standalone) return
+    writePersistedState('fed:create-session-draft', {
+      deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, systemPrompt,
+    })
+  }, [standalone, deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, systemPrompt])
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const selected = choice ? data?.models[Number(choice)] : undefined
   const defaults = zh ? '跟随默认设置' : 'Use runtime defaults'
@@ -556,6 +953,11 @@ function CreateSession({
         ...(runtime !== 'dsh' && systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
       }
       const { id } = await standaloneFetch<{ id: string }>(api + 'create', 'POST', payload, AbortSignal.timeout(30000))
+      if (standalone) {
+        writePersistedState('fed:create-session-draft', {
+          deviceId, runtime, title: '', cwd, choice, effort, approvalPolicy, sandbox, permissionMode, systemPrompt: '',
+        })
+      }
       created(id, {
         title: title.trim() || `${RUNTIME_LABELS[runtime]} · ${id.slice(-8)}`,
         runtime,
@@ -732,18 +1134,30 @@ function TrackEditorModal({
   onOpenAgents?: () => void
   post: Post
 }) {
-  const [name, setName] = useState(track?.name ?? `${zh ? '任务线' : 'Track'} ${(space.tracks?.length ?? 0) + 1}`)
-  const [goal, setGoal] = useState(track?.goal && track.goal !== space.goal ? track.goal : '')
-  const [cwd, setCwd] = useState(track?.cwd ?? space.cwd ?? '')
-  const [executor, setExecutor] = useState(track?.executor.sessionRef ?? '')
+  const draftKey = !track ? `fed:new-track:${space.id}` : undefined
+  const savedTrack = useRef(draftKey ? readPersistedState<{
+    name?: string
+    goal?: string
+    cwd?: string
+    executor?: string
+    auditors?: Array<{ sessionRef: string; focus: string }>
+    criteriaText?: string
+    autoReview?: boolean
+    limits?: ReworkLimitsValue
+    injectProtocol?: boolean
+  }>(draftKey) : undefined).current
+  const [name, setName] = useState(track?.name ?? savedTrack?.name ?? `${zh ? '任务线' : 'Track'} ${(space.tracks?.length ?? 0) + 1}`)
+  const [goal, setGoal] = useState(track?.goal && track.goal !== space.goal ? track.goal : (savedTrack?.goal ?? ''))
+  const [cwd, setCwd] = useState(track?.cwd ?? savedTrack?.cwd ?? space.cwd ?? '')
+  const [executor, setExecutor] = useState(track?.executor.sessionRef ?? savedTrack?.executor ?? '')
   const [auditors, setAuditors] = useState<Array<{ sessionRef: string; focus: string }>>(
     track?.auditors.length
       ? track.auditors.map(a => ({ sessionRef: a.sessionRef, focus: a.focus ?? '' }))
-      : [{ sessionRef: '', focus: '' }],
+      : (savedTrack?.auditors?.length ? savedTrack.auditors : [{ sessionRef: '', focus: '' }]),
   )
-  const [criteriaText, setCriteriaText] = useState('')
-  const [autoReview, setAutoReview] = useState(track?.rules.autoReview ?? space.rules.autoReview)
-  const [limits, setLimits] = useState<ReworkLimitsValue>({
+  const [criteriaText, setCriteriaText] = useState(savedTrack?.criteriaText ?? '')
+  const [autoReview, setAutoReview] = useState(track?.rules.autoReview ?? savedTrack?.autoReview ?? space.rules.autoReview)
+  const [limits, setLimits] = useState<ReworkLimitsValue>(savedTrack?.limits ?? {
     maxReworks: track?.rules.maxReworks ?? space.rules.maxReworks,
     unlimitedReworks: Boolean(track?.rules.unlimitedReworks ?? space.rules.unlimitedReworks),
     maxDurationMinutes: track?.rules.maxDurationMinutes ?? space.rules.maxDurationMinutes ?? 0,
@@ -752,7 +1166,11 @@ function TrackEditorModal({
   })
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
   const [creatingFor, setCreatingFor] = useState<{ kind: 'executor' | 'auditor'; index?: number } | null>(null)
-  const [injectProtocol, setInjectProtocol] = useState(!track && Boolean(space.iterationConfig?.enabled))
+  const [injectProtocol, setInjectProtocol] = useState(savedTrack?.injectProtocol ?? (!track && Boolean(space.iterationConfig?.enabled)))
+  useEffect(() => {
+    if (!draftKey) return
+    writePersistedState(draftKey, { name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol })
+  }, [draftKey, name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol])
   const [worktreeBranch, setWorktreeBranch] = useState('')
   const [busyWorktree, setBusyWorktree] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -821,7 +1239,10 @@ function TrackEditorModal({
         rules,
         injectProtocol,
       })
-      if (ok) saved()
+      if (ok) {
+        if (draftKey) writePersistedState(draftKey, undefined)
+        saved()
+      }
       else setBusy(false)
     } catch (e) { setError(errorText(e)); setBusy(false) }
   }
@@ -936,11 +1357,24 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   reload: () => void
   onOpenAgents?: () => void
 }) {
-  const [name, setName] = useState('')
-  const [goal, setGoal] = useState('')
-  const [cwd, setCwd] = useState('')
-  const [tracks, setTracks] = useState<TrackDraft[]>([])
-  const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>([])
+  const savedSpace = useRef(readPersistedState<{
+    name?: string
+    goal?: string
+    cwd?: string
+    tracks?: TrackDraft[]
+    extras?: Array<{ sessionRef: string; role: AgentRole }>
+    criteriaText?: string
+    autoReview?: boolean
+    bootstrapEnabled?: boolean
+    previewPort?: number
+    maxIterations?: number
+    limits?: ReworkLimitsValue
+  }>('fed:create-space-draft')).current
+  const [name, setName] = useState(savedSpace?.name ?? '')
+  const [goal, setGoal] = useState(savedSpace?.goal ?? '')
+  const [cwd, setCwd] = useState(savedSpace?.cwd ?? '')
+  const [tracks, setTracks] = useState<TrackDraft[]>(savedSpace?.tracks ?? [])
+  const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>(savedSpace?.extras ?? [])
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
   const [creatingFor, setCreatingFor] = useState<
     | { kind: 'track-exec'; trackIdx: number }
@@ -948,18 +1382,23 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
     | { kind: 'extra'; index: number; role: AgentRole }
     | null
   >(null)
-  const [criteriaText, setCriteriaText] = useState('')
-  const [autoReview, setAutoReview] = useState(true)
-  const [bootstrapEnabled, setBootstrapEnabled] = useState(false)
-  const [previewPort, setPreviewPort] = useState(4319)
-  const [maxIterations, setMaxIterations] = useState(5)
-  const [limits, setLimits] = useState<ReworkLimitsValue>({
+  const [criteriaText, setCriteriaText] = useState(savedSpace?.criteriaText ?? '')
+  const [autoReview, setAutoReview] = useState(savedSpace?.autoReview ?? true)
+  const [bootstrapEnabled, setBootstrapEnabled] = useState(savedSpace?.bootstrapEnabled ?? false)
+  const [previewPort, setPreviewPort] = useState(savedSpace?.previewPort ?? 4319)
+  const [maxIterations, setMaxIterations] = useState(savedSpace?.maxIterations ?? 5)
+  const [limits, setLimits] = useState<ReworkLimitsValue>(savedSpace?.limits ?? {
     maxReworks: 2,
     unlimitedReworks: false,
     maxDurationMinutes: 0,
     maxNoProgressRounds: 0,
     stopCondition: '',
   })
+  useEffect(() => {
+    writePersistedState('fed:create-space-draft', {
+      name, goal, cwd, tracks, extras, criteriaText, autoReview, bootstrapEnabled, previewPort, maxIterations, limits,
+    })
+  }, [name, goal, cwd, tracks, extras, criteriaText, autoReview, bootstrapEnabled, previewPort, maxIterations, limits])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -1050,6 +1489,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           },
         } : {}),
       }, AbortSignal.timeout(30000))
+      writePersistedState('fed:create-space-draft', undefined)
       created(res.space.id)
     } catch (e) { setError(errorText(e)); setBusy(false) }
   }
@@ -1199,7 +1639,7 @@ function nativeSessionIdOf(s: { id: string; nativeSessionId?: string }): string 
 }
 
 function sessionCtxAttrs(
-  s: { id: string; nativeSessionId?: string; runtime?: RuntimeId; url?: string; cwd?: string },
+  s: { id: string; title?: string; nativeSessionId?: string; runtime?: RuntimeId; url?: string; cwd?: string },
   fallbackUrl?: string,
 ) {
   const nativeId = nativeSessionIdOf(s)
@@ -1209,6 +1649,7 @@ function sessionCtxAttrs(
   const rharnessLink = origin ? `${origin}/#federation?session=${encodeURIComponent(s.id)}` : ''
   return {
     'data-ctx-session-ref': s.id,
+    ...(s.title ? { 'data-ctx-session-title': s.title } : {}),
     'data-ctx-native-id': nativeId,
     'data-ctx-runtime': RUNTIME_LABELS[rt],
     ...(deepLink ? { 'data-ctx-deep-link': deepLink } : {}),
@@ -1493,7 +1934,7 @@ function History({
   }, [view.cursor, view.live, view.messages.length, lastMsg?.seq, lastMsgLen, follow])
 
   return <div className="rf-thread">
-    {(searchOpen || Boolean(searchText)) && (
+    {searchOpen && (
       <div className="rf-history-search-bar">
         <div className="rf-history-search">
           <Icon name="search" size={13} />
@@ -1586,16 +2027,18 @@ type Post = (endpoint: string, body: object) => Promise<boolean>
 function Decision({ binding, includeAuditor = false, zh, disabled, post }: {
   binding: AuditState; includeAuditor?: boolean; zh: boolean; disabled: boolean; post: Post
 }) {
-  const [text, setText] = useState('')
+  const [text, setText] = useTextDraft(`fed:decision:${binding.executor}:${binding.auditor}`)
   return <div className="rf-decision rf-form">
     <Markdown text={binding.question!} idPrefix={`rf-question-${binding.auditor.slice(-6)}`} />
     <textarea rows={3} aria-label={zh ? '你的决定' : 'Your decision'} value={text} onChange={e => setText(e.target.value)} />
-    <Button variant="primary" disabled={disabled || !text.trim()} onClick={() => void post('action', {
-      executor: binding.executor,
-      ...(includeAuditor ? { auditor: binding.auditor } : {}),
-      action: 'answer',
-      text: text.trim(),
-    })}>
+    <Button variant="primary" disabled={disabled || !text.trim()} onClick={async () => {
+      if (await post('action', {
+        executor: binding.executor,
+        ...(includeAuditor ? { auditor: binding.auditor } : {}),
+        action: 'answer',
+        text: text.trim(),
+      })) setText('')
+    }}>
       {zh ? '提交决定' : 'Send decision'}</Button>
   </div>
 }
@@ -1611,11 +2054,21 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
   id: string; index: NativeIndex; lang: Lang; disabled: boolean; idle: boolean; open: (id: string) => void; openSpace: (spaceId: string) => void; openAgents?: () => void; reload?: () => void; post: Post
 }) {
   const zh = lang === 'zh'
-  const [auditor, setAuditor] = useState(''), [prompt, setPrompt] = useState(''), [focus, setFocus] = useState('')
+  const auditDraftKey = `fed:audit-form:${id}`
+  const savedAudit = useRef(readPersistedState<{
+    auditor?: string
+    prompt?: string
+    focus?: string
+    auto?: boolean
+    limits?: ReworkLimitsValue
+  }>(auditDraftKey)).current
+  const [auditor, setAuditor] = useState(savedAudit?.auditor ?? '')
+  const [prompt, setPrompt] = useState(savedAudit?.prompt ?? '')
+  const [focus, setFocus] = useState(savedAudit?.focus ?? '')
   const [creatingAuditor, setCreatingAuditor] = useState(false)
   const [createdAuditors, setCreatedAuditors] = useState<NativeSession[]>([])
-  const [auto, setAuto] = useState(false)
-  const [limits, setLimits] = useState<ReworkLimitsValue>({
+  const [auto, setAuto] = useState(savedAudit?.auto ?? false)
+  const [limits, setLimits] = useState<ReworkLimitsValue>(savedAudit?.limits ?? {
     maxReworks: 2,
     unlimitedReworks: false,
     maxDurationMinutes: 0,
@@ -1625,6 +2078,10 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
   const [confirmAuditor, setConfirmAuditor] = useState<string | null>(null)
   const [editing, setEditing] = useState('')
   const [addingExtra, setAddingExtra] = useState(false)
+  useEffect(() => {
+    if (editing) return
+    writePersistedState(auditDraftKey, { auditor, prompt, focus, auto, limits })
+  }, [auditDraftKey, editing, auditor, prompt, focus, auto, limits])
 
   const execBindings = index.bindings.filter(b => b.executor === id)
   const auditBindings = index.bindings.filter(b => b.auditor === id)
@@ -1661,9 +2118,11 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           ...(auto && limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
         }
         if (target && !disabled && await post('bind', payload)) {
+          writePersistedState(auditDraftKey, undefined)
           setEditing('')
           setAddingExtra(false)
           setAuditor('')
+          setPrompt('')
           setFocus('')
         }
       }}>
@@ -2044,20 +2503,22 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const zh = lang === 'zh'
   const spaces = index.spaces ?? []
   const space = spaces.find(s => s.id === activeSpaceId) ?? spaces[0]
+  const spaceKey = space?.id ?? '__none__'
   const [spacePane, setSpacePane] = useState<Pane>(space ? 'chat' : 'sessions')
   const [creating, setCreating] = useState(false)
   const [creatingMember, setCreatingMember] = useState(false)
   const [addingTrack, setAddingTrack] = useState(false)
   const [editingTrack, setEditingTrack] = useState<SpaceTrack | null>(null)
   const [mergingTrack, setMergingTrack] = useState<SpaceTrack | null>(null)
-  const [relayTarget, setRelayTarget] = useState('all')
-  const [relayText, setRelayText] = useState('')
-  const [newCriterion, setNewCriterion] = useState('')
-  const [trackCriteriaInputs, setTrackCriteriaInputs] = useState<Record<string, string>>({})
-  const [trackAnswers, setTrackAnswers] = useState<Record<string, string>>({})
-  const [answerText, setAnswerText] = useState('')
-  const [addRef, setAddRef] = useState('')
-  const [addRole, setAddRole] = useState<AgentRole>('designer')
+  const [relayTarget, setRelayTarget] = usePersistedState<string>(`fed:space-target:${spaceKey}`, 'all')
+  const [relayText, setRelayText] = useTextDraft(`fed:space-relay:${spaceKey}`)
+  const [relayRefs, setRelayRefs] = usePersistedState<string[]>(`fed:space-refs:${spaceKey}`, [])
+  const [newCriterion, setNewCriterion] = useTextDraft(`fed:space-criterion:${spaceKey}`)
+  const [trackCriteriaInputs, setTrackCriteriaInputs] = usePersistedState<Record<string, string>>(`fed:space-track-crit:${spaceKey}`, {})
+  const [trackAnswers, setTrackAnswers] = usePersistedState<Record<string, string>>(`fed:space-track-ans:${spaceKey}`, {})
+  const [answerText, setAnswerText] = useTextDraft(`fed:space-ans:${spaceKey}`)
+  const [addRef, setAddRef] = usePersistedState<string>(`fed:space-add-ref:${spaceKey}`, '')
+  const [addRole, setAddRole] = usePersistedState<AgentRole>(`fed:space-add-role:${spaceKey}`, 'designer')
   const [busy, setBusy] = useState(false)
   const [runningQa, setRunningQa] = useState(false)
   const [qaNotice, setQaNotice] = useState('')
@@ -2068,12 +2529,12 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const [bsPort, setBsPort] = useState(4319)
   const [bsMaxIter, setBsMaxIter] = useState(5)
   const [bsProtectedNote, setBsProtectedNote] = useState('')
-  const [backlogTitle, setBacklogTitle] = useState('')
-  const [backlogDetail, setBacklogDetail] = useState('')
-  const [backlogPriority, setBacklogPriority] = useState<'high' | 'normal' | 'low'>('normal')
-  const [backlogTrackId, setBacklogTrackId] = useState('')
+  const [backlogTitle, setBacklogTitle] = useTextDraft(`fed:space-backlog-title:${spaceKey}`)
+  const [backlogDetail, setBacklogDetail] = useTextDraft(`fed:space-backlog-detail:${spaceKey}`)
+  const [backlogPriority, setBacklogPriority] = usePersistedState<'high' | 'normal' | 'low'>(`fed:space-backlog-prio:${spaceKey}`, 'normal')
+  const [backlogTrackId, setBacklogTrackId] = usePersistedState<string>(`fed:space-backlog-track:${spaceKey}`, '')
   const [editingRules, setEditingRules] = useState(false)
-  const [drawerTab, setDrawerTab] = useState<'rules' | 'roles'>('rules')
+  const [drawerTab, setDrawerTab] = usePersistedState<'rules' | 'roles'>(`fed:space-drawer:${spaceKey}`, 'rules')
   const [spaceAuto, setSpaceAuto] = useState(true)
   const [spaceLimits, setSpaceLimits] = useState<ReworkLimitsValue>({
     maxReworks: 2,
@@ -2087,8 +2548,15 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     setEditingRules(false)
     setEditingBootstrap(false)
     setQaNotice('')
-    setRelayTarget('all')
   }, [space?.id])
+
+  const spaceMention = useMentionComposer({
+    sessions: index.sessions,
+    text: relayText,
+    setText: setRelayText,
+    attachedRefs: relayRefs,
+    setAttachedRefs: setRelayRefs,
+  })
 
   const openBootstrapEditor = () => {
     if (!space) return
@@ -2149,6 +2617,38 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
   const tracks = space?.tracks ?? []
   const sharedRoles = (space?.participants ?? []).filter(p => p.role !== 'executor' && p.role !== 'auditor')
+  const uniqueMemberRefs = new Set<string>()
+  for (const p of space?.participants ?? []) uniqueMemberRefs.add(p.sessionRef)
+  for (const t of tracks) {
+    uniqueMemberRefs.add(t.executor.sessionRef)
+    for (const a of t.auditors) uniqueMemberRefs.add(a.sessionRef)
+  }
+  const hasExecutors = tracks.length > 0 || (space?.participants ?? []).some(p => p.role === 'executor')
+  const relayTargetOptions: SelectMenuOption[] = space ? [
+    {
+      value: 'all',
+      label: zh
+        ? `@全空间所有成员（共 ${uniqueMemberRefs.size} 人，含执行与审计）`
+        : `@All members (${uniqueMemberRefs.size}, incl. auditors)`,
+    },
+    ...(hasExecutors ? [{
+      value: 'executor',
+      label: zh ? '@仅全部执行者（不含审计员）' : '@Executors only (no auditors)',
+    }] : []),
+    ...tracks.map(t => ({
+      value: `track:${t.id}`,
+      label: zh ? `@任务线：${t.name}（执行+审计）` : `@Track: ${t.name}`,
+    })),
+    ...sharedRoles.map(p => ({
+      value: p.sessionRef,
+      label: `@${ROLE_LABELS[p.role][zh ? 0 : 1]} · ${p.name}`,
+    })),
+    ...tracks.flatMap(t => [
+      { value: t.executor.sessionRef, label: `@${t.name} · ${zh ? '执行' : 'Exec'} ${t.executor.name}` },
+      ...t.auditors.map(a => ({ value: a.sessionRef, label: `@${t.name} · ${zh ? '审计' : 'Audit'} ${a.name}` })),
+    ]),
+  ].filter((opt, idx, arr) => arr.findIndex(x => x.value === opt.value) === idx) : []
+  const effectiveRelayTarget = relayTargetOptions.some(o => o.value === relayTarget) ? relayTarget : 'all'
   const showBootstrapBox = Boolean(
     space && (
       space.iterationConfig?.enabled ||
@@ -2266,7 +2766,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           <small style={{ alignSelf: 'center', marginRight: 4 }}>{zh ? '空间公共角色：' : 'Shared roles:'}</small>
           {sharedRoles.map(p => {
             const consultLabel = ROLE_CONSULT_LABELS[p.role]
-            return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+            return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
               <Button size="sm" variant="ghost" onClick={() => openChat(p.sessionRef)}>
                 {ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name} ({RUNTIME_LABELS[p.runtime]})
               </Button>
@@ -2331,7 +2831,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                   {tr.goal && tr.goal !== space.goal && <p style={{ color: 'var(--ink)' }}>{tr.goal}</p>}
                   {tr.cwd && tr.cwd !== space.cwd && <small title={tr.cwd}>📁 {tr.cwd}</small>}
 
-                  <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
+                  <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: tr.executor.name, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
                     <div className="rf-track-role-info">
                       <span className="rf-badge">{zh ? '执行' : 'Exec'}</span>
                       <span className="rf-badge" data-rt={tr.executor.runtime}>{RUNTIME_LABELS[tr.executor.runtime]}</span>
@@ -2346,7 +2846,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                     {tr.auditors.map(aud => {
                       const liveB = bindingByPair.get(`${tr.executor.sessionRef}\0${aud.sessionRef}`)
                       const aPhase = liveB ? phases[liveB.phase] : undefined
-                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl })}>
+                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, title: aud.name, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl })}>
                         <div className="rf-track-role-info">
                           <span className="rf-badge">{zh ? '审计' : 'Audit'}</span>
                           <span className="rf-badge" data-rt={aud.runtime}>{RUNTIME_LABELS[aud.runtime]}</span>
@@ -2608,22 +3108,76 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           </div>
         </div>
 
-        <form className="rf-compose" onSubmit={async e => {
+        <form ref={spaceMention.wrapRef} className="rf-compose" onSubmit={async e => {
           e.preventDefault()
           if (!relayText.trim() || busy) return
-          if (await runAction({ spaceId: space.id, action: 'relay', target: relayTarget, text: relayText.trim() })) setRelayText('')
+          const payload = {
+            spaceId: space.id,
+            action: 'relay',
+            target: effectiveRelayTarget,
+            text: relayText.trim(),
+            ...(relayRefs.length ? { references: relayRefs } : {}),
+          }
+          if (await runAction(payload)) {
+            setRelayText('')
+            setRelayRefs([])
+            spaceMention.closeAll()
+          }
         }}>
-          <textarea rows={2} placeholder={zh ? '发送正式协作指令（可 @全空间、@指定任务线 或 @单个成员，将同步转发至对应原生会话）' : 'Send formal collaboration instruction'} value={relayText} onChange={e => setRelayText(e.target.value)} />
+          {spaceMention.open && (
+            <MentionPopover
+              sessions={spaceMention.candidates}
+              attachedRefs={relayRefs}
+              query={spaceMention.query}
+              showSearch={spaceMention.buttonOpen}
+              onQueryChange={spaceMention.setButtonQuery}
+              activeIdx={spaceMention.activeIdx}
+              setActiveIdx={spaceMention.setActiveIdx}
+              onPick={spaceMention.pick}
+              zh={zh}
+            />
+          )}
+          <ReferenceChips
+            refs={relayRefs}
+            sessions={index.sessions}
+            onRemove={ref => setRelayRefs(prev => prev.filter(r => r !== ref))}
+            zh={zh}
+          />
+          <textarea
+            ref={spaceMention.textareaRef}
+            rows={2}
+            placeholder={zh ? '发送正式协作指令（输入 @ 可引用其他对话，发送前选择下方目标成员）' : 'Send formal collaboration instruction (type @ to reference another conversation)'}
+            value={relayText}
+            onChange={e => { setRelayText(e.target.value); spaceMention.syncInline(e.target.value, e.target.selectionStart) }}
+            onClick={e => spaceMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)}
+            onKeyUp={e => {
+              if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
+                spaceMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
+              }
+            }}
+            onKeyDown={e => { spaceMention.handleKeyDown(e) }}
+          />
           <div className="rf-row">
-            <select aria-label="target" className="rf-space-target" value={relayTarget} onChange={e => setRelayTarget(e.target.value)}>
-              <option value="all">{zh ? '@全空间所有成员' : '@All space members'}</option>
-              {tracks.map(t => <option key={`track:${t.id}`} value={`track:${t.id}`}>{zh ? `@任务线：${t.name}（执行+审计）` : `@Track: ${t.name}`}</option>)}
-              {sharedRoles.map(p => <option key={p.sessionRef} value={p.sessionRef}>@{ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name}</option>)}
-              {tracks.flatMap(t => [
-                <option key={`e:${t.id}:${t.executor.sessionRef}`} value={t.executor.sessionRef}>@{t.name} · {zh ? '执行' : 'Exec'} {t.executor.name}</option>,
-                ...t.auditors.map(a => <option key={`a:${t.id}:${a.sessionRef}`} value={a.sessionRef}>@{t.name} · {zh ? '审计' : 'Audit'} {a.name}</option>),
-              ])}
-            </select>
+            <SelectMenu
+              ariaLabel="target"
+              className="rf-space-target"
+              direction="up"
+              value={effectiveRelayTarget}
+              options={relayTargetOptions}
+              onChange={setRelayTarget}
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="rf-mention-btn"
+              aria-expanded={spaceMention.open}
+              aria-label={zh ? '引用其他对话' : 'Reference conversation'}
+              title={zh ? '引用其他对话作为参考上下文（也可在输入框键入 @）' : 'Attach another conversation as context'}
+              onClick={spaceMention.toggleButton}
+            >
+              {zh ? '@ 引用' : '@ Ref'}
+            </Button>
             <div className="rf-actions">
               <Button type="submit" variant="primary" disabled={busy || !relayText.trim()} icon={<Icon name="send" />}>{zh ? '发送协作指令' : 'Send'}</Button>
             </div>
@@ -2634,7 +3188,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
     <aside className="rf-audit">
       <div className="rf-audit-head">
-        <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回对话' : 'Back to chat'} icon={<Icon name="chevron-left" size={16} />} onClick={() => setSpacePane('chat')} />
+        <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回对话' : 'Back to chat'} icon={<Icon name="chevron-left" size={16} />} onClick={() => { setSidebarOpen(false); setSpacePane('chat') }} />
         <h2><Icon name="shield" />{zh ? '全局约束与公共角色' : 'Global Rules & Roles'}</h2>
         <Button size="sm" variant="ghost" className="rf-audit-close" aria-label={zh ? '关闭侧栏' : 'Close panel'} icon={<Icon name="close" size={14} />} onClick={() => { setSidebarOpen(false); setSpacePane('chat') }} />
       </div>
@@ -2714,7 +3268,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           {!sharedRoles.length && <p>{zh ? '可添加架构师/设计师、协调员、顾问或助理，横跨空间内全部任务线协助把关。' : 'Add shared roles across all tracks in this space.'}</p>}
           {sharedRoles.map(p => {
             const consultLabel = ROLE_CONSULT_LABELS[p.role]
-            return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+            return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
               <div className="rf-participant-meta">
                 <strong>{p.name}</strong>
                 <div className="rf-chips">
@@ -2788,15 +3342,15 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
   post: Post
 }) {
   const zh = lang === 'zh'
-  const [agentName, setAgentName] = useState('')
-  const [agentRole, setAgentRole] = useState<AgentRole>('auditor')
-  const [agentRef, setAgentRef] = useState('')
-  const [agentNotes, setAgentNotes] = useState('')
+  const [agentName, setAgentName] = useTextDraft('fed:agent-name')
+  const [agentRole, setAgentRole] = usePersistedState<AgentRole>('fed:agent-role', 'auditor')
+  const [agentRef, setAgentRef] = usePersistedState<string>('fed:agent-ref', '')
+  const [agentNotes, setAgentNotes] = useTextDraft('fed:agent-notes')
   const [mcpToken, setMcpToken] = useState('')
   const [cgptToken, setCgptToken] = useState('')
-  const [cgptName, setCgptName] = useState('')
-  const [cgptAgentId, setCgptAgentId] = useState('')
-  const [cgptKey, setCgptKey] = useState('')
+  const [cgptName, setCgptName] = useTextDraft('fed:cgpt-name')
+  const [cgptAgentId, setCgptAgentId] = useTextDraft('fed:cgpt-agent-id')
+  const [cgptKey, setCgptKey] = useTextDraft('fed:cgpt-key')
   const [notice, setNotice] = useState('')
 
   const revealMcp = async () => {
@@ -2877,7 +3431,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
       <h2><Icon name="user" />{zh ? '持久智能体身份' : 'Persistent Agent Identities'}</h2>
       <p>{zh ? '把任意设备与平台的真实原生会话登记为带固定名称与角色的持久身份（如「技术总监」「UI 设计师」），可被多个协作空间复用。' : 'Register native sessions as reusable named Agent identities.'}</p>
       <div className="rf-agent-cards">
-        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form" {...sessionCtxAttrs({ id: ag.sessionRef, nativeSessionId: ag.nativeSessionId, runtime: ag.runtime, url: ag.nativeUrl, cwd: ag.cwd })}>
+        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form" {...sessionCtxAttrs({ id: ag.sessionRef, title: ag.name, nativeSessionId: ag.nativeSessionId, runtime: ag.runtime, url: ag.nativeUrl, cwd: ag.cwd })}>
           <div className="rf-row">
             <strong>{ag.name}</strong>
             <span className="rf-badge" data-rt={ag.runtime}>{RUNTIME_LABELS[ag.runtime]}</span>
@@ -2987,7 +3541,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [section, setSection] = useState<Section>(initialSection)
   const [id, setId] = useState(hashSession || memory?.id || persisted.id || '')
   const [spaceId, setSpaceId] = useState(hashSpace || memory?.spaceId || persisted.spaceId || '')
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState(persisted.query ?? '')
   const [deviceFilter, setDeviceFilter] = useState(persisted.deviceFilter ?? '')
   const [runtimeFilter, setRuntimeFilter] = useState(persisted.runtimeFilter ?? '')
   const [auditOpen, setAuditOpen] = useState(persisted.auditOpen ?? false)
@@ -3003,12 +3557,27 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [jumpSignal, setJumpSignal] = useState<{ seq: number; tick: number; action?: 'top' | 'latest' }>({ seq: 0, tick: 0 })
   const navRef = useRef<HTMLDivElement>(null)
   const [creating, setCreating] = useState(false)
+  const [renaming, setRenaming] = useState<{ sessionRef: string; title: string } | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameBusy, setRenameBusy] = useState(false)
   const [refresh, setRefresh] = useState(0), [paused, setPaused] = useState(memory?.paused ?? false)
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState('')
-  const [drafts, setDrafts] = useState(memory?.drafts ?? new Map<string, string>())
+  const [drafts, setDrafts] = useState<Map<string, string>>(() => {
+    if (memory?.drafts && memory.drafts.size > 0) return memory.drafts
+    const saved = readPersistedState<Record<string, string>>('fed:chat-drafts-v1')
+    return saved && typeof saved === 'object' ? new Map(Object.entries(saved)) : new Map<string, string>()
+  })
+  const [chatRefsById, setChatRefsById] = usePersistedState<Record<string, string[]>>('fed:chat-refs-v1', {})
+  const [chatModesById, setChatModesById] = usePersistedState<Record<string, Mode>>('fed:chat-modes-v1', {})
   useEffect(() => {
     if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId })
-    writePersistedNav({ section, id, spaceId, pane, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen })
+    writePersistedNav({ section, id, spaceId, pane, query, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen })
+    const nonEmpty: Array<[string, string]> = []
+    for (const [k, v] of drafts.entries()) {
+      if (v) nonEmpty.push([k, v])
+    }
+    const trimmed = nonEmpty.slice(-50)
+    writePersistedState('fed:chat-drafts-v1', trimmed.length ? Object.fromEntries(trimmed) : undefined)
     if (typeof window !== 'undefined' && window.history?.replaceState) {
       const nextHash = section === 'agents'
         ? '#agents'
@@ -3019,15 +3588,32 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
         try { window.history.replaceState(null, '', nextHash) } catch {}
       }
     }
-  }, [memory, id, paused, drafts, section, spaceId, pane, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen])
+  }, [memory, id, paused, drafts, section, spaceId, pane, query, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen])
   useEffect(() => {
     if (!navOpen) return
-    const dismiss = (e: MouseEvent) => {
+    const dismiss = (e: PointerEvent) => {
       if (!navRef.current?.contains(e.target as Node)) setNavOpen(false)
     }
-    window.addEventListener('mousedown', dismiss)
-    return () => window.removeEventListener('mousedown', dismiss)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNavOpen(false)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [navOpen])
+  useEffect(() => {
+    const onRenameEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ sessionRef?: string; title?: string }>).detail
+      if (!detail?.sessionRef) return
+      setRenaming({ sessionRef: detail.sessionRef, title: detail.title ?? '' })
+      setRenameDraft(detail.title ?? '')
+    }
+    window.addEventListener('rharness:rename-session', onRenameEvent)
+    return () => window.removeEventListener('rharness:rename-session', onRenameEvent)
+  }, [])
   useEffect(() => {
     const onHash = () => {
       const target = parseSessionFromHash()
@@ -3040,7 +3626,11 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
-  const [mode, setMode] = useState<Mode>('steer')
+  const mode: Mode = chatModesById[id] ?? 'steer'
+  const setMode = (next: Mode) => {
+    if (!id) return
+    setChatModesById(prev => ({ ...prev, [id]: next }))
+  }
 
   const { data: index, error: indexError, stale: indexStale } = useSnapshot<NativeIndex>('index', refresh, paused)
   const { data: view, error: viewError, stale: viewStale } = useSnapshot<NativeView>(section === 'chats' && id && !index?.pairing ? `view?id=${encodeURIComponent(id)}` : '', refresh, paused)
@@ -3051,6 +3641,15 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     return [...map.values()]
   })()
   const sessions = uniqueSessions, draft = drafts.get(id) ?? ''
+  const chatRefs = chatRefsById[id] ?? []
+  const setChatRefs = (next: string[]) => {
+    setChatRefsById(prev => {
+      const copy = { ...prev }
+      if (next.length) copy[id] = next
+      else delete copy[id]
+      return copy
+    })
+  }
   const visible = sessions.filter(s => {
     if (deviceFilter && s.deviceId !== deviceFilter) return false
     if (runtimeFilter && (s.runtime ?? 'dsh') !== runtimeFilter) return false
@@ -3062,11 +3661,39 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const disabled = busy || paused || !!error || !view || viewStale || indexStale
   const reload = () => setRefresh(n => n + 1)
   const open = (next: string) => {
-    setId(next); setSection('chats'); setPane('chat'); setMode('steer'); setFailure('')
+    setId(next); setSection('chats'); setPane('chat'); setFailure('')
     setSearchOpen(false); setSearchText(''); setMatchCursor(0); setNavOpen(false); setNavMeta({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
   }
   const openSpace = (nextSpaceId: string) => { setSpaceId(nextSpaceId); setSection('spaces'); setFailure('') }
-  const setDraft = (text: string) => setDrafts(old => new Map(old).set(id, text))
+  const setDraft = (text: string) => setDrafts(old => {
+    const next = new Map(old)
+    if (text) next.set(id, text)
+    else next.delete(id)
+    return next
+  })
+  const openRename = (sessionRef: string, currentTitle: string) => {
+    setRenaming({ sessionRef, title: currentTitle })
+    setRenameDraft(currentTitle)
+  }
+  const submitRename = async (nextTitle: string) => {
+    if (!renaming || renameBusy) return
+    setRenameBusy(true); setFailure('')
+    try {
+      await standaloneFetch(api + 'rename', 'POST', { id: renaming.sessionRef, title: nextTitle.trim() }, AbortSignal.timeout(30000))
+      setRenaming(null)
+      setRenameDraft('')
+      reload()
+    } catch (e) { setFailure(errorText(e)) }
+    finally { setRenameBusy(false) }
+  }
+  const chatMention = useMentionComposer({
+    sessions,
+    excludeId: id,
+    text: draft,
+    setText: setDraft,
+    attachedRefs: chatRefs,
+    setAttachedRefs: setChatRefs,
+  })
 
   const post: Post = async (endpoint, body) => {
     if (busy || paused) return false
@@ -3083,7 +3710,18 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   async function send() {
     if (disabled || !draft.trim()) return
     const sendMode: Mode = active?.capabilities?.steer === false ? 'queue' : mode
-    if (await post('send', { id, text: draft.trim(), mode: sendMode, requestId: crypto.randomUUID() })) setDraft('')
+    const payload = {
+      id,
+      text: draft.trim(),
+      mode: sendMode,
+      requestId: crypto.randomUUID(),
+      ...(chatRefs.length ? { references: chatRefs } : {}),
+    }
+    if (await post('send', payload)) {
+      setDraft('')
+      setChatRefs([])
+      chatMention.closeAll()
+    }
   }
 
   const search = zh ? '搜索标题、目录或设备' : 'Search title, folder or device'
@@ -3136,14 +3774,24 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
             <Button size="sm" icon={<Icon name="refresh" />} disabled={paused} onClick={reload}>{zh ? '刷新' : 'Refresh'}</Button></header>
           <Button variant="primary" disabled={!index || !!indexError || paused || busy} icon={<Icon name="plus" />} onClick={() => setCreating(true)}>{zh ? '新建会话' : 'New session'}</Button>
           {(!!index?.devices?.length || !!index?.runtimes?.length) && <div className="rf-filters">
-            <select aria-label="device" value={deviceFilter} onChange={e => setDeviceFilter(e.target.value)}>
-              <option value="">{zh ? '全部设备' : 'All devices'}</option>
-              {(index?.devices ?? []).map(d => <option key={d.deviceId} value={d.deviceId}>{d.deviceName}</option>)}
-            </select>
-            <select aria-label="runtime" value={runtimeFilter} onChange={e => setRuntimeFilter(e.target.value)}>
-              <option value="">{zh ? '全部平台' : 'All runtimes'}</option>
-              {(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => <option key={rt} value={rt}>{RUNTIME_LABELS[rt]}</option>)}
-            </select>
+            <SelectMenu
+              ariaLabel="device"
+              value={deviceFilter}
+              onChange={setDeviceFilter}
+              options={[
+                { value: '', label: zh ? '全部设备' : 'All devices' },
+                ...(index?.devices ?? []).map(d => ({ value: d.deviceId, label: d.deviceName })),
+              ]}
+            />
+            <SelectMenu
+              ariaLabel="runtime"
+              value={runtimeFilter}
+              onChange={setRuntimeFilter}
+              options={[
+                { value: '', label: zh ? '全部平台' : 'All runtimes' },
+                ...(['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => ({ value: rt, label: RUNTIME_LABELS[rt] })),
+              ]}
+            />
           </div>}
           <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query} onChange={e => setQuery(e.target.value)} />
           <div className="rf-list">
@@ -3164,7 +3812,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
             {!paused && index && <div className="rf-actions">
               <Button size="sm" disabled={busy} onClick={() => setPaused(true)}>{zh ? '断开' : 'Disconnect'}</Button>
               {index.url && <Button size="sm" disabled={busy} onClick={async () => {
-                try { await standaloneFetch(api + 'unpair', 'POST', {}); setDrafts(new Map()); setId(''); setPane('sessions'); reload() }
+                try { await standaloneFetch(api + 'unpair', 'POST', {}); setDrafts(new Map()); setChatRefsById({}); setChatModesById({}); setId(''); setPane('sessions'); reload() }
                 catch (e) { setFailure(errorText(e)) }
               }}>{zh ? '取消配对' : 'Unpair'}</Button>}
             </div>}
@@ -3183,7 +3831,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
               <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={() => setPane('sessions')} />
               <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="queue" size={15} />} onClick={() => setSessionsOpen(v => !v)} />
               <div className="rf-heading">
-                <h2 title={active ? nameOf(active) : id}>
+                <h2 title={active ? nameOf(active) : id} onDoubleClick={() => openRename(id, active ? nameOf(active) : '')}>
                   {active?.runtime && <span className="rf-badge" data-rt={active.runtime}>{RUNTIME_LABELS[active.runtime]}</span>}
                   {active ? nameOf(active) : id}
                 </h2>
@@ -3196,14 +3844,20 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 <Button
                   size="sm"
                   variant="ghost"
+                  className="rf-rename-btn"
+                  aria-label={zh ? '重命名对话' : 'Rename conversation'}
+                  title={zh ? '重命名对话（也可右键会话或双击标题）' : 'Rename conversation'}
+                  icon={<Icon name="edit" size={13} />}
+                  onClick={() => openRename(id, active ? nameOf(active) : '')}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
                   aria-label={zh ? '搜索对话内容' : 'Search conversation'}
                   aria-pressed={searchOpen}
                   title={zh ? '搜索当前对话 (Ctrl+F)' : 'Search conversation (Ctrl+F)'}
                   icon={<Icon name="search" size={14} />}
-                  onClick={() => {
-                    if (searchOpen && !searchText) setSearchOpen(false)
-                    else setSearchOpen(true)
-                  }}
+                  onClick={() => setSearchOpen(v => !v)}
                 />
                 {navMeta.userTurns.length > 0 && (
                   <div className="rf-history-nav-wrap" ref={navRef}>
@@ -3285,15 +3939,61 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 jumpSignal={jumpSignal}
               />
             ) : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
-            <form className="rf-compose" onSubmit={e => { e.preventDefault(); void send() }}>
-              <textarea rows={2} aria-label={zh ? '回复' : 'Reply'} placeholder={zh ? '发送消息，Shift + Enter 换行' : 'Message · Shift + Enter for a new line'}
-                value={draft} readOnly={busy} onChange={e => setDraft(e.target.value)} onKeyDown={e => {
+            <form ref={chatMention.wrapRef} className="rf-compose" onSubmit={e => { e.preventDefault(); void send() }}>
+              {chatMention.open && (
+                <MentionPopover
+                  sessions={chatMention.candidates}
+                  attachedRefs={chatRefs}
+                  query={chatMention.query}
+                  showSearch={chatMention.buttonOpen}
+                  onQueryChange={chatMention.setButtonQuery}
+                  activeIdx={chatMention.activeIdx}
+                  setActiveIdx={chatMention.setActiveIdx}
+                  onPick={chatMention.pick}
+                  zh={zh}
+                />
+              )}
+              <ReferenceChips
+                refs={chatRefs}
+                sessions={sessions}
+                onRemove={ref => setChatRefs(chatRefs.filter(r => r !== ref))}
+                zh={zh}
+              />
+              <textarea
+                ref={chatMention.textareaRef}
+                rows={2}
+                aria-label={zh ? '回复' : 'Reply'}
+                placeholder={zh ? '发送消息（输入 @ 可引用其他对话，Shift + Enter 换行）' : 'Message · type @ to reference a chat · Shift + Enter for newline'}
+                value={draft}
+                readOnly={busy}
+                onChange={e => { setDraft(e.target.value); chatMention.syncInline(e.target.value, e.target.selectionStart) }}
+                onClick={e => chatMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)}
+                onKeyUp={e => {
+                  if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
+                    chatMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
+                  }
+                }}
+                onKeyDown={e => {
+                  if (chatMention.handleKeyDown(e)) return
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void send() }
-                }} />
+                }}
+              />
               <div className="rf-row">
                 <SegmentedControl<Mode> label={zh ? '发送方式' : 'Delivery'} value={active?.capabilities?.steer === false ? 'queue' : mode} onChange={setMode} options={[
                   { value: 'steer', label: zh ? '即时引导' : 'Steer' }, { value: 'queue', label: zh ? '排队' : 'Queue' },
                 ]} />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="rf-mention-btn"
+                  aria-expanded={chatMention.open}
+                  aria-label={zh ? '引用其他对话' : 'Reference conversation'}
+                  title={zh ? '引用其他对话作为参考上下文（也可在输入框键入 @）' : 'Attach another conversation as context'}
+                  onClick={chatMention.toggleButton}
+                >
+                  {zh ? '@ 引用' : '@ Ref'}
+                </Button>
                 {!!view?.pending.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
                   {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id })}>{zh ? '停止' : 'Stop'}</Button>}
@@ -3306,7 +4006,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
 
         <aside className="rf-audit">
           <div className="rf-audit-head">
-            <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回对话' : 'Back to chat'} icon={<Icon name="chevron-left" size={16} />} onClick={() => setPane('chat')} />
+            <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回对话' : 'Back to chat'} icon={<Icon name="chevron-left" size={16} />} onClick={() => { setAuditOpen(false); setPane('chat') }} />
             <h2><Icon name="shield" />{audit}</h2>
             <Button size="sm" variant="ghost" className="rf-audit-close" aria-label={zh ? '关闭侧栏' : 'Close panel'} icon={<Icon name="close" size={14} />} onClick={() => { setAuditOpen(false); setPane('chat') }} />
           </div>
@@ -3318,5 +4018,42 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     </>}
 
     {creating && <CreateSession index={index} zh={zh} close={() => setCreating(false)} onOpenAgents={() => setSection('agents')} created={next => { setCreating(false); setQuery(''); open(next); reload() }} />}
+    {renaming && (
+      <Modal
+        open
+        title={zh ? '重命名对话' : 'Rename conversation'}
+        closeLabel={zh ? '关闭' : 'Close'}
+        className="rf-dialog"
+        onClose={() => { if (!renameBusy) setRenaming(null) }}
+      >
+        <form className="rf-form" onSubmit={e => { e.preventDefault(); void submitRename(renameDraft) }}>
+          <label>
+            <span>{zh ? '新对话名称' : 'New conversation title'}</span>
+            <Input
+              aria-label={zh ? '新对话名称' : 'New conversation title'}
+              value={renameDraft}
+              autoFocus
+              maxLength={250}
+              placeholder={zh ? '输入新名称（留空恢复平台原标题）' : 'Enter new title (empty to restore native title)'}
+              onChange={e => setRenameDraft(e.target.value)}
+            />
+          </label>
+          <small>{zh ? '留空保存可恢复该平台原始标题；修改会立即生效并同步到设备组内所有节点（DSH 同时尝试同步原生标题）。' : 'Leave empty to restore the native title. Changes sync across all paired devices.'}</small>
+          <div className="rf-row">
+            <Button type="button" size="sm" variant="outline" disabled={renameBusy} onClick={() => void submitRename('')}>
+              {zh ? '恢复原名' : 'Restore native'}
+            </Button>
+            <div className="rf-actions">
+              <Button type="button" size="sm" disabled={renameBusy} onClick={() => setRenaming(null)}>
+                {zh ? '取消' : 'Cancel'}
+              </Button>
+              <Button type="submit" size="sm" variant="primary" disabled={renameBusy}>
+                {renameBusy ? (zh ? '保存中…' : 'Saving…') : (zh ? '保存名称' : 'Save title')}
+              </Button>
+            </div>
+          </div>
+        </form>
+      </Modal>
+    )}
   </section>
 }

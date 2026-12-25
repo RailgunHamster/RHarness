@@ -1143,6 +1143,23 @@ export function PersonalAssistantSlotView(props: {
   const [readingImages, setReadingImages] = useState(false)
   const [busy, setBusy] = useState(false)
   const [clearChatConfirm, setClearChatConfirm] = useState(false)
+  const assistantOptionsRef = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const el = assistantOptionsRef.current
+      if (el?.open && !el.contains(e.target as Node)) el.open = false
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      const el = assistantOptionsRef.current
+      if (e.key === 'Escape' && el?.open) el.open = false
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [])
   const [forwardingId, setForwardingId] = useState<string | null>(null)
   const [fullscreenMsgId, setFullscreenMsgId] = useState<string | null>(null)
   const [chatFullscreen, setChatFullscreen] = useState(false)
@@ -1603,7 +1620,7 @@ export function PersonalAssistantSlotView(props: {
             )}
           </div>
           {chatFullscreen && props.pendingApprovalsButton}
-          <details className="dt-assistant-options"><summary>{lang === 'zh' ? '对话选项' : 'Chat options'}</summary>
+          <details ref={assistantOptionsRef} className="dt-assistant-options"><summary>{lang === 'zh' ? '对话选项' : 'Chat options'}</summary>
           <div className="dt-row-buttons">
             <Button size="sm" variant="outline" onClick={() => setPersonaTab('persona')} data-testid="assistant-persona-btn" title={lang === 'zh' ? '人设风格、表情包图库、已学默契、常驻城市与新闻感知（助理也能通过工具自己改）' : 'Persona, stickers, learnings, home city & news'}>
               {lang === 'zh' ? '🎭 人设·表情·感知' : '🎭 Persona'}

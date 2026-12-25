@@ -163,6 +163,13 @@ export async function apply(ctx) {
     if (!info || ctx.workspaceRegistry.archivedSessionIds.includes(b.id)) throw new Error('仅可连接可见的普通 DSH 主会话')
     if (action === 'view') return feeds.read(info,signal)
     if (action === 'cancel') return controller.cancel({sessionId:b.id})
+    if (action === 'rename') {
+      const title = typeof b.title === 'string' ? b.title.trim() : ''
+      if (!title || title.length > 250) throw new Error('无效的会话标题')
+      await controller.rename({sessionId:b.id, title})
+      expires = 0
+      return {ok:true}
+    }
     if (action !== 'send' || !['steer','queue'].includes(b.mode) || !idPattern.test(b.requestId) || !b.text?.trim()) throw new Error('无效的会话操作')
     const key = b.id + ':' + b.requestId
     if (!sent.has(key)) {
