@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { DeviceIdentityRecord, GroupClaim } from '../app/device-group.ts'
@@ -13,6 +14,7 @@ import {
   inspectTrackWorktree,
   mergeTrackWorktree,
   verifyCandidatePreview,
+  type TrackWorktreeResult,
 } from '../app/federation-bootstrap.ts'
 import { createDeviceDirectory, listDeviceDirectories, type DirectoryListing } from '../app/federation-fs.ts'
 import {
@@ -212,6 +214,7 @@ const spaceActionSchema = z.object({
   cleanupWorktree: z.boolean().optional(),
   role: roleSchema.optional(),
   sessionRef: sessionRefSchema.optional(),
+  deviceId: z.string().trim().max(128).optional(),
   name: z.string().trim().max(120).optional(),
   goal: z.string().trim().max(8000).optional(),
   cwd: z.string().trim().max(4096).optional(),
@@ -686,6 +689,8 @@ export class Federation {
         return listDeviceDirectories(dirPath, { showHidden, extraQuickPaths: knownCwds })
       },
       fsMkdir: async (parent, name) => createDeviceDirectory(parent, name),
+      worktreeCreate: async (repoDir, trackName, branch) => createTrackWorktree(repoDir, trackName, branch),
+      worktreeEnsure: async (spaceCwd, trackName, requestedCwd, branch) => ensureBootstrapTrackWorktree(spaceCwd, trackName, requestedCwd, branch),
     }
   }
 
@@ -894,6 +899,75 @@ export class Federation {
       ep => this.workingEndpoints.set(peer.deviceId, ep),
     )
     return { ...res, deviceId: peer.deviceId }
+  }
+
+  private async createWorktreeOnDevice(
+    deviceId: string | undefined,
+    repoDir: string,
+    trackName: string,
+    branch?: string,
+  ): Promise<TrackWorktreeResult & { deviceId: string; deviceName: string }> {
+    const self = this.localDevice()
+    const targetId = deviceId?.trim() || self.deviceId
+    const trimmed = repoDir.trim()
+    if (!trimmed) throw new Error('请先填写或选择主 Git 仓库目录。')
+    if (targetId === self.deviceId || !this.peers) {
+      if (!existsSync(resolve(trimmed))) {
+        throw new Error(`设备「${self.deviceName}」上不存在目录：${trimmed}。请切换「目标设备」到该目录所在机器，或点击「浏览…」选择此设备上的 Git 仓库目录。`)
+      }
+      const res = createTrackWorktree(trimmed, trackName, branch)
+      return { ...res, deviceId: self.deviceId, deviceName: self.deviceName }
+    }
+    const peer = this.peers.members().find(m => m.deviceId === targetId)
+    if (!peer) throw new Error('目标设备不存在或未配对')
+    const res = await callFederationPeer<TrackWorktreeResult>(
+      this.peers.identity(),
+      peer,
+      this.endpointsFor(peer),
+      { kind: 'worktree_create', repoDir: trimmed, trackName, ...(branch?.trim() ? { branch: branch.trim() } : {}) },
+      undefined,
+      ep => this.workingEndpoints.set(peer.deviceId, ep),
+    )
+    return { ...res, deviceId: peer.deviceId, deviceName: peer.deviceName }
+  }
+
+  private async ensureWorktreeOnDevice(
+    deviceId: string | undefined,
+    spaceCwd: string | undefined,
+    trackName: string,
+    requestedCwd?: string,
+    branch?: string,
+  ): Promise<{ cwd: string; created?: TrackWorktreeResult; deviceId: string; deviceName: string }> {
+    const self = this.localDevice()
+    const targetId = deviceId?.trim() || self.deviceId
+    const candidate = (requestedCwd?.trim() || spaceCwd?.trim() || '').trim()
+    if (!candidate) {
+      throw new Error('自举模式强制要求任务线使用隔离 Git Worktree，请先在空间或任务线中指定主 Git 仓库目录。')
+    }
+    if (targetId === self.deviceId || !this.peers) {
+      if (!existsSync(resolve(candidate))) {
+        throw new Error(`设备「${self.deviceName}」上不存在目录：${candidate}。请切换「目标设备」到该目录所在机器，或点击「浏览…」选择此设备上的 Git 仓库目录。`)
+      }
+      const res = ensureBootstrapTrackWorktree(spaceCwd, trackName, requestedCwd, branch)
+      return { ...res, deviceId: self.deviceId, deviceName: self.deviceName }
+    }
+    const peer = this.peers.members().find(m => m.deviceId === targetId)
+    if (!peer) throw new Error('目标设备不存在或未配对')
+    const res = await callFederationPeer<{ cwd: string; created?: TrackWorktreeResult }>(
+      this.peers.identity(),
+      peer,
+      this.endpointsFor(peer),
+      {
+        kind: 'worktree_ensure',
+        ...(spaceCwd?.trim() ? { spaceCwd: spaceCwd.trim() } : {}),
+        trackName,
+        ...(requestedCwd?.trim() ? { requestedCwd: requestedCwd.trim() } : {}),
+        ...(branch?.trim() ? { branch: branch.trim() } : {}),
+      },
+      undefined,
+      ep => this.workingEndpoints.set(peer.deviceId, ep),
+    )
+    return { ...res, deviceId: peer.deviceId, deviceName: peer.deviceName }
   }
 
   private async aggregatedModels(deviceId?: string, runtime?: RuntimeId): Promise<{ models: NativeModel[] }> {
@@ -1592,20 +1666,32 @@ export class Federation {
       case 'space-create': {
         const input = spaceCreateSchema.parse(data)
         const participants = (input.participants ?? []).map(p => this.buildParticipant(p))
-        const tracks = input.tracks?.map(t => {
-          const wtRes = input.iterationConfig?.enabled
-            ? ensureBootstrapTrackWorktree(input.cwd, t.name, t.cwd)
-            : undefined
-          return {
-            name: t.name,
-            goal: t.goal,
-            cwd: wtRes ? wtRes.cwd : t.cwd,
-            executor: this.buildParticipant({ sessionRef: t.executor.sessionRef, role: 'executor', name: t.executor.name }),
-            auditors: (t.auditors ?? []).map(a => this.buildTrackAuditor(a)),
-            criteria: t.criteria,
-            rules: t.rules,
+        const tracks: Array<{
+          name: string
+          goal?: string
+          cwd?: string
+          executor: SpaceParticipant
+          auditors: SpaceTrackAuditor[]
+          criteria?: string[]
+          rules?: Partial<CollaborationSpace['rules']>
+        }> | undefined = input.tracks ? [] : undefined
+        if (input.tracks && tracks) {
+          for (const t of input.tracks) {
+            const exec = this.buildParticipant({ sessionRef: t.executor.sessionRef, role: 'executor', name: t.executor.name })
+            const wtRes = input.iterationConfig?.enabled
+              ? await this.ensureWorktreeOnDevice(exec.deviceId, input.cwd, t.name, t.cwd)
+              : undefined
+            tracks.push({
+              name: t.name,
+              goal: t.goal,
+              cwd: wtRes ? wtRes.cwd : t.cwd,
+              executor: exec,
+              auditors: (t.auditors ?? []).map(a => this.buildTrackAuditor(a)),
+              criteria: t.criteria,
+              rules: t.rules,
+            })
           }
-        })
+        }
         const space = this.spaces.createSpace({
           name: input.name,
           goal: input.goal,
@@ -1663,7 +1749,7 @@ export class Federation {
           const exec = this.buildParticipant({ sessionRef: a.executor.sessionRef, role: 'executor', name: a.executor.name })
           const auditors = (a.auditors ?? []).map(aud => this.buildTrackAuditor(aud))
           const wtRes = space.iterationConfig?.enabled
-            ? ensureBootstrapTrackWorktree(space.cwd, a.name.trim(), a.cwd, a.branch)
+            ? await this.ensureWorktreeOnDevice(a.deviceId || exec.deviceId, space.cwd, a.name.trim(), a.cwd, a.branch)
             : undefined
           const { space: updated, track } = this.spaces.addTrack(a.spaceId, {
             name: a.name.trim(),
@@ -1679,7 +1765,7 @@ export class Federation {
               a.spaceId,
               'track_updated',
               'RHarness',
-              `已为自举任务线「${track.name}」强制创建隔离 Git Worktree：${wtRes.created.worktreePath}（分支 ${wtRes.created.branch}）`,
+              `已为自举任务线「${track.name}」（${wtRes.deviceName}）强制创建隔离 Git Worktree：${wtRes.created.worktreePath}（分支 ${wtRes.created.branch}）`,
               { role: 'system' },
             )
           }
@@ -1715,7 +1801,7 @@ export class Federation {
         }
         if (a.action === 'create_worktree') {
           const repoDir = a.cwd?.trim() || space.cwd || process.cwd()
-          const res = createTrackWorktree(repoDir, a.name?.trim() || 'track', a.branch)
+          const res = await this.createWorktreeOnDevice(a.deviceId, repoDir, a.name?.trim() || 'track', a.branch)
           return { ok: true, ...res }
         }
         if (a.action === 'inspect_track_merge') {
@@ -1808,7 +1894,7 @@ export class Federation {
           const nextTrackName = a.name?.trim() || prevTrack.name
           const targetCwd = a.cwd !== undefined ? a.cwd : prevTrack.cwd
           const wtRes = space.iterationConfig?.enabled
-            ? ensureBootstrapTrackWorktree(space.cwd, nextTrackName, targetCwd, a.branch)
+            ? await this.ensureWorktreeOnDevice(a.deviceId || nextExec.deviceId, space.cwd, nextTrackName, targetCwd, a.branch)
             : undefined
           const updated = this.spaces.updateTrack(a.spaceId, a.trackId, {
             ...(a.name !== undefined ? { name: a.name } : {}),
@@ -1825,7 +1911,7 @@ export class Federation {
               a.spaceId,
               'track_updated',
               'RHarness',
-              `已为自举任务线「${nextTrackName}」强制创建隔离 Git Worktree：${wtRes.created.worktreePath}（分支 ${wtRes.created.branch}）`,
+              `已为自举任务线「${nextTrackName}」（${wtRes.deviceName}）强制创建隔离 Git Worktree：${wtRes.created.worktreePath}（分支 ${wtRes.created.branch}）`,
               { role: 'system' },
             )
           }

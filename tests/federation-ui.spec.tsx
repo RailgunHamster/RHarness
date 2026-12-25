@@ -139,7 +139,15 @@ it('explains bridge setup, preserves unsent input during failure, and suspends p
 it('loads models on demand and creates the selected model without a required working directory', async () => {
   await mount(); await click('新建会话')
   await fill('[role=dialog] input', '  Plan  ')
-  await fill('[role=dialog] select', '0'); await fill('[role=dialog] label:last-of-type select', 'high')
+  const dlg = document.querySelector('[role=dialog]')!
+  const modelTrig = dlg.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="模型"]')!
+  await act(async () => { modelTrig.click() })
+  const modelOpt = [...dlg.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="模型"] [role="option"]')].find(o => o.textContent?.includes('local'))!
+  await act(async () => { modelOpt.click() })
+  const effortTrig = dlg.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="推理强度"]')!
+  await act(async () => { effortTrig.click() })
+  const highOpt = [...dlg.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="推理强度"] [role="option"]')].find(o => o.textContent?.includes('high'))!
+  await act(async () => { highOpt.click() })
   await click('创建会话')
   expect(bodies('create')).toEqual([{ title: 'Plan', provider: 'local', model: 'm', effort: 'high' }])
   expect(document.querySelector('[role=dialog]')).toBeNull()
@@ -442,16 +450,21 @@ it('shows exact per-Harness creation details (Codex approval/sandbox/instruction
 
   const dialogs = [...document.querySelectorAll('[role=dialog]')]
   const createDialog = dialogs.at(-1)!
-  const runtimeSelect = createDialog.querySelector<HTMLSelectElement>('select')!
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(runtimeSelect), 'value')!.set!.call(runtimeSelect, 'codex')
-    runtimeSelect.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  const runtimeTrigger = createDialog.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="智能体平台 (Harness)"]')!
+  await act(async () => { runtimeTrigger.click() })
+  const codexOpt = [...createDialog.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="智能体平台 (Harness)"] [role="option"]')].find(o => o.textContent?.includes('Codex'))!
+  await act(async () => { codexOpt.click() })
   expect(createDialog.textContent).toContain('codex app-server JSON-RPC (thread/start)')
   expect(createDialog.textContent).toContain('创建参数透明确认')
 
-  await fill('select[aria-label="codex-approval-policy"]', 'on-request')
-  await fill('select[aria-label="codex-sandbox"]', 'workspace-write')
+  const pickMenu = async (ariaLabel: string, value: string) => {
+    const trig = createDialog.querySelector<HTMLButtonElement>(`button[role="combobox"][aria-label="${ariaLabel}"]`)!
+    await act(async () => { trig.click() })
+    const opt = [...createDialog.querySelectorAll<HTMLButtonElement>(`[role="listbox"][aria-label="${ariaLabel}"] [role="option"]`)].find(o => o.textContent?.includes(value))!
+    await act(async () => { opt.click() })
+  }
+  await pickMenu('codex-approval-policy', 'on-request')
+  await pickMenu('codex-sandbox', 'workspace-write')
   await fill('textarea[aria-label="session-system-prompt"]', '只修改前端组件')
   await click('创建会话')
 
@@ -853,12 +866,11 @@ it('opens dedicated SessionPickerModal with filtering, sorting by created/update
 
   const modal = document.querySelector('.rf-sp-modal')!
   expect(modal).toBeTruthy()
-  // Sort oldest created first
-  const sortSel = modal.querySelector<HTMLSelectElement>('select[aria-label="排序方式"]')!
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sortSel, 'createdAsc')
-    sortSel.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+  // Sort oldest created first via custom SelectMenu
+  const sortTrig = modal.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="排序方式"]')!
+  await act(async () => { sortTrig.click() })
+  const oldestOpt = [...modal.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="排序方式"] [role="option"]')].find(o => o.textContent?.includes('最早优先'))!
+  await act(async () => { oldestOpt.click() })
   const orderedTitles = [...modal.querySelectorAll('.rf-sp-title')].map(el => el.textContent)
   expect(orderedTitles[0]).toBe('Alpha Old')
 
@@ -953,4 +965,86 @@ it('highlights self-bootstrap spaces in list/header/top of body and enforces iso
   const normalModal = document.querySelector('.rf-dialog')!
   expect(normalModal.textContent).not.toContain('自举模式强制')
   expect(normalModal.textContent).toContain('工作目录（可选')
+})
+
+it('toggles SelectMenu cleanly in CreateSession (target device) and surfaces cross-device worktree errors inline in TrackEditorModal', async () => {
+  const localDev = { deviceId: 'dev-local', deviceName: 'RailgunHamster', online: true, local: true }
+  const clawDev = { deviceId: 'dev-claw', deviceName: 'claw', online: true, local: false }
+  index = {
+    url: 'http://localhost:3080',
+    localDeviceId: 'dev-local',
+    devices: [localDev, clawDev],
+    runtimes: [
+      { deviceId: 'dev-local', deviceName: 'RailgunHamster', runtime: 'dsh', label: 'DSH', available: true, sessionCount: 1, capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true } },
+    ],
+    sessions: [{ ...first, deviceId: 'dev-local', deviceName: 'RailgunHamster' }],
+    bindings: [],
+    spaces: [{
+      id: 'sp-err',
+      name: 'RHarness',
+      goal: 'Self-bootstrap',
+      cwd: 'D:\\git\\RHarness',
+      participants: [],
+      tracks: [],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+      iterationConfig: { enabled: true, autoDispatchNext: true, maxIterations: 5, completedIterations: 0, previewPort: 4319, requireVisualQa: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      events: [],
+    }],
+  }
+  const spaceActionCalls: Array<Record<string, unknown>> = []
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'models')) return Response.json({ models: [] })
+    if (url === server + 'space-action') {
+      const payload = JSON.parse(String(req?.body ?? '{}')) as Record<string, unknown>
+      spaceActionCalls.push(payload)
+      if (payload.action === 'create_worktree') {
+        return Response.json({ error: '设备「claw」上不存在目录：D:\\git\\RHarness' }, { status: 400 })
+      }
+      return Response.json({ ok: true })
+    }
+    return Response.json({ ok: true })
+  })
+
+  await mount('zh')
+  // 1. Target device SelectMenu in CreateSession opens & closes cleanly on re-click / outside click
+  await click('新建会话')
+  const createDlg = document.querySelector('.rf-dialog')!
+  expect(createDlg.querySelectorAll('select')).toHaveLength(0)
+  const devTrig = createDlg.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="目标设备"]')!
+  await act(async () => { devTrig.click() })
+  expect(createDlg.querySelector('[role="listbox"][aria-label="目标设备"]')).toBeTruthy()
+  await act(async () => { devTrig.click() })
+  expect(createDlg.querySelector('[role="listbox"][aria-label="目标设备"]')).toBeNull()
+  // Clicking the field label text does not re-open the dropdown
+  const devLabel = createDlg.querySelector<HTMLElement>('.rf-field > span')!
+  await act(async () => { devLabel.click() })
+  expect(createDlg.querySelector('[role="listbox"][aria-label="目标设备"]')).toBeNull()
+  // Outside click closes it too
+  await act(async () => { devTrig.click() })
+  expect(createDlg.querySelector('[role="listbox"][aria-label="目标设备"]')).toBeTruthy()
+  await act(async () => { createDlg.dispatchEvent(new Event('pointerdown', { bubbles: true })) })
+  expect(createDlg.querySelector('[role="listbox"][aria-label="目标设备"]')).toBeNull()
+  await act(async () => { createDlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click() })
+
+  // 2. TrackEditorModal sends deviceId on create_worktree and renders error inline inside .rf-bootstrap-guard
+  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
+  await act(async () => { spacesTab.click() })
+  const addBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-chat > header button')].find(b => b.textContent?.includes('新增任务线'))!
+  await act(async () => { addBtn.click() })
+  const trackDlg = document.querySelector('.rf-dialog')!
+  const wtDevTrig = trackDlg.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="Worktree 目标设备"]')!
+  await act(async () => { wtDevTrig.click() })
+  const clawOpt = [...trackDlg.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="Worktree 目标设备"] [role="option"]')].find(o => o.textContent?.includes('claw'))!
+  await act(async () => { clawOpt.click() })
+  const wtBtn = [...trackDlg.querySelectorAll<HTMLButtonElement>('.rf-bootstrap-guard button')].find(b => b.textContent?.includes('立即创建隔离 Worktree'))!
+  await act(async () => { wtBtn.click() })
+  expect(spaceActionCalls.at(-1)).toMatchObject({ action: 'create_worktree', deviceId: 'dev-claw', cwd: 'D:\\git\\RHarness' })
+  const guardAlert = trackDlg.querySelector('.rf-bootstrap-guard [role="alert"]')
+  expect(guardAlert?.textContent).toContain('设备「claw」上不存在目录')
 })

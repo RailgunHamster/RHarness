@@ -52,6 +52,19 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('spaces_sync'), snapshot: z.unknown() }),
   z.object({ kind: z.literal('fs_list'), path: z.string().max(4096).optional(), showHidden: z.boolean().optional() }),
   z.object({ kind: z.literal('fs_mkdir'), parent: z.string().trim().min(1).max(4096), name: z.string().trim().min(1).max(255) }),
+  z.object({
+    kind: z.literal('worktree_create'),
+    repoDir: z.string().trim().min(1).max(4096),
+    trackName: z.string().trim().min(1).max(120),
+    branch: z.string().trim().max(128).optional(),
+  }),
+  z.object({
+    kind: z.literal('worktree_ensure'),
+    spaceCwd: z.string().trim().max(4096).optional(),
+    trackName: z.string().trim().min(1).max(120),
+    requestedCwd: z.string().trim().max(4096).optional(),
+    branch: z.string().trim().max(128).optional(),
+  }),
 ])
 
 export type FederationPeerCommand = z.infer<typeof peerCommandSchema>
@@ -61,7 +74,14 @@ type Reply = { value: unknown } | { error: string }
 const DOMAIN = 'federation-peer-v1'
 const RECEIPT = 'federation-peer-receipt-v1'
 const isWrite = (cmd: FederationPeerCommand) =>
-  cmd.kind === 'create' || cmd.kind === 'send' || cmd.kind === 'cancel' || cmd.kind === 'rename' || cmd.kind === 'watch' || cmd.kind === 'fs_mkdir'
+  cmd.kind === 'create' ||
+  cmd.kind === 'send' ||
+  cmd.kind === 'cancel' ||
+  cmd.kind === 'rename' ||
+  cmd.kind === 'watch' ||
+  cmd.kind === 'fs_mkdir' ||
+  cmd.kind === 'worktree_create' ||
+  cmd.kind === 'worktree_ensure'
 const digestOf = (cmd: FederationPeerCommand) => sha256Hex(JSON.stringify(cmd))
 
 export interface FederationPeerExecutor {
@@ -76,6 +96,8 @@ export interface FederationPeerExecutor {
   syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
   fsList?(path?: string, showHidden?: boolean): Promise<unknown>
   fsMkdir?(parent: string, name: string): Promise<unknown>
+  worktreeCreate?(repoDir: string, trackName: string, branch?: string): Promise<unknown>
+  worktreeEnsure?(spaceCwd: string | undefined, trackName: string, requestedCwd?: string, branch?: string): Promise<unknown>
 }
 
 /** Error indicating a remote Device Group peer could not be reached or did not acknowledge a signed RPC. */
@@ -131,6 +153,14 @@ export class FederationPeerReceiver {
           case 'fs_mkdir':
             if (!executor.fsMkdir) throw new Error('远程设备不支持新建目录')
             result = { value: await executor.fsMkdir(command.parent, command.name) }
+            break
+          case 'worktree_create':
+            if (!executor.worktreeCreate) throw new Error('远程设备不支持创建隔离 Worktree')
+            result = { value: await executor.worktreeCreate(command.repoDir, command.trackName, command.branch) }
+            break
+          case 'worktree_ensure':
+            if (!executor.worktreeEnsure) throw new Error('远程设备不支持校验/创建隔离 Worktree')
+            result = { value: await executor.worktreeEnsure(command.spaceCwd, command.trackName, command.requestedCwd, command.branch) }
             break
         }
       }
