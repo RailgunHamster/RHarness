@@ -1,0 +1,45 @@
+# 012 C# 全量迁移
+
+本文件记录按 [011 原生运行时](011-native-runtime.md) 把仓库内全部 TypeScript 实现迁移到 C# 的路线、阶段与验收方式。011 定义的原生微核（Rust）与插件进程协议保持不变；被替换的是 TypeScript 宿主、业务插件、CLI 与网页面板实现。
+
+## 目标形态
+
+- Rust 微核仍是进程宿主与 HTTP 路由层，`profile.json` 与热更协议不变。
+- 领域核心、应用服务、来源、协调中介（federation）、独立宿主与 CLI 全部由 C# 程序集实现，经微核以进程插件或同进程依赖暴露路由。
+- 网页面板由 C# 插件提供静态资源（HTML/CSS/JS，参考 `native/plugins/Assistant/UI` 的纯静态方式），不再有 TSX 构建链。
+- `node_modules` 仅保留驱动兼容期所需的最小部分；最终 `pnpm check` 改为委托 `dotnet`/`cargo` 的等价检查，TypeScript 源文件数量为 0。
+- 状态数据库（`orchestrator.sqlite`、`workspace-records.sqlite`、`federation-mcp.token` 等）格式与语义保持兼容，迁移期间 TS 与 C# 可读取同一份数据。
+
+## 迁移清单
+
+按依赖顺序分批迁入。每批完成后新增 C# 测试，并保持既有 TypeScript 产品 `pnpm check` 通过，直到最后一批移除 TS。
+
+| 批次 | 范围 | 现状 |
+| --- | --- | --- |
+| 0 | 计划与工程脚手架：`native/core` 库、C# 测试工程、脚本入口 | 完成：`native/core/RHarness.Core.csproj`、`native/tests/core/RHarness.Core.Tests.csproj`、`pnpm native:core:test` |
+| 1 | 领域核心：`src/core/*`（Model、Ports、Engine 及五部件、MemoryRepositories、Stage、Reasons、Errors、Ids） | 完成移植：Engine 行为与 TS 1:1 对齐，55 个 xUnit 用例覆盖准入、Eval 期限/暂停、票据生命周期、回传、回复、策略变更；`memory.ts` 等价移植为 `MemoryRepositories` |
+| 2 | 共同值：`src/kv.ts`、`src/limits.ts`、`src/admission.ts`、`src/setup.ts`、`src/deployment.ts`、`src/policy.ts`、`src/navigation.ts` | 待办 |
+| 3 | 应用存储与基础设施：`store`、`store-read`、`migration`、`effects`、`versions`、`cache`、`health`、`commands`、`environment`、`paths`、`text`、`posix-win32` | 待办 |
+| 4 | 应用服务：`settings`、`prompts`、`context`、`outbox`、`notices`、`passes`、`assessment`、`executor/dsh`、`background`、`sessions`、`local-drivers`、各模型驱动适配 | 待办 |
+| 5 | 来源：`src/sources/*`（GitHub、Feishu、Local Panel、图片与准入上下文） | 待办 |
+| 6 | 协调中介：`federation-*`、`device-group`、`worker-nodes`、`pull-worker`、`turn-receipts`、`node-connectivity`、`server/federation*`（含 MCP 与自举预览验证） | 待办 |
+| 7 | 个人助理插件：`memory-plugin`、`claw-assistant`、`assistant-persona-and-ambient`、`personal-skills`、`personal-notices`、`discovery-*`、`proactive-discovery`、`sticker-sync`、`runtime-guard-plugin`、`lossless-and-learning`、`research-and-ux-plugins`、`private-pack` | 待办 |
+| 8 | 独立宿主与配置：`server/standalone`、`standalone-host`、`layered-config`、`cluster-update-and-backup`、`model-profiles`、`workspace-records`、`worktree-merge`、`scheduled-reviews`、`report-files`、`storage-*`、`session-events`、`cli` | 待办 |
+| 9 | 网页面板：`src/client/*` 全部 TSX → C# 插件承载的静态页面与交互（含协调中介、独立工作台、个人助理、设置、Markdown/媒体、草稿与目录选择） | 待办 |
+| 10 | 测试与构建迁移：`tests/*.spec.ts(x)` → xUnit 或浏览器回归脚本；`scripts/*.mjs|ts` → C#/PowerShell 入口；移除 `tsdown`/`vitest`/`tsc` 依赖与配置 | 待办 |
+
+已由 C# 实现的模块（011 记载，不在上表重复）：`native/plugins/Assistant`（对话、资讯发现、草稿确认、网页控制台）、`EventReader`、`ModelProfiles`、`Shared`。
+
+## 领域核心移植约定
+
+- 模型类保持 011/007 的类型语义：可空字段区分「未提供」与 `null`；`TicketInput` 用 `Kind` 判别，触发类输入用 `HasReadAt` 区分未记录与 `null`。
+- `Ids.Key(...)` 必须与 TypeScript 的 SHA-256(JSON.stringify(values)) 前 32 位十六进制一致，保证同一状态库中引擎派生的 id 不漂移。
+- 时间比较沿用 ISO 文本序；时间解析按 JS `Date.parse` 的常见形态处理，`IsoTime` 输出 `yyyy-MM-ddTHH:mm:ss.fffZ`。
+- `MemoryRepositories` 在读写时深拷贝，`Atomic` 失败回滚，行为与 TS 版本对齐，供领域测试使用；SQLite 实现随后在批次 3 接入。
+
+## 验证
+
+- 每批：`dotnet build native/core/RHarness.Core.csproj`、`dotnet test native/tests/core/RHarness.Core.Tests.csproj`。
+- 兼容期每批结束：`pnpm check` 必须保持全绿（TypeScript 0 错、全部 TS 测试通过）。
+- 影响运行时的批次：`pnpm native:check`；网页相关批次在交付前调用 MCP `rh_verify_preview`（4319 隔离预览的真实浏览器视觉与布局回归）。
+- 最终批次删除 TS 构建链后，`pnpm check` 脚本改为调用等价的 dotnet/cargo 检查与测试，并保留一条验证记录。
