@@ -540,4 +540,5 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('性能审计')
   expect([...host.querySelectorAll<HTMLOptionElement>('.rf-compose select[aria-label=target] option')].map(o => o.value))
     .toContain('track:tr-ecs')
+  expect([...host.querySelectorAll<HTMLButtonElement>('.rf-track-card button')].some(b => b.textContent?.includes('合入并发布'))).toBe(true)
 })

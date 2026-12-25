@@ -9,6 +9,8 @@ import { FederationAudit } from '../app/federation-audit.ts'
 import {
   buildBootstrapProtocolMessage,
   createTrackWorktree,
+  inspectTrackWorktree,
+  mergeTrackWorktree,
   verifyCandidatePreview,
 } from '../app/federation-bootstrap.ts'
 import { createDeviceDirectory, listDeviceDirectories, type DirectoryListing } from '../app/federation-fs.ts'
@@ -169,6 +171,8 @@ const spaceActionSchema = z.object({
     'verify_preview',
     'inject_protocol',
     'create_worktree',
+    'inspect_track_merge',
+    'merge_and_publish',
     'add_backlog',
     'update_backlog',
     'remove_backlog',
@@ -194,6 +198,10 @@ const spaceActionSchema = z.object({
   previewPort: z.number().int().min(1024).max(65535).optional(),
   existingUrl: z.string().trim().max(512).optional(),
   injectProtocol: z.boolean().optional(),
+  runCheck: z.boolean().optional(),
+  pushOrigin: z.boolean().optional(),
+  publishCluster: z.boolean().optional(),
+  cleanupWorktree: z.boolean().optional(),
   role: roleSchema.optional(),
   sessionRef: sessionRefSchema.optional(),
   name: z.string().trim().max(120).optional(),
@@ -1563,6 +1571,38 @@ export class Federation {
           const repoDir = a.cwd?.trim() || space.cwd || process.cwd()
           const res = createTrackWorktree(repoDir, a.name?.trim() || 'track', a.branch)
           return { ok: true, ...res }
+        }
+        if (a.action === 'inspect_track_merge') {
+          const track = a.trackId ? this.resolveSpaceTrack(space, a.trackId) : undefined
+          const targetCwd = a.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+          const info = inspectTrackWorktree(targetCwd, space.cwd)
+          return { ok: true, info }
+        }
+        if (a.action === 'merge_and_publish') {
+          const track = a.trackId ? this.resolveSpaceTrack(space, a.trackId) : undefined
+          const targetCwd = a.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+          const result = await mergeTrackWorktree({
+            trackName: track?.name ?? space.name,
+            trackCwd: targetCwd,
+            fallbackMainDir: space.cwd,
+            runCheck: a.runCheck ?? true,
+            pushOrigin: a.pushOrigin ?? true,
+            publishCluster: a.publishCluster ?? true,
+            cleanupWorktree: a.cleanupWorktree ?? false,
+            publishEndpoint: this.peers?.baseUrl() ?? 'http://127.0.0.1:4318',
+          })
+          const updated = this.spaces.addEvent(
+            a.spaceId,
+            result.ok ? 'approved' : 'error',
+            '合入发布',
+            result.markdown,
+            { role: 'system' },
+          )
+          if (result.ok && result.cleanedUp && track && space.cwd) {
+            this.spaces.updateTrack(a.spaceId, track.id, { cwd: space.cwd })
+          }
+          this.schedulePeerSync()
+          return { ok: true, result, space: this.spaces.getSpace(a.spaceId) ?? updated }
         }
         if (a.action === 'add_backlog') {
           const { space: updated, item } = this.spaces.addBacklogItem(a.spaceId, {

@@ -1583,6 +1583,172 @@ function Pair({ url, zh, done }: { url: string; zh: boolean; done: () => void })
   </form>
 }
 
+interface TrackMergeInfo {
+  isGitRepo: boolean
+  isSeparateWorktree: boolean
+  trackCwd: string
+  mainRepoDir: string
+  trackBranch: string
+  mainBranch: string
+  aheadCount: number
+  commits: string[]
+  trackDirtyCount: number
+  mainDirtyCount: number
+  canMerge: boolean
+  blockReason?: string
+}
+
+interface TrackMergeResult {
+  ok: boolean
+  merged: boolean
+  pushed: boolean
+  published: boolean
+  cleanedUp: boolean
+  trackBranch: string
+  mainBranch: string
+  headCommit?: string
+  buildId?: string
+  steps: Array<{ id: string; label: string; ok: boolean; detail?: string }>
+  error?: string
+  markdown: string
+}
+
+function MergePublishModal({
+  space,
+  track,
+  zh,
+  close,
+  done,
+}: {
+  space: CollaborationSpace
+  track: SpaceTrack
+  zh: boolean
+  close: () => void
+  done: () => void
+}) {
+  const [info, setInfo] = useState<TrackMergeInfo | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [running, setRunning] = useState(false)
+  const [runCheck, setRunCheck] = useState(true)
+  const [pushOrigin, setPushOrigin] = useState(true)
+  const [publishCluster, setPublishCluster] = useState(true)
+  const [cleanupWorktree, setCleanupWorktree] = useState(false)
+  const [result, setResult] = useState<TrackMergeResult | null>(null)
+  const [error, setError] = useState('')
+
+  const inspect = async () => {
+    setLoading(true); setError('')
+    try {
+      const res = await standaloneFetch<{ ok: boolean; info: TrackMergeInfo }>(api + 'space-action', 'POST', {
+        spaceId: space.id,
+        action: 'inspect_track_merge',
+        trackId: track.id,
+      }, AbortSignal.timeout(15000))
+      setInfo(res.info)
+    } catch (e) { setError(errorText(e)) }
+    finally { setLoading(false) }
+  }
+
+  useEffect(() => { void inspect() }, [space.id, track.id])
+
+  const execute = async () => {
+    if (running || !info?.canMerge) return
+    setRunning(true); setError(''); setResult(null)
+    try {
+      const res = await standaloneFetch<{ ok: boolean; result: TrackMergeResult }>(api + 'space-action', 'POST', {
+        spaceId: space.id,
+        action: 'merge_and_publish',
+        trackId: track.id,
+        runCheck,
+        pushOrigin,
+        publishCluster,
+        cleanupWorktree,
+      }, AbortSignal.timeout(360000))
+      setResult(res.result)
+      done()
+    } catch (e) { setError(errorText(e)) }
+    finally { setRunning(false) }
+  }
+
+  return (
+    <Modal
+      open
+      title={zh ? `合入 main 并发布：${track.name}` : `Merge & publish: ${track.name}`}
+      closeLabel={zh ? '关闭' : 'Close'}
+      onClose={() => { if (!running) close() }}
+      className="rf-dialog"
+    >
+      <div className="rf-form">
+        {loading && <p>{zh ? '正在检查任务线 Worktree 分支与主仓库状态…' : 'Inspecting worktree and main repo…'}</p>}
+        {error && <div className="rf-banner" role="alert">{error}</div>}
+        {info && !loading && (
+          <>
+            <div className="rf-create-spec">
+              <div className="rf-row">
+                <strong>{zh ? '合入预检详情' : 'Merge pre-flight summary'}</strong>
+                <Tag tone={info.canMerge ? 'success' : 'warning'}>{info.canMerge ? (zh ? '可安全合入' : 'Ready') : (zh ? '暂不可合入' : 'Blocked')}</Tag>
+              </div>
+              <dl className="rf-create-spec-grid">
+                <dt>{zh ? '源分支' : 'Source'}</dt><dd>{info.trackBranch || '（游离 HEAD）'}</dd>
+                <dt>{zh ? '目标分支' : 'Target'}</dt><dd>{info.mainBranch}（{info.mainRepoDir}）</dd>
+                <dt>{zh ? '领先提交' : 'Ahead'}</dt><dd>{info.aheadCount} {zh ? '个提交' : 'commit(s)'}</dd>
+                <dt>{zh ? '工作区状态' : 'Cleanliness'}</dt>
+                <dd>{zh ? `任务线未提交 ${info.trackDirtyCount} 项 · 主仓库未提交 ${info.mainDirtyCount} 项` : `track dirty=${info.trackDirtyCount}, main dirty=${info.mainDirtyCount}`}</dd>
+                <dt>{zh ? '最近 4319 视觉回归' : 'Latest 4319 QA'}</dt>
+                <dd>{space.lastVisualQa ? (space.lastVisualQa.ok ? (zh ? '✅ 已通过' : '✅ Passed') : (zh ? '❌ 未通过（建议先修复）' : '❌ Failed')) : (zh ? '尚未运行（建议先点「🧪 预览」检查）' : 'Not run yet')}</dd>
+              </dl>
+              {info.commits.length > 0 && (
+                <details open>
+                  <summary>{zh ? `将合入的提交 (${info.commits.length})` : `Commits to merge (${info.commits.length})`}</summary>
+                  <pre className="rf-code" style={{ marginTop: 6, maxHeight: 140 }}>{info.commits.join('\n')}</pre>
+                </details>
+              )}
+              {info.blockReason && <p role="alert">{info.blockReason}</p>}
+            </div>
+
+            {!result && (
+              <div className="rf-limits-box">
+                <div className="rf-row"><strong>{zh ? '合入后执行全量校验与构建（pnpm check）' : 'Run pnpm check after merge'}</strong><Switch label="merge-check" checked={runCheck} onChange={setRunCheck} /></div>
+                <div className="rf-row"><strong>{zh ? `推送至远端 origin/${info.mainBranch}` : `Push to origin/${info.mainBranch}`}</strong><Switch label="merge-push" checked={pushOrigin} onChange={setPushOrigin} /></div>
+                <div className="rf-row"><strong>{zh ? '发布签名更新包至集群与本机 4318' : 'Publish signed cluster update (4318 & peers)'}</strong><Switch label="merge-publish" checked={publishCluster} onChange={setPublishCluster} /></div>
+                {info.isSeparateWorktree && (
+                  <div className="rf-row"><strong>{zh ? '合入成功后自动清理该隔离 Worktree 与分支' : 'Remove isolated worktree & branch after merge'}</strong><Switch label="merge-cleanup" checked={cleanupWorktree} onChange={setCleanupWorktree} /></div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {result && (
+          <div className="rf-qa-box" data-ok={result.ok ? 'true' : 'false'}>
+            <strong>{result.ok ? (zh ? '🚀 合入与发布完成' : '🚀 Merge & publish completed') : (zh ? '⚠️ 执行中断' : '⚠️ Interrupted')}</strong>
+            <ul className="rf-criteria">
+              {result.steps.map(s => (
+                <li key={s.id} data-status={s.ok ? 'met' : 'pending'}>
+                  <span>{s.ok ? '✓' : '✗'} {s.label}{s.detail ? `（${s.detail}）` : ''}</span>
+                </li>
+              ))}
+            </ul>
+            {result.error && <p role="alert">{result.error}</p>}
+          </div>
+        )}
+
+        <div className="rf-row">
+          <Button onClick={close} disabled={running}>{result ? (zh ? '关闭' : 'Close') : (zh ? '取消' : 'Cancel')}</Button>
+          <div className="rf-actions">
+            {!result && <Button size="sm" variant="outline" disabled={loading || running} onClick={() => void inspect()}>{zh ? '重新预检' : 'Re-check'}</Button>}
+            {!result && (
+              <Button variant="primary" disabled={loading || running || !info?.canMerge} onClick={() => void execute()}>
+                {running ? (zh ? '正在合入并验证（可能需要 1~2 分钟）…' : 'Merging & verifying…') : (zh ? '🚀 确认合入并发布' : '🚀 Confirm merge & publish')}
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
 function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, openChat, openAgents, reload, post }: {
   index: NativeIndex
   lang: Lang
@@ -1602,6 +1768,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const [creatingMember, setCreatingMember] = useState(false)
   const [addingTrack, setAddingTrack] = useState(false)
   const [editingTrack, setEditingTrack] = useState<SpaceTrack | null>(null)
+  const [mergingTrack, setMergingTrack] = useState<SpaceTrack | null>(null)
   const [relayTarget, setRelayTarget] = useState('all')
   const [relayText, setRelayText] = useState('')
   const [newCriterion, setNewCriterion] = useState('')
@@ -1929,6 +2096,10 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                         onClick={() => void runPreviewQa(tr.id)}>
                         🧪 {zh ? '预览' : 'Preview'}
                       </Button>
+                      <Button size="sm" variant={tr.phase === 'approved' ? 'primary' : 'outline'} disabled={busy} title={zh ? '预检并把该任务线 Worktree 分支安全合入 main、跑校验并发布到集群 4318' : 'Merge worktree branch to main & publish'}
+                        onClick={() => setMergingTrack(tr)}>
+                        🚀 {zh ? '合入并发布' : 'Merge & Publish'}
+                      </Button>
                       {sharedRoles[0] && (
                         <Button size="sm" variant="outline" disabled={busy} title={zh ? `邀请 ${sharedRoles[0].name} 聚焦诊断此任务线` : 'Consult shared role'}
                           onClick={() => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: sharedRoles[0]!.sessionRef, trackId: tr.id })}>
@@ -2096,7 +2267,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                   {ev.sourceRuntime && <span className="rf-badge" data-rt={ev.sourceRuntime}>{RUNTIME_LABELS[ev.sourceRuntime]}</span>}
                   <time>{timestamp(ev.at, lang)}</time>
                 </div>
-                {ev.kind === 'visual_qa'
+                {ev.kind === 'visual_qa' || ev.actor === '合入发布'
                   ? <Markdown text={ev.text} idPrefix={`ev-qa-${ev.id}`} basePath={space.cwd} />
                   : <div>{ev.text}</div>}
               </li>)}
@@ -2241,6 +2412,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     {creating && <CreateSpaceModal index={index} zh={zh} close={() => setCreating(false)} created={id => { setCreating(false); setActiveSpaceId(id); reload() }} reload={reload} onOpenAgents={openAgents} />}
     {addingTrack && space && <TrackEditorModal index={index} space={space} zh={zh} close={() => setAddingTrack(false)} saved={() => { setAddingTrack(false); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {editingTrack && space && <TrackEditorModal index={index} space={space} track={editingTrack} zh={zh} close={() => setEditingTrack(null)} saved={() => { setEditingTrack(null); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
+    {mergingTrack && space && <MergePublishModal space={space} track={mergingTrack} zh={zh} close={() => setMergingTrack(null)} done={reload} />}
     {creatingMember && space && (
       <CreateSession
         index={index}
