@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | 0 | 计划与工程脚手架：`native/core` 库、C# 测试工程、脚本入口 | 完成：`native/core/RHarness.Core.csproj`、`native/tests/core/RHarness.Core.Tests.csproj`、`pnpm native:core:test` |
 | 1 | 领域核心：`src/core/*`（Model、Ports、Engine 及五部件、MemoryRepositories、Stage、Reasons、Errors、Ids） | 完成移植：Engine 行为与 TS 1:1 对齐，55 个 xUnit 用例覆盖准入、Eval 期限/暂停、票据生命周期、回传、回复、策略变更；`memory.ts` 等价移植为 `MemoryRepositories` |
-| 2 | 共同值：`src/kv.ts`、`src/limits.ts`、`src/admission.ts`、`src/setup.ts`、`src/deployment.ts`、`src/policy.ts`、`src/navigation.ts` | 待办 |
+| 2 | 共同值：`src/kv.ts`、`src/limits.ts`、`src/admission.ts`、`src/setup.ts`、`src/deployment.ts`、`src/policy.ts`、`src/navigation.ts` | 基本完成：`Limits.cs`、`Admissions.cs`、`TextUtil.cs`、`Setup.cs`、`Kv.cs`、`Settings.cs`（SettingsSchema 等价解析）与 `Policy.cs`（SettingsPolicy、gate、revalidate、policyVersion、policyEffects、assessmentOutcome、bots/观察模式）已迁入；`deployment.ts`、`navigation.ts` 依赖子进程环境层与浏览器会话目录，顺延至批次 3 / 9 |
 | 3 | 应用存储与基础设施：`store`、`store-read`、`migration`、`effects`、`versions`、`cache`、`health`、`commands`、`environment`、`paths`、`text`、`posix-win32` | 待办 |
 | 4 | 应用服务：`settings`、`prompts`、`context`、`outbox`、`notices`、`passes`、`assessment`、`executor/dsh`、`background`、`sessions`、`local-drivers`、各模型驱动适配 | 待办 |
 | 5 | 来源：`src/sources/*`（GitHub、Feishu、Local Panel、图片与准入上下文） | 待办 |
