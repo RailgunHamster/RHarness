@@ -9,6 +9,7 @@ import { FederationAudit } from '../app/federation-audit.ts'
 import {
   buildBootstrapProtocolMessage,
   createTrackWorktree,
+  ensureBootstrapTrackWorktree,
   inspectTrackWorktree,
   mergeTrackWorktree,
   verifyCandidatePreview,
@@ -1591,15 +1592,20 @@ export class Federation {
       case 'space-create': {
         const input = spaceCreateSchema.parse(data)
         const participants = (input.participants ?? []).map(p => this.buildParticipant(p))
-        const tracks = input.tracks?.map(t => ({
-          name: t.name,
-          goal: t.goal,
-          cwd: t.cwd,
-          executor: this.buildParticipant({ sessionRef: t.executor.sessionRef, role: 'executor', name: t.executor.name }),
-          auditors: (t.auditors ?? []).map(a => this.buildTrackAuditor(a)),
-          criteria: t.criteria,
-          rules: t.rules,
-        }))
+        const tracks = input.tracks?.map(t => {
+          const wtRes = input.iterationConfig?.enabled
+            ? ensureBootstrapTrackWorktree(input.cwd, t.name, t.cwd)
+            : undefined
+          return {
+            name: t.name,
+            goal: t.goal,
+            cwd: wtRes ? wtRes.cwd : t.cwd,
+            executor: this.buildParticipant({ sessionRef: t.executor.sessionRef, role: 'executor', name: t.executor.name }),
+            auditors: (t.auditors ?? []).map(a => this.buildTrackAuditor(a)),
+            criteria: t.criteria,
+            rules: t.rules,
+          }
+        })
         const space = this.spaces.createSpace({
           name: input.name,
           goal: input.goal,
@@ -1656,21 +1662,38 @@ export class Federation {
           if (!a.name?.trim() || !a.executor) throw new Error('请填写任务线名称并选择执行者会话')
           const exec = this.buildParticipant({ sessionRef: a.executor.sessionRef, role: 'executor', name: a.executor.name })
           const auditors = (a.auditors ?? []).map(aud => this.buildTrackAuditor(aud))
+          const wtRes = space.iterationConfig?.enabled
+            ? ensureBootstrapTrackWorktree(space.cwd, a.name.trim(), a.cwd, a.branch)
+            : undefined
           const { space: updated, track } = this.spaces.addTrack(a.spaceId, {
             name: a.name.trim(),
             goal: a.goal,
-            cwd: a.cwd,
+            cwd: wtRes ? wtRes.cwd : a.cwd,
             executor: exec,
             auditors,
             criteria: a.criteria,
             rules: a.rules,
           })
+          if (wtRes?.created) {
+            this.spaces.addEvent(
+              a.spaceId,
+              'track_updated',
+              'RHarness',
+              `已为自举任务线「${track.name}」强制创建隔离 Git Worktree：${wtRes.created.worktreePath}（分支 ${wtRes.created.branch}）`,
+              { role: 'system' },
+            )
+          }
           await this.syncSpaceAuditBinding(updated).catch(() => {})
           if (a.injectProtocol ?? Boolean(updated.iterationConfig?.enabled)) {
             await this.injectSpaceProtocols(a.spaceId, track.id).catch(() => {})
           }
           this.schedulePeerSync()
-          return { ok: true, space: this.spaces.getSpace(a.spaceId) ?? updated, track }
+          return {
+            ok: true,
+            space: this.spaces.getSpace(a.spaceId) ?? updated,
+            track,
+            ...(wtRes?.created ? { worktree: wtRes.created } : {}),
+          }
         }
         if (a.action === 'update_iteration') {
           const updated = this.spaces.updateIterationConfig(a.spaceId, a.iterationConfig ?? {})
@@ -1782,19 +1805,37 @@ export class Federation {
               await this.audit.action(prevTrack.executor.sessionRef, 'unbind', undefined, oldAud.sessionRef).catch(() => {})
             }
           }
+          const nextTrackName = a.name?.trim() || prevTrack.name
+          const targetCwd = a.cwd !== undefined ? a.cwd : prevTrack.cwd
+          const wtRes = space.iterationConfig?.enabled
+            ? ensureBootstrapTrackWorktree(space.cwd, nextTrackName, targetCwd, a.branch)
+            : undefined
           const updated = this.spaces.updateTrack(a.spaceId, a.trackId, {
             ...(a.name !== undefined ? { name: a.name } : {}),
             ...(a.goal !== undefined ? { goal: a.goal } : {}),
-            ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+            ...(wtRes ? { cwd: wtRes.cwd } : (a.cwd !== undefined ? { cwd: a.cwd } : {})),
             ...(a.executor ? { executor: nextExec } : {}),
             ...(a.auditors ? { auditors: nextAuditors } : {}),
             ...(a.rules ? { rules: a.rules } : {}),
           }, {
-            kind: 'track_updated', actor: '用户', role: 'user', text: `更新任务线「${a.name?.trim() || prevTrack.name}」`,
+            kind: 'track_updated', actor: '用户', role: 'user', text: `更新任务线「${nextTrackName}」`,
           })
+          if (wtRes?.created) {
+            this.spaces.addEvent(
+              a.spaceId,
+              'track_updated',
+              'RHarness',
+              `已为自举任务线「${nextTrackName}」强制创建隔离 Git Worktree：${wtRes.created.worktreePath}（分支 ${wtRes.created.branch}）`,
+              { role: 'system' },
+            )
+          }
           await this.syncSpaceAuditBinding(updated).catch(() => {})
           this.schedulePeerSync()
-          return { ok: true, space: updated }
+          return {
+            ok: true,
+            space: this.spaces.getSpace(a.spaceId) ?? updated,
+            ...(wtRes?.created ? { worktree: wtRes.created } : {}),
+          }
         }
         if (a.action === 'remove_track') {
           if (!a.trackId) throw new Error('缺少任务线标识')

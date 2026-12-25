@@ -1223,6 +1223,27 @@ function TrackEditorModal({
   })()
   const existingExecutors = new Set(index.bindings.map(b => b.executor))
   const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
+  const isBootstrap = Boolean(space.iterationConfig?.enabled)
+  const normPath = (p: string) => p.trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
+  const hasIsolatedWorktree = Boolean(
+    worktreeBranch ||
+    /[\\/]\.rharness-worktrees(?:[\\/]|$)/i.test(cwd.trim()) ||
+    (space.cwd && cwd.trim() && normPath(cwd) !== normPath(space.cwd)),
+  )
+  const createWorktreeNow = async () => {
+    setBusyWorktree(true); setError('')
+    try {
+      const res = await standaloneFetch<{ ok: boolean; worktreePath: string; branch: string }>(api + 'space-action', 'POST', {
+        spaceId: space.id,
+        action: 'create_worktree',
+        cwd: (space.cwd?.trim() || cwd.trim()),
+        name: name.trim() || 'track',
+      }, AbortSignal.timeout(20000))
+      setCwd(res.worktreePath)
+      setWorktreeBranch(res.branch)
+    } catch (e) { setError(errorText(e)) }
+    finally { setBusyWorktree(false) }
+  }
 
   const handleCreatedInline = (newId: string, meta?: { title: string; runtime: RuntimeId; deviceId?: string; deviceName?: string; cwd?: string; model?: string }) => {
     const synthetic: NativeSession = {
@@ -1291,34 +1312,88 @@ function TrackEditorModal({
       <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
         <label>{zh ? '任务线名称' : 'Track name'}<Input required placeholder={zh ? '例如：ECS 核心 / 渲染管线 / 编辑器 UI' : 'e.g. ECS Core'} value={name} onChange={e => setName(e.target.value)} /></label>
         <label>{zh ? '子目标（可选，留空继承空间总目标）' : 'Sub-goal (optional)'}<textarea rows={2} placeholder={space.goal} value={goal} onChange={e => setGoal(e.target.value)} /></label>
-        <label>{zh ? '工作目录（可选，默认继承空间目录；并行改代码建议建独立 Worktree）' : 'Working directory (optional)'}
-          <DirectoryInput value={cwd} onChange={setCwd} placeholder={space.cwd || 'D:\\git\\...'} zh={zh} deviceId={execDeviceId} devices={index.devices} />
-          <div className="rf-row" style={{ marginTop: 4 }}>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busyWorktree || busy || !(cwd.trim() || space.cwd)}
-              onClick={async () => {
-                setBusyWorktree(true); setError('')
-                try {
-                  const res = await standaloneFetch<{ ok: boolean; worktreePath: string; branch: string }>(api + 'space-action', 'POST', {
-                    spaceId: space.id,
-                    action: 'create_worktree',
-                    cwd: (cwd.trim() || space.cwd),
-                    name: name.trim() || 'track',
-                  }, AbortSignal.timeout(20000))
-                  setCwd(res.worktreePath)
-                  setWorktreeBranch(res.branch)
-                } catch (e) { setError(errorText(e)) }
-                finally { setBusyWorktree(false) }
-              }}
-            >
-              {busyWorktree ? (zh ? '创建 Worktree 中…' : 'Creating worktree…') : (zh ? '🌿 一键创建隔离 Git Worktree' : '🌿 Create isolated Git worktree')}
-            </Button>
-            {worktreeBranch && <span className="rf-badge">branch: {worktreeBranch}</span>}
+        {isBootstrap ? (
+          <div className="rf-bootstrap-guard">
+            <div className="rf-row" style={{ flexWrap: 'wrap' }}>
+              <strong>🔒 {zh ? '隔离 Git Worktree（自举模式强制）' : 'Isolated Git Worktree (Mandatory)'}</strong>
+              <Tag tone={hasIsolatedWorktree ? 'success' : 'warning'}>
+                {hasIsolatedWorktree
+                  ? (zh ? '已绑定隔离 Worktree' : 'Isolated')
+                  : (zh ? '保存时将自动创建' : 'Auto-create on save')}
+              </Tag>
+            </div>
+            {!hasIsolatedWorktree ? (
+              <>
+                <small>
+                  {zh
+                    ? '自举模式禁止任务线直接修改主目录（保护线上 4318 进程）。建议先点下方按钮创建隔离 Worktree，之后点「＋ 新建」会话将自动落入该目录；若直接保存，系统也会强制自动创建。'
+                    : 'Self-bootstrap forbids editing the main repo directly (protects live 4318). Create an isolated worktree first, or save to auto-create one.'}
+                </small>
+                {space.cwd ? (
+                  <small><strong>{zh ? '主仓库：' : 'Main repo: '}</strong><code>{space.cwd}</code></small>
+                ) : (
+                  <DirectoryInput value={cwd} onChange={setCwd} placeholder="D:\\git\\..." zh={zh} deviceId={execDeviceId} devices={index.devices} />
+                )}
+                <div className="rf-row" style={{ flexWrap: 'wrap' }}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    disabled={busyWorktree || busy || !(space.cwd?.trim() || cwd.trim())}
+                    onClick={() => void createWorktreeNow()}
+                  >
+                    {busyWorktree ? (zh ? '创建 Worktree 中…' : 'Creating worktree…') : (zh ? '🌿 立即创建隔离 Worktree' : '🌿 Create isolated worktree now')}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <small><strong>{zh ? '✅ 已绑定隔离 Worktree：' : '✅ Bound worktree: '}</strong><code>{cwd}</code></small>
+                <div className="rf-row" style={{ flexWrap: 'wrap' }}>
+                  {worktreeBranch && <span className="rf-badge">branch: {worktreeBranch}</span>}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busyWorktree || busy || !(space.cwd?.trim() || cwd.trim())}
+                    onClick={() => void createWorktreeNow()}
+                  >
+                    {busyWorktree ? (zh ? '创建 Worktree 中…' : 'Creating worktree…') : (zh ? '🌿 另建新 Worktree' : '🌿 Create another worktree')}
+                  </Button>
+                </div>
+              </>
+            )}
           </div>
-        </label>
+        ) : (
+          <label>{zh ? '工作目录（可选，默认继承空间目录；并行改代码建议建独立 Worktree）' : 'Working directory (optional)'}
+            <DirectoryInput value={cwd} onChange={setCwd} placeholder={space.cwd || 'D:\\git\\...'} zh={zh} deviceId={execDeviceId} devices={index.devices} />
+            <div className="rf-row" style={{ marginTop: 4 }}>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busyWorktree || busy || !(cwd.trim() || space.cwd)}
+                onClick={async () => {
+                  setBusyWorktree(true); setError('')
+                  try {
+                    const res = await standaloneFetch<{ ok: boolean; worktreePath: string; branch: string }>(api + 'space-action', 'POST', {
+                      spaceId: space.id,
+                      action: 'create_worktree',
+                      cwd: (cwd.trim() || space.cwd),
+                      name: name.trim() || 'track',
+                    }, AbortSignal.timeout(20000))
+                    setCwd(res.worktreePath)
+                    setWorktreeBranch(res.branch)
+                  } catch (e) { setError(errorText(e)) }
+                  finally { setBusyWorktree(false) }
+                }}
+              >
+                {busyWorktree ? (zh ? '创建 Worktree 中…' : 'Creating worktree…') : (zh ? '🌿 一键创建隔离 Git Worktree' : '🌿 Create isolated Git worktree')}
+              </Button>
+              {worktreeBranch && <span className="rf-badge">branch: {worktreeBranch}</span>}
+            </div>
+          </label>
+        )}
         <label>{zh ? '执行者会话' : 'Executor session'}
           <div className="rf-select-with-new">
             <SessionPickerField
@@ -1384,7 +1459,15 @@ function TrackEditorModal({
         {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
         {error && <p role="alert">{error}</p>}
         <Button type="submit" variant="primary" disabled={busy || !name.trim() || !executor}>
-          {busy ? (zh ? '保存中…' : 'Saving…') : track ? (zh ? '保存任务线' : 'Save track') : (zh ? '加入任务线' : 'Add track')}
+          {busy
+            ? (zh ? '保存中…' : 'Saving…')
+            : isBootstrap && !hasIsolatedWorktree
+              ? (track
+                  ? (zh ? '🌿 自动建 Worktree 并保存' : '🌿 Create worktree & save')
+                  : (zh ? '🌿 自动建 Worktree 并加入任务线' : '🌿 Create worktree & add track'))
+              : track
+                ? (zh ? '保存任务线' : 'Save track')
+                : (zh ? '加入任务线' : 'Add track')}
         </Button>
       </form>
     </Modal>
@@ -1589,6 +1672,11 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
             </Button>
           </div>
           {!tracks.length && <small>{zh ? '默认不预填任务线，创建空间后随时按需添加 N 个 1 对 1 或 M 个 1 对 N 并行任务线。' : 'You can add 1:1 or 1:N tracks right after creating the space.'}</small>}
+          {bootstrapEnabled && tracks.length > 0 && (
+            <small className="rf-bootstrap-guard">
+              🔒 {zh ? '已开启自举模式：创建空间时将为每条预添加任务线强制自动创建隔离 Git Worktree（请先填写上方的 Git 主仓库目录）。' : 'Self-bootstrap enabled: an isolated Git worktree will be auto-created for each track on creation (set the main Git repo directory above first).'}
+            </small>
+          )}
           {tracks.map((tr, ti) => <div key={ti} className="rf-track-draft">
             <div className="rf-row">
               <Input placeholder={zh ? `任务线 ${ti + 1} 名称（如：ECS 核心）` : `Track ${ti + 1} name`} value={tr.name}
@@ -2791,7 +2879,20 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             : `${ph[zh ? 0 : 1]} · ${s.participants.length} ${zh ? '位成员' : 'members'}`
           return <button type="button" key={s.id} aria-current={s.id === space?.id} className="rf-session" data-ctx-space-id={s.id} onClick={() => { setActiveSpaceId(s.id); setSpacePane('chat') }}>
             <StateDot state={s.phase === 'reviewing' || s.phase === 'reworking' ? 'ongoing' : s.phase === 'approved' ? 'done' : s.phase === 'error' ? 'error' : 'idle'} />
-            <span>{s.name}</span>
+            <div className="rf-session-title">
+              <span>{s.name}</span>
+              {s.iterationConfig?.enabled && (
+                <span
+                  className="rf-badge"
+                  data-bootstrap="true"
+                  title={zh
+                    ? `自举迭代已开启 · 隔离预览端口 ${s.iterationConfig.previewPort ?? 4319} · 任务线强制隔离 Worktree`
+                    : `Self-bootstrap enabled · port ${s.iterationConfig.previewPort ?? 4319} · mandatory worktree`}
+                >
+                  🔄 {zh ? `自举 ${s.iterationConfig.previewPort ?? 4319}` : `Self ${s.iterationConfig.previewPort ?? 4319}`}
+                </span>
+              )}
+            </div>
             <small>{summary}</small>
           </button>
         })}
@@ -2820,6 +2921,16 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             ].filter(Boolean).join(' · ')}</small>
           </div>
           <Tag tone={phases[space.phase][2]}>{phases[space.phase][zh ? 0 : 1]}</Tag>
+          {space.iterationConfig?.enabled && (
+            <Tag
+              tone="success"
+              title={zh
+                ? `自举迭代已开启 · 隔离预览端口 ${space.iterationConfig.previewPort ?? 4319} · 禁止直接修改主目录，任务线强制创建隔离 Worktree`
+                : `Self-bootstrap enabled · staging port ${space.iterationConfig.previewPort ?? 4319} · mandatory isolated worktree`}
+            >
+              🔄 {zh ? `自举 · ${space.iterationConfig.previewPort ?? 4319}` : `Self · ${space.iterationConfig.previewPort ?? 4319}`}
+            </Tag>
+          )}
           <div className="rf-actions">
             <Button size="sm" variant="primary" icon={<Icon name="plus" />} disabled={busy} onClick={() => setAddingTrack(true)}>
               {zh ? '新增任务线' : 'Add track'}
@@ -2899,6 +3010,150 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             }}>{zh ? '提交决定' : 'Send decision'}</Button>
           </div>}
 
+          {showBootstrapBox && <div className="rf-bootstrap-box" data-enabled={space.iterationConfig?.enabled ? 'true' : 'false'}>
+            <div className="rf-row" style={{ flexWrap: 'wrap' }}>
+              <div className="rf-chips">
+                <strong>🔄 {zh ? '自举迭代与视觉回归门禁' : 'Self-bootstrap & Visual QA'}</strong>
+                <Tag tone={space.iterationConfig?.enabled ? 'success' : 'neutral'}>
+                  {space.iterationConfig?.enabled
+                    ? (zh ? `已开启 · 端口 ${space.iterationConfig.previewPort ?? 4319} · ${space.iterationConfig.completedIterations}/${space.iterationConfig.maxIterations} 轮` : 'Enabled')
+                    : (zh ? '未开启' : 'Off')}
+                </Tag>
+                {space.iterationConfig?.enabled && (
+                  <span className="rf-badge" data-bootstrap="true">🔒 {zh ? '任务线强制隔离 Worktree' : 'Mandatory worktree'}</span>
+                )}
+                {space.lastVisualQa && (
+                  <Tag tone={space.lastVisualQa.ok ? 'success' : 'danger'}>
+                    {space.lastVisualQa.ok ? (zh ? '最近视觉回归通过' : 'Visual QA OK') : (zh ? '最近视觉回归失败' : 'Visual QA Failed')}
+                  </Tag>
+                )}
+              </div>
+              <div className="rf-actions">
+                <Button size="sm" variant="outline" disabled={busy || runningQa} onClick={() => void runPreviewQa()}>
+                  {runningQa ? (zh ? '正在运行隔离预览…' : 'Running QA…') : (zh ? `🧪 跑 ${space.iterationConfig?.previewPort ?? 4319} 视觉回归` : '🧪 Run Visual QA')}
+                </Button>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'inject_protocol' })}>
+                  📋 {zh ? '全员发协议卡' : 'Send protocols'}
+                </Button>
+                {!editingBootstrap && <Button size="sm" variant="outline" onClick={openBootstrapEditor}>{zh ? '配置自举' : 'Configure'}</Button>}
+              </div>
+            </div>
+
+            {qaNotice && <div className="rf-banner" role="status">{qaNotice}<Button size="sm" onClick={() => setQaNotice('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
+
+            {editingBootstrap && <div className="rf-form" style={{ borderTop: '1px solid var(--line)', paddingTop: 10 }}>
+              <div className="rf-row"><strong>{zh ? '启用自举迭代模式' : 'Enable self-bootstrap'}</strong><Switch label="bs-enabled" checked={bsEnabled} onChange={setBsEnabled} /></div>
+              <div className="rf-row"><strong>{zh ? '验收通过后自动派发下一待办（或唤醒协调员规划）' : 'Auto-dispatch next backlog item on approval'}</strong><Switch label="bs-auto-next" checked={bsAutoNext} onChange={setBsAutoNext} /></div>
+              <div className="rf-row"><strong>{zh ? '交付前必检真实浏览器视觉回归' : 'Require visual QA before delivery'}</strong><Switch label="bs-visual" checked={bsRequireVisual} onChange={setBsRequireVisual} /></div>
+              <div className="rf-limits-grid">
+                <label>
+                  <span>{zh ? '隔离预览端口（不碰 4318）' : 'Staging preview port'}</span>
+                  <input type="number" min={1024} max={65535} value={bsPort} onChange={e => setBsPort(Math.max(1024, Math.min(65535, Number(e.target.value) || 4319)))} />
+                </label>
+                <label>
+                  <span>{zh ? '最大自主迭代轮次（硬上限）' : 'Max autonomous iterations'}</span>
+                  <input type="number" min={0} max={100} value={bsMaxIter} onChange={e => setBsMaxIter(Math.max(0, Math.min(100, Number(e.target.value) || 0)))} />
+                </label>
+              </div>
+              <label>
+                <span>{zh ? '自举安全护栏说明（自动注入协议卡）' : 'Safety guardrail note'}</span>
+                <Input value={bsProtectedNote} placeholder={zh ? '例如：禁止直接重启 4318；必须先在 4319 通过视觉验收' : 'Never restart live 4318 directly'} onChange={e => setBsProtectedNote(e.target.value)} />
+              </label>
+              <div className="rf-row">
+                <Button size="sm" variant="primary" disabled={busy} onClick={async () => {
+                  const ok = await runAction({
+                    spaceId: space.id,
+                    action: 'update_iteration',
+                    iterationConfig: {
+                      enabled: bsEnabled,
+                      autoDispatchNext: bsAutoNext,
+                      requireVisualQa: bsRequireVisual,
+                      previewPort: bsPort,
+                      maxIterations: bsMaxIter,
+                      protectedNote: bsProtectedNote.trim(),
+                    },
+                  })
+                  if (ok) setEditingBootstrap(false)
+                }}>{zh ? '保存自举配置' : 'Save'}</Button>
+                <Button size="sm" onClick={() => setEditingBootstrap(false)}>{zh ? '取消' : 'Cancel'}</Button>
+              </div>
+            </div>}
+
+            {space.lastVisualQa && (
+              <details className="rf-qa-box" data-ok={space.lastVisualQa.ok ? 'true' : 'false'} open={!space.lastVisualQa.ok}>
+                <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                  {space.lastVisualQa.ok ? '✅' : '❌'} {zh ? `最近隔离预览视觉回归报告（${timestamp(space.lastVisualQa.at, lang)} · ${space.lastVisualQa.checks.filter(c => c.passed).length}/${space.lastVisualQa.checks.length} 通过 · ${space.lastVisualQa.screenshots.length} 张截图）` : 'Latest Visual QA report'}
+                </summary>
+                <Markdown text={space.lastVisualQa.markdown} idPrefix={`qa-${space.lastVisualQa.runId}`} basePath={space.lastVisualQa.cwd} />
+              </details>
+            )}
+
+            <details open={Boolean((space.backlog?.length ?? 0) > 0)}>
+              <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                {zh ? `迭代待办队列 (${(space.backlog ?? []).filter(b => b.status === 'queued' || b.status === 'in_progress').length} 待推进 / ${(space.backlog ?? []).length} 总计)` : `Iteration backlog (${space.backlog?.length ?? 0})`}
+              </summary>
+              <div className="rf-form" style={{ marginTop: 8, gap: 8 }}>
+                {!!space.backlog?.length && <ul className="rf-backlog-list">
+                  {space.backlog.map(item => <li key={item.id} className="rf-backlog-item" data-status={item.status}>
+                    <div style={{ flex: 1, display: 'grid', gap: 2 }}>
+                      <div className="rf-chips">
+                        <span className="rf-badge">{item.priority === 'high' ? (zh ? '高优' : 'High') : item.priority === 'low' ? (zh ? '低优' : 'Low') : (zh ? '常规' : 'Normal')}</span>
+                        <Tag tone={item.status === 'done' ? 'success' : item.status === 'in_progress' ? 'info' : 'neutral'}>
+                          {item.status === 'done' ? (zh ? '已完成' : 'Done') : item.status === 'in_progress' ? (zh ? '进行中' : 'Active') : item.status === 'skipped' ? (zh ? '已跳过' : 'Skipped') : (zh ? '排队中' : 'Queued')}
+                        </Tag>
+                        <strong>{item.title}</strong>
+                      </div>
+                      {item.detail && <small>{item.detail}</small>}
+                    </div>
+                    <div className="rf-actions">
+                      {item.status === 'queued' && tracks.length > 0 && (
+                        <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({
+                          spaceId: space.id, action: 'dispatch_next', backlogId: item.id, ...(item.trackId ? { trackId: item.trackId } : {}),
+                        })}>▶ {zh ? '派发' : 'Run'}</Button>
+                      )}
+                      {item.status !== 'done' && (
+                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({
+                          spaceId: space.id, action: 'update_backlog', backlogId: item.id, backlogStatus: 'done',
+                        })}>✓</Button>
+                      )}
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({
+                        spaceId: space.id, action: 'remove_backlog', backlogId: item.id,
+                      })}>×</Button>
+                    </div>
+                  </li>)}
+                </ul>}
+                <div className="rf-row" style={{ flexWrap: 'wrap' }}>
+                  <Input placeholder={zh ? '新增自举迭代待办标题（如：优化移动端任务线卡片排版）' : 'Add iteration backlog item…'} value={backlogTitle} onChange={e => setBacklogTitle(e.target.value)} />
+                  <select aria-label="backlog-priority" style={{ width: 'auto' }} value={backlogPriority} onChange={e => setBacklogPriority(e.target.value as 'high' | 'normal' | 'low')}>
+                    <option value="high">{zh ? '高优' : 'High'}</option>
+                    <option value="normal">{zh ? '常规' : 'Normal'}</option>
+                    <option value="low">{zh ? '低优' : 'Low'}</option>
+                  </select>
+                  {tracks.length > 0 && (
+                    <select aria-label="backlog-track" style={{ width: 'auto' }} value={backlogTrackId} onChange={e => setBacklogTrackId(e.target.value)}>
+                      <option value="">{zh ? '任意空闲任务线' : 'Any track'}</option>
+                      {tracks.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                    </select>
+                  )}
+                  <Button size="sm" variant="primary" disabled={busy || !backlogTitle.trim()} onClick={async () => {
+                    const ok = await runAction({
+                      spaceId: space.id,
+                      action: 'add_backlog',
+                      title: backlogTitle.trim(),
+                      ...(backlogDetail.trim() ? { detail: backlogDetail.trim() } : {}),
+                      priority: backlogPriority,
+                      ...(backlogTrackId ? { trackId: backlogTrackId } : {}),
+                    })
+                    if (ok) { setBacklogTitle(''); setBacklogDetail('') }
+                  }}>{zh ? '＋ 加入队列' : '+ Enqueue'}</Button>
+                </div>
+                {backlogTitle.trim() && (
+                  <Input placeholder={zh ? '补充说明或验收重点（可选）' : 'Details (optional)'} value={backlogDetail} onChange={e => setBacklogDetail(e.target.value)} />
+                )}
+              </div>
+            </details>
+          </div>}
+
           <div className="rf-tracks-head">
             <h3>{zh ? `并行任务线总览 (${tracks.length})` : `Parallel task tracks (${tracks.length})`}</h3>
             <small>{zh ? '每条线独立执行 1 对 1 或 1 对 N 自动审计闭环，同时共享空间总目标与全局约束' : 'Each track runs an independent 1:1 or 1:N review loop under shared space constraints'}</small>
@@ -2933,7 +3188,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                   </div>
 
                   {tr.goal && tr.goal !== space.goal && <p style={{ color: 'var(--ink)' }}>{tr.goal}</p>}
-                  {tr.cwd && tr.cwd !== space.cwd && <small title={tr.cwd}>📁 {tr.cwd}</small>}
+                  {tr.cwd && tr.cwd !== space.cwd && <small title={tr.cwd}>{/[\\/]\.rharness-worktrees[\\/]/i.test(tr.cwd) ? '🌿 ' : '📁 '}{tr.cwd}</small>}
 
                   <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: tr.executor.name, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
                     <div className="rf-track-role-info">
@@ -3053,147 +3308,6 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               })}
             </div>
           )}
-
-          {showBootstrapBox && <div className="rf-bootstrap-box" data-enabled={space.iterationConfig?.enabled ? 'true' : 'false'}>
-            <div className="rf-row" style={{ flexWrap: 'wrap' }}>
-              <div className="rf-chips">
-                <strong>🔄 {zh ? '自举迭代与视觉回归门禁' : 'Self-bootstrap & Visual QA'}</strong>
-                <Tag tone={space.iterationConfig?.enabled ? 'success' : 'neutral'}>
-                  {space.iterationConfig?.enabled
-                    ? (zh ? `已开启 · 端口 ${space.iterationConfig.previewPort ?? 4319} · ${space.iterationConfig.completedIterations}/${space.iterationConfig.maxIterations} 轮` : 'Enabled')
-                    : (zh ? '未开启' : 'Off')}
-                </Tag>
-                {space.lastVisualQa && (
-                  <Tag tone={space.lastVisualQa.ok ? 'success' : 'danger'}>
-                    {space.lastVisualQa.ok ? (zh ? '最近视觉回归通过' : 'Visual QA OK') : (zh ? '最近视觉回归失败' : 'Visual QA Failed')}
-                  </Tag>
-                )}
-              </div>
-              <div className="rf-actions">
-                <Button size="sm" variant="outline" disabled={busy || runningQa} onClick={() => void runPreviewQa()}>
-                  {runningQa ? (zh ? '正在运行隔离预览…' : 'Running QA…') : (zh ? `🧪 跑 ${space.iterationConfig?.previewPort ?? 4319} 视觉回归` : '🧪 Run Visual QA')}
-                </Button>
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'inject_protocol' })}>
-                  📋 {zh ? '全员发协议卡' : 'Send protocols'}
-                </Button>
-                {!editingBootstrap && <Button size="sm" variant="outline" onClick={openBootstrapEditor}>{zh ? '配置自举' : 'Configure'}</Button>}
-              </div>
-            </div>
-
-            {qaNotice && <div className="rf-banner" role="status">{qaNotice}<Button size="sm" onClick={() => setQaNotice('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
-
-            {editingBootstrap && <div className="rf-form" style={{ borderTop: '1px solid var(--line)', paddingTop: 10 }}>
-              <div className="rf-row"><strong>{zh ? '启用自举迭代模式' : 'Enable self-bootstrap'}</strong><Switch label="bs-enabled" checked={bsEnabled} onChange={setBsEnabled} /></div>
-              <div className="rf-row"><strong>{zh ? '验收通过后自动派发下一待办（或唤醒协调员规划）' : 'Auto-dispatch next backlog item on approval'}</strong><Switch label="bs-auto-next" checked={bsAutoNext} onChange={setBsAutoNext} /></div>
-              <div className="rf-row"><strong>{zh ? '交付前必检真实浏览器视觉回归' : 'Require visual QA before delivery'}</strong><Switch label="bs-visual" checked={bsRequireVisual} onChange={setBsRequireVisual} /></div>
-              <div className="rf-limits-grid">
-                <label>
-                  <span>{zh ? '隔离预览端口（不碰 4318）' : 'Staging preview port'}</span>
-                  <input type="number" min={1024} max={65535} value={bsPort} onChange={e => setBsPort(Math.max(1024, Math.min(65535, Number(e.target.value) || 4319)))} />
-                </label>
-                <label>
-                  <span>{zh ? '最大自主迭代轮次（硬上限）' : 'Max autonomous iterations'}</span>
-                  <input type="number" min={0} max={100} value={bsMaxIter} onChange={e => setBsMaxIter(Math.max(0, Math.min(100, Number(e.target.value) || 0)))} />
-                </label>
-              </div>
-              <label>
-                <span>{zh ? '自举安全护栏说明（自动注入协议卡）' : 'Safety guardrail note'}</span>
-                <Input value={bsProtectedNote} placeholder={zh ? '例如：禁止直接重启 4318；必须先在 4319 通过视觉验收' : 'Never restart live 4318 directly'} onChange={e => setBsProtectedNote(e.target.value)} />
-              </label>
-              <div className="rf-row">
-                <Button size="sm" variant="primary" disabled={busy} onClick={async () => {
-                  const ok = await runAction({
-                    spaceId: space.id,
-                    action: 'update_iteration',
-                    iterationConfig: {
-                      enabled: bsEnabled,
-                      autoDispatchNext: bsAutoNext,
-                      requireVisualQa: bsRequireVisual,
-                      previewPort: bsPort,
-                      maxIterations: bsMaxIter,
-                      protectedNote: bsProtectedNote.trim(),
-                    },
-                  })
-                  if (ok) setEditingBootstrap(false)
-                }}>{zh ? '保存自举配置' : 'Save'}</Button>
-                <Button size="sm" onClick={() => setEditingBootstrap(false)}>{zh ? '取消' : 'Cancel'}</Button>
-              </div>
-            </div>}
-
-            {space.lastVisualQa && (
-              <details className="rf-qa-box" data-ok={space.lastVisualQa.ok ? 'true' : 'false'} open={!space.lastVisualQa.ok}>
-                <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-                  {space.lastVisualQa.ok ? '✅' : '❌'} {zh ? `最近隔离预览视觉回归报告（${timestamp(space.lastVisualQa.at, lang)} · ${space.lastVisualQa.checks.filter(c => c.passed).length}/${space.lastVisualQa.checks.length} 通过 · ${space.lastVisualQa.screenshots.length} 张截图）` : 'Latest Visual QA report'}
-                </summary>
-                <Markdown text={space.lastVisualQa.markdown} idPrefix={`qa-${space.lastVisualQa.runId}`} basePath={space.lastVisualQa.cwd} />
-              </details>
-            )}
-
-            <details open={Boolean(space.iterationConfig?.enabled || (space.backlog?.length ?? 0) > 0)}>
-              <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
-                {zh ? `迭代待办队列 (${(space.backlog ?? []).filter(b => b.status === 'queued' || b.status === 'in_progress').length} 待推进 / ${(space.backlog ?? []).length} 总计)` : `Iteration backlog (${space.backlog?.length ?? 0})`}
-              </summary>
-              <div className="rf-form" style={{ marginTop: 8, gap: 8 }}>
-                {!!space.backlog?.length && <ul className="rf-backlog-list">
-                  {space.backlog.map(item => <li key={item.id} className="rf-backlog-item" data-status={item.status}>
-                    <div style={{ flex: 1, display: 'grid', gap: 2 }}>
-                      <div className="rf-chips">
-                        <span className="rf-badge">{item.priority === 'high' ? (zh ? '高优' : 'High') : item.priority === 'low' ? (zh ? '低优' : 'Low') : (zh ? '常规' : 'Normal')}</span>
-                        <Tag tone={item.status === 'done' ? 'success' : item.status === 'in_progress' ? 'info' : 'neutral'}>
-                          {item.status === 'done' ? (zh ? '已完成' : 'Done') : item.status === 'in_progress' ? (zh ? '进行中' : 'Active') : item.status === 'skipped' ? (zh ? '已跳过' : 'Skipped') : (zh ? '排队中' : 'Queued')}
-                        </Tag>
-                        <strong>{item.title}</strong>
-                      </div>
-                      {item.detail && <small>{item.detail}</small>}
-                    </div>
-                    <div className="rf-actions">
-                      {item.status === 'queued' && tracks.length > 0 && (
-                        <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({
-                          spaceId: space.id, action: 'dispatch_next', backlogId: item.id, ...(item.trackId ? { trackId: item.trackId } : {}),
-                        })}>▶ {zh ? '派发' : 'Run'}</Button>
-                      )}
-                      {item.status !== 'done' && (
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({
-                          spaceId: space.id, action: 'update_backlog', backlogId: item.id, backlogStatus: 'done',
-                        })}>✓</Button>
-                      )}
-                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({
-                        spaceId: space.id, action: 'remove_backlog', backlogId: item.id,
-                      })}>×</Button>
-                    </div>
-                  </li>)}
-                </ul>}
-                <div className="rf-row" style={{ flexWrap: 'wrap' }}>
-                  <Input placeholder={zh ? '新增自举迭代待办标题（如：优化移动端任务线卡片排版）' : 'Add iteration backlog item…'} value={backlogTitle} onChange={e => setBacklogTitle(e.target.value)} />
-                  <select aria-label="backlog-priority" style={{ width: 'auto' }} value={backlogPriority} onChange={e => setBacklogPriority(e.target.value as 'high' | 'normal' | 'low')}>
-                    <option value="high">{zh ? '高优' : 'High'}</option>
-                    <option value="normal">{zh ? '常规' : 'Normal'}</option>
-                    <option value="low">{zh ? '低优' : 'Low'}</option>
-                  </select>
-                  {tracks.length > 0 && (
-                    <select aria-label="backlog-track" style={{ width: 'auto' }} value={backlogTrackId} onChange={e => setBacklogTrackId(e.target.value)}>
-                      <option value="">{zh ? '任意空闲任务线' : 'Any track'}</option>
-                      {tracks.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-                    </select>
-                  )}
-                  <Button size="sm" variant="primary" disabled={busy || !backlogTitle.trim()} onClick={async () => {
-                    const ok = await runAction({
-                      spaceId: space.id,
-                      action: 'add_backlog',
-                      title: backlogTitle.trim(),
-                      ...(backlogDetail.trim() ? { detail: backlogDetail.trim() } : {}),
-                      priority: backlogPriority,
-                      ...(backlogTrackId ? { trackId: backlogTrackId } : {}),
-                    })
-                    if (ok) { setBacklogTitle(''); setBacklogDetail('') }
-                  }}>{zh ? '＋ 加入队列' : '+ Enqueue'}</Button>
-                </div>
-                {backlogTitle.trim() && (
-                  <Input placeholder={zh ? '补充说明或验收重点（可选）' : 'Details (optional)'} value={backlogDetail} onChange={e => setBacklogDetail(e.target.value)} />
-                )}
-              </div>
-            </details>
-          </div>}
 
           <div className="rf-events-box">
             <strong>{zh ? `空间正式协作动态 (${space.events.length})` : `Collaboration timeline (${space.events.length})`}</strong>

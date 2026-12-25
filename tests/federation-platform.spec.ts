@@ -583,10 +583,78 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
       cwd: wt.worktreePath,
       executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
       auditors: [{ sessionRef: 'local:dsh:audit-1', name: '视觉审计员', focus: '视觉与布局回归' }],
-    }) as { track: { id: string }; space: { id: string } }
+    }) as { track: { id: string; cwd?: string }; space: { id: string }; worktree?: { worktreePath: string } }
     const trackId = added.track.id
+    expect(added.track.cwd).toBe(wt.worktreePath)
+    expect(added.worktree).toBeUndefined()
     expect(sent.some(s => s.id === 'exec-1' && s.text.includes('[RH:BOOTSTRAP:') && s.text.includes('rh_verify_preview'))).toBe(true)
     expect(sent.some(s => s.id === 'audit-1' && s.text.includes('[RH:BOOTSTRAP:') && s.text.includes('视觉与布局回归'))).toBe(true)
+
+    // Mandatory isolated worktree: omitting cwd or passing main repoDir auto-creates an isolated worktree
+    const autoFromMain = await fed.call('POST', 'space-action', {
+      spaceId,
+      action: 'add_track',
+      name: '后端迁移',
+      cwd: repoDir,
+      executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
+      injectProtocol: false,
+    }) as { track: { id: string; cwd?: string }; worktree?: { worktreePath: string; branch: string } }
+    expect(autoFromMain.worktree).toBeDefined()
+    expect(autoFromMain.track.cwd).toContain('.rharness-worktrees')
+    expect(autoFromMain.track.cwd).not.toBe(repoDir)
+
+    const autoOmitted = await fed.call('POST', 'space-action', {
+      spaceId,
+      action: 'add_track',
+      name: '默认隔离线',
+      executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
+      injectProtocol: false,
+    }) as { track: { id: string; cwd?: string }; worktree?: { worktreePath: string } }
+    expect(autoOmitted.worktree).toBeDefined()
+    expect(autoOmitted.track.cwd).toContain('.rharness-worktrees')
+
+    // Mandatory isolated worktree: non-git cwd is rejected
+    const nonGitDir = makeDir()
+    await expect(fed.call('POST', 'space-action', {
+      spaceId,
+      action: 'add_track',
+      name: '非法目录线',
+      cwd: nonGitDir,
+      executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
+      injectProtocol: false,
+    })).rejects.toThrow('隔离 Git Worktree')
+
+    // Mandatory isolated worktree: update_track cannot revert cwd back to main repoDir
+    const updatedTrackRes = await fed.call('POST', 'space-action', {
+      spaceId,
+      action: 'update_track',
+      trackId: autoOmitted.track.id,
+      cwd: repoDir,
+    }) as { space: { tracks?: Array<{ id: string; cwd?: string }> }; worktree?: { worktreePath: string } }
+    const reloadedTrack = updatedTrackRes.space.tracks?.find(t => t.id === autoOmitted.track.id)
+    expect(updatedTrackRes.worktree).toBeDefined()
+    expect(reloadedTrack?.cwd).toContain('.rharness-worktrees')
+    expect(reloadedTrack?.cwd).not.toBe(repoDir)
+
+    // Mandatory isolated worktree on space-create with inline tracks
+    const createdWithTrack = await fed.call('POST', 'space-create', {
+      name: '自举内联建线',
+      goal: '验证创建空间时强制隔离',
+      cwd: repoDir,
+      tracks: [{
+        name: '内联线',
+        executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
+      }],
+      iterationConfig: {
+        enabled: true,
+        autoDispatchNext: false,
+        maxIterations: 3,
+        previewPort: 4319,
+        requireVisualQa: true,
+      },
+    }) as { space: { tracks?: Array<{ cwd?: string }> } }
+    expect(createdWithTrack.space.tracks?.[0]?.cwd).toContain('.rharness-worktrees')
+    expect(createdWithTrack.space.tracks?.[0]?.cwd).not.toBe(repoDir)
 
     const spaceObj = fed.spaces.getSpace(spaceId)!
     const coordBrief = buildBootstrapProtocolMessage({ space: spaceObj, role: 'coordinator', recipientName: '迭代协调员' })
