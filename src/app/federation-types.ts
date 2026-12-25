@@ -57,6 +57,22 @@ export interface NativeMessage {
   final?: boolean
 }
 
+export interface NativeGoalStep {
+  label: string
+  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped'
+}
+
+export interface NativeGoalInfo {
+  id?: string
+  objective: string
+  phase: 'active' | 'completed' | 'paused' | 'cancelled' | 'failed'
+  round?: number
+  maxRounds?: number
+  steps?: NativeGoalStep[]
+  updatedAt?: number
+  source?: string
+}
+
 export interface NativeView extends NativeSession {
   messages: NativeMessage[]
   cursor: number
@@ -65,6 +81,8 @@ export interface NativeView extends NativeSession {
   delivered?: number
   lastEnd?: string
   hasMore?: boolean
+  aliases?: string[]
+  goal?: NativeGoalInfo
 }
 
 export interface AuditConfig {

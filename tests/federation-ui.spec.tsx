@@ -757,7 +757,7 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   const trackMenuBtn = host.querySelector<HTMLButtonElement>('button[aria-label="任务线操作"]')!
   await act(async () => { trackMenuBtn.click() })
   const trackItems = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].map(b => b.textContent)
-  expect(trackItems).toContain('暂停任务线')
+  expect(trackItems).toContain('暂停并停止执行者')
   expect(trackItems).toContain('编辑任务线')
   expect(trackItems).toContain('移出任务线')
   // Re-clicking an open ActionMenu button closes it cleanly
@@ -1075,18 +1075,18 @@ it('shows delete-empty button and context menu item only for empty drafts/sessio
     </>)
   })
 
-  // Non-empty session hides trash button and context menu item
+  // Non-empty opened session hides trash button and context menu item
   await selectSession('Implementation')
   expect(host.querySelector('button[aria-label="删除空草稿"]')).toBeNull()
   const nonEmptyRow = [...host.querySelectorAll<HTMLElement>('.rf-session')].find(el => el.textContent?.includes('Implementation'))!
   await act(async () => { nonEmptyRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 })) })
-  expect(document.body.textContent).not.toContain('删除空草稿')
+  expect(document.body.textContent).not.toContain('删除空对话')
   await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
 
   // Empty session shows context menu item and header trash button
   const emptyRow = [...host.querySelectorAll<HTMLElement>('.rf-session')].find(el => el.textContent?.includes('Empty Draft'))!
   await act(async () => { emptyRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 })) })
-  expect(document.body.textContent).toContain('删除空草稿')
+  expect(document.body.textContent).toContain('删除空对话')
   await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
 
   await selectSession('Empty Draft')
@@ -1320,4 +1320,106 @@ it('supports cross-node ResourcePickerModal thumbnails/upload, RichGoalEditor to
   const previewBtn = [...editDlg.querySelectorAll<HTMLButtonElement>('.rf-rich-toolbar button')].find(b => b.textContent?.includes('预览'))!
   await act(async () => { previewBtn.click() })
   expect(editDlg.querySelector('.rf-rich-preview img')).toBeTruthy()
+})
+
+it('shows 删除空对话 for unopened idle sessions, renders NativeGoalBanner with round/steps, and shows 🔍 阶段抽检 when track executor is running', async () => {
+  const runningExec = { id: 'exec-run', title: 'Running Exec', running: true, runtime: 'dsh' as const }
+  const unopenedIdle = { id: 'idle-unknown', title: 'Unopened DSH', running: false, runtime: 'dsh' as const }
+  index = {
+    url: 'http://localhost:3080',
+    sessions: [runningExec, unopenedIdle],
+    bindings: [],
+    spaces: [{
+      id: 'sp-run',
+      name: 'RunSpace',
+      goal: 'Goal',
+      cwd: 'D:\\git\\RHarness',
+      participants: [],
+      tracks: [{
+        id: 'tr-run',
+        name: 'ActiveTrack',
+        goal: 'Migrate TS',
+        executor: {
+          sessionRef: runningExec.id,
+          deviceId: 'dev1',
+          deviceName: 'Local',
+          runtime: 'dsh',
+          nativeSessionId: runningExec.id,
+          name: runningExec.title,
+          role: 'executor',
+        },
+        auditors: [],
+        criteria: [],
+        rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+        phase: 'waiting',
+        round: 0,
+        createdAt: 1000,
+        updatedAt: 1000,
+      }],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+      events: [],
+    }],
+  }
+  transport.mockImplementation(async url => {
+    if (url === server + 'index') return Response.json(index)
+    if (url === server + 'view?id=' + encodeURIComponent(runningExec.id)) {
+      return Response.json({
+        ...runningExec,
+        cursor: 1,
+        live: '',
+        pending: [],
+        messages: [{ seq: 1, role: 'user', text: 'Go', at: 1000, turn: 1 }],
+        goal: {
+          objective: '将全部 TS 迁移为 C#',
+          phase: 'active',
+          round: 6,
+          maxRounds: 80,
+          source: 'DSH',
+          steps: [
+            { label: '核心模型', status: 'done' },
+            { label: '来源接口', status: 'in_progress' },
+          ],
+        },
+      })
+    }
+    return Response.json({ ok: true })
+  })
+
+  await act(async () => {
+    root.render(<>
+      <FederationView lang="zh" />
+      <GlobalContextMenu lang="zh" />
+    </>)
+  })
+
+  // Unopened idle DSH session (empty === undefined) shows 删除空对话 in right-click menu
+  const idleRow = [...host.querySelectorAll<HTMLElement>('.rf-session')].find(el => el.textContent?.includes('Unopened DSH'))!
+  await act(async () => { idleRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 })) })
+  expect(document.body.textContent).toContain('删除空对话')
+  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+
+  // Running session hides 删除空对话 and renders NativeGoalBanner
+  const runRow = [...host.querySelectorAll<HTMLElement>('.rf-session')].find(el => el.textContent?.includes('Running Exec'))!
+  await act(async () => { runRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 })) })
+  expect(document.body.textContent).not.toContain('删除空对话')
+  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+
+  await selectSession('Running Exec')
+  const banner = host.querySelector('.rf-goal-banner')!
+  expect(banner).toBeTruthy()
+  expect(banner.textContent).toContain('DSH 任务目标')
+  expect(banner.textContent).toContain('第 6 / 80 轮')
+  expect(banner.textContent).toContain('1/2')
+  await act(async () => { banner.querySelector<HTMLButtonElement>('.rf-goal-banner-head')!.click() })
+  expect(banner.querySelectorAll('.rf-goal-step')).toHaveLength(2)
+
+  // Space track card shows 🔍 阶段抽检 when executor is running
+  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
+  await act(async () => { spacesTab.click() })
+  expect(host.querySelector('.rf-track-card')?.textContent).toContain('🔍 阶段抽检')
 })

@@ -90,7 +90,8 @@ export function GlobalContextMenu({
       const deepLink = closestAttr(target, 'data-ctx-deep-link')
       const rharnessLink = closestAttr(target, 'data-ctx-rharness-link')
       const runtimeLabel = closestAttr(target, 'data-ctx-runtime')
-      const isEmptySession = closestAttr(target, 'data-ctx-empty') === 'true'
+      const emptyAttr = closestAttr(target, 'data-ctx-empty')
+      const canDeleteEmpty = emptyAttr !== 'false'
       const cwd = closestAttr(target, 'data-ctx-cwd')
       const spaceId = closestAttr(target, 'data-ctx-space-id')
       const convId = closestAttr(target, 'data-ctx-conversation-id')
@@ -130,10 +131,11 @@ export function GlobalContextMenu({
             }))
           },
         })
-        if (isEmptySession) {
+        if (canDeleteEmpty) {
           push({
             id: 'delete-empty-session',
-            label: zh ? '删除空草稿' : 'Delete empty draft',
+            label: zh ? '删除空对话' : 'Delete empty session',
+            ...(emptyAttr === 'true' ? { hint: zh ? '空草稿' : 'Empty' } : {}),
             danger: true,
             action: () => {
               window.dispatchEvent(new CustomEvent('rharness:delete-empty-session', {

@@ -10,6 +10,8 @@ import { discoverAntigravity, findAntigravity } from './antigravity-driver.ts'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativeGoalInfo,
+  NativeGoalStep,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -120,6 +122,51 @@ export function parsePbtxtTitle(raw: string): string | undefined {
   }
   const decoded = Buffer.from(bytes).toString('utf8').trim()
   return decoded || undefined
+}
+
+export function parseAgyGoalFromTranscript(raw: string): NativeGoalInfo | undefined {
+  let steps: NativeGoalStep[] | undefined
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.includes('update_steps')) continue
+    let row: Record<string, unknown>
+    try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+    const calls = Array.isArray(row.tool_calls) ? row.tool_calls : []
+    for (const call of calls) {
+      if (!call || typeof call !== 'object') continue
+      const c = call as Record<string, unknown>
+      if (c.name !== 'update_steps') continue
+      const args = (c.args ?? c.arguments ?? c.input) as Record<string, unknown> | string | undefined
+      let obj: Record<string, unknown> | undefined
+      if (typeof args === 'string') { try { obj = JSON.parse(args) as Record<string, unknown> } catch {} }
+      else if (args && typeof args === 'object') obj = args
+      const list = obj?.steps
+      if (!Array.isArray(list) || !list.length) continue
+      const mapped: NativeGoalStep[] = []
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const s = item as Record<string, unknown>
+        const label = String(s.title ?? s.label ?? '').trim()
+        if (!label) continue
+        const stRaw = String(s.status ?? '').toLowerCase()
+        const status: NativeGoalStep['status'] =
+          stRaw === 'done' || stRaw === 'completed' ? 'done'
+            : stRaw === 'in_progress' || stRaw === 'active' ? 'in_progress'
+              : stRaw === 'failed' ? 'failed'
+                : stRaw === 'skipped' ? 'skipped'
+                  : 'pending'
+        mapped.push({ label, status })
+      }
+      if (mapped.length) steps = mapped
+    }
+  }
+  if (!steps) return undefined
+  const current = steps.find(s => s.status === 'in_progress') ?? steps[0]!
+  return {
+    objective: current.label,
+    phase: steps.every(s => s.status === 'done' || s.status === 'skipped') ? 'completed' : 'active',
+    steps,
+    source: 'Antigravity',
+  }
 }
 
 export function parseAgyTranscript(raw: string): NativeMessage[] {
@@ -422,6 +469,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const nativeId = draft?.nativeId ?? id
     const caps = this.capabilities
     let messages: NativeMessage[] = []
+    let goal: NativeGoalInfo | undefined
     let title = draft?.title
     let model = draft?.model
     const transcriptPath = findAgyTranscriptPath(nativeId, this.home)
@@ -429,7 +477,9 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       try {
         const info = await stat(transcriptPath)
         if (info.size <= 16 * 1024 * 1024) {
-          messages = parseAgyTranscript(await readFile(transcriptPath, 'utf8'))
+          const raw = await readFile(transcriptPath, 'utf8')
+          messages = parseAgyTranscript(raw)
+          goal = parseAgyGoalFromTranscript(raw)
         }
       } catch {}
       if (!title || !model) {
@@ -471,6 +521,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       pending: [],
       delivered,
       lastEnd: running ? undefined : last ? 'completed' : undefined,
+      ...(goal ? { goal } : {}),
     }
   }
 
