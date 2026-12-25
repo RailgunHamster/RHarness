@@ -269,15 +269,46 @@ const phases = {
   error: ['审计异常', 'Review failed', 'danger'],
 } as const
 
+const FED_NAV_STORAGE_KEY = 'rharness:federation:nav-v1'
+interface PersistedFederationNav {
+  section?: Section
+  id?: string
+  spaceId?: string
+  pane?: Pane
+  deviceFilter?: string
+  runtimeFilter?: string
+  auditOpen?: boolean
+  spaceSidebarOpen?: boolean
+}
+function readPersistedNav(): PersistedFederationNav {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(FED_NAV_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as PersistedFederationNav
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+function writePersistedNav(nav: PersistedFederationNav): void {
+  if (typeof window === 'undefined') return
+  try { window.localStorage.setItem(FED_NAV_STORAGE_KEY, JSON.stringify(nav)) } catch {}
+}
+
 // Each endpoint returns a complete snapshot. Never append a partial reply or let a slow
-// response replace another session. Schedule the next poll only after this one settles.
+// response replace another session. Uses SSE live push when EventSource is available, with
+// seamless automatic fallback to HTTP polling.
 function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, refresh = 0, paused = false) {
   const [result, setResult] = useState<{ path: string; data?: T; error?: string; epoch?: number }>({ path })
   useEffect(() => {
     if (!path || paused) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    let es: EventSource | undefined
     let consecutiveErrors = 0
+    let fallbackPolling = false
+
     async function load() {
       let delay = path === 'index' ? 6000 : 2000
       try {
@@ -305,8 +336,59 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
       }
       if (!controller.signal.aborted && !path.startsWith('models')) timer = setTimeout(load, delay)
     }
-    void load()
-    return () => { controller.abort(); clearTimeout(timer) }
+
+    const canStream = typeof EventSource !== 'undefined' && (path === 'index' || path.startsWith('view?id='))
+    if (canStream) {
+      const streamUrl = path === 'index'
+        ? `/orchestrator/standalone/${api}stream`
+        : `/orchestrator/standalone/${api}stream?${path.slice('view?'.length)}`
+      const eventName = path === 'index' ? 'index' : 'view'
+      try {
+        es = new EventSource(streamUrl)
+        es.addEventListener(eventName, ev => {
+          if (controller.signal.aborted) return
+          try {
+            const data = JSON.parse((ev as MessageEvent).data) as T
+            if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}`) return
+            consecutiveErrors = 0
+            setResult({ path, data, epoch: refresh })
+          } catch {}
+        })
+        es.addEventListener('err', ev => {
+          if (controller.signal.aborted) return
+          try {
+            const payload = JSON.parse((ev as MessageEvent).data) as { error?: string }
+            const msg = payload.error || 'Stream error'
+            consecutiveErrors++
+            setResult(old => {
+              const hasWarm = old.path === path && old.data !== undefined
+              if (hasWarm && consecutiveErrors < 2 && /timeout|aborted/i.test(msg)) return old
+              return { path, error: msg, data: hasWarm ? old.data : undefined }
+            })
+          } catch {}
+        })
+        es.onerror = () => {
+          if (controller.signal.aborted || fallbackPolling) return
+          consecutiveErrors++
+          if (consecutiveErrors >= 2) {
+            fallbackPolling = true
+            es?.close()
+            es = undefined
+            void load()
+          }
+        }
+      } catch {
+        void load()
+      }
+    } else {
+      void load()
+    }
+
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+      es?.close()
+    }
   }, [path, refresh, paused])
   return result.path === path ? { ...result, stale: paused || result.epoch !== refresh } : { path, stale: true }
 }
@@ -723,24 +805,152 @@ function parseSessionFromHash(): string {
   return new URLSearchParams(match[1]).get('session')?.trim() ?? ''
 }
 
+function parseSpaceFromHash(): string {
+  if (typeof window === 'undefined') return ''
+  const match = /^#spaces\?(.*)$/i.exec(window.location.hash)
+  if (!match) return ''
+  return new URLSearchParams(match[1]).get('space')?.trim() ?? ''
+}
+
 function History({ view, lang }: { view: NativeView; lang: Lang }) {
-  const zh = lang === 'zh', feed = useRef<HTMLDivElement>(null)
+  const zh = lang === 'zh', feed = useRef<HTMLDivElement>(null), navRef = useRef<HTMLDivElement>(null)
   const [follow, setFollow] = useState(true)
+  const [searchText, setSearchText] = useState('')
+  const [matchCursor, setMatchCursor] = useState(0)
+  const [navOpen, setNavOpen] = useState(false)
+  const [flashSeq, setFlashSeq] = useState<number | null>(null)
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const runtimeLabel = RUNTIME_LABELS[view.runtime ?? 'dsh']
   useFollowOnResize(feed, follow)
+
+  const trimmedSearch = searchText.trim().toLowerCase()
+  const matchedSeqs = trimmedSearch
+    ? view.messages.filter(m => m.text.toLowerCase().includes(trimmedSearch)).map(m => m.seq)
+    : []
+  const activeMatchIdx = matchedSeqs.length ? ((matchCursor % matchedSeqs.length) + matchedSeqs.length) % matchedSeqs.length : -1
+  const activeMatchSeq = activeMatchIdx >= 0 ? matchedSeqs[activeMatchIdx] : undefined
+
+  const userTurns = view.messages.filter(m => m.role === 'user')
+
+  const jumpToSeq = (seq: number) => {
+    setFollow(false)
+    setNavOpen(false)
+    const node = feed.current?.querySelector<HTMLElement>(`article[data-seq="${seq}"]`)
+    if (node) {
+      node.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+      setFlashSeq(seq)
+      if (flashTimer.current) clearTimeout(flashTimer.current)
+      flashTimer.current = setTimeout(() => setFlashSeq(null), 1800)
+    }
+  }
+
+  useEffect(() => {
+    setMatchCursor(0)
+  }, [trimmedSearch, view.id])
+
+  useEffect(() => {
+    if (activeMatchSeq !== undefined) {
+      setFollow(false)
+      const node = feed.current?.querySelector<HTMLElement>(`article[data-seq="${activeMatchSeq}"]`)
+      node?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    }
+  }, [activeMatchSeq])
+
+  useEffect(() => {
+    if (!navOpen) return
+    const dismiss = (e: MouseEvent) => {
+      if (!navRef.current?.contains(e.target as Node)) setNavOpen(false)
+    }
+    window.addEventListener('mousedown', dismiss)
+    return () => window.removeEventListener('mousedown', dismiss)
+  }, [navOpen])
+
   useLayoutEffect(() => {
     if (follow && feed.current) feed.current.scrollTop = feed.current.scrollHeight
   }, [view.cursor, view.live, view.messages.length, follow])
+
   return <div className="rf-thread">
+    {view.messages.length > 0 && (
+      <div className="rf-history-bar">
+        <div className="rf-history-search">
+          <input
+            type="search"
+            aria-label={zh ? '搜索对话内容' : 'Search conversation'}
+            placeholder={zh ? '🔍 搜索当前对话…' : '🔍 Search in chat…'}
+            value={searchText}
+            onChange={e => setSearchText(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && matchedSeqs.length) {
+                e.preventDefault()
+                setMatchCursor(c => c + (e.shiftKey ? -1 : 1))
+              } else if (e.key === 'Escape') {
+                setSearchText('')
+              }
+            }}
+          />
+          {trimmedSearch && (
+            <>
+              <small aria-live="polite">{matchedSeqs.length ? `${activeMatchIdx + 1}/${matchedSeqs.length}` : '0/0'}</small>
+              <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '上一条匹配' : 'Previous match'} onClick={() => setMatchCursor(c => c - 1)}>↑</Button>
+              <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '下一条匹配' : 'Next match'} onClick={() => setMatchCursor(c => c + 1)}>↓</Button>
+              <Button size="sm" variant="ghost" title={zh ? '清除搜索' : 'Clear search'} onClick={() => setSearchText('')}>×</Button>
+            </>
+          )}
+        </div>
+        <div className="rf-history-nav-wrap" ref={navRef}>
+          <Button
+            size="sm"
+            variant="outline"
+            aria-expanded={navOpen}
+            disabled={!userTurns.length}
+            onClick={() => setNavOpen(v => !v)}
+          >
+            📍 {zh ? `提问导航 (${userTurns.length})` : `Prompts (${userTurns.length})`}
+          </Button>
+          {navOpen && (
+            <div className="rf-turn-popover" role="region" aria-label={zh ? '提问导航目录' : 'Prompt navigator'}>
+              <div className="rf-turn-popover-head">
+                <strong>{zh ? `共 ${userTurns.length} 条提问（点击跳转）` : `${userTurns.length} prompts`}</strong>
+                <div className="rf-actions">
+                  <Button size="sm" variant="ghost" onClick={() => { setFollow(false); setNavOpen(false); if (feed.current) feed.current.scrollTop = 0 }}>
+                    {zh ? '顶部' : 'Top'}
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => { setFollow(true); setNavOpen(false); if (feed.current) feed.current.scrollTop = feed.current.scrollHeight }}>
+                    {zh ? '最新' : 'Bottom'}
+                  </Button>
+                </div>
+              </div>
+              <div className="rf-turn-list">
+                {userTurns.map((m, idx) => {
+                  const isRh = Boolean(m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId))
+                  const preview = m.text.replace(/\s+/g, ' ').trim().slice(0, 72)
+                  return (
+                    <button key={m.seq} type="button" className="rf-turn-item" title={m.text.slice(0, 240)} onClick={() => jumpToSeq(m.seq)}>
+                      <strong>#{idx + 1}</strong>
+                      <span>{isRh ? `[RH] ${preview}` : preview}</span>
+                      <time>{timestamp(m.at, lang)}</time>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    )}
     <div className="rf-history" ref={feed} aria-label={zh ? '会话历史' : 'Message history'} tabIndex={0}
       onScroll={({ currentTarget: el }) => setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48)}>
       {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
       {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
         {zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.'}</div>}
-      {view.messages.map(m => <article key={m.seq} data-role={m.role} data-ctx-message-text={m.text}>
-        <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
-        <Markdown text={m.text} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
-      </article>)}
+      {view.messages.map(m => {
+        const isHit = trimmedSearch ? matchedSeqs.includes(m.seq) : false
+        const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
+        return <article key={m.seq} data-seq={m.seq} data-role={m.role} data-match={matchState} data-flash={flashSeq === m.seq ? 'true' : undefined} data-ctx-message-text={m.text}>
+          <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
+          <Markdown text={m.text} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
+        </article>
+      })}
       {(view.running || view.live) && <article className="rf-live" data-ctx-message-text={view.live}>
         <div className="rf-byline"><strong>{runtimeLabel}</strong><StateDot state="ongoing" />{view.live ? (zh ? '回复中' : 'Responding') : (zh ? '执行中' : 'Working')}</div>
         {view.live && <Markdown text={view.live} idPrefix="rf-live" basePath={view.cwd} sourceNode={view.deviceName} />}
@@ -937,11 +1147,13 @@ function Pair({ url, zh, done }: { url: string; zh: boolean; done: () => void })
   </form>
 }
 
-function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openChat, openAgents, reload, post }: {
+function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, openChat, openAgents, reload, post }: {
   index: NativeIndex
   lang: Lang
   activeSpaceId: string
   setActiveSpaceId: (id: string) => void
+  sidebarOpen: boolean
+  setSidebarOpen: (next: boolean) => void
   openChat: (sessionRef: string) => void
   openAgents: () => void
   reload: () => void
@@ -992,7 +1204,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
     finally { setBusy(false) }
   }
 
-  return <div className="rf-grid" data-pane="chat">
+  return <div className="rf-grid" data-pane="chat" data-audit-open={sidebarOpen ? 'true' : 'false'}>
     <aside className="rf-sessions">
       <header className="rf-row">
         <h2>{zh ? '协作空间' : 'Spaces'}</h2>
@@ -1034,6 +1246,9 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, openCha
             </Button>
             <Button size="sm" disabled={busy} onClick={() => { void runAction({ spaceId: space.id, action: 'delete' }).then(ok => { if (ok) setActiveSpaceId('') }) }}>
               {zh ? '删除' : 'Delete'}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setSidebarOpen(!sidebarOpen)}>
+              {sidebarOpen ? (zh ? '收起侧栏 ▸' : 'Hide info ▸') : (zh ? '◂ 目标与成员' : '◂ Goal & roles')}
             </Button>
           </div>
         </header>
@@ -1423,20 +1638,51 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
 export type FederationMemory = { id?: string; paused?: boolean; drafts?: Map<string, string>; section?: Section; spaceId?: string }
 export function FederationView({ lang, memory }: { lang: Lang; memory?: FederationMemory }) {
   const zh = lang === 'zh'
+  const persisted = useRef<PersistedFederationNav>(readPersistedNav()).current
   const hashSession = parseSessionFromHash()
-  const initialSection: Section = hashSession ? 'chats' : (memory?.section ?? (/^#agents/i.test(window.location.hash) ? 'agents' : /^#spaces/i.test(window.location.hash) ? 'spaces' : 'chats'))
+  const hashSpace = parseSpaceFromHash()
+  const initialSection: Section = hashSession
+    ? 'chats'
+    : hashSpace
+      ? 'spaces'
+      : (/^#agents/i.test(window.location.hash)
+        ? 'agents'
+        : /^#spaces/i.test(window.location.hash)
+          ? 'spaces'
+          : (memory?.section ?? persisted.section ?? 'chats'))
   const [section, setSection] = useState<Section>(initialSection)
-  const [id, setId] = useState(hashSession || memory?.id || ''), [spaceId, setSpaceId] = useState(memory?.spaceId ?? '')
-  const [query, setQuery] = useState(''), [deviceFilter, setDeviceFilter] = useState(''), [runtimeFilter, setRuntimeFilter] = useState('')
-  const [pane, setPane] = useState<Pane>(hashSession ? 'chat' : 'sessions'), [creating, setCreating] = useState(false)
+  const [id, setId] = useState(hashSession || memory?.id || persisted.id || '')
+  const [spaceId, setSpaceId] = useState(hashSpace || memory?.spaceId || persisted.spaceId || '')
+  const [query, setQuery] = useState('')
+  const [deviceFilter, setDeviceFilter] = useState(persisted.deviceFilter ?? '')
+  const [runtimeFilter, setRuntimeFilter] = useState(persisted.runtimeFilter ?? '')
+  const [auditOpen, setAuditOpen] = useState(persisted.auditOpen ?? false)
+  const [spaceSidebarOpen, setSpaceSidebarOpen] = useState(persisted.spaceSidebarOpen ?? true)
+  const [pane, setPane] = useState<Pane>(hashSession || memory?.id || persisted.id ? 'chat' : (persisted.pane ?? 'sessions'))
+  const [creating, setCreating] = useState(false)
   const [refresh, setRefresh] = useState(0), [paused, setPaused] = useState(memory?.paused ?? false)
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState('')
   const [drafts, setDrafts] = useState(memory?.drafts ?? new Map<string, string>())
-  useEffect(() => { if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId }) }, [memory, id, paused, drafts, section, spaceId])
+  useEffect(() => {
+    if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId })
+    writePersistedNav({ section, id, spaceId, pane, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen })
+    if (typeof window !== 'undefined' && window.history?.replaceState) {
+      const nextHash = section === 'agents'
+        ? '#agents'
+        : section === 'spaces'
+          ? (spaceId ? `#spaces?space=${encodeURIComponent(spaceId)}` : '#spaces')
+          : (id ? `#federation?session=${encodeURIComponent(id)}` : '#federation')
+      if (window.location.hash !== nextHash) {
+        try { window.history.replaceState(null, '', nextHash) } catch {}
+      }
+    }
+  }, [memory, id, paused, drafts, section, spaceId, pane, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen])
   useEffect(() => {
     const onHash = () => {
       const target = parseSessionFromHash()
+      const targetSpace = parseSpaceFromHash()
       if (target) { setId(target); setSection('chats'); setPane('chat'); setFailure('') }
+      else if (targetSpace) { setSpaceId(targetSpace); setSection('spaces'); setFailure('') }
       else if (/^#agents/i.test(window.location.hash)) setSection('agents')
       else if (/^#spaces/i.test(window.location.hash)) setSection('spaces')
     }
@@ -1525,7 +1771,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     </div>}
     {failure && <div className="rf-banner" role="alert">{failure}<Button size="sm" onClick={() => setFailure('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
 
-    {section === 'spaces' && index && <SpacesWorkspace index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
+    {section === 'spaces' && index && <SpacesWorkspace index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
 
     {section === 'agents' && index && <AgentsAndRuntimesView index={index} lang={lang} openChat={open} reload={reload} post={post} />}
 
@@ -1533,7 +1779,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       {id && <div className="rf-tabs"><SegmentedControl<Pane> label={zh ? '会话面板' : 'Panels'} value={pane} onChange={setPane} options={[
         { value: 'sessions', label: zh ? '会话' : 'Sessions' }, { value: 'chat', label: zh ? '对话' : 'Chat' }, { value: 'audit', label: audit + (decision ? ' •' : '') },
       ]} /></div>}
-      <div className="rf-grid" data-pane={pane}>
+      <div className="rf-grid" data-pane={pane} data-audit-open={auditOpen ? 'true' : 'false'}>
         <aside className="rf-sessions">
           <header className="rf-row"><h2>{zh ? '原生会话' : 'Native sessions'}</h2>
             <Button size="sm" icon={<Icon name="refresh" />} disabled={paused} onClick={reload}>{zh ? '刷新' : 'Refresh'}</Button></header>
@@ -1589,6 +1835,18 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
               {url && /^(?:https?:\/\/|codex:\/\/)/i.test(url)
                 ? <a href={url} target="_blank" rel="noopener noreferrer"><Icon name="external" size={14} />{zh ? `打开 ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}` : `Open ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}`}</a>
                 : active?.nativeHint ? <small>{active.nativeHint}</small> : null}
+              <Button
+                size="sm"
+                variant={decision ? 'primary' : 'outline'}
+                aria-expanded={auditOpen}
+                aria-label={zh ? '展开或收起协作面板' : 'Toggle collaboration panel'}
+                onClick={() => setAuditOpen(v => !v)}
+              >
+                <Icon name="shield" size={14} />
+                {auditOpen
+                  ? (zh ? '收起协作 ▸' : 'Hide review ▸')
+                  : (zh ? `◂ 协作${decision ? ' · 待拍板' : index?.bindings.some(b => b.executor === id || b.auditor === id) ? ' · 已绑定' : ''}` : `◂ Review${decision ? ' •' : ''}`)}
+              </Button>
             </header>
             {view ? <History key={id} view={view} lang={lang} /> : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
             <form className="rf-compose" onSubmit={e => { e.preventDefault(); void send() }}>

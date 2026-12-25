@@ -945,6 +945,57 @@ export class Federation {
     }
   }
 
+  /** Streams live Federation view or index deltas over SSE, pushing only when state actually changes. */
+  async streamSession(
+    sessionId: string,
+    emit: (event: string, payload: unknown) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const sleep = (ms: number) => new Promise<void>(resolve => {
+      if (signal.aborted || this.closing) { resolve(); return }
+      const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+      t.unref()
+      const onAbort = () => { clearTimeout(t); resolve() }
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    let lastSig = ''
+    while (!signal.aborted && !this.closing) {
+      let delay = sessionId ? 2000 : 4000
+      try {
+        if (sessionId) {
+          const view = await this.viewSession(sessionId)
+          if (signal.aborted || this.closing) return
+          const lastMsg = view.messages.at(-1)
+          const sig = `${view.cursor}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          if (sig !== lastSig) {
+            lastSig = sig
+            emit('view', view)
+          }
+          if (view.running || view.live) delay = 350
+        } else {
+          const idx = await this.aggregatedIndex()
+          if (signal.aborted || this.closing) return
+          const sig = [
+            idx.sessions.length,
+            idx.sessions.filter(s => s.running).map(s => s.id).join(','),
+            (idx.devices ?? []).map(d => `${d.deviceId}:${d.online ? 1 : 0}`).join(','),
+            (idx.spaces ?? []).map(s => `${s.id}:${s.updatedAt}:${s.phase}:${s.round}`).join(','),
+            idx.bindings.map(b => `${b.executor}:${b.phase}:${b.round}:${b.log.length}`).join(','),
+          ].join('|')
+          if (sig !== lastSig) {
+            lastSig = sig
+            emit('index', idx)
+          }
+        }
+      } catch (err) {
+        if (signal.aborted || this.closing) return
+        emit('err', { error: err instanceof Error ? err.message : String(err) })
+        delay = 3000
+      }
+      await sleep(delay)
+    }
+  }
+
   async call(method: string, op: string, data: unknown): Promise<unknown> {
     if (this.closing) throw new Error('服务正在停止')
     if (method === 'GET') {

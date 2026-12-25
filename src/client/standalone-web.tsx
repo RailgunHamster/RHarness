@@ -26,6 +26,7 @@ import { TicketActivity } from './ticket-activity.tsx'
 import { MarkdownText as MarkdownLite, headingAnchorId, openMarkdownViewer, type OpenMarkdownEventDetail } from './markdown-view.tsx'
 import { markdownBlocks } from './markdown.ts'
 import {
+  BUILTIN_UI_VIEW_SLOTS,
   ClawFeedNotificationsSlotView,
   getEnabledUIViewSlots,
   groupUIViewSlotsIntoTabBars,
@@ -2865,7 +2866,19 @@ export function StandaloneRoot() {
     catch (err) { setDiagnosticError(String(err)); setDiagnosticBusy(false) }
   }
   const [mdReaderOpen, setMdReaderOpen] = useState(false)
-  const [viewMode, setViewMode] = useState<MainViewSlotId>('assistant')
+  const [viewMode, setViewMode] = useState<MainViewSlotId>(() => {
+    if (typeof window !== 'undefined') {
+      if (/^#(?:federation|spaces|agents)(?:[/?]|$)/i.test(window.location.hash)) return 'federation'
+      try {
+        const saved = window.localStorage.getItem('rharness:standalone:view-mode-v1') as MainViewSlotId | null
+        if (saved && BUILTIN_UI_VIEW_SLOTS.some(s => s.id === saved)) return saved
+      } catch {}
+    }
+    return 'assistant'
+  })
+  useEffect(() => {
+    try { window.localStorage.setItem('rharness:standalone:view-mode-v1', viewMode) } catch {}
+  }, [viewMode])
   const { layout, chooseLayout, mobile, moreOpen, setMoreOpen } = useWorkspaceLayout()
   const [hasSnapshot, setHasSnapshot] = useState(false)
   const [snapshotError, setSnapshotError] = useState('')

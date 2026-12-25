@@ -3230,6 +3230,34 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         try {
           const data = req.method === 'POST' ? await readJsonBody(req, 512 * 1024) : Object.fromEntries(url.searchParams)
           const op = sub.slice('federation/'.length)
+          if (req.method === 'GET' && op === 'stream') {
+            const sessionId = String(url.searchParams.get('id') ?? '').trim()
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache, no-transform',
+              connection: 'keep-alive',
+              'x-accel-buffering': 'no',
+            })
+            res.flushHeaders?.()
+            const ac = new AbortController()
+            req.on('close', () => ac.abort())
+            res.on('close', () => ac.abort())
+            const writeEvent = (event: string, payload: unknown) => {
+              if (ac.signal.aborted || res.writableEnded) return
+              try { res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`) } catch { ac.abort() }
+            }
+            const ping = setInterval(() => {
+              if (ac.signal.aborted || res.writableEnded) return
+              try { res.write(': ping\n\n') } catch { ac.abort() }
+            }, 15_000)
+            ping.unref()
+            ac.signal.addEventListener('abort', () => {
+              clearInterval(ping)
+              if (!res.writableEnded) { try { res.end() } catch {} }
+            })
+            void fed.streamSession(sessionId, writeEvent, ac.signal).catch(() => ac.abort())
+            return
+          }
           if (req.method === 'POST' && op === 'pair') {
             const { code } = z.object({ code: z.string().trim().toLowerCase().regex(/^[0-9a-f]{16}$/) }).strict().parse(data)
             const ok = fed.registry ? (await fed.registry.dsh.redeem(code)).ok : false
