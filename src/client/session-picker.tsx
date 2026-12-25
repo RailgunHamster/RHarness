@@ -1,0 +1,475 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { NativeDeviceInfo, NativeSession, RuntimeId } from '../app/federation-types.ts'
+import { Button, Icon, Input, Modal, StateDot } from './controls.tsx'
+import { usePersistedState } from './panel-draft.ts'
+import { formatSmartTimestamp, type Lang } from './standalone-api.ts'
+
+const RUNTIME_LABELS: Record<RuntimeId, string> = {
+  dsh: 'DSH',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  chatgpt: 'ChatGPT',
+}
+
+type SortKey = 'updatedDesc' | 'createdDesc' | 'createdAsc' | 'titleAsc'
+type TimeFilter = 'all' | 'running' | '24h' | '7d'
+
+function formatFullTime(at: number | undefined, zh: boolean): string {
+  if (!at || !Number.isFinite(at) || at <= 0) return zh ? '未知' : 'Unknown'
+  const d = new Date(at)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function relativeTime(at: number | undefined, lang: Lang): string {
+  if (!at || !Number.isFinite(at) || at <= 0) return ''
+  return formatSmartTimestamp(new Date(at).toISOString(), lang)
+}
+
+function sessionTitle(s: NativeSession): string {
+  return s.title?.trim() || s.id
+}
+
+function shortNativeId(s: NativeSession): string {
+  const id = s.nativeSessionId || s.id
+  return id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
+}
+
+function folderBasename(cwd: string): string {
+  const parts = cwd.replace(/[\\/]+$/, '').split(/[\\/]/)
+  return parts.at(-1) || cwd
+}
+
+interface BaseProps {
+  open: boolean
+  onClose: () => void
+  sessions: NativeSession[]
+  devices?: NativeDeviceInfo[]
+  title: string
+  zh: boolean
+  lang: Lang
+  excludeIds?: string[]
+  onCreateNew?: () => void
+  createNewLabel?: string
+}
+
+interface SingleModeProps extends BaseProps {
+  mode: 'single'
+  value: string
+  onSelect: (sessionRef: string) => void
+  allowEmpty?: boolean
+  emptyLabel?: string
+}
+
+interface MultiModeProps extends BaseProps {
+  mode: 'multi'
+  values: string[]
+  maxSelect?: number
+  onConfirm: (sessionRefs: string[]) => void
+}
+
+export type SessionPickerModalProps = SingleModeProps | MultiModeProps
+
+/**
+ * Dedicated, filterable, timestamp-rich modal for picking one or multiple native conversations
+ * across all runtimes and devices (used for @ references, executors, auditors, roles, and agents).
+ */
+export function SessionPickerModal(props: SessionPickerModalProps) {
+  const {
+    open,
+    onClose,
+    sessions,
+    devices,
+    title,
+    zh,
+    lang,
+    excludeIds,
+    onCreateNew,
+    createNewLabel,
+  } = props
+
+  const [query, setQuery] = useState('')
+  const [deviceFilter, setDeviceFilter] = useState('')
+  const [runtimeFilter, setRuntimeFilter] = useState<RuntimeId | ''>('')
+  const [folderFilter, setFolderFilter] = useState('')
+  const [timeFilter, setTimeFilter] = useState<TimeFilter>('all')
+  const [sortBy, setSortBy] = usePersistedState<SortKey>('fed:sp-sort', 'updatedDesc')
+  const [draftMulti, setDraftMulti] = useState<string[]>([])
+  const searchRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setQuery('')
+    setDeviceFilter('')
+    setRuntimeFilter('')
+    setFolderFilter('')
+    setTimeFilter('all')
+    if (props.mode === 'multi') setDraftMulti([...props.values])
+    requestAnimationFrame(() => {
+      searchRef.current?.querySelector<HTMLInputElement>('input')?.focus()
+    })
+  }, [open])
+
+  const excluded = useMemo(() => new Set(excludeIds ?? []), [excludeIds])
+  const pool = useMemo(() => {
+    const map = new Map<string, NativeSession>()
+    for (const s of sessions) {
+      if (excluded.has(s.id) || map.has(s.id)) continue
+      map.set(s.id, s)
+    }
+    return [...map.values()]
+  }, [sessions, excluded])
+
+  const deviceOptions = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const d of devices ?? []) map.set(d.deviceId, d.deviceName)
+    for (const s of pool) {
+      if (s.deviceId && !map.has(s.deviceId)) map.set(s.deviceId, s.deviceName || s.deviceId)
+    }
+    return [...map.entries()].map(([deviceId, deviceName]) => ({ deviceId, deviceName }))
+  }, [devices, pool])
+
+  const runtimeOptions = useMemo(() => {
+    const counts = new Map<RuntimeId, number>()
+    for (const s of pool) {
+      const rt = s.runtime ?? 'dsh'
+      counts.set(rt, (counts.get(rt) ?? 0) + 1)
+    }
+    return (['dsh', 'codex', 'antigravity', 'claude', 'chatgpt'] as RuntimeId[])
+      .filter(rt => counts.has(rt))
+      .map(rt => ({ rt, count: counts.get(rt) ?? 0 }))
+  }, [pool])
+
+  const folderOptions = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const s of pool) {
+      const cwd = s.cwd?.trim()
+      if (!cwd) continue
+      counts.set(cwd, (counts.get(cwd) ?? 0) + 1)
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 40)
+  }, [pool])
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    const now = Date.now()
+    const list = pool.filter(s => {
+      if (deviceFilter && s.deviceId !== deviceFilter) return false
+      if (runtimeFilter && (s.runtime ?? 'dsh') !== runtimeFilter) return false
+      if (folderFilter && (s.cwd?.trim() || '') !== folderFilter) return false
+      if (timeFilter === 'running' && !s.running) return false
+      if (timeFilter === '24h' && ((s.updatedAt ?? s.createdAt ?? 0) < now - 86_400_000)) return false
+      if (timeFilter === '7d' && ((s.updatedAt ?? s.createdAt ?? 0) < now - 7 * 86_400_000)) return false
+      if (!q) return true
+      return [
+        s.title,
+        s.cwd,
+        s.model,
+        s.deviceName,
+        s.runtime,
+        s.nativeSessionId,
+        s.id,
+      ].join(' ').toLowerCase().includes(q)
+    })
+    list.sort((a, b) => {
+      if (sortBy === 'updatedDesc') {
+        return (b.running ? 1 : 0) - (a.running ? 1 : 0) ||
+          (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0)
+      }
+      if (sortBy === 'createdDesc') {
+        return (b.createdAt ?? b.updatedAt ?? 0) - (a.createdAt ?? a.updatedAt ?? 0)
+      }
+      if (sortBy === 'createdAsc') {
+        const ca = a.createdAt ?? a.updatedAt ?? Number.MAX_SAFE_INTEGER
+        const cb = b.createdAt ?? b.updatedAt ?? Number.MAX_SAFE_INTEGER
+        return ca - cb
+      }
+      return sessionTitle(a).localeCompare(sessionTitle(b), zh ? 'zh-CN' : 'en')
+    })
+    return list
+  }, [pool, query, deviceFilter, runtimeFilter, folderFilter, timeFilter, sortBy, zh])
+
+  if (!open) return null
+  const isMulti = props.mode === 'multi'
+  const maxSelect = props.mode === 'multi' ? (props.maxSelect ?? 5) : 1
+  const selectedSet = new Set(isMulti ? draftMulti : (props.value ? [props.value] : []))
+
+  const toggleMulti = (id: string) => {
+    setDraftMulti(prev => {
+      if (prev.includes(id)) return prev.filter(x => x !== id)
+      if (prev.length >= maxSelect) return prev
+      return [...prev, id]
+    })
+  }
+
+  return (
+    <Modal
+      open
+      title={title}
+      closeLabel={zh ? '关闭' : 'Close'}
+      className="rf-dialog rf-sp-modal"
+      onClose={onClose}
+      footer={(
+        <div className="rf-sp-footer">
+          <div className="rf-actions">
+            {onCreateNew && (
+              <Button size="sm" variant="outline" icon={<Icon name="plus" size={14} />} onClick={() => { onClose(); onCreateNew() }}>
+                {createNewLabel ?? (zh ? '新建会话' : 'New session')}
+              </Button>
+            )}
+            {!isMulti && props.allowEmpty && (
+              <Button size="sm" variant="ghost" onClick={() => { props.onSelect(''); onClose() }}>
+                {props.emptyLabel ?? (zh ? '暂不选择 / 清空' : 'Clear selection')}
+              </Button>
+            )}
+            {isMulti && draftMulti.length > 0 && (
+              <Button size="sm" variant="ghost" onClick={() => setDraftMulti([])}>
+                {zh ? '清空已选' : 'Clear'}
+              </Button>
+            )}
+          </div>
+          <div className="rf-actions">
+            {isMulti && (
+              <small>{zh ? `已选 ${draftMulti.length} / ${maxSelect}` : `${draftMulti.length} / ${maxSelect} selected`}</small>
+            )}
+            <Button size="sm" onClick={onClose}>{zh ? '取消' : 'Cancel'}</Button>
+            {isMulti && (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => { props.onConfirm(draftMulti); onClose() }}
+              >
+                {zh ? `确认引用 (${draftMulti.length})` : `Confirm (${draftMulti.length})`}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+    >
+      <div className="rf-sp-toolbar">
+        <div ref={searchRef}>
+          <Input
+            type="search"
+            icon={<Icon name="search" size={14} />}
+            aria-label={zh ? '搜索对话' : 'Search sessions'}
+            placeholder={zh ? '搜索标题、工作目录、模型、设备或会话 ID…' : 'Search title, folder, model, device or ID…'}
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+          />
+        </div>
+
+        <div className="rf-sp-filters">
+          {deviceOptions.length > 1 && (
+            <select aria-label={zh ? '按设备筛选' : 'Filter by device'} value={deviceFilter} onChange={e => setDeviceFilter(e.target.value)}>
+              <option value="">{zh ? '全部设备' : 'All devices'}</option>
+              {deviceOptions.map(d => (
+                <option key={d.deviceId} value={d.deviceId}>{d.deviceName}</option>
+              ))}
+            </select>
+          )}
+          {folderOptions.length > 0 && (
+            <select aria-label={zh ? '按目录筛选' : 'Filter by folder'} value={folderFilter} onChange={e => setFolderFilter(e.target.value)}>
+              <option value="">{zh ? '全部目录' : 'All folders'}</option>
+              {folderOptions.map(([cwd, count]) => (
+                <option key={cwd} value={cwd} title={cwd}>{folderBasename(cwd)} ({count})</option>
+              ))}
+            </select>
+          )}
+          <select aria-label={zh ? '排序方式' : 'Sort order'} value={sortBy} onChange={e => setSortBy(e.target.value as SortKey)}>
+            <option value="updatedDesc">{zh ? '最近修改（最新优先）' : 'Recently modified'}</option>
+            <option value="createdDesc">{zh ? '创建时间（最新优先）' : 'Newest created'}</option>
+            <option value="createdAsc">{zh ? '创建时间（最早优先）' : 'Oldest created'}</option>
+            <option value="titleAsc">{zh ? '标题 A → Z' : 'Title A → Z'}</option>
+          </select>
+        </div>
+
+        <div className="rf-sp-pills">
+          <button type="button" className="rf-sp-pill" data-active={runtimeFilter === '' ? 'true' : undefined} onClick={() => setRuntimeFilter('')}>
+            {zh ? '全部平台' : 'All'} ({pool.length})
+          </button>
+          {runtimeOptions.map(({ rt, count }) => (
+            <button
+              key={rt}
+              type="button"
+              className="rf-sp-pill"
+              data-active={runtimeFilter === rt ? 'true' : undefined}
+              onClick={() => setRuntimeFilter(prev => prev === rt ? '' : rt)}
+            >
+              {RUNTIME_LABELS[rt]} ({count})
+            </button>
+          ))}
+          {([
+            ['running', zh ? '运行中' : 'Running'],
+            ['24h', zh ? '近 24h' : '24h'],
+            ['7d', zh ? '近 7 天' : '7d'],
+          ] as Array<[TimeFilter, string]>).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              className="rf-sp-pill"
+              data-active={timeFilter === val ? 'true' : undefined}
+              onClick={() => setTimeFilter(prev => prev === val ? 'all' : val)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="rf-sp-status">
+          <small>{zh ? `共匹配 ${filtered.length} / ${pool.length} 个对话` : `Showing ${filtered.length} / ${pool.length} sessions`}</small>
+          {(query || deviceFilter || runtimeFilter || folderFilter || timeFilter !== 'all') && (
+            <button
+              type="button"
+              className="rf-sp-pill"
+              onClick={() => { setQuery(''); setDeviceFilter(''); setRuntimeFilter(''); setFolderFilter(''); setTimeFilter('all') }}
+            >
+              {zh ? '重置筛选' : 'Reset filters'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="rf-sp-list" role={isMulti ? 'group' : 'listbox'} aria-label={title}>
+        {!filtered.length ? (
+          <div className="rf-dir-empty">{zh ? '没有符合条件的对话' : 'No matching conversations'}</div>
+        ) : filtered.map(s => {
+          const rt = s.runtime ?? 'dsh'
+          const selected = selectedSet.has(s.id)
+          const disabledMulti = isMulti && !selected && draftMulti.length >= maxSelect
+          const bestRecent = s.updatedAt ?? s.createdAt
+          return (
+            <button
+              key={s.id}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              data-selected={selected ? 'true' : undefined}
+              disabled={disabledMulti}
+              className="rf-sp-item"
+              onClick={() => {
+                if (isMulti) toggleMulti(s.id)
+                else { props.onSelect(s.id); onClose() }
+              }}
+            >
+              <span className="rf-sp-check" aria-hidden="true">
+                {selected ? '✓' : <StateDot state={s.running ? 'ongoing' : 'idle'} />}
+              </span>
+              <div className="rf-sp-item-main">
+                <div className="rf-sp-item-head">
+                  <span className="rf-badge" data-rt={rt}>{RUNTIME_LABELS[rt]}</span>
+                  <strong className="rf-sp-title">{sessionTitle(s)}</strong>
+                  {bestRecent ? <time>{relativeTime(bestRecent, lang)}</time> : null}
+                </div>
+                <div className="rf-sp-meta">
+                  {s.deviceName && <span>{s.deviceName}</span>}
+                  {s.model && <span>{s.model}</span>}
+                  {s.cwd && <span title={s.cwd}>📁 {s.cwd}</span>}
+                  <span>#{shortNativeId(s)}</span>
+                </div>
+                <div className="rf-sp-times">
+                  <span>{zh ? `创建：${formatFullTime(s.createdAt, zh)}` : `Created: ${formatFullTime(s.createdAt, zh)}`}</span>
+                  <span>{zh ? `最近修改：${formatFullTime(s.updatedAt, zh)}` : `Updated: ${formatFullTime(s.updatedAt, zh)}`}</span>
+                </div>
+              </div>
+            </button>
+          )
+        })}
+      </div>
+    </Modal>
+  )
+}
+
+export function SessionPickerField({
+  sessions,
+  devices,
+  value,
+  onChange,
+  placeholder,
+  modalTitle,
+  zh,
+  lang,
+  allowEmpty,
+  emptyLabel,
+  excludeIds,
+  disabled,
+  onCreateNew,
+  ariaLabel,
+}: {
+  sessions: NativeSession[]
+  devices?: NativeDeviceInfo[]
+  value: string
+  onChange: (next: string) => void
+  placeholder: string
+  modalTitle: string
+  zh: boolean
+  lang: Lang
+  allowEmpty?: boolean
+  emptyLabel?: string
+  excludeIds?: string[]
+  disabled?: boolean
+  onCreateNew?: () => void
+  ariaLabel?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const selected = useMemo(() => sessions.find(s => s.id === value), [sessions, value])
+  const rt = selected?.runtime ?? 'dsh'
+
+  return (
+    <div className="rf-sp-field-wrap">
+      <button
+        type="button"
+        className="rf-sp-field"
+        aria-label={ariaLabel ?? modalTitle}
+        aria-haspopup="dialog"
+        disabled={disabled}
+        data-has-value={value ? 'true' : undefined}
+        onClick={() => setOpen(true)}
+      >
+        {selected ? (
+          <span className="rf-sp-field-main">
+            <span className="rf-badge" data-rt={rt}>{RUNTIME_LABELS[rt]}</span>
+            <strong>{sessionTitle(selected)}</strong>
+            <small>{[selected.deviceName, selected.cwd ? folderBasename(selected.cwd) : selected.model, relativeTime(selected.updatedAt ?? selected.createdAt, lang)].filter(Boolean).join(' · ')}</small>
+          </span>
+        ) : value ? (
+          <span className="rf-sp-field-main">
+            <strong>{value}</strong>
+          </span>
+        ) : (
+          <span className="rf-sp-field-main"><small>{placeholder}</small></span>
+        )}
+        <Icon name="chevron-down" size={13} />
+      </button>
+      {allowEmpty && value && !disabled && (
+        <button
+          type="button"
+          className="rf-sp-field-clear"
+          aria-label={zh ? '清空所选对话' : 'Clear selected session'}
+          title={zh ? '清空' : 'Clear'}
+          onClick={() => onChange('')}
+        >
+          ×
+        </button>
+      )}
+      <SessionPickerModal
+        mode="single"
+        open={open}
+        onClose={() => setOpen(false)}
+        sessions={sessions}
+        devices={devices}
+        value={value}
+        onSelect={onChange}
+        title={modalTitle}
+        zh={zh}
+        lang={lang}
+        allowEmpty={allowEmpty}
+        emptyLabel={emptyLabel}
+        excludeIds={excludeIds}
+        onCreateNew={onCreateNew}
+      />
+    </div>
+  )
+}

@@ -165,8 +165,13 @@ it('pairs distinct free main sessions, switches to the auditor and back, answers
   index.sessions.push({ ...second, id: 'used' })
   index.bindings.push({ ...config, executor: 'used', auditor: 'other', phase: 'paused', round: 0, log: [] })
   await mount(); await selectSession('Implementation')
-  expect([...host.querySelectorAll<HTMLOptionElement>('.rf-audit option')].map(o => o.value)).toEqual(['', second.id])
-  await fill('.rf-audit select', second.id); await fill('.rf-audit textarea', 'Check tests')
+  const auditorField = host.querySelector<HTMLButtonElement>('.rf-audit button[aria-label="auditor-session"]')!
+  await act(async () => { auditorField.click() })
+  const pickerItems = [...document.querySelectorAll<HTMLButtonElement>('.rf-sp-modal .rf-sp-item')]
+  expect(pickerItems).toHaveLength(1)
+  expect(pickerItems[0]!.textContent).toContain('Reviewer')
+  await act(async () => { pickerItems[0]!.click() })
+  await fill('.rf-audit textarea', 'Check tests')
   await act(async () => host.querySelector<HTMLButtonElement>('[role=switch]')!.click())
   await fill('.rf-audit input[aria-label="max-reworks"]', '3')
   expect(host.querySelector('.rf-audit')?.textContent).toContain('[RH:DELIVER]')
@@ -607,9 +612,12 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('功能测试')
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('性能审计')
   const targetBtn = host.querySelector<HTMLButtonElement>('.rf-compose button[aria-label="target"]')!
+  // Single-track space defaults directly to its executor (never @全空间所有成员 / auditors!)
+  expect(targetBtn.textContent).toContain('执行 Implementation')
   await act(async () => { targetBtn.click() })
   const targetOpts = [...host.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="target"] [role="option"]')].map(o => o.textContent ?? '')
-  expect(targetOpts.some(t => t.includes('@全空间所有成员（共 4 人，含执行与审计）'))).toBe(true)
+  expect(targetOpts[0]).toContain('执行 Implementation')
+  expect(targetOpts.at(-1)).toContain('@全空间所有成员（共 4 人，含执行与审计）')
   expect(targetOpts.some(t => t.includes('@仅全部执行者'))).toBe(true)
   expect(targetOpts.some(t => t.includes('@任务线：ECS 核心'))).toBe(true)
   // Clicking the already-open target button closes the list instead of reopening it
@@ -789,12 +797,14 @@ it('supports renaming sessions via header and context menu, @ conversation refer
   expect(reply().value.trim()).toBe('参考一下')
   await click('排队')
 
-  // 3b. @ 引用 button opens and re-click closes cleanly
+  // 3b. @ 引用 button opens dedicated SessionPickerModal (multi-select with timestamps, search, sort) and closes cleanly
   const mentionBtn = host.querySelector<HTMLButtonElement>('button[aria-label="引用其他对话"]')!
   await act(async () => { mentionBtn.click() })
-  expect(host.querySelector('.rf-mention-popover')).toBeTruthy()
+  expect(document.querySelector('.rf-sp-modal')).toBeTruthy()
+  expect(document.querySelector('.rf-sp-times')?.textContent).toContain('创建：')
+  expect(document.querySelector('.rf-sp-times')?.textContent).toContain('最近修改：')
   await act(async () => { mentionBtn.click() })
-  expect(host.querySelector('.rf-mention-popover')).toBeNull()
+  expect(document.querySelector('.rf-sp-modal')).toBeNull()
 
   // 4. Simulate F5 refresh (unmount + remount without shared memory) -> draft, mode, and @ refs survive
   await act(async () => { root.unmount() })
@@ -814,4 +824,55 @@ it('supports renaming sessions via header and context menu, @ conversation refer
   })
   expect(reply().value).toBe('')
   expect(host.querySelector('.rf-ref-chip')).toBeNull()
+})
+
+it('opens dedicated SessionPickerModal with filtering, sorting by created/updated time, and multi-select confirmation', async () => {
+  const older = {
+    id: 'old-dsh', runtime: 'dsh' as const, deviceId: 'dev1', deviceName: 'RailgunHamster',
+    title: 'Alpha Old', cwd: 'D:\\git\\alpha', running: false,
+    createdAt: Date.parse('2026-12-01T08:00:00Z'), updatedAt: Date.parse('2026-12-02T09:00:00Z'),
+  }
+  const newer = {
+    id: 'new-codex', runtime: 'codex' as const, deviceId: 'dev2', deviceName: 'claw',
+    title: 'Zeta New', cwd: 'C:\\AI\\RHarness', running: false,
+    createdAt: Date.parse('2026-12-20T10:00:00Z'), updatedAt: Date.parse('2026-12-25T12:00:00Z'),
+  }
+  index = {
+    url: 'http://localhost:3080',
+    devices: [
+      { deviceId: 'dev1', deviceName: 'RailgunHamster', online: true, local: true },
+      { deviceId: 'dev2', deviceName: 'claw', online: true, local: false },
+    ],
+    sessions: [first, older, newer],
+    bindings: [],
+  }
+  await mount('zh')
+  await selectSession('Implementation')
+  const mentionBtn = host.querySelector<HTMLButtonElement>('button[aria-label="引用其他对话"]')!
+  await act(async () => { mentionBtn.click() })
+
+  const modal = document.querySelector('.rf-sp-modal')!
+  expect(modal).toBeTruthy()
+  // Sort oldest created first
+  const sortSel = modal.querySelector<HTMLSelectElement>('select[aria-label="排序方式"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sortSel, 'createdAsc')
+    sortSel.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const orderedTitles = [...modal.querySelectorAll('.rf-sp-title')].map(el => el.textContent)
+  expect(orderedTitles[0]).toBe('Alpha Old')
+
+  // Filter by runtime pill (Codex)
+  const codexPill = [...modal.querySelectorAll<HTMLButtonElement>('.rf-sp-pill')].find(b => b.textContent?.includes('Codex'))!
+  await act(async () => { codexPill.click() })
+  expect([...modal.querySelectorAll('.rf-sp-title')].map(el => el.textContent)).toEqual(['Zeta New'])
+  expect(modal.querySelector('.rf-sp-times')?.textContent).toContain('2026/12/20')
+  expect(modal.querySelector('.rf-sp-times')?.textContent).toContain('2026/12/25')
+
+  // Select and confirm multi-select reference chip
+  await act(async () => { modal.querySelector<HTMLButtonElement>('.rf-sp-item')!.click() })
+  const confirmBtn = [...modal.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认引用 (1)'))!
+  await act(async () => { confirmBtn.click() })
+  expect(document.querySelector('.rf-sp-modal')).toBeNull()
+  expect(host.querySelector('.rf-ref-chip')?.textContent).toContain('Zeta New')
 })

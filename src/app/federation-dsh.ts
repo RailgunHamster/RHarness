@@ -2,7 +2,7 @@ import { request } from 'node:http'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { NativeView, NativeModel, NativeCreation, NativeIndex, NativeRuntimeAdapter, RuntimeCapabilities } from './federation-types.ts'
@@ -28,7 +28,47 @@ export class DshConnector implements NativeRuntimeAdapter {
   readonly label = 'DSH'
   readonly capabilities = DSH_CAPABILITIES
   private owner = randomUUID()
+  private tsCache?: { at: number; map: Map<string, { createdAt?: number; updatedAt?: number }> }
   constructor(private file = join(homedir(), '.rharness', 'links', 'dsh-web.json')) {}
+
+  private async scanLocalSessionTimestamps(): Promise<Map<string, { createdAt?: number; updatedAt?: number }>> {
+    if (this.tsCache && Date.now() - this.tsCache.at < 8_000) return this.tsCache.map
+    const map = new Map<string, { createdAt?: number; updatedAt?: number }>()
+    const root = join(homedir(), '.dsh', 'sessions')
+    try {
+      const workspaces = await readdir(root, { withFileTypes: true })
+      await Promise.all(workspaces.map(async ws => {
+        if (!ws.isDirectory()) return
+        const wsDir = join(root, ws.name)
+        let entries
+        try { entries = await readdir(wsDir, { withFileTypes: true }) } catch { return }
+        await Promise.all(entries.map(async entry => {
+          const full = join(wsDir, entry.name)
+          try {
+            const st = await stat(full)
+            let createdAt = Math.round(st.birthtimeMs || st.ctimeMs)
+            let updatedAt = Math.round(st.mtimeMs)
+            if (entry.isDirectory()) {
+              const inner = await readdir(full).catch(() => [] as string[])
+              for (const name of inner) {
+                if (!/jsonl|events|session/i.test(name)) continue
+                const fst = await stat(join(full, name)).catch(() => undefined)
+                if (!fst) continue
+                const fb = Math.round(fst.birthtimeMs || fst.ctimeMs)
+                const fm = Math.round(fst.mtimeMs)
+                if (fb && (!createdAt || fb < createdAt)) createdAt = fb
+                if (fm && fm > updatedAt) updatedAt = fm
+              }
+            }
+            const id = entry.name.replace(/\.(?:jsonl|zstd|json).*$/i, '')
+            if (id) map.set(id, { createdAt: createdAt || undefined, updatedAt: updatedAt || undefined })
+          } catch {}
+        }))
+      }))
+    } catch {}
+    this.tsCache = { at: Date.now(), map }
+    return map
+  }
 
   private missingBridgeMessage(): string {
     const dshDir = join(homedir(), '.dsh')
@@ -73,7 +113,22 @@ export class DshConnector implements NativeRuntimeAdapter {
       return { available: false, detail: err instanceof Error ? err.message : String(err) }
     }
   }
-  index() { return this.call<Omit<NativeIndex,'bindings'>>('index') }
+  async index() {
+    const res = await this.call<Omit<NativeIndex,'bindings'>>('index')
+    const ts = await this.scanLocalSessionTimestamps()
+    return {
+      ...res,
+      sessions: res.sessions.map(s => {
+        const hit = ts.get(s.nativeSessionId ?? s.id)
+        if (!hit) return s
+        return {
+          ...s,
+          ...(s.createdAt ? {} : hit.createdAt ? { createdAt: hit.createdAt } : {}),
+          ...(s.updatedAt ? {} : hit.updatedAt ? { updatedAt: hit.updatedAt } : {}),
+        }
+      }),
+    }
+  }
   location() { return this.call<{url:string}>('location') }
   redeem(code:string) { return this.call<{ok:boolean}>('redeem',{code}) }
   localPairingCode() { return this.call<{code:string}>('code') }

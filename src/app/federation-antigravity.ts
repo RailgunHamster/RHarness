@@ -233,7 +233,7 @@ export async function listDesktopAntigravitySessions(
 ): Promise<NativeSession[]> {
   const roots = findDesktopAntigravityRoots(home)
   if (!roots.length) return []
-  const entries: Array<{ id: string; transcriptPath: string; mtimeMs: number }> = []
+  const entries: Array<{ id: string; transcriptPath: string; createdAtMs: number; mtimeMs: number }> = []
   const seen = new Set<string>()
   for (const root of roots) {
     const brainDir = join(root, 'brain')
@@ -246,7 +246,7 @@ export async function listDesktopAntigravitySessions(
         const st = await stat(transcriptPath)
         if (!st.isFile() || st.size === 0) continue
         seen.add(dir)
-        entries.push({ id: dir, transcriptPath, mtimeMs: st.mtimeMs })
+        entries.push({ id: dir, transcriptPath, createdAtMs: st.birthtimeMs || st.ctimeMs, mtimeMs: st.mtimeMs })
       } catch {}
     }
   }
@@ -263,6 +263,7 @@ export async function listDesktopAntigravitySessions(
         model: meta.model,
         running: false,
         nativeHint: capabilities.send ? 'agy agentview' : 'Antigravity Desktop（只读）',
+        createdAt: Math.round(entry.createdAtMs),
         updatedAt: Math.round(entry.mtimeMs),
         capabilities,
       } satisfies NativeSession
@@ -316,6 +317,20 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       listed = parseAgyConversationsList(stdout)
       if (!listed.length && desktopRoots.length) {
         listed = await listDesktopAntigravitySessions(this.home, ANTIGRAVITY_CAPABILITIES)
+      } else if (listed.length) {
+        listed = await Promise.all(listed.map(async s => {
+          if (s.createdAt && s.updatedAt) return s
+          const tp = findAgyTranscriptPath(s.id, this.home)
+          if (!tp) return s
+          try {
+            const st = await stat(tp)
+            return {
+              ...s,
+              ...(s.createdAt ? {} : { createdAt: Math.round(st.birthtimeMs || st.ctimeMs) }),
+              ...(s.updatedAt ? {} : { updatedAt: Math.round(st.mtimeMs) }),
+            }
+          } catch { return s }
+        }))
       }
       this.cachedIndex = { at: Date.now(), sessions: listed }
     } else {
@@ -334,6 +349,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
         model: d.model,
         running: this.active.has(d.id),
         nativeHint: 'agy agentview',
+        createdAt: d.createdAt,
         updatedAt: d.createdAt,
         capabilities: this.capabilities,
       })

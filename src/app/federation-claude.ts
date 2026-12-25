@@ -88,6 +88,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     model?: string
     permissionMode?: NativeCreation['permissionMode']
     systemPrompt?: string
+    createdAt: number
     messages: NativeMessage[]
   }>()
   private files = new Map<string, string>()
@@ -102,9 +103,9 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     return { available: true, detail: '已检测到本机 Claude Code CLI' }
   }
 
-  private async scanFiles(): Promise<Array<{ id: string; path: string; mtime: number }>> {
+  private async scanFiles(): Promise<Array<{ id: string; path: string; ctime: number; mtime: number }>> {
     const root = join(process.env.CLAUDE_CONFIG_DIR || join(this.home, '.claude'), 'projects')
-    const found: Array<{ id: string; path: string; mtime: number }> = []
+    const found: Array<{ id: string; path: string; ctime: number; mtime: number }> = []
     let projects
     try { projects = await readdir(root, { withFileTypes: true }) } catch { return [] }
     for (const dir of projects) {
@@ -119,7 +120,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
           const st = await stat(full)
           const id = basename(entry.name, '.jsonl')
           this.files.set(id, full)
-          found.push({ id, path: full, mtime: st.mtimeMs })
+          found.push({ id, path: full, ctime: Math.round(st.birthtimeMs || st.ctimeMs), mtime: Math.round(st.mtimeMs) })
         } catch {}
       }
     }
@@ -139,6 +140,8 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
         cwd: d.cwd,
         model: d.model,
         running: this.active.has(d.id),
+        createdAt: d.createdAt,
+        updatedAt: d.messages.at(-1)?.at ?? d.createdAt,
         capabilities: CLAUDE_CAPABILITIES,
       })),
       ...scanned
@@ -149,6 +152,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
           runtime: 'claude' as const,
           title: `Claude · ${item.id.slice(0, 8)}`,
           running: this.active.has(item.id),
+          createdAt: item.ctime,
           updatedAt: item.mtime,
           capabilities: CLAUDE_CAPABILITIES,
         })),
@@ -189,6 +193,8 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       cwd: draft?.cwd,
       model: draft?.model,
       running: !!turn,
+      createdAt: draft?.createdAt,
+      updatedAt: last?.at ?? draft?.createdAt,
       capabilities: CLAUDE_CAPABILITIES,
       messages,
       cursor: last?.seq ?? 0,
@@ -209,6 +215,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       model: options.model,
       permissionMode: options.permissionMode,
       systemPrompt: options.systemPrompt?.trim() || undefined,
+      createdAt: Date.now(),
       messages: [],
     })
     return { id }
@@ -223,7 +230,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
 
     let draft = this.drafts.get(id)
     if (!draft) {
-      draft = { id, title: `Claude · ${id.slice(0, 8)}`, messages: [] }
+      draft = { id, title: `Claude · ${id.slice(0, 8)}`, createdAt: Date.now(), messages: [] }
       this.drafts.set(id, draft)
     }
     const turnNo = (draft.messages.at(-1)?.turn ?? 0) + 1
