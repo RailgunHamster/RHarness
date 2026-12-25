@@ -297,17 +297,15 @@ function writePersistedNav(nav: PersistedFederationNav): void {
 }
 
 // Each endpoint returns a complete snapshot. Never append a partial reply or let a slow
-// response replace another session. Uses SSE live push when EventSource is available, with
-// seamless automatic fallback to HTTP polling.
+// response replace another session. Uses authenticated fetch SSE push in browsers (preserving
+// x-orchestrator-request same-origin enforcement), with instant fallback to HTTP polling.
 function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, refresh = 0, paused = false) {
   const [result, setResult] = useState<{ path: string; data?: T; error?: string; epoch?: number }>({ path })
   useEffect(() => {
     if (!path || paused) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
-    let es: EventSource | undefined
     let consecutiveErrors = 0
-    let fallbackPolling = false
 
     async function load() {
       let delay = path === 'index' ? 6000 : 2000
@@ -337,57 +335,79 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
       if (!controller.signal.aborted && !path.startsWith('models')) timer = setTimeout(load, delay)
     }
 
-    const canStream = typeof EventSource !== 'undefined' && (path === 'index' || path.startsWith('view?id='))
-    if (canStream) {
+    async function streamLoop() {
       const streamUrl = path === 'index'
         ? `/orchestrator/standalone/${api}stream`
         : `/orchestrator/standalone/${api}stream?${path.slice('view?'.length)}`
-      const eventName = path === 'index' ? 'index' : 'view'
+      const expectedEvent = path === 'index' ? 'index' : 'view'
       try {
-        es = new EventSource(streamUrl)
-        es.addEventListener(eventName, ev => {
-          if (controller.signal.aborted) return
-          try {
-            const data = JSON.parse((ev as MessageEvent).data) as T
-            if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}`) return
-            consecutiveErrors = 0
-            setResult({ path, data, epoch: refresh })
-          } catch {}
+        const res = await fetch(streamUrl, {
+          headers: { 'x-orchestrator-request': '1', accept: 'text/event-stream' },
+          signal: controller.signal,
         })
-        es.addEventListener('err', ev => {
-          if (controller.signal.aborted) return
-          try {
-            const payload = JSON.parse((ev as MessageEvent).data) as { error?: string }
-            const msg = payload.error || 'Stream error'
-            consecutiveErrors++
-            setResult(old => {
-              const hasWarm = old.path === path && old.data !== undefined
-              if (hasWarm && consecutiveErrors < 2 && /timeout|aborted/i.test(msg)) return old
-              return { path, error: msg, data: hasWarm ? old.data : undefined }
-            })
-          } catch {}
-        })
-        es.onerror = () => {
-          if (controller.signal.aborted || fallbackPolling) return
-          consecutiveErrors++
-          if (consecutiveErrors >= 2) {
-            fallbackPolling = true
-            es?.close()
-            es = undefined
-            void load()
+        if (!res.ok || !res.body) {
+          // Immediately fall back to HTTP polling if SSE is unavailable or rejected
+          if (!controller.signal.aborted) void load()
+          return
+        }
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let receivedAny = false
+        while (!controller.signal.aborted) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          let sep: number
+          while ((sep = buffer.indexOf('\n\n')) >= 0) {
+            const block = buffer.slice(0, sep)
+            buffer = buffer.slice(sep + 2)
+            if (!block.trim() || block.startsWith(':')) continue
+            let evName = 'message'
+            const dataLines: string[] = []
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith('event:')) evName = line.slice(6).trim()
+              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+            }
+            if (!dataLines.length) continue
+            const rawData = dataLines.join('\n')
+            if (evName === expectedEvent) {
+              try {
+                const data = JSON.parse(rawData) as T
+                if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}`) continue
+                receivedAny = true
+                consecutiveErrors = 0
+                setResult({ path, data, epoch: refresh })
+              } catch {}
+            } else if (evName === 'err') {
+              try {
+                const payload = JSON.parse(rawData) as { error?: string }
+                const msg = payload.error || 'Stream error'
+                consecutiveErrors++
+                setResult(old => {
+                  const hasWarm = old.path === path && old.data !== undefined
+                  if (hasWarm && consecutiveErrors < 2 && /timeout|aborted/i.test(msg)) return old
+                  return { path, error: msg, data: hasWarm ? old.data : undefined }
+                })
+              } catch {}
+            }
           }
         }
+        if (!controller.signal.aborted) {
+          timer = setTimeout(() => { void (receivedAny ? streamLoop() : load()) }, receivedAny ? 1200 : 500)
+        }
       } catch {
-        void load()
+        if (!controller.signal.aborted) void load()
       }
-    } else {
-      void load()
     }
+
+    const canStream = typeof EventSource !== 'undefined' && typeof ReadableStream !== 'undefined' && (path === 'index' || path.startsWith('view?id='))
+    if (canStream) void streamLoop()
+    else void load()
 
     return () => {
       controller.abort()
       clearTimeout(timer)
-      es?.close()
     }
   }, [path, refresh, paused])
   return result.path === path ? { ...result, stale: paused || result.epoch !== refresh } : { path, stale: true }
