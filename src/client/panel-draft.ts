@@ -311,6 +311,66 @@ export function useTextDraft(key: string, initial = ''): [string, (next: string)
   return [value, set]
 }
 
+// ============================================================================
+// Generic persisted UI state (selected options, drafts, filters — refresh-safe)
+// ============================================================================
+
+const UI_STATE_PREFIX = 'dsh-ui-state-v1'
+
+function uiStateStorageKey(key: string): string {
+  return `${UI_STATE_PREFIX}:${encodeURIComponent(pathname())}:${encodeURIComponent(key)}`
+}
+
+export function readPersistedState<T>(key: string): T | undefined {
+  const storage = getStorage()
+  if (!storage) return undefined
+  try {
+    const raw = storage.getItem(uiStateStorageKey(key))
+    if (raw === null) return undefined
+    return JSON.parse(raw) as T
+  } catch { return undefined }
+}
+
+export function writePersistedState<T>(key: string, value: T | undefined): void {
+  const storage = getStorage()
+  if (!storage) return
+  try {
+    if (value === undefined) storage.removeItem(uiStateStorageKey(key))
+    else storage.setItem(uiStateStorageKey(key), JSON.stringify(value))
+  } catch { /* storage full/blocked */ }
+}
+
+/**
+ * `useState` replacement backed by localStorage (per pathname + key).
+ * Reloads when `key` changes so per-session/per-space selections stay isolated.
+ */
+export function usePersistedState<T>(
+  key: string,
+  initial: T | (() => T),
+): [T, (next: T | ((prev: T) => T)) => void] {
+  const resolveInitial = () => (typeof initial === 'function' ? (initial as () => T)() : initial)
+  const [value, setValue] = useState<T>(() => {
+    const saved = readPersistedState<T>(key)
+    return saved !== undefined ? saved : resolveInitial()
+  })
+  const keyRef = useRef(key)
+  useEffect(() => {
+    if (keyRef.current !== key) {
+      keyRef.current = key
+      const saved = readPersistedState<T>(key)
+      setValue(saved !== undefined ? saved : resolveInitial())
+    }
+  }, [key])
+  const set = (next: T | ((prev: T) => T)) => {
+    setValue(prev => {
+      const resolved = typeof next === 'function' ? (next as (prev: T) => T)(prev) : next
+      writePersistedState(keyRef.current, resolved)
+      return resolved
+    })
+  }
+  return [value, set]
+}
+
 type DraftableElement = HTMLInputElement | HTMLTextAreaElement
 
 const DRAFTABLE_SELECTOR = [
@@ -318,7 +378,7 @@ const DRAFTABLE_SELECTOR = [
   'input:not([type="password"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="range"]):not([type="color"])',
 ].join(',')
 
-function draftElementKey(el: DraftableElement): string | undefined {
+function draftElementKey(el: Element): string | undefined {
   const testid = el.getAttribute('data-testid')
   if (testid) return `testid:${testid}`
   const name = el.getAttribute('name')
@@ -334,22 +394,33 @@ function setElementValue(el: DraftableElement, value: string): void {
   el.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
+function setSelectValue(el: HTMLSelectElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set
+  if (setter) setter.call(el, value)
+  else el.value = value
+  el.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
 /**
  * Global safety net mounted once at the app root: every text input / textarea carrying a
  * `data-testid` (or `name`) gets its content auto-saved to localStorage on each keystroke
- * and refilled after a refresh. Safety rules:
+ * and refilled after a refresh. Also persists `<select>` choices carrying `data-testid`
+ * or `name`. Safety rules:
  * - never touches password/file/checkbox/radio inputs, nor fields inside `[data-draft-managed]`
  *   subtrees (explicit `useTextDraft` / panel-draft owners);
- * - only refills fields that are currently EMPTY, so server-loaded values are never clobbered;
- * - a field that becomes empty without typing (programmatic clear after a successful submit)
+ * - only refills text fields that are currently EMPTY, so server-loaded values are never clobbered;
+ * - a text field that becomes empty without typing (programmatic clear after a successful submit)
  *   has its saved draft removed by the periodic sync, so sent text never resurrects.
  */
 export function useGlobalInputDrafts(): void {
   useEffect(() => {
     if (typeof document === 'undefined') return
     const tracked = new Set<DraftableElement>()
+    const trackedSelects = new Set<HTMLSelectElement>()
     const isDraftable = (el: Element): el is DraftableElement =>
       el.matches(DRAFTABLE_SELECTOR) && !el.closest('[data-draft-managed]') && !el.hasAttribute('data-no-draft')
+    const isPersistableSelect = (el: Element): el is HTMLSelectElement =>
+      el instanceof HTMLSelectElement && !el.closest('[data-draft-managed]') && !el.hasAttribute('data-no-draft')
     const restore = (el: DraftableElement) => {
       if (tracked.has(el)) return
       tracked.add(el)
@@ -358,8 +429,20 @@ export function useGlobalInputDrafts(): void {
       const saved = readTextDraft(`global:${key}`)
       if (saved) setElementValue(el, saved)
     }
+    const restoreSelect = (el: HTMLSelectElement) => {
+      if (trackedSelects.has(el)) return
+      trackedSelects.add(el)
+      const key = draftElementKey(el)
+      if (!key) return
+      const saved = readPersistedState<string>(`global-select:${key}`)
+      if (saved === undefined || saved === el.value) return
+      if ([...el.options].some(opt => opt.value === saved)) {
+        setSelectValue(el, saved)
+      }
+    }
     const scan = (root: ParentNode) => {
       root.querySelectorAll(DRAFTABLE_SELECTOR).forEach(el => { if (isDraftable(el)) restore(el) })
+      root.querySelectorAll('select').forEach(el => { if (isPersistableSelect(el)) restoreSelect(el) })
     }
     const onInput = (event: Event) => {
       const target = event.target
@@ -369,13 +452,23 @@ export function useGlobalInputDrafts(): void {
       const key = draftElementKey(target)
       if (key) writeTextDraft(`global:${key}`, target.value)
     }
+    const onChange = (event: Event) => {
+      const target = event.target
+      if (!(target instanceof HTMLSelectElement)) return
+      if (!isPersistableSelect(target)) return
+      trackedSelects.add(target)
+      const key = draftElementKey(target)
+      if (key) writePersistedState(`global-select:${key}`, target.value)
+    }
     document.addEventListener('input', onInput, true)
+    document.addEventListener('change', onChange, true)
     scan(document)
     const observer = new MutationObserver(records => {
       for (const record of records) {
         record.addedNodes.forEach(node => {
           if (node instanceof Element) {
             if (isDraftable(node)) restore(node)
+            if (isPersistableSelect(node)) restoreSelect(node)
             scan(node)
           }
         })
@@ -390,9 +483,13 @@ export function useGlobalInputDrafts(): void {
           if (key && readTextDraft(`global:${key}`)) writeTextDraft(`global:${key}`, '')
         }
       }
+      for (const el of [...trackedSelects]) {
+        if (!el.isConnected) trackedSelects.delete(el)
+      }
     }, 1500)
     return () => {
       document.removeEventListener('input', onInput, true)
+      document.removeEventListener('change', onChange, true)
       observer.disconnect()
       clearInterval(sync)
     }

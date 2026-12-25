@@ -169,11 +169,18 @@ export function CustomVideoPlayer({
 
   useEffect(() => {
     if (!speedOpen) return
-    const dismiss = (e: MouseEvent) => {
+    const dismiss = (e: globalThis.PointerEvent) => {
       if (!speedWrapRef.current?.contains(e.target as Node)) setSpeedOpen(false)
     }
-    window.addEventListener('mousedown', dismiss)
-    return () => window.removeEventListener('mousedown', dismiss)
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setSpeedOpen(false)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [speedOpen])
 
   const updatePrefs = (patch: Partial<VideoPlayerPrefs>) => {

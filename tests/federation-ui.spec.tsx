@@ -227,10 +227,20 @@ it('deduplicates repeated session IDs so switching filters clears all non-matchi
   }
   await mount()
   expect(host.querySelectorAll('.rf-session')).toHaveLength(2)
-  await fill('select[aria-label=runtime]', 'dsh')
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="runtime"]')!.click() })
+  await act(async () => {
+    const opt = [...host.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="runtime"] [role="option"]')]
+      .find(o => o.textContent?.includes('DSH'))!
+    opt.click()
+  })
   expect(host.querySelectorAll('.rf-session')).toHaveLength(1)
   expect(host.querySelector('.rf-list')?.textContent).not.toContain('RHarness')
-  await fill('select[aria-label=device]', 'dev1')
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="device"]')!.click() })
+  await act(async () => {
+    const opt = [...host.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="device"] [role="option"]')]
+      .find(o => o.textContent?.includes('RailgunHamster'))!
+    opt.click()
+  })
   expect(host.querySelectorAll('.rf-session')).toHaveLength(0)
   expect(host.querySelector('.rf-list')?.textContent).toContain('没有匹配的会话')
 })
@@ -596,8 +606,15 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('1 对 2')
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('功能测试')
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('性能审计')
-  expect([...host.querySelectorAll<HTMLOptionElement>('.rf-compose select[aria-label=target] option')].map(o => o.value))
-    .toContain('track:tr-ecs')
+  const targetBtn = host.querySelector<HTMLButtonElement>('.rf-compose button[aria-label="target"]')!
+  await act(async () => { targetBtn.click() })
+  const targetOpts = [...host.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="target"] [role="option"]')].map(o => o.textContent ?? '')
+  expect(targetOpts.some(t => t.includes('@全空间所有成员（共 4 人，含执行与审计）'))).toBe(true)
+  expect(targetOpts.some(t => t.includes('@仅全部执行者'))).toBe(true)
+  expect(targetOpts.some(t => t.includes('@任务线：ECS 核心'))).toBe(true)
+  // Clicking the already-open target button closes the list instead of reopening it
+  await act(async () => { targetBtn.click() })
+  expect(host.querySelector('[role="listbox"][aria-label="target"]')).toBeNull()
   expect([...host.querySelectorAll<HTMLButtonElement>('.rf-track-card button')].some(b => b.textContent?.includes('合入并发布'))).toBe(true)
 })
 
@@ -722,4 +739,79 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   expect(trackItems).toContain('暂停任务线')
   expect(trackItems).toContain('编辑任务线')
   expect(trackItems).toContain('移出任务线')
+  // Re-clicking an open ActionMenu button closes it cleanly
+  await act(async () => { trackMenuBtn.click() })
+  expect(host.querySelector('.rf-menu-popover')).toBeNull()
+})
+
+it('supports renaming sessions via header and context menu, @ conversation references, open-list toggle closing, and refresh persistence', async () => {
+  await act(async () => {
+    root.render(<>
+      <FederationView lang="zh" />
+      <GlobalContextMenu lang="zh" />
+    </>)
+  })
+  await selectSession('Implementation')
+
+  // 1. Rename via Chat header edit button
+  const renameBtn = host.querySelector<HTMLButtonElement>('button[aria-label="重命名对话"]')!
+  await act(async () => { renameBtn.click() })
+  await fill('input[aria-label="新对话名称"]', '重构实现会话')
+  await click('保存名称')
+  expect(bodies('rename')).toEqual([{ id: first.id, title: '重构实现会话' }])
+
+  // 1b. Rename via right-click context menu on session row
+  const row = [...host.querySelectorAll<HTMLButtonElement>('.rf-session')].find(el => el.textContent?.includes('Reviewer'))!
+  await act(async () => {
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 80 }))
+  })
+  const ctxRename = [...document.querySelectorAll<HTMLButtonElement>('.dt-ctx-item')].find(b => b.textContent?.includes('重命名对话'))!
+  expect(ctxRename).toBeTruthy()
+  await act(async () => { ctxRename.click() })
+  expect(document.querySelector<HTMLInputElement>('input[aria-label="新对话名称"]')?.value).toBe('Reviewer')
+  await click('取消')
+
+  // 2. Search toggle closes even when query text is non-empty
+  const searchToggle = host.querySelector<HTMLButtonElement>('button[aria-label="搜索对话内容"]')!
+  await act(async () => { searchToggle.click() })
+  await fill('input[aria-label="搜索对话内容"]', 'Message')
+  expect(host.querySelector('.rf-history-search-bar')).toBeTruthy()
+  await act(async () => { searchToggle.click() })
+  expect(host.querySelector('.rf-history-search-bar')).toBeNull()
+
+  // 3. Inline @ mention attaches reference chip, strips @query, and persists draft + mode + refs across reload
+  await fill('.rf-compose textarea', '参考一下 @rev')
+  expect(host.querySelector('.rf-mention-popover')).toBeTruthy()
+  const refOpt = [...host.querySelectorAll<HTMLButtonElement>('.rf-mention-item')].find(b => b.textContent?.includes('Reviewer'))!
+  await act(async () => { refOpt.click() })
+  expect(host.querySelector('.rf-mention-popover')).toBeNull()
+  expect(host.querySelector('.rf-ref-chip')?.textContent).toContain('Reviewer')
+  expect(reply().value.trim()).toBe('参考一下')
+  await click('排队')
+
+  // 3b. @ 引用 button opens and re-click closes cleanly
+  const mentionBtn = host.querySelector<HTMLButtonElement>('button[aria-label="引用其他对话"]')!
+  await act(async () => { mentionBtn.click() })
+  expect(host.querySelector('.rf-mention-popover')).toBeTruthy()
+  await act(async () => { mentionBtn.click() })
+  expect(host.querySelector('.rf-mention-popover')).toBeNull()
+
+  // 4. Simulate F5 refresh (unmount + remount without shared memory) -> draft, mode, and @ refs survive
+  await act(async () => { root.unmount() })
+  root = createRoot(host)
+  await mount('zh')
+  expect(reply().value.trim()).toBe('参考一下')
+  expect(host.querySelector('.rf-ref-chip')?.textContent).toContain('Reviewer')
+  expect(button('排队').getAttribute('aria-selected')).toBe('true')
+
+  // Send includes references and clears draft + chips
+  await click('发送')
+  expect(bodies('send')[0]).toMatchObject({
+    id: first.id,
+    text: '参考一下',
+    mode: 'queue',
+    references: [second.id],
+  })
+  expect(reply().value).toBe('')
+  expect(host.querySelector('.rf-ref-chip')).toBeNull()
 })

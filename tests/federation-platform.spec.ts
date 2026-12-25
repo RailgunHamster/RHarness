@@ -648,3 +648,120 @@ it('discovers Antigravity Desktop conversations, decodes pbtxt UTF-8 octal title
   ])
   await expect(connector.send(convId, 'hi', 'req-1')).rejects.toThrow('只读')
 })
+
+it('supports persistent session renaming (with peer sync + clear to native) and @ conversation references on send/relay', async () => {
+  const dirA = makeDir()
+  const dirB = makeDir()
+  const sent: Array<{ id: string; text: string }> = []
+  const renamed: Array<{ id: string; title: string }> = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [
+        { id: 'exec-1', title: 'Native Exec', running: false, cwd: '/work/exec' },
+        { id: 'audit-1', title: 'Native Audit', running: false, cwd: '/work/audit' },
+        { id: 'ref-1', title: 'Architecture Notes', running: false, cwd: '/work/arch' },
+      ],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({
+      id,
+      title: id === 'ref-1' ? 'Architecture Notes' : id,
+      running: false,
+      cursor: 2,
+      live: '',
+      pending: [],
+      cwd: id === 'ref-1' ? '/work/arch' : '/work/exec',
+      messages: id === 'ref-1'
+        ? [
+            { seq: 1, role: 'user', text: 'ECS 架构要怎么拆分？', at: 1000, turn: 1 },
+            { seq: 2, role: 'assistant', text: '建议将存储和系统调度解耦。', at: 2000, turn: 1 },
+          ]
+        : [],
+    }),
+    create: async () => ({ id: 'new' }),
+    send: async (id, text) => { sent.push({ id, text }) },
+    cancel: async () => {},
+    rename: async (id, title) => { renamed.push({ id, title }) },
+    watch: async () => {},
+  }
+  const registryA = new LocalRuntimeRegistry(dirA, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fedA = new Federation({ stateDir: dirA, registry: registryA })
+  const spacesB = new FederationSpaces(dirB)
+  try {
+    await fedA.call('GET', 'index', {})
+
+    // Rename overrides title in both index and view, and calls native rename best-effort
+    const resRename = await fedA.call('POST', 'rename', { id: 'local:dsh:ref-1', title: 'ECS 架构讨论' }) as { ok: boolean; title: string }
+    expect(resRename).toMatchObject({ ok: true, title: 'ECS 架构讨论' })
+    expect(renamed).toEqual([{ id: 'ref-1', title: 'ECS 架构讨论' }])
+    const idx1 = await fedA.call('GET', 'index', {}) as { sessions: Array<{ id: string; title: string }> }
+    expect(idx1.sessions.find(s => s.id === 'local:dsh:ref-1')?.title).toBe('ECS 架构讨论')
+    const view1 = await fedA.call('GET', 'view', { id: 'local:dsh:ref-1' }) as { title: string }
+    expect(view1.title).toBe('ECS 架构讨论')
+
+    // Sync title override to peer B
+    spacesB.mergeSnapshot(fedA.spaces.exportSnapshot())
+    expect(spacesB.getSessionTitle('local:dsh:ref-1')?.title).toBe('ECS 架构讨论')
+
+    // Send with @ reference injects bounded context block
+    await fedA.call('POST', 'send', {
+      id: 'local:dsh:exec-1',
+      text: '按这份讨论实现',
+      mode: 'queue',
+      requestId: '11111111-1111-4111-8111-111111111111',
+      references: ['local:dsh:ref-1'],
+    })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.text).toContain('按这份讨论实现')
+    expect(sent[0]!.text).toContain('[参考对话上下文')
+    expect(sent[0]!.text).toContain('ECS 架构讨论')
+    expect(sent[0]!.text).toContain('建议将存储和系统调度解耦。')
+
+    // Create space with executor + auditor + shared coordinator and test relay targets
+    const created = await fedA.call('POST', 'space-create', {
+      name: 'Relay Test',
+      goal: 'Check recipients',
+      participants: [{ sessionRef: 'local:dsh:ref-1', role: 'coordinator', name: 'Coord' }],
+      tracks: [{
+        name: 'T1',
+        executor: { sessionRef: 'local:dsh:exec-1', name: 'Exec' },
+        auditors: [{ sessionRef: 'local:dsh:audit-1', name: 'Audit' }],
+      }],
+    }) as { space: { id: string } }
+
+    sent.length = 0
+    await fedA.call('POST', 'space-action', { spaceId: created.space.id, action: 'relay', target: 'all', text: '广播' })
+    expect(sent.map(s => s.id).sort()).toEqual(['audit-1', 'exec-1', 'ref-1'])
+
+    sent.length = 0
+    await fedA.call('POST', 'space-action', {
+      spaceId: created.space.id,
+      action: 'relay',
+      target: 'executor',
+      text: '只给执行者',
+      references: ['local:dsh:ref-1'],
+    })
+    expect(sent.map(s => s.id)).toEqual(['exec-1'])
+    expect(sent[0]!.text).toContain('ECS 架构讨论')
+
+    // Clear title override restores native title and propagates tombstone
+    await new Promise(r => setTimeout(r, 5))
+    await fedA.call('POST', 'rename', { id: 'local:dsh:ref-1', title: '' })
+    const idx2 = await fedA.call('GET', 'index', {}) as { sessions: Array<{ id: string; title: string }> }
+    expect(idx2.sessions.find(s => s.id === 'local:dsh:ref-1')?.title).toBe('Architecture Notes')
+    spacesB.mergeSnapshot(fedA.spaces.exportSnapshot())
+    expect(spacesB.getSessionTitle('local:dsh:ref-1')).toBeUndefined()
+  } finally {
+    spacesB.close()
+    await fedA.close()
+  }
+})

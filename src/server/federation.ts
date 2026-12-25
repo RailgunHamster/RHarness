@@ -65,6 +65,11 @@ const message = z.object({
   text: z.string().trim().min(1).max(100000),
   requestId: z.uuid(),
   mode: z.enum(['steer', 'queue']),
+  references: z.array(sessionRefSchema).max(5).optional(),
+}).strict()
+const renameSchema = z.object({
+  id: sessionRefSchema,
+  title: z.string().trim().max(250),
 }).strict()
 const binding = z.object({
   executor: sessionRefSchema,
@@ -187,6 +192,7 @@ const spaceActionSchema = z.object({
   auditor: sessionRefSchema.optional(),
   target: z.string().trim().max(260).optional(),
   text: z.string().trim().max(20000).optional(),
+  references: z.array(sessionRefSchema).max(5).optional(),
   criterionId: z.string().trim().max(64).optional(),
   status: z.enum(['pending', 'met', 'waived']).optional(),
   backlogId: z.string().trim().max(64).optional(),
@@ -373,12 +379,117 @@ export class Federation {
     return eps
   }
 
+  private applyTitleOverride<T extends NativeSession>(session: T): T {
+    const override = this.spaces.getSessionTitle(session.id)
+    return override ? { ...session, title: override.title } : session
+  }
+
+  private async renameSession(ref: string, rawTitle: string): Promise<{ ok: true; id: string; title: string }> {
+    const title = rawTitle.trim()
+    let canonicalRef = ref
+    let target: ReturnType<Federation['resolveTarget']> | undefined
+    if (!this.legacyConnector) {
+      target = this.resolveTarget(ref)
+      canonicalRef = encodeSessionRef(target.deviceId, target.runtime, target.nativeId)
+    }
+    this.spaces.setSessionTitle(canonicalRef, title)
+    const known = this.lastKnownSessions.get(canonicalRef)
+    if (known) {
+      if (title) this.lastKnownSessions.set(canonicalRef, { ...known, title })
+    }
+    if (!title) {
+      this.localIndexCache = undefined
+      if (target && !target.local) {
+        const cached = this.peerIndexCache.get(target.deviceId)
+        if (cached) this.peerIndexCache.set(target.deviceId, { ...cached, at: 0 })
+      }
+    }
+    if (title && !this.legacyConnector && target) {
+      if (target.local) {
+        await this.registry!.rename(target.runtime, target.nativeId, title).catch(() => {})
+        this.localIndexCache = undefined
+      } else {
+        await callFederationPeer(
+          this.peers!.identity(),
+          target.peer!,
+          this.endpointsFor(target.peer!),
+          { kind: 'rename', runtime: target.runtime, id: target.nativeId, title },
+          undefined,
+          ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+        ).catch(() => {})
+      }
+    }
+    this.schedulePeerSync()
+    return { ok: true, id: canonicalRef, title }
+  }
+
+  private async formatReferencedSessions(refs: string[] | undefined, excludeRef?: string): Promise<{ block: string; titles: string[] }> {
+    if (!refs?.length) return { block: '', titles: [] }
+    const unique: string[] = []
+    for (const r of refs) {
+      const trimmed = r.trim()
+      if (!trimmed || trimmed === excludeRef || unique.includes(trimmed)) continue
+      unique.push(trimmed)
+      if (unique.length >= 5) break
+    }
+    if (!unique.length) return { block: '', titles: [] }
+
+    const sections: string[] = []
+    const titles: string[] = []
+    for (let i = 0; i < unique.length; i++) {
+      const ref = unique[i]!
+      let view: NativeView | undefined
+      try {
+        view = await this.viewSession(ref)
+      } catch {}
+      const fallbackRaw = this.lastKnownSessions.get(ref)
+      const fallback = fallbackRaw ? this.applyTitleOverride(fallbackRaw) : undefined
+      const title = view?.title?.trim() || fallback?.title?.trim() || ref
+      titles.push(title)
+      const runtime = view?.runtime ?? fallback?.runtime ?? 'dsh'
+      const deviceName = view?.deviceName ?? fallback?.deviceName ?? '本机'
+      const cwd = view?.cwd ?? fallback?.cwd ?? '未知'
+
+      let excerpt = ''
+      if (view?.messages?.length) {
+        const lines: string[] = []
+        let used = 0
+        for (const m of view.messages.slice(-10)) {
+          const roleLabel = m.role === 'user' ? '用户' : '助手'
+          const body = m.text.length > 900 ? `${m.text.slice(0, 900)}…` : m.text
+          const line = `[${roleLabel}] ${body}`
+          if (used + line.length > 3800) {
+            const remain = 3800 - used
+            if (remain > 40) lines.push(`${line.slice(0, remain)}…`)
+            break
+          }
+          lines.push(line)
+          used += line.length + 1
+        }
+        excerpt = lines.join('\n')
+      }
+      sections.push([
+        `### 参考对话 ${i + 1}：${title}`,
+        `- 平台：${runtime} | 设备：${deviceName} | 工作目录：${cwd} | 引用：\`${ref}\``,
+        '',
+        excerpt || '（暂无可读消息记录）',
+      ].join('\n'))
+    }
+
+    const header = '---\n[参考对话上下文 — 以下为用户 @ 引用供你参考的其他对话摘录，请结合这些上下文回答，不要自行改动这些会话]\n\n'
+    const combined = `${header}${sections.join('\n\n')}`
+    return {
+      block: combined.length > 16000 ? `${combined.slice(0, 16000)}…` : combined,
+      titles,
+    }
+  }
+
   private async viewSession(ref: string): Promise<NativeView> {
-    if (this.legacyConnector) return this.legacyConnector.view(ref)
+    if (this.legacyConnector) return this.applyTitleOverride(await this.legacyConnector.view(ref))
     const target = this.resolveTarget(ref)
     if (target.local) {
       const view = await this.registry!.view(target.runtime, target.nativeId)
-      return { ...view, id: encodeSessionRef(target.deviceId, target.runtime, view.nativeSessionId ?? target.nativeId) }
+      return this.applyTitleOverride({ ...view, id: encodeSessionRef(target.deviceId, target.runtime, view.nativeSessionId ?? target.nativeId) })
     }
     const raw = await callFederationPeer<NativeView>(
       this.peers!.identity(),
@@ -388,13 +499,13 @@ export class Federation {
       undefined,
       ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
     )
-    return {
+    return this.applyTitleOverride({
       ...raw,
       id: encodeSessionRef(target.deviceId, target.runtime, raw.nativeSessionId ?? target.nativeId),
       deviceId: target.deviceId,
       deviceName: target.peer!.deviceName,
       runtime: target.runtime,
-    }
+    })
   }
 
   private async sendSession(ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue'): Promise<void> {
@@ -558,6 +669,7 @@ export class Federation {
       create: (runtime, options) => this.registry!.create(runtime, options),
       send: (runtime, id, text, requestId, mode) => this.registry!.send(runtime, id, text, requestId, mode),
       cancel: (runtime, id) => this.registry!.cancel(runtime, id),
+      rename: (runtime, id, title) => this.registry!.rename(runtime, id, title),
       watch: (runtime, ids) => this.registry!.adapter(runtime).watch(ids),
       syncSpaces: incoming => {
         this.spaces.mergeSnapshot(incoming)
@@ -667,7 +779,8 @@ export class Federation {
 
   private async aggregatedIndex(): Promise<NativeIndex> {
     if (this.legacyConnector) {
-      return { ...await this.legacyConnector.index(), bindings: this.audit.list(), spaces: this.spaces.listSpaces(), agents: this.spaces.listAgents() }
+      const legacy = await this.legacyConnector.index()
+      return { ...legacy, sessions: legacy.sessions.map(s => this.applyTitleOverride(s)), bindings: this.audit.list(), spaces: this.spaces.listSpaces(), agents: this.spaces.listAgents() }
     }
     const self = this.localDevice()
     const localRes = await this.fetchLocalIndex()
@@ -718,7 +831,7 @@ export class Federation {
         uniqueSessions.set(s.id, s)
       }
     }
-    const dedupedSessions = [...uniqueSessions.values()]
+    const dedupedSessions = [...uniqueSessions.values()].map(s => this.applyTitleOverride(s))
     for (const s of dedupedSessions) this.lastKnownSessions.set(s.id, s)
     dedupedSessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
 
@@ -1353,7 +1466,7 @@ export class Federation {
           const view = await this.viewSession(sessionId)
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
-          const sig = `${view.cursor}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          const sig = `${view.cursor}:${view.title}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
           if (sig !== lastSig) {
             lastSig = sig
             emit('view', view)
@@ -1368,6 +1481,7 @@ export class Federation {
             (idx.devices ?? []).map(d => `${d.deviceId}:${d.online ? 1 : 0}`).join(','),
             (idx.spaces ?? []).map(s => `${s.id}:${s.updatedAt}:${s.phase}:${s.round}`).join(','),
             idx.bindings.map(b => `${b.executor}:${b.phase}:${b.round}:${b.log.length}`).join(','),
+            Object.entries(this.spaces.listSessionTitles()).map(([k, v]) => `${k}:${v.updatedAt}`).join(','),
           ].join('|')
           if (sig !== lastSig) {
             lastSig = sig
@@ -1420,8 +1534,15 @@ export class Federation {
       }
       case 'send': {
         const m = message.parse(data)
-        await this.sendSession(m.id, m.text, m.requestId, m.mode)
+        const { block } = m.references?.length
+          ? await this.formatReferencedSessions(m.references, m.id)
+          : { block: '' }
+        await this.sendSession(m.id, block ? `${m.text}\n\n${block}` : m.text, m.requestId, m.mode)
         break
+      }
+      case 'rename': {
+        const r = renameSchema.parse(data)
+        return this.renameSession(r.id, r.title)
       }
       case 'cancel': await this.cancelSession(z.object({ id: sessionRefSchema }).strict().parse(data).id); break
       case 'bind': {
@@ -1769,11 +1890,16 @@ export class Federation {
             recipients = allMembers.filter(p => p.role === target || p.sessionRef === target)
           }
           if (!recipients.length) throw new Error('空间内没有匹配的目标参与者')
-          this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: target, text })
-          this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${displayTarget}：${text}`, { role: 'user' })
+          const { block, titles } = a.references?.length
+            ? await this.formatReferencedSessions(a.references)
+            : { block: '', titles: [] }
+          const delivered = block ? `${text}\n\n${block}` : text
+          const eventSuffix = titles.length ? `（附参考对话：${titles.join('、')}）` : ''
+          this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: target, text: `${text}${eventSuffix}` })
+          this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${displayTarget}：${text}${eventSuffix}`, { role: 'user' })
           await Promise.all(
             recipients.map(r =>
-              this.sendSession(r.sessionRef, text, randomUUID(), 'queue'),
+              this.sendSession(r.sessionRef, delivered, randomUUID(), 'queue'),
             ),
           )
           this.schedulePeerSync()

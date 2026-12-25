@@ -35,6 +35,7 @@ export interface SpacesSyncSnapshot {
   agents: AgentIdentity[]
   spaces: CollaborationSpace[]
   tombstones: Record<string, number>
+  sessionTitles?: Record<string, { title: string; updatedAt: number }>
 }
 
 const DEFAULT_RULES: SpaceRules = {
@@ -102,6 +103,11 @@ export class FederationSpaces {
           payload TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS tombstones (key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS session_titles (
+          session_ref TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
       `)
     } catch (error) {
       this.db.close()
@@ -946,6 +952,39 @@ export class FederationSpaces {
     return messages
   }
 
+  // ---- Native Session Title Overrides ----
+
+  getSessionTitle(sessionRef: string): { title: string; updatedAt: number } | undefined {
+    const row = this.db
+      .prepare('SELECT title, updated_at FROM session_titles WHERE session_ref=?')
+      .get(sessionRef) as { title?: string; updated_at?: number } | undefined
+    if (!row?.title || typeof row.updated_at !== 'number') return undefined
+    return { title: row.title, updatedAt: row.updated_at }
+  }
+
+  listSessionTitles(): Record<string, { title: string; updatedAt: number }> {
+    const out: Record<string, { title: string; updatedAt: number }> = {}
+    for (const row of this.db.prepare('SELECT session_ref, title, updated_at FROM session_titles').all() as Array<{ session_ref: string; title: string; updated_at: number }>) {
+      out[row.session_ref] = { title: row.title, updatedAt: row.updated_at }
+    }
+    return out
+  }
+
+  setSessionTitle(sessionRef: string, rawTitle: string): { title: string; updatedAt: number } | undefined {
+    const title = rawTitle.trim()
+    const now = Date.now()
+    if (!title) {
+      this.db.prepare('DELETE FROM session_titles WHERE session_ref=?').run(sessionRef)
+      this.db.prepare('INSERT INTO tombstones VALUES (?,?) ON CONFLICT(key) DO UPDATE SET deleted_at=excluded.deleted_at')
+        .run(`title:${sessionRef}`, now)
+      return undefined
+    }
+    this.db.prepare('INSERT INTO session_titles VALUES (?,?,?) ON CONFLICT(session_ref) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at')
+      .run(sessionRef, title, now)
+    this.db.prepare('DELETE FROM tombstones WHERE key=?').run(`title:${sessionRef}`)
+    return { title, updatedAt: now }
+  }
+
   // ---- Device-Group Sync Snapshot ----
 
   exportSnapshot(): SpacesSyncSnapshot {
@@ -957,6 +996,7 @@ export class FederationSpaces {
       agents: this.listAgents(),
       spaces: this.listSpaces(),
       tombstones,
+      sessionTitles: this.listSessionTitles(),
     }
   }
 
@@ -978,7 +1018,21 @@ export class FederationSpaces {
           const id = key.slice('space:'.length)
           const existing = this.getSpace(id)
           if (existing && existing.updatedAt <= at) this.db.prepare('DELETE FROM spaces WHERE id=?').run(id)
+        } else if (key.startsWith('title:')) {
+          const ref = key.slice('title:'.length)
+          const existing = this.getSessionTitle(ref)
+          if (existing && existing.updatedAt <= at) this.db.prepare('DELETE FROM session_titles WHERE session_ref=?').run(ref)
         }
+      }
+    }
+    for (const [ref, entry] of Object.entries(incoming.sessionTitles ?? {})) {
+      if (!entry?.title || typeof entry.updatedAt !== 'number') continue
+      const tomb = localTombstones.get(`title:${ref}`) ?? 0
+      if (entry.updatedAt <= tomb) continue
+      const existing = this.getSessionTitle(ref)
+      if (!existing || entry.updatedAt > existing.updatedAt) {
+        this.db.prepare('INSERT INTO session_titles VALUES (?,?,?) ON CONFLICT(session_ref) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at')
+          .run(ref, entry.title, entry.updatedAt)
       }
     }
     for (const agent of incoming.agents ?? []) {

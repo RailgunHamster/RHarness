@@ -85,5 +85,6 @@ export class DshConnector implements NativeRuntimeAdapter {
     if (!result.accepted) throw new Error('DSH 未确认投递')
   }
   async cancel(id:string) { await this.call('cancel',{id}) }
+  async rename(id:string,title:string) { await this.call('rename',{id,title}) }
   async watch(ids:string[]) { await this.call('watch',{ids,owner:this.owner}) }
 }

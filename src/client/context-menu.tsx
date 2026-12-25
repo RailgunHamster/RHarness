@@ -85,6 +85,7 @@ export function GlobalContextMenu({
       // 1. Native / Federation Session context
       const nativeId = closestAttr(target, 'data-ctx-native-id')
       const sessionRef = closestAttr(target, 'data-ctx-session-ref')
+      const sessionTitle = closestAttr(target, 'data-ctx-session-title')
       const deepLink = closestAttr(target, 'data-ctx-deep-link')
       const rharnessLink = closestAttr(target, 'data-ctx-rharness-link')
       const runtimeLabel = closestAttr(target, 'data-ctx-runtime')
@@ -115,6 +116,17 @@ export function GlobalContextMenu({
           id: 'copy-rharness-link',
           label: zh ? '复制 RHarness 直达链接' : 'Copy RHarness link',
           action: () => copyWithToast(zh ? 'RHarness 直达链接' : 'RHarness link', rharnessLink),
+        })
+      }
+      if (sessionRef) {
+        push({
+          id: 'rename-session',
+          label: zh ? '重命名对话' : 'Rename conversation',
+          action: () => {
+            window.dispatchEvent(new CustomEvent('rharness:rename-session', {
+              detail: { sessionRef, title: sessionTitle ?? '' },
+            }))
+          },
         })
       }
       if (sessionRef && sessionRef !== nativeId) {
