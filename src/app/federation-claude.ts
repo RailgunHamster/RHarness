@@ -137,6 +137,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     messages: NativeMessage[]
   }>()
   private files = new Map<string, string>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private watched = new Set<string>()
   private sent = new Set<string>()
 
@@ -266,13 +267,15 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     const delivered = !turn && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
+    const ov = this.modelOverrides.get(id)
     return {
       id,
       nativeSessionId: id,
       runtime: 'claude',
       title: draft?.title || `Claude · ${id.slice(0, 8)}`,
       cwd: draft?.cwd,
-      model: draft?.model,
+      model: ov?.model ?? draft?.model,
+      ...(ov?.effort ? { effort: ov.effort } : {}),
       running: !!turn,
       createdAt: draft?.createdAt,
       updatedAt: last?.at ?? draft?.createdAt,
@@ -306,6 +309,17 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     return { id }
   }
 
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    const draft = this.drafts.get(id)
+    if (draft) {
+      draft.model = opts.model
+      draft.updatedAt = Date.now()
+      this.persistDrafts()
+    }
+    return { provider: opts.provider ?? 'claude', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
+  }
+
   async send(id: string, text: string, requestId: string): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
@@ -327,7 +341,8 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
     const args = ['-p', payload, '--output-format', 'stream-json', '--verbose']
     if (this.files.has(id) || draft.messages.length > 1) args.push('--resume', id)
-    if (draft.model) args.push('--model', draft.model)
+    const effectiveModel = this.modelOverrides.get(id)?.model ?? draft.model
+    if (effectiveModel) args.push('--model', effectiveModel)
     if (draft.permissionMode) args.push('--permission-mode', draft.permissionMode)
     if (draft.systemPrompt) args.push('--append-system-prompt', draft.systemPrompt)
 

@@ -765,6 +765,13 @@ export class Federation {
         this.localIndexCache = undefined
       },
       rename: (runtime, id, title) => this.registry!.rename(runtime, id, title),
+      setModel: async (runtime, id, opts) => {
+        const res = await this.registry!.setModel(runtime, id, opts)
+        this.localIndexCache = undefined
+        return res
+      },
+      setTeamMode: (runtime, id, enabled) => this.registry!.setTeamMode(runtime, id, enabled),
+      goalAction: (runtime, id, action) => this.registry!.goalAction(runtime, id, action),
       watch: (runtime, ids) => this.registry!.adapter(runtime).watch(ids),
       syncSpaces: incoming => {
         this.spaces.mergeSnapshot(incoming)
@@ -1740,7 +1747,7 @@ export class Federation {
           const view = await this.viewSession(sessionId)
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
-          const sig = `${view.cursor}:${view.title}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${view.goal?.phase ?? ''}:${view.goal?.round ?? 0}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
           if (sig !== lastSig) {
             lastSig = sig
             emit('view', view)
@@ -1829,6 +1836,72 @@ export class Federation {
       case 'rename': {
         const r = renameSchema.parse(data)
         return this.renameSession(r.id, r.title)
+      }
+      case 'set-model': {
+        const s = z.object({
+          id: sessionRefSchema,
+          provider: z.string().trim().max(250).optional(),
+          model: z.string().trim().min(1).max(250),
+          effort: z.string().trim().max(250).optional(),
+        }).strict().parse(data)
+        const target = this.resolveTarget(s.id)
+        const opts = { ...(s.provider ? { provider: s.provider } : {}), model: s.model, ...(s.effort ? { effort: s.effort } : {}) }
+        let res: unknown
+        if (target.local) {
+          res = await this.registry!.setModel(target.runtime, target.nativeId, opts)
+          this.localIndexCache = undefined
+        } else {
+          res = await callFederationPeer(
+            this.peers!.identity(),
+            target.peer!,
+            this.endpointsFor(target.peer!),
+            { kind: 'set_model', runtime: target.runtime, id: target.nativeId, ...opts },
+            undefined,
+            ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+          )
+          const cached = this.peerIndexCache.get(target.deviceId)
+          if (cached) this.peerIndexCache.set(target.deviceId, { ...cached, at: 0 })
+        }
+        return { ok: true, ...(typeof res === 'object' && res ? res : {}) }
+      }
+      case 'set-team-mode': {
+        const s = z.object({
+          id: sessionRefSchema,
+          enabled: z.boolean(),
+        }).strict().parse(data)
+        const target = this.resolveTarget(s.id)
+        let res: unknown
+        if (target.local) {
+          res = await this.registry!.setTeamMode(target.runtime, target.nativeId, s.enabled)
+        } else {
+          res = await callFederationPeer(
+            this.peers!.identity(),
+            target.peer!,
+            this.endpointsFor(target.peer!),
+            { kind: 'set_team_mode', runtime: target.runtime, id: target.nativeId, enabled: s.enabled },
+            undefined,
+            ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+          )
+        }
+        return { ok: true, ...(typeof res === 'object' && res ? res : {}) }
+      }
+      case 'goal-action': {
+        const s = z.object({
+          id: sessionRefSchema,
+          action: z.enum(['pause', 'resume', 'complete', 'clear']),
+        }).strict().parse(data)
+        const target = this.resolveTarget(s.id)
+        if (target.local) {
+          return this.registry!.goalAction(target.runtime, target.nativeId, s.action)
+        }
+        return callFederationPeer(
+          this.peers!.identity(),
+          target.peer!,
+          this.endpointsFor(target.peer!),
+          { kind: 'goal_action', runtime: target.runtime, id: target.nativeId, action: s.action },
+          undefined,
+          ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+        )
       }
       case 'delete-empty': return this.deleteEmptySession(z.object({ id: sessionRefSchema }).strict().parse(data).id)
       case 'cancel': await this.cancelSession(z.object({ id: sessionRefSchema }).strict().parse(data).id); break

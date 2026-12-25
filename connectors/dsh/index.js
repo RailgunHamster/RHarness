@@ -5,7 +5,10 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { project, summary } from './surface.js'
 
-export const inject = ['sessionController', 'modelController', 'workspaceRegistry', 'webApp', 'llm', 'systemPrompt', 'connection']
+export const inject = {
+  required: ['sessionController', 'modelController', 'workspaceRegistry', 'webApp', 'llm', 'systemPrompt', 'connection'],
+  optional: ['agentTeams', 'goals'],
+}
 const idPattern = /^[\w-]{1,128}$/
 const limit = 180
 const promptHint = 'This main session is linked to an independent RHarness reviewer. Only when delivering the completed work requested by the user, append a separate final line [RH:DELIVER] to your final answer. Never mark progress, chat, a question, or an unfinished task. Do not call the reviewer yourself.'
@@ -159,9 +162,114 @@ export async function apply(ctx) {
       if (b.title) await controller.rename({sessionId,title:b.title})
       return {id:sessionId}
     }
+    async function liveExtras(sessionId) {
+      const out = {
+        teamModeSupported: Boolean(ctx.agentTeams),
+        goalControlSupported: Boolean(ctx.goals),
+      }
+      try {
+        const res = await controller.resolveAgent(sessionId)
+        const agent = res?.agent
+        if (!agent) return out
+        const sel = agent.model?.current?.()
+        if (sel) {
+          if (sel.provider) out.provider = sel.provider
+          if (sel.model) out.model = sel.model
+          out.effort = sel.reasoningEffort ?? undefined
+        }
+        if (ctx.agentTeams) {
+          try { out.teamMode = Boolean(ctx.agentTeams.isEnabled(agent)) } catch {}
+        }
+        if (ctx.goals) {
+          try {
+            const g = ctx.goals.get(agent)
+            if (g) {
+              out.goal = {
+                id: g.id,
+                revision: g.revision,
+                objective: g.objective,
+                phase: g.phase,
+                round: g.roundsStarted,
+                maxRounds: g.maxGoalRounds,
+                updatedAt: g.updatedAt,
+                source: 'DSH',
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+      return out
+    }
     const info = (await sessions(signal, action !== 'view')).find(s => s.id === b.id)
     if (!info || ctx.workspaceRegistry.archivedSessionIds.includes(b.id)) throw new Error('仅可连接可见的普通 DSH 主会话')
-    if (action === 'view') return feeds.read(info,signal)
+    if (action === 'view') {
+      const [base, extra] = await Promise.all([feeds.read(info, signal), liveExtras(b.id)])
+      return {
+        ...base,
+        ...(extra.provider ? { provider: extra.provider } : {}),
+        ...(extra.model ? { model: extra.model } : {}),
+        ...(extra.effort !== undefined ? { effort: extra.effort } : {}),
+        ...(extra.teamMode !== undefined ? { teamMode: extra.teamMode } : {}),
+        teamModeSupported: extra.teamModeSupported,
+        goalControlSupported: extra.goalControlSupported,
+        ...(extra.goal ? { goal: extra.goal } : {}),
+      }
+    }
+    if (action === 'set_model') {
+      const provider = typeof b.provider === 'string' && b.provider.trim() ? b.provider.trim() : undefined
+      const model = typeof b.model === 'string' && b.model.trim() ? b.model.trim() : undefined
+      const effort = typeof b.effort === 'string' && b.effort.trim() ? b.effort.trim() : undefined
+      if (!model) throw new Error('请选择目标模型')
+      const catalog = await models()
+      const hit = catalog.find(m => m.id === model && (!provider || m.provider === provider))
+      if (!hit) throw new Error('所选 DSH 模型不可用')
+      if (effort && !hit.efforts.includes(effort)) throw new Error('所选推理等级不可用')
+      const selection = { provider: hit.provider, model: hit.id, ...(effort ? { reasoningEffort: effort } : {}) }
+      await ctx.llm.resolveCallConfig(selection, signal)
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      result.agent.model.select(selection)
+      expires = 0
+      return { ok: true, provider: selection.provider, model: selection.model, ...(effort ? { effort } : {}) }
+    }
+    if (action === 'set_team_mode') {
+      if (!ctx.agentTeams) throw new Error('当前 DSH 实例未启用智能体团队协作插件')
+      const enabled = Boolean(b.enabled)
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      await ctx.agentTeams.setEnabled(result.agent, enabled, signal)
+      return { ok: true, teamMode: enabled }
+    }
+    if (action === 'goal_action') {
+      if (!ctx.goals) throw new Error('当前 DSH 实例未启用任务目标服务')
+      const op = b.action
+      if (!['pause', 'resume', 'complete', 'clear'].includes(op)) throw new Error('无效的目标操作')
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      const current = ctx.goals.get(result.agent)
+      if (!current) throw new Error('当前会话没有可操作的任务目标')
+      const ref = { id: current.id, revision: current.revision }
+      const updated = ctx.goals[op](result.agent, ref)
+      if (op === 'pause') {
+        await controller.cancel({ sessionId: b.id }).catch(() => {})
+      }
+      if (op === 'clear' || !updated?.objective) {
+        return { ok: true }
+      }
+      return {
+        ok: true,
+        goal: {
+          id: updated.id,
+          revision: updated.revision,
+          objective: updated.objective,
+          phase: updated.phase,
+          round: updated.roundsStarted,
+          maxRounds: updated.maxGoalRounds,
+          updatedAt: updated.updatedAt,
+          source: 'DSH',
+        },
+      }
+    }
     if (action === 'cancel') return controller.cancel({sessionId:b.id})
     if (action === 'rename') {
       const title = typeof b.title === 'string' ? b.title.trim() : ''

@@ -1423,3 +1423,84 @@ it('shows 删除空对话 for unopened idle sessions, renders NativeGoalBanner w
   await act(async () => { spacesTab.click() })
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('🔍 阶段抽检')
 })
+
+it('renders model/effort SelectMenus, DSH 智能体团队协作 toggle with disable confirmation, and goal pause/resume controls', async () => {
+  const s = { id: 'dsh-ctl', title: 'DSH Control', running: false, runtime: 'dsh' as const, deviceId: 'dev1', model: 'deepseek-flash' }
+  index = {
+    url: 'http://localhost:3080',
+    localDeviceId: 'dev1',
+    devices: [{ deviceId: 'dev1', deviceName: 'Local', online: true, local: true }],
+    sessions: [s],
+    bindings: [],
+  }
+  let teamMode = false
+  let goalPhase: 'active' | 'paused' = 'active'
+  const posted: Array<{ url: string; body: Record<string, unknown> }> = []
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'models')) {
+      return Response.json({
+        models: [
+          { provider: 'deepseek-account', id: 'deepseek-flash', name: 'DeepSeek Flash', efforts: ['low', 'high'] },
+          { provider: 'deepseek-account', id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', efforts: ['medium', 'high', 'xhigh'] },
+        ],
+      })
+    }
+    if (url === server + 'view?id=' + encodeURIComponent(s.id)) {
+      return Response.json({
+        ...s,
+        provider: 'deepseek-account',
+        effort: 'low',
+        teamMode,
+        cursor: 1,
+        live: '',
+        pending: [],
+        messages: [{ seq: 1, role: 'user', text: 'Go', at: 1000, turn: 1 }],
+        goal: { id: 'g-1', objective: 'Long task', phase: goalPhase, round: 2, maxRounds: 10, source: 'DSH' },
+      })
+    }
+    if (url === server + 'set-model' || url === server + 'set-team-mode' || url === server + 'goal-action') {
+      const body = JSON.parse(String(req?.body ?? '{}')) as Record<string, unknown>
+      posted.push({ url: url.slice(server.length), body })
+      if (url === server + 'set-team-mode') teamMode = Boolean(body.enabled)
+      if (url === server + 'goal-action') goalPhase = body.action === 'pause' ? 'paused' : 'active'
+      return Response.json({ ok: true })
+    }
+    return Response.json({ ok: true })
+  })
+
+  await mount('zh')
+  await selectSession('DSH Control')
+
+  // 1. Pause goal directly from NativeGoalBanner
+  const pauseGoalBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-goal-banner-actions button')].find(b => b.textContent?.includes('暂停目标'))!
+  await act(async () => { pauseGoalBtn.click() })
+  expect(posted.at(-1)).toEqual({ url: 'goal-action', body: { id: 'dsh-ctl', action: 'pause' } })
+
+  // 2. Model & reasoning effort SelectMenus next to 智能体团队协作 button
+  const controls = host.querySelector('.rf-compose-controls')!
+  expect(controls.textContent).toContain('智能体团队协作')
+  const modelTrig = controls.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="切换模型"]')!
+  await act(async () => { modelTrig.click() })
+  const proOpt = [...controls.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="切换模型"] [role="option"]')].find(o => o.textContent?.includes('V4 Pro'))!
+  await act(async () => { proOpt.click() })
+  expect(posted.at(-1)).toEqual({ url: 'set-model', body: { id: 'dsh-ctl', provider: 'deepseek-account', model: 'deepseek-v4-pro' } })
+
+  const effortTrig = controls.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="推理等级"]')!
+  await act(async () => { effortTrig.click() })
+  const highOpt = [...controls.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="推理等级"] [role="option"]')].find(o => o.textContent?.includes('high'))!
+  await act(async () => { highOpt.click() })
+  expect(posted.at(-1)).toEqual({ url: 'set-model', body: { id: 'dsh-ctl', provider: 'deepseek-account', model: 'deepseek-flash', effort: 'high' } })
+
+  // 3. Toggle 智能体团队协作 ON immediately, and OFF shows confirmation modal first
+  const teamBtn = controls.querySelector<HTMLButtonElement>('.rf-team-toggle')!
+  await act(async () => { teamBtn.click() })
+  expect(posted.at(-1)).toEqual({ url: 'set-team-mode', body: { id: 'dsh-ctl', enabled: true } })
+
+  await act(async () => { teamBtn.click() })
+  const confirmDlg = document.querySelector('.rf-dialog')!
+  expect(confirmDlg.textContent).toContain('确认关闭智能体团队协作？')
+  const confirmOff = [...confirmDlg.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认关闭'))!
+  await act(async () => { confirmOff.click() })
+  expect(posted.at(-1)).toEqual({ url: 'set-team-mode', body: { id: 'dsh-ctl', enabled: false } })
+})

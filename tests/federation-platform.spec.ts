@@ -14,7 +14,7 @@ import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
-import { parseDshGoalFromJsonl } from '../src/app/federation-dsh.ts'
+import { parseDshGoalFromJsonl, parseDshMetaFromJsonl } from '../src/app/federation-dsh.ts'
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
@@ -1433,5 +1433,99 @@ it('parses native goals/steps across DSH, Antigravity, and Claude, supports prom
     expect(cancelled).toEqual(['exec-p'])
   } finally {
     await fed.close()
+  }
+})
+
+it('parses DSH model/selection & team/mode metadata and routes set-model, set-team-mode, and goal-action locally and via peer RPC', async () => {
+  const jsonl = [
+    JSON.stringify({ type: 'model/selection', seq: 1, data: { provider: 'deepseek-account', model: 'deepseek-v4-pro', reasoningEffort: 'high' } }),
+    JSON.stringify({ type: 'team/mode', seq: 2, data: { enabled: true } }),
+    JSON.stringify({ type: 'goal/change', seq: 3, data: { operation: 'create', roundsStarted: 2, goal: { id: 'g2', objective: 'Ship controls', phase: 'active', maxGoalRounds: 10 } } }),
+  ].join('\n')
+  const meta = parseDshMetaFromJsonl(jsonl)
+  expect(meta).toMatchObject({
+    provider: 'deepseek-account',
+    model: 'deepseek-v4-pro',
+    effort: 'high',
+    teamMode: true,
+    goal: { id: 'g2', phase: 'active', round: 2, maxRounds: 10 },
+  })
+
+  const calls: Array<string> = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({ url: 'http://127.0.0.1:3080', sessions: [{ id: 's1', title: 'S1', running: false }] }),
+    models: async () => ({ models: [{ provider: 'deepseek-account', id: 'deepseek-flash', name: 'Flash', efforts: ['low', 'high'] }] }),
+    view: async id => ({ id, title: 'S1', running: false, cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async () => {},
+    setModel: async (id, opts) => { calls.push(`model:${id}:${opts.model}:${opts.effort ?? ''}`); return opts },
+    setTeamMode: async (id, enabled) => { calls.push(`team:${id}:${enabled}`); return { teamMode: enabled } },
+    goalAction: async (id, action) => { calls.push(`goal:${id}:${action}`); return { ok: true, goal: { objective: 'Ship', phase: action === 'pause' ? 'paused' : 'active' } } },
+    watch: async () => {},
+  }
+  const dir = makeDir()
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    await fed.call('POST', 'set-model', { id: 'local:dsh:s1', provider: 'deepseek-account', model: 'deepseek-flash', effort: 'high' })
+    await fed.call('POST', 'set-team-mode', { id: 'local:dsh:s1', enabled: true })
+    await fed.call('POST', 'goal-action', { id: 'local:dsh:s1', action: 'pause' })
+    expect(calls).toEqual(['model:s1:deepseek-flash:high', 'team:s1:true', 'goal:s1:pause'])
+  } finally {
+    await fed.close()
+  }
+
+  // Signed peer RPC supports set_model, set_team_mode, and goal_action
+  const idA = ensureDeviceIdentity(undefined, 4318, ['数据中心'])
+  const idB = ensureDeviceIdentity(undefined, 4319, ['worker'])
+  const packet = createDeviceGroup(idA, 'G')
+  const claimA = verifySignedClaim(packet.root)
+  const claimB = verifySignedClaim(signClaim({
+    v: 1, kind: 'member', groupId: claimA.groupId, groupName: claimA.groupName,
+    deviceId: idB.deviceId, deviceName: idB.deviceName, hostname: idB.hostname,
+    publicKeyB64: idB.publicKeyB64, issuerPublicKeyB64: idA.publicKeyB64,
+    endpoints: ['http://127.0.0.1:4319'], tags: ['worker'], canInvite: false,
+    nonce: 'test-nonce-ctl', issuedAt: new Date().toISOString(),
+  }, idA.privateKeyPem))
+  const peerCalls: string[] = []
+  const receiver = new FederationPeerReceiver()
+  const srv = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(Buffer.from(c))
+    const reply = await receiver.receive(idB, [claimA], {
+      index: async () => ({ sessions: [] }),
+      models: async () => ({ models: [] }),
+      view: async () => ({}),
+      create: async () => ({ id: 'x' }),
+      send: async () => {},
+      cancel: async () => {},
+      watch: async () => {},
+      syncSpaces: s => s,
+      setModel: async (_rt, id, opts) => { peerCalls.push(`m:${id}:${opts.model}`); return opts },
+      setTeamMode: async (_rt, id, enabled) => { peerCalls.push(`t:${id}:${enabled}`); return { teamMode: enabled } },
+      goalAction: async (_rt, id, action) => { peerCalls.push(`g:${id}:${action}`); return { ok: true } },
+    }, JSON.parse(Buffer.concat(chunks).toString('utf8')))
+    res.writeHead(reply ? 200 : 403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(reply ?? { error: 'denied' }))
+  })
+  await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+  const ep = `http://127.0.0.1:${(srv.address() as { port: number }).port}`
+  try {
+    await callFederationPeer(idA, claimB, [ep], { kind: 'set_model', runtime: 'dsh', id: 's1', model: 'deepseek-flash', effort: 'low' })
+    await callFederationPeer(idA, claimB, [ep], { kind: 'set_team_mode', runtime: 'dsh', id: 's1', enabled: false })
+    await callFederationPeer(idA, claimB, [ep], { kind: 'goal_action', runtime: 'dsh', id: 's1', action: 'resume' })
+    expect(peerCalls).toEqual(['m:s1:deepseek-flash', 't:s1:false', 'g:s1:resume'])
+  } finally {
+    srv.close()
   }
 })

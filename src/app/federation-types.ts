@@ -83,6 +83,11 @@ export interface NativeView extends NativeSession {
   hasMore?: boolean
   aliases?: string[]
   goal?: NativeGoalInfo
+  provider?: string
+  effort?: string
+  teamMode?: boolean
+  teamModeSupported?: boolean
+  goalControlSupported?: boolean
 }
 
 export interface AuditConfig {
@@ -366,6 +371,9 @@ export interface NativeRuntimeAdapter extends SessionConnector {
   probe?(): Promise<{ available: boolean; detail?: string; url?: string }>
   rename?(id: string, title: string): Promise<void>
   deleteEmpty?(id: string): Promise<void>
+  setModel?(id: string, opts: { provider?: string; model: string; effort?: string }): Promise<{ provider?: string; model: string; effort?: string }>
+  setTeamMode?(id: string, enabled: boolean): Promise<{ teamMode: boolean }>
+  goalAction?(id: string, action: 'pause' | 'resume' | 'complete' | 'clear'): Promise<{ ok: true; goal?: NativeGoalInfo }>
 }
 
 const VALID_RUNTIMES = new Set<string>(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])
