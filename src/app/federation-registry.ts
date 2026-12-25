@@ -61,10 +61,14 @@ export class LocalRuntimeRegistry {
   private tagSession(runtime: RuntimeId, session: NativeSession): NativeSession {
     const dev = this.device()
     const nativeSessionId = session.nativeSessionId ?? session.id
+    const aliases = session.aliases?.length
+      ? [...new Set(session.aliases.filter(Boolean).map(a => encodeSessionRef(dev.deviceId, runtime, a)))]
+      : undefined
     return {
       ...session,
       id: encodeSessionRef(dev.deviceId, runtime, nativeSessionId),
       nativeSessionId,
+      ...(aliases?.length ? { aliases } : {}),
       runtime,
       deviceId: dev.deviceId,
       deviceName: dev.deviceName,
@@ -208,6 +212,12 @@ export class LocalRuntimeRegistry {
   async rename(runtime: RuntimeId, nativeId: string, title: string): Promise<void> {
     const adapter = this.adapter(runtime)
     if (adapter.rename) await adapter.rename(nativeId, title)
+  }
+
+  async deleteEmpty(runtime: RuntimeId, nativeId: string): Promise<void> {
+    const adapter = this.adapter(runtime)
+    await adapter.deleteEmpty?.(nativeId)
+    this.lastGoodIndex.delete(runtime)
   }
 
   async watch(byRuntime: Map<RuntimeId, string[]>) {

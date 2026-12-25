@@ -1036,4 +1036,92 @@ it('persists Antigravity drafts across restarts, resolves draft and nativeId vie
   expect(byDraftId.nativeSessionId).toBe(nativeId)
   expect(byNativeId.title).toBe('My Persistent AGY Draft')
   expect(byNativeId.messages.length).toBe(byDraftId.messages.length)
+
+  // Verify LocalRuntimeRegistry.index() exposes encoded draft alias for seamless TrackEditorModal resolution
+  const reg = new LocalRuntimeRegistry(stateDir, () => ({ deviceId: 'devX', deviceName: 'DevX' }), {
+    antigravity: conn3,
+  })
+  const regIdx = await reg.index()
+  const agyEntry = regIdx.sessions.find(s => s.nativeSessionId === nativeId)
+  expect(agyEntry?.aliases).toEqual([`devX:antigravity:${id}`])
+})
+
+it('safely deletes empty drafts and dismisses empty sessions while rejecting non-empty or space-bound sessions', async () => {
+  const dir = makeDir()
+  const fakeHome = makeDir()
+  const binDir = makeDir()
+  const fakeAgy = join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy.sh')
+  writeFileSync(fakeAgy, process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  const dshSessions = [
+    { id: 'dsh-empty', title: 'Empty DSH', running: false },
+    { id: 'dsh-nonempty', title: 'Used DSH', running: false },
+    { id: 'dsh-bound', title: 'Bound DSH', running: false },
+  ]
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({ url: 'http://127.0.0.1:3080', sessions: dshSessions }),
+    models: async () => ({ models: [] }),
+    view: async id => ({
+      id,
+      title: id,
+      running: false,
+      cursor: id === 'dsh-nonempty' ? 1 : 0,
+      live: '',
+      pending: [],
+      messages: id === 'dsh-nonempty' ? [{ seq: 1, role: 'user', text: 'hello', at: Date.now(), turn: 1 }] : [],
+    }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const agy = new AntigravityConnector(fakeHome, () => fakeAgy, dir)
+  const offline = (runtime: 'codex' | 'cursor' | 'claude'): NativeRuntimeAdapter => ({
+    ...fakeDsh,
+    runtime,
+    label: runtime,
+    index: async () => ({ url: '', sessions: [] }),
+  })
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    antigravity: agy,
+    codex: offline('codex'),
+    cursor: offline('cursor'),
+    claude: offline('claude'),
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    // 1. Delete empty Antigravity draft physically removes it from disk and index
+    const createdAgy = await fed.call('POST', 'create', { runtime: 'antigravity', title: 'Delete Me Draft' }) as { id: string }
+    const idxBefore = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string; empty?: boolean }> }
+    expect(idxBefore.sessions.find(s => s.id === createdAgy.id)?.empty).toBe(true)
+    await fed.call('POST', 'delete-empty', { id: createdAgy.id })
+    const idxAfterAgy = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
+    expect(idxAfterAgy.sessions.some(s => s.id === createdAgy.id)).toBe(false)
+    const draftsFile = join(dir, 'federation-drafts-antigravity.json')
+    const persisted = JSON.parse((await import('node:fs')).readFileSync(draftsFile, 'utf8')) as Array<{ title: string }>
+    expect(persisted.some(d => d.title === 'Delete Me Draft')).toBe(false)
+
+    // 2. Dismiss empty DSH session hides it from index & records synced tombstone
+    await fed.call('POST', 'delete-empty', { id: 'local:dsh:dsh-empty' })
+    const idxAfterDsh = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
+    expect(idxAfterDsh.sessions.some(s => s.id === 'local:dsh:dsh-empty')).toBe(false)
+    expect(fed.spaces.listDismissedSessions().has('local:dsh:dsh-empty')).toBe(true)
+
+    // 3. Reject deleting non-empty session
+    await expect(fed.call('POST', 'delete-empty', { id: 'local:dsh:dsh-nonempty' })).rejects.toThrow('尚未发过任何消息')
+
+    // 4. Reject deleting session bound in a collaboration space
+    await fed.call('POST', 'space-create', {
+      name: 'BoundSpace',
+      goal: 'Protect bound sessions',
+      participants: [{ sessionRef: 'local:dsh:dsh-bound', role: 'advisor', name: 'Bound Advisor' }],
+    })
+    await expect(fed.call('POST', 'delete-empty', { id: 'local:dsh:dsh-bound' })).rejects.toThrow('协作空间')
+  } finally {
+    await fed.close()
+  }
 })

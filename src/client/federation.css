@@ -58,7 +58,7 @@
 .rf-session-title { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
 .rf-session-title > span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; flex: 1; }
 .rf-session > :is(span:not(.dt-state-dot), small), .rf-heading :is(h2, small) { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.rf-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--dsw-alias-bg-layer-3, var(--rail)); color: var(--muted); border: 1px solid var(--line); }
+.rf-badge { display: inline-flex; align-items: center; justify-content: center; padding: 1px 6px; border-radius: 999px; font-size: 11px; line-height: 1.35; font-weight: 600; background: var(--dsw-alias-bg-layer-3, var(--rail)); color: var(--muted); border: 1px solid var(--line); flex-shrink: 0; white-space: nowrap; }
 .rf-badge[data-bootstrap='true'] { color: var(--accent); background: var(--wash); border-color: color-mix(in srgb, var(--accent) 42%, transparent); flex-shrink: 0; }
 .rf-badge[data-rt='dsh'] { color: #0f766e; background: color-mix(in srgb, #14b8a6 12%, transparent); border-color: color-mix(in srgb, #14b8a6 30%, transparent); }
 .rf-badge[data-rt='codex'] { color: #1d4ed8; background: color-mix(in srgb, #3b82f6 12%, transparent); border-color: color-mix(in srgb, #3b82f6 30%, transparent); }
@@ -161,9 +161,9 @@
 .rf-sp-field:hover:not(:disabled) { border-color: var(--accent); }
 .rf-sp-field:disabled { opacity: 0.5; cursor: not-allowed; }
 .rf-sp-field[data-has-value='true'] { border-color: color-mix(in srgb, var(--accent) 45%, var(--dsw-alias-border-l3)); }
-.rf-sp-field-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; overflow: hidden; }
-.rf-sp-field-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.rf-sp-field-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11.5px; }
+.rf-sp-field-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; overflow: hidden; line-height: 1.35; }
+.rf-sp-field-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; line-height: 1.35; }
+.rf-sp-field-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11.5px; line-height: 1.35; }
 .rf-sp-field-clear { border: 1px solid var(--line); background: var(--rail); color: var(--muted); border-radius: 7px; padding: 5px 8px; cursor: pointer; font: inherit; font-size: 13px; line-height: 1; flex-shrink: 0; }
 .rf-sp-field-clear:hover { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
 .rf-actions { margin-left: auto; gap: 4px; flex-shrink: 0; }
@@ -262,8 +262,11 @@
 .rf-track-card[data-phase='approved'] { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .rf-track-card[data-phase='error'] { border-color: var(--dsw-alias-state-error-primary); }
 .rf-track-role-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--rail); font-size: 12.5px; }
-.rf-track-role-info { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; flex-wrap: wrap; }
-.rf-track-role-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.rf-track-role-info { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; flex-wrap: nowrap; overflow: hidden; line-height: 1.35; }
+.rf-track-role-info > .rf-badge:first-child { min-width: 38px; }
+.rf-track-role-info > .rf-badge[data-rt] { min-width: 78px; }
+.rf-track-role-info strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.35; }
+.rf-track-role-info small { flex-shrink: 0; white-space: nowrap; line-height: 1.35; }
 .rf-track-auditors { display: grid; gap: 6px; }
 .rf-track-draft { display: grid; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--rail); border: 1px solid var(--line); }
 .rf-audit-card { display: grid; gap: 10px; padding: 11px 12px; border-radius: 10px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--line); }

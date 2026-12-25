@@ -43,6 +43,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     mode: z.enum(['steer', 'queue']).default('queue'),
   }),
   z.object({ kind: z.literal('cancel'), runtime: runtimeSchema, id: nativeIdSchema }),
+  z.object({ kind: z.literal('delete_empty'), runtime: runtimeSchema, id: nativeIdSchema }),
   z.object({ kind: z.literal('rename'), runtime: runtimeSchema, id: nativeIdSchema, title: z.string().trim().min(1).max(250) }),
   z.object({
     kind: z.literal('watch'),
@@ -77,6 +78,7 @@ const isWrite = (cmd: FederationPeerCommand) =>
   cmd.kind === 'create' ||
   cmd.kind === 'send' ||
   cmd.kind === 'cancel' ||
+  cmd.kind === 'delete_empty' ||
   cmd.kind === 'rename' ||
   cmd.kind === 'watch' ||
   cmd.kind === 'fs_mkdir' ||
@@ -91,6 +93,7 @@ export interface FederationPeerExecutor {
   create(runtime: RuntimeId, options: NativeCreation): Promise<unknown>
   send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue'): Promise<void>
   cancel(runtime: RuntimeId, id: string): Promise<void>
+  deleteEmpty?(runtime: RuntimeId, id: string): Promise<void>
   rename?(runtime: RuntimeId, id: string, title: string): Promise<void>
   watch(runtime: RuntimeId, ids: string[]): Promise<void>
   syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
@@ -143,6 +146,7 @@ export class FederationPeerReceiver {
           case 'create': result = { value: await executor.create(command.runtime, command.options) }; break
           case 'send': await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode); result = { value: { ok: true } }; break
           case 'cancel': await executor.cancel(command.runtime, command.id); result = { value: { ok: true } }; break
+          case 'delete_empty': await executor.deleteEmpty?.(command.runtime, command.id); result = { value: { ok: true } }; break
           case 'rename': await executor.rename?.(command.runtime, command.id, command.title); result = { value: { ok: true } }; break
           case 'watch': await executor.watch(command.runtime, command.ids); result = { value: { ok: true } }; break
           case 'spaces_sync': result = { value: executor.syncSpaces(command.snapshot as SpacesSyncSnapshot) }; break

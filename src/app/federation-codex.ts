@@ -623,6 +623,12 @@ export class CodexConnector implements NativeRuntimeAdapter {
     }
   }
 
+  async deleteEmpty(id: string): Promise<void> {
+    await this.rpc('thread/archive', { threadId: id }, 8_000).catch(() => {})
+    this.loaded.delete(id)
+    this.live.delete(id)
+  }
+
   async watch(executors: string[]): Promise<void> {
     this.watched = new Set(executors)
   }
