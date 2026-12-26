@@ -103,7 +103,18 @@ public static class ProcessRunner
             CreateNoWindow = true,
             WorkingDirectory = cwd ?? Directory.GetCurrentDirectory(),
         };
-        foreach (var argument in argumentList) startInfo.ArgumentList.Add(argument);
+        var isCmd = OperatingSystem.IsWindows() && fileName.EndsWith("cmd.exe", StringComparison.OrdinalIgnoreCase)
+            && argumentList.Count >= 3 && argumentList[0] == "/d" && argumentList[1] == "/c";
+        if (isCmd)
+        {
+            // cmd parses its command line itself: quote arguments so `&`, `|`, `<`, `>`, `^`, `(` and `)` in them
+            // stay data (for example a GitHub API query with `&page=1`), not command separators.
+            startInfo.Arguments = "/d /s /c \"" + string.Join(" ", argumentList.Skip(2).Select(QuoteCmdArg)) + "\"";
+        }
+        else
+        {
+            foreach (var argument in argumentList) startInfo.ArgumentList.Add(argument);
+        }
         if (environment is not null)
         {
             foreach (var pair in environment)
@@ -165,6 +176,13 @@ public static class ProcessRunner
             builder.Append(buffer, 0, read);
         }
         return builder.ToString();
+    }
+
+    private static string QuoteCmdArg(string argument)
+    {
+        if (argument.Length > 0 && !argument.Any(c => c is ' ' or '\t' or '"' or '&' or '|' or '<' or '>' or '^' or '(' or ')'))
+            return argument;
+        return "\"" + argument.Replace("\"", "\\\"") + "\"";
     }
 
     private static (string FileName, List<string> Args) PrepareInvocation(string program, IReadOnlyList<string> args,
