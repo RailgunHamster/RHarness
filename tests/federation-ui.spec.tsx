@@ -57,6 +57,113 @@ afterEach(async () => {
   host.remove(); vi.useRealTimers(); vi.unstubAllGlobals()
 })
 
+it('filters projects and searches message content only on submission, with a snippet and an in-chat jump', async () => {
+  const prior = transport.getMockImplementation()!
+  transport.mockImplementation(async (url, req) => url === server + 'search'
+    ? Response.json({ hits: [{ id: second.id, snippet: 'Message for review' }], skipped: 0 }) : prior(url, req))
+  await mount()
+  await click('项目')
+  await fill('.rf-session-search input', 'work/b')
+  expect(host.querySelector('.rf-list')?.textContent).not.toContain(first.title)
+  expect(host.querySelector('.rf-list')?.textContent).toContain(second.title)
+  await click('内容')
+  await fill('.rf-session-search input', 'message')
+  expect(bodies('search')).toEqual([])
+  await click('搜索')
+  expect(bodies('search')).toEqual([{ids: [first.id, second.id], query: 'message'}])
+  expect(host.querySelector('.rf-hit-snippet')?.textContent).toBe('Message for review')
+  await selectSession(second.title)
+  expect(host.querySelector('article[data-match=active]')).toBeTruthy()
+  await fill('.rf-session-search input', '')
+  expect(host.querySelector('.rf-hit-snippet')).toBeNull()
+  expect(host.querySelectorAll('.rf-list .rf-session')).toHaveLength(2)
+})
+
+it('automatically retries an idle native writer refusal with the same request ID, stopping on edit', async () => {
+  transport.mockImplementation(async url => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?')) return Response.json({...view(),runtime:'codex'})
+    if (url === server + 'send') return Response.json({error:'Codex 暂未释放原对话的写入权（active writer），消息未发送。'}, {status:400})
+    return Response.json({ok:true})
+  })
+  await mount()
+  await selectSession(first.title)
+  await fill('.rf-compose textarea','draft')
+  await click('发送')
+  expect(button('取消等待')).toBeTruthy()
+  await tick(5100)
+  expect(bodies('send')).toHaveLength(2)
+  expect(bodies('send')[0]).toEqual(bodies('send')[1])
+  await fill('.rf-compose textarea','edit')
+  await tick(6000)
+  expect(bodies('send')).toHaveLength(2)
+  expect(bodies('codex-fork')).toHaveLength(0)
+})
+
+it('uses configured shortcuts, including modified newline, IME and repeat protection', async () => {
+  await mount()
+  await selectSession(first.title)
+  const key = async (init: KeyboardEventInit) => {
+    const event = new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true, ...init})
+    await act(async () => { reply().dispatchEvent(event) })
+    return event.defaultPrevented
+  }
+  await fill('.rf-compose textarea', 'abc')
+  expect(await key({ isComposing: true })).toBe(false)
+  expect(await key({ repeat: true })).toBe(true)
+  expect(bodies('send')).toHaveLength(0)
+  await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="发送快捷键"]')!.click() })
+  for (const [name, action] of [['Enter','换行'],['Shift+Enter','发送'],['Ctrl+Enter','换行']]) {
+    const tabs = document.querySelectorAll<HTMLButtonElement>(`[role=dialog] [aria-label="${name}"] [role=tab]`)
+    await act(async () => { [...tabs].find(b => b.textContent === action)!.click() })
+  }
+  await click('完成')
+  expect(await key({})).toBe(false)
+  reply().setSelectionRange(1, 2)
+  expect(await key({ctrlKey:true})).toBe(true)
+  expect(reply().value).toBe('a\nc')
+  expect(await key({shiftKey:true})).toBe(true)
+  expect(bodies('send')).toMatchObject([{ text: 'a\nc' }])
+})
+
+it('preserves the reading position after media loads above it and stops following on a small upward wheel', async () => {
+  window.sessionStorage.clear()
+  await mount()
+  await selectSession(first.title)
+  const el = host.querySelector<HTMLElement>('.rf-history')!
+  const article = el.querySelector('article')!
+  Object.defineProperties(el, {scrollHeight:{value:2400}, clientHeight:{value:600}})
+  let y = 1790
+  article.getBoundingClientRect = () => ({top:y-el.scrollTop, bottom:y+100-el.scrollTop} as DOMRect)
+  el.scrollTop = 1790
+  await act(async () => { el.dispatchEvent(new WheelEvent('wheel', {deltaY:-10,bubbles:true})); el.dispatchEvent(new Event('scroll')) })
+  expect(host.querySelector('.rf-latest')).toBeTruthy()
+  y += 264
+  await act(async () => { article.dispatchEvent(new Event('load')) })
+  expect(el.scrollTop).toBe(2054)
+  await act(async () => { article.dispatchEvent(new Event('loadedmetadata')) })
+  expect(el.scrollTop).toBe(2054)
+  el.scrollTop = 900
+  y += 50
+  await act(async () => { article.dispatchEvent(new Event('load')) })
+  expect(el.scrollTop).toBe(900)
+})
+
+it('shows current Codex values even with a pending next-turn override and an unavailable model catalog', async () => {
+  const prior = transport.getMockImplementation()!
+  transport.mockImplementation(async (url, req) => url.startsWith(server + 'view?')
+    ? Response.json({...view(), runtime: 'codex', model: 'test-native', effort: 'xhigh',
+        permissions: {runtime:'codex', approvalPolicy:'on-request', sandbox:'workspace-write', approvalsReviewer:'auto_review'},
+        nextPermissions: {runtime:'codex', approvalPolicy:'never', sandbox:'read-only'}}) : prior(url, req))
+  await mount()
+  await selectSession(first.title)
+  const label = host.querySelector('.rf-compose-controls')?.textContent
+  expect(label).toContain('工作区写入 · 按需确认 · 自动审查')
+  expect(label).toContain('下轮 · 只读')
+  expect(label).toContain('test-native')
+  expect(label).toContain('xhigh')
+})
+
 it('groups selected chats with a name only, without sending a message or rebuilding bindings', async () => {
   const prior = transport.getMockImplementation()!
   transport.mockImplementation(async (url, req) => url === server + 'space-create'
@@ -94,6 +201,11 @@ it('keeps live aliases, shared chats and offline members in the tree, nesting at
   expect(tree.groups[1]?.rows[0]?.session.id).toBe(first.id)
   expect(tree.ungrouped.map(s => s.id)).toEqual(['free'])
   await mount()
+  await click('项目')
+  await fill('.rf-session-search input', 'Engine')
+  expect(host.querySelector('.rf-list')?.textContent).toContain(second.title)
+  expect(host.querySelector('.rf-list')?.textContent).not.toContain('Free chat')
+  await fill('.rf-session-search input', '')
   await openGroup()
   expect(host.querySelector('.rf-folder-children')?.textContent).toContain('总负责人')
   const menu = () => act(async () => { host.querySelector<HTMLButtonElement>('.rf-native-card [aria-label="对话操作"]')!.click() })

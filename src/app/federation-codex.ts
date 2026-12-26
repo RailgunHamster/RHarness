@@ -1,12 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
+import { MessageSearch, scanRecords } from './federation-search.ts'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { codexPermissionParams } from './federation-permissions.ts'
 import { appendProgress, codexUserContent, visibleActivity } from './federation-activity.ts'
-import { boundary, projectCodexGoal, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
+import { boundary, codexSettings, projectCodexGoal, RolloutSettings, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
 import type {
   GoalEdit,
   CodexApproval,
@@ -60,6 +61,7 @@ interface CodexThreadRow {
   cwd?: string | null
   path?: string | null
   model?: string | null
+  reasoningEffort?: string | null
   modelProvider?: string | null
   parentThreadId?: string | null
   status?: { type?: string } | null
@@ -156,6 +158,7 @@ export function projectCodexThread(
         if (!user.text && !user.images?.length) continue
         const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
         messages.push({
+          nativeItemId: item.id,
           seq: seq++,
           role: 'user',
           ...user,
@@ -167,6 +170,7 @@ export function projectCodexThread(
         candidateDelivery = undefined
       } else if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim()) {
         const msg: NativeMessage = {
+          nativeItemId: item.id,
           seq: seq++,
           role: 'assistant',
           text: item.text,
@@ -211,6 +215,7 @@ export function projectCodexThread(
     title,
     cwd: thread.cwd ?? undefined,
     model: thread.model ?? undefined,
+    effort: thread.reasoningEffort ?? undefined,
     running,
     url: `codex://threads/${thread.id}`,
     nativeHint: 'Codex Desktop / CLI',
@@ -346,7 +351,7 @@ export function projectCodexRolloutTail(
           const user = codexUserContent(extractRolloutText(item), item.content)
           if (!user.text && !user.images?.length) continue
           const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(user.text)?.[1]
-          itemMsgs.push({ seq: seqItem++, role: 'user', ...user, at, turn, requestId: rhId })
+          itemMsgs.push({ seq: seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'user', ...user, at, turn, requestId: rhId })
           lastItemAssistant = undefined
           itemDelivered = undefined
           localLastEnd = undefined
@@ -354,7 +359,7 @@ export function projectCodexRolloutTail(
         } else if (iType === 'AgentMessage') {
           const text = extractRolloutText(item)
           if (!text) continue
-          const msg: NativeMessage = { seq: seqItem++, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
+          const msg: NativeMessage = { seq: seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
           progress = ''
           itemMsgs.push(msg)
           lastItemAssistant = msg
@@ -401,6 +406,7 @@ export function projectCodexRolloutTail(
     title,
     cwd: thread.cwd ?? undefined,
     model: thread.model ?? undefined,
+    effort: thread.reasoningEffort ?? undefined,
     running,
     url: `codex://threads/${thread.id}`,
     nativeHint: 'Codex Desktop / CLI',
@@ -437,8 +443,15 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private sent = new Set<string>()
   private live = new Map<string, CodexLive>()
   private activity = new RolloutStatus()
+  private settings = new RolloutSettings()
+  private sessionSettings = new Map<string, ReturnType<typeof codexSettings>>()
+  private rolloutPaths = new Map<string, string>()
+  private writes = new Map<string, Promise<void>>()
+  private idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private sending = new Map<string, Promise<void>>()
   private goals = new Map<string, NativeGoalInfo | null>()
+  private search = new MessageSearch()
+  private compressed = new Map<string, {stamp: string; settings: ReturnType<typeof codexSettings>}>()
   private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private rolloutCache = new Map<string, { mtimeMs: number; size: number; view: NativeView }>()
   private lastIndexCache?: { at: number; sessions: NativeSession[] }
@@ -495,6 +508,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
         if (this.proc === child) {
           this.proc = undefined
           this.ready = undefined
+          this.clearIdleTimers()
           this.loaded.clear()
           this.live.clear()
           this.goals.clear()
@@ -565,7 +579,10 @@ export class CodexConnector implements NativeRuntimeAdapter {
         : undefined
     if (!threadId) return
     if (method === 'serverRequest/resolved') this.clearApprovals(threadId, params.requestId)
-    if (['turn/completed', 'turn/aborted', 'turn/interrupted', 'thread/closed'].includes(method)) this.clearApprovals(threadId)
+    if (['turn/completed', 'turn/aborted', 'turn/interrupted', 'thread/closed'].includes(method)) {
+      this.clearApprovals(threadId)
+      if (method !== 'thread/closed') this.releaseWhenIdle(threadId)
+    }
     if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
       this.goals.set(threadId, method === 'thread/goal/cleared' ? null : projectCodexGoal(params.goal as CodexGoal) ?? null)
       return
@@ -610,7 +627,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
       if (method === 'thread/closed') this.loaded.delete(threadId)
       state.running = false
       state.live = ''
-      state.lastEnd = 'aborted'
+      if (method !== 'thread/closed') state.lastEnd = 'aborted'
       this.live.set(threadId, state)
     }
   }
@@ -653,8 +670,10 @@ export class CodexConnector implements NativeRuntimeAdapter {
       throw err
     }
     const byId = new Map<string, NativeSession>()
+    this.rolloutPaths.clear()
     for (const t of res.data ?? []) {
       if (!t.id || t.parentThreadId) continue
+      if (t.path) this.rolloutPaths.set(t.id, t.path)
       const updatedAt = (t.updatedAt ?? t.createdAt ?? 0) * 1000
       const running = this.isRunning(t)
       const prev = byId.get(t.id)
@@ -680,11 +699,51 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { url: 'codex://', sessions }
   }
 
+  async searchText(id: string, match: (text: string) => string | undefined, signal: AbortSignal) {
+    const path = this.rolloutPaths.get(id)
+    if (!path) throw new Error('Codex 未提供本地记录')
+    const log = existsSync(path) ? path : path + '.zst'
+    return this.search.find(log, signal, /user_message|agent_message|item_completed/, line => {
+      let row
+      try { row = JSON.parse(line) } catch { return }
+      if (row?.type !== 'event_msg') return
+      const p = row.payload
+      if (p?.type === 'item_completed' && ['UserMessage', 'AgentMessage'].includes(p.item?.type)) {
+        const text = extractRolloutText(p.item)
+        return p.item.type === 'UserMessage' ? codexUserContent(text, []).text : text
+      }
+      if (typeof p?.message !== 'string') return
+      if (p.type === 'user_message') return codexUserContent(p.message, []).text
+      if (p.type === 'agent_message') return p.message
+    }, match)
+  }
+
+  private async readSettings(path?: string) {
+    if (!path || existsSync(path)) return this.settings.get(path)
+    const file = path + '.zst'
+    const info = statSync(file, {throwIfNoEntry:false})
+    if (!info?.isFile()) return {}
+    const stamp = info.size + ':' + info.mtimeMs
+    const saved = this.compressed.get(file)
+    if (saved?.stamp === stamp) return saved.settings
+    let settings: ReturnType<typeof codexSettings> = {}
+    await scanRecords(file, AbortSignal.timeout(8000), /"turn_context"/, line => {
+      try {
+        const row = JSON.parse(line)
+        if (row.type === 'turn_context' && row.payload) settings = codexSettings(row.payload)
+      } catch { /* interrupted write */ }
+    })
+    if (this.compressed.size >= 128) this.compressed.clear()
+    this.compressed.set(file, {stamp, settings})
+    return settings
+  }
+
   async models() {
     const res = await this.rpc<{
       data?: Array<{
         id: string
         displayName?: string
+        defaultReasoningEffort?: string
         supportedReasoningEfforts?: Array<{ reasoningEffort: string }>
       }>
     }>('model/list', {}, 8_000)
@@ -694,6 +753,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
       id: m.id,
       name: m.displayName || m.id,
       efforts: (m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort),
+      defaultEffort: m.defaultReasoningEffort,
     }))
     return { models }
   }
@@ -720,7 +780,9 @@ export class CodexConnector implements NativeRuntimeAdapter {
     if (approvalRequests.length) view = { ...view, approvalRequests }
     const ov = this.modelOverrides.get(id)
     if (!ov) return view
-    return { ...view, model: ov.model, ...(ov.effort ? { effort: ov.effort } : {}) }
+    if (!view.model || !view.messages.length) return { ...view, model: ov.model, effort: ov.effort }
+    if (ov.model === view.model && (!ov.effort || ov.effort === view.effort)) return view
+    return { ...view, nextModel: ov }
   }
 
   private async nativeGoal(id: string) {
@@ -780,22 +842,28 @@ export class CodexConnector implements NativeRuntimeAdapter {
     // 1. Fetch lightweight metadata (~1ms) to check rollout size before asking app-server to parse 100MB+ files.
     const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5_000).catch(() => undefined)
     const metaPath = meta?.thread?.path?.trim()
+    const settings = { ...this.sessionSettings.get(id), ...await this.readSettings(metaPath).catch(() => ({})) }
+    const current = (view: NativeView): NativeView => ({
+      ...view, ...settings,
+      model: meta?.thread?.model || settings.model || view.model,
+      effort: meta?.thread?.reasoningEffort || settings.effort || view.effort,
+    })
     if (meta?.thread && metaPath) {
       const st = statSync(metaPath, { throwIfNoEntry: false })
       if (st?.isFile() && st.size > LARGE_ROLLOUT_BYTES) {
         const fast = this.readFromRolloutCached(meta.thread)
-        if (fast) return { ...fast, running: this.isRunning(meta.thread) || fast.running }
+        if (fast) return current({ ...fast, running: this.isRunning(meta.thread) || fast.running })
       }
     }
     try {
       const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true }, 8_000)
       const thread = { ...res.thread, path: res.thread.path ?? metaPath }
       const running = this.isRunning(thread)
-      return { ...projectCodexThread(thread, { running, live: '' }), running }
+      return current({ ...projectCodexThread(thread, { running, live: '' }), running })
     } catch (err) {
       if (meta?.thread) {
         const fallback = this.readFromRolloutCached(meta.thread)
-        if (fallback) return { ...fallback, running: this.isRunning(meta.thread) || fallback.running }
+        if (fallback) return current({ ...fallback, running: this.isRunning(meta.thread) || fallback.running })
       }
       throw err
     }
@@ -823,6 +891,8 @@ export class CodexConnector implements NativeRuntimeAdapter {
     const threadId = res.thread?.id ?? res.threadId
     if (!threadId) throw new Error('Codex 未返回新线程标识')
     this.loaded.add(threadId)
+    this.sessionSettings.set(threadId, codexSettings(res))
+    if (options.codexForkFrom) this.releaseWhenIdle(threadId)
     if (options.title?.trim()) {
       await this.rpc('thread/name/set', { threadId, name: options.title.trim() }).catch(() => {})
     }
@@ -834,7 +904,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     if (this.sent.has(dedup)) return
     const existing = this.sending.get(dedup)
     if (existing) return existing
-    const request = this.sendOnce(id, text, requestId, mode, permissions)
+    const request = this.exclusive(id, () => this.sendOnce(id, text, requestId, mode, permissions))
     this.sending.set(dedup, request)
     try {
       await request
@@ -845,20 +915,62 @@ export class CodexConnector implements NativeRuntimeAdapter {
     }
   }
 
-  private async sendOnce(id: string, text: string, requestId: string, mode: 'steer' | 'queue', permissions?: NativePermissions) {
-    if (!this.loaded.has(id)) {
+  private exclusive(id: string, work: () => Promise<void>) {
+    const previous = this.writes.get(id)
+    const next = (previous ?? Promise.resolve()).then(work, work)
+    this.writes.set(id, next)
+    const finish = () => { if (this.writes.get(id) === next) this.writes.delete(id) }
+    void next.then(finish, finish)
+    return next
+  }
+
+  private clearIdleTimers() {
+    for (const timer of this.idleTimers.values()) clearTimeout(timer)
+    this.idleTimers.clear()
+  }
+
+  // An idle subscription still owns the native writer. Unsubscribe only our own
+  // completed turns, serially with sends. Codex decides when to unload the thread.
+  private releaseWhenIdle(id: string) {
+    clearTimeout(this.idleTimers.get(id))
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(id)
+      void this.exclusive(id, async () => {
+        if (this.closed || !this.loaded.has(id) || this.live.get(id)?.running ||
+          this.goals.get(id)?.phase === 'active' || [...this.approvals.values()].some(a => a.threadId === id)) return
+        await this.rpc('thread/unsubscribe', {threadId: id}, 5000)
+        this.loaded.delete(id)
+      }).catch(() => {})
+    }, 5000)
+    timer.unref()
+    this.idleTimers.set(id, timer)
+  }
+
+  private async resumeForSend(id: string) {
+    for (let attempt = 0; ; attempt++) {
       try {
         const resumed = await this.rpc<{thread?: CodexThreadRow}>('thread/resume', {threadId: id, excludeTurns: true}, 15_000)
         if (resumed?.thread?.id !== id) throw new Error('Codex 未确认恢复目标对话')
+        this.sessionSettings.set(id, codexSettings(resumed))
         this.loaded.add(id)
+        return
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        if (/already has an active writer/i.test(message)) {
-          throw Object.assign(new Error('Codex 原对话正由其他客户端占用，消息未发送。请让该客户端释放会话，或选择分支续聊。'), {notSent: true})
+        if (!/already has an active writer/i.test(message)) {
+          throw Object.assign(new Error('Codex 恢复对话失败，消息未发送。' + message), {notSent: true})
         }
-        throw Object.assign(new Error('Codex 恢复对话失败，消息未发送。' + message), {notSent: true})
+        // A new turn has not been submitted. Only retry the ownership handshake.
+        if (!attempt) {
+          await new Promise(resolve => setTimeout(resolve, 650))
+          continue
+        }
+        throw Object.assign(new Error('Codex 暂未释放原对话的写入权（active writer），消息未发送。对话空闲时也可能保留写入权，草稿已保留。'), {notSent: true})
       }
     }
+  }
+
+  private async sendOnce(id: string, text: string, requestId: string, mode: 'steer' | 'queue', permissions?: NativePermissions) {
+    if (!this.loaded.has(id)) await this.resumeForSend(id)
     const payload =
       this.watched.has(id) && !text.startsWith('[RH:')
         ? text + DELIVERY_HINT
@@ -890,6 +1002,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
       if (current && !isRunning) {
         current.running = false
       }
+      if (!isRunning) this.releaseWhenIdle(id)
       throw err
     }
   }
@@ -916,6 +1029,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
 
   close(): void {
     this.closed = true
+    this.clearIdleTimers()
     this.approvals.clear()
     if (this.proc && !this.proc.killed) {
       try { this.proc.kill() } catch {}

@@ -133,6 +133,9 @@ function renderTextWithMdLinks(text: string, basePath?: string, sourceNode?: str
   return nodes.length ? nodes : [<Fragment key="full">{text}</Fragment>]
 }
 
+// Retain only dimensions for recently seen resources, never inline image data.
+const mediaSizes = new Map<string, { width: number; height: number }>()
+
 function MediaFigure({
   src,
   alt,
@@ -173,6 +176,13 @@ function MediaFigure({
         src={resolved}
         alt={label}
         loading="lazy"
+        {...mediaSizes.get(resolved)}
+        onLoad={e => {
+          const {naturalWidth: width, naturalHeight: height} = e.currentTarget
+          if (!width || !height || resolved.length > 2048 || resolved.startsWith('data:')) return
+          if (mediaSizes.size >= 256) mediaSizes.delete(mediaSizes.keys().next().value!)
+          mediaSizes.set(resolved, {width, height})
+        }}
         onClick={() => onZoom?.(resolved, label)}
       />
       {alt.trim() && <span className="dt-md-media-caption">{alt.trim()}</span>}
