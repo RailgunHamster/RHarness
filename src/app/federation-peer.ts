@@ -27,6 +27,7 @@ export const goalEditSchema = z.object({
 export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('index') }),
   z.object({ kind: z.literal('models'), runtime: runtimeSchema.optional() }),
+  z.object({ kind: z.literal('search'), ids: z.array(z.string().min(1).max(260)).min(1).max(512), query: z.string().trim().min(1).max(180) }).strict(),
   z.object({ kind: z.literal('view'), runtime: runtimeSchema, id: nativeIdSchema }),
   z.object({
     kind: z.literal('create'),
@@ -128,6 +129,7 @@ const digestOf = (cmd: FederationPeerCommand) => sha256Hex(JSON.stringify(cmd))
 export interface FederationPeerExecutor {
   index(): Promise<unknown>
   models(runtime?: RuntimeId): Promise<unknown>
+  search?(ids: string[], query: string): Promise<unknown>
   view(runtime: RuntimeId, id: string): Promise<unknown>
   create(runtime: RuntimeId, options: NativeCreation): Promise<unknown>
   send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue'): Promise<void>
@@ -188,6 +190,10 @@ export class FederationPeerReceiver {
         switch (command.kind) {
           case 'index': result = { value: await executor.index() }; break
           case 'models': result = { value: await executor.models(command.runtime) }; break
+          case 'search':
+            if (!executor.search) throw new Error('设备不支持内容搜索')
+            result = { value: await executor.search(command.ids, command.query) }
+            break
           case 'view': result = { value: await executor.view(command.runtime, command.id) }; break
           case 'create': result = { value: await executor.create(command.runtime, command.options) }; break
           case 'send': await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode); result = { value: { ok: true } }; break
@@ -259,7 +265,7 @@ export async function callFederationPeer<T = unknown>(
   onEndpoint?: (endpoint: string) => void,
 ): Promise<T> {
   const parsed = peerCommandSchema.parse(command)
-  const readTimeoutMs = parsed.kind === 'view' ? 12_000 : 4_000
+  const readTimeoutMs = parsed.kind === 'search' ? 28_000 : parsed.kind === 'view' ? 12_000 : 4_000
   const sendOnce = async (endpoint: string, request: WireRequest, cancel: AbortSignal) => {
     const proof = signOperation(identity, randomUUID(), DOMAIN, [peer.deviceId, request])
     const signals = [cancel, AbortSignal.timeout('nonce' in request ? 30_000 : readTimeoutMs)]

@@ -789,6 +789,7 @@ export class Federation {
     return {
       index: () => this.fetchLocalIndex(),
       models: runtime => this.registry!.models(runtime),
+      search: (ids, query) => this.registry!.search(ids, query),
       view: (runtime, id) => this.registry!.view(runtime, id),
       create: async (runtime, options) => {
         const res = await this.registry!.create(runtime, options)
@@ -1903,7 +1904,7 @@ export class Federation {
           const view = await this.viewSession(sessionId)
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
-          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify(view.permissions)}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify([view.permissions, view.nextPermissions, view.nextModel])}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
           if (sig !== lastSig) {
             lastSig = sig
             emit('view', view)
@@ -1967,6 +1968,17 @@ export class Federation {
     }
     if (method !== 'POST') throw new Error('不支持的请求方式')
     switch (op) {
+      case 'search': {
+        const { ids, query } = z.object({
+          ids: z.array(sessionRefSchema).min(1).max(512), query: z.string().trim().min(1).max(180),
+        }).strict().parse(data)
+        if (!this.registry) throw new Error('当前连接不支持跨会话搜索')
+        const target = this.resolveTarget(ids[0]!)
+        if (ids.some(id => this.resolveTarget(id).deviceId !== target.deviceId)) throw new Error('请按设备分批搜索')
+        if (target.local) return this.registry.search(ids, query)
+        return callFederationPeer(this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
+          { kind: 'search', ids, query }, undefined, ep => this.workingEndpoints.set(target.deviceId, ep))
+      }
       case 'create': return this.createSession(creation.parse(data))
       case 'fs/mkdir': {
         const m = z.object({

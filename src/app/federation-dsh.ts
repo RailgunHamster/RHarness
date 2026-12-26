@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { MessageSearch } from './federation-search.ts'
 import { decodeZstdLog } from './dsh-log.ts'
 import type { GoalEdit, NativePermissions, PermissionPreset } from './federation-types.ts'
 import type { NativeCreation, NativeGoalInfo, NativeGoalStep, NativeIndex, NativeModel, NativeRuntimeAdapter, NativeView, RuntimeCapabilities } from './federation-types.ts'
@@ -180,6 +181,20 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
   }
 }
 
+export function searchDshMessages(jsonl: string, match: (text: string) => string | undefined) {
+  for (const line of jsonl.split('\n').reverse()) {
+    if (!line.includes('user/message') && !line.includes('assistant/message')) continue
+    let event
+    try { event = JSON.parse(line) } catch { continue }
+    const data = event?.data
+    const content = event?.type === 'assistant/message' ? data?.message?.content
+      : event?.type === 'user/message' && data?.source?.kind === 'user' ? data.content : undefined
+    if (!Array.isArray(content)) continue
+    const hit = match(content.flatMap(part => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n'))
+    if (hit) return hit
+  }
+}
+
 export function parseDshGoalFromJsonl(jsonl: string): NativeGoalInfo | undefined {
   return parseDshMetaFromJsonl(jsonl).goal
 }
@@ -346,6 +361,13 @@ export class DshConnector implements NativeRuntimeAdapter {
     if (value.runtime !== 'dsh') throw new Error('请选择 DSH 权限预设')
     return this.call<NativePermissions>('set_permissions', {id, dshPreset:value.dshPreset})
   }
+  private search = new MessageSearch()
+  async searchText(id: string, match: (text: string) => string | undefined, signal: AbortSignal) {
+    const path = (await this.scanLocalSessionTimestamps()).get(id)?.logFile
+    if (!path) throw new Error('没有可搜索的本地 DSH 记录')
+    return this.search.find(path, signal, /user\/message|assistant\/message/, line => searchDshMessages(line, text => text), match)
+  }
+
   async view(id:string) {
     const view = await this.call<NativeView>('view',{id})
     const meta = await this.readLocalSessionMeta(view.nativeSessionId ?? id)

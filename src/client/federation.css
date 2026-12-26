@@ -37,7 +37,10 @@
 .rh-federation :is(.rf-history, .rf-list, .rf-audit, .rf-agents-page, .rf-turn-list)::-webkit-scrollbar-thumb:active { background: var(--accent); border: 2px solid transparent; background-clip: content-box; }
 .rf-sessions { padding: 14px 12px 8px; gap: 10px; background: var(--rail); border-right: 1px solid var(--line); }
 .rf-sessions > :not(.rf-list) { flex: none; }
-.rf-session-search { position: relative; }
+.rf-search-row { display: flex; align-items: center; gap: 6px; }
+.rf-session-search { position: relative; min-width: 0; flex: 1; }
+.rf-session .rf-hit-snippet { white-space: normal; overflow-wrap: anywhere; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.rf-key-binding { padding: 7px 0; justify-content: space-between; }
 .rf-session-search .dt-input { width: 100%; padding-right: 32px; }
 .rf-session-search input::-webkit-search-cancel-button { display: none; }
 .rf-session-search button { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; display: grid; place-items: center; background: transparent; color: var(--muted); border: 0; border-radius: 50%; cursor: pointer; }
@@ -136,7 +139,7 @@
 .rf-compose { position: relative; width: min(var(--reading, 920px), calc(100% - 24px)); margin: 6px auto 10px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 14px; background: var(--dsw-alias-bg-layer-1); }
 .rf-compose:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--wash); }
 .rf-compose textarea { display: block; width: 100%; min-height: 36px; max-height: 32dvh; padding: 2px 4px; margin-bottom: 4px; background: transparent; color: inherit; border: none; outline: none; resize: vertical; font: inherit; line-height: 1.45; }
-.rf-compose .rf-row { flex-wrap: nowrap; align-items: center; gap: 6px; }
+.rf-compose .rf-row { flex-wrap: wrap; align-items: center; gap: 6px; }
 .rf-compose .dt-segmented { display: inline-flex; width: auto; flex: none; padding: 2px; border-radius: 8px; }
 .rf-compose .dt-segment { height: 28px; padding: 0 10px; font-size: 12px; white-space: nowrap; }
 .rf-space-target { flex: 1; min-width: 0; max-width: 300px; }

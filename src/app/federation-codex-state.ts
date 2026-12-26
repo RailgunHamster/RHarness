@@ -1,5 +1,6 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
-import type { NativeGoalInfo } from './federation-types.ts'
+import type { NativeGoalInfo, NativeView } from './federation-types.ts'
+import { permissionFields } from './federation-permissions.ts'
 
 export interface CodexGoal {
   threadId: string
@@ -71,5 +72,67 @@ export class RolloutStatus {
       this.cache.set(path, { size: stat.size, mtime: stat.mtimeMs, status })
       return status
     } catch { return }
+  }
+}
+
+type TurnSettings = Pick<NativeView, 'model' | 'effort' | 'permissions'>
+
+// Only project native settings. Never send a turn's instructions, filesystem rules or other context to the browser.
+export function codexSettings(row: Record<string, unknown>): TurnSettings {
+  const policy = (row.sandbox_policy ?? row.sandbox) as {type?: string} | undefined
+  const type = policy?.type
+  const sandbox = permissionFields.sandbox.safeParse(type === 'workspaceWrite' ? 'workspace-write'
+    : type === 'dangerFullAccess' ? 'danger-full-access' : type === 'readOnly' ? 'read-only' : type).data
+  const approvalPolicy = permissionFields.approvalPolicy.safeParse(row.approval_policy ?? row.approvalPolicy).data
+  const approvalsReviewer = permissionFields.approvalsReviewer.safeParse(row.approvals_reviewer ?? row.approvalsReviewer).data
+  const effort = row.effort ?? row.reasoningEffort
+  return {
+    ...(typeof row.model === 'string' && row.model ? {model: row.model} : {}),
+    ...(typeof effort === 'string' && effort ? {effort} : {}),
+    ...(sandbox || approvalPolicy || approvalsReviewer
+      ? {permissions: {runtime: 'codex', sandbox, approvalPolicy, approvalsReviewer}} : {}),
+  }
+}
+
+/** Reads the newest native turn settings from a bounded tail and reuses them across appends. */
+export class RolloutSettings {
+  private cache = new Map<string, { size: number; mtime: number; settings: TurnSettings }>()
+  get(path?: string | null): TurnSettings {
+    if (!path) return {}
+    try {
+      const st = statSync(path)
+      const prev = this.cache.get(path)
+      if (prev && prev.mtime === st.mtimeMs && prev.size === st.size) return prev.settings
+      const fd = openSync(path, 'r')
+      let settings: TurnSettings | undefined
+      try {
+        let end = st.size
+        const appended = prev && prev.size < end ? prev : undefined
+        const floor = Math.max(0, end - 32 * 1024 * 1024, (appended?.size ?? 0) - 1024 * 1024)
+        const buf = Buffer.allocUnsafe(64 * 1024)
+        let partial = ''
+        while (end > floor && !settings) {
+          const length = Math.min(end - floor, buf.length)
+          end -= length
+          const bytes = readSync(fd, buf, 0, length, end)
+          const lines = (buf.toString('latin1', 0, bytes) + partial).split('\n')
+          partial = end ? (lines.shift() ?? '').slice(0, 1024 * 1024) : ''
+          for (let i = lines.length - 1; i >= 0; i--) {
+            const line = lines[i]!
+            if (!line.slice(0, 180).includes('"turn_context"')) continue
+            try {
+              const row = JSON.parse(Buffer.from(line, 'latin1').toString('utf8'))
+              if (row.type !== 'turn_context' || !row.payload) continue
+              settings = codexSettings(row.payload)
+              break
+            } catch { /* Incomplete last line while Codex writes. */ }
+          }
+        }
+        settings ??= appended?.settings ?? {}
+      } finally { closeSync(fd) }
+      if (this.cache.size >= 128) this.cache.clear()
+      this.cache.set(path, { size: st.size, mtime: st.mtimeMs, settings })
+      return settings
+    } catch { return {} }
   }
 }

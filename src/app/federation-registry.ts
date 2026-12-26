@@ -168,6 +168,45 @@ export class LocalRuntimeRegistry {
     return { url: dshUrl, runtimes, sessions: deduped }
   }
 
+  // Only search entries from this device's own index. Never accept a file path from a browser or peer.
+  async search(ids: string[], query: string) {
+    const needle = query.trim().toLowerCase()
+    const hits: { id: string; snippet: string }[] = []
+    const sessions = new Map([...this.lastGoodIndex.values()].flatMap(index => index.sessions.map(s => [s.id, s] as const)))
+    const queue = [...new Set(ids)]
+    const signal = AbortSignal.timeout(22_000)
+    let skipped = 0
+    function match(text: string) {
+      const at = text.toLowerCase().indexOf(needle)
+      if (at < 0) return
+      const start = Math.max(0, at - 36)
+      const end = at + needle.length + 56
+      return (start ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ') + (end < text.length ? '…' : '')
+    }
+    const worker = async () => {
+      while (queue.length && !signal.aborted) {
+        const id = queue.shift()!
+        const s = sessions.get(id)
+        if (!s?.runtime || !s.nativeSessionId) { skipped++; continue }
+        const adapter = this.adapter(s.runtime)
+        try {
+          let snippet: string | undefined
+          if (adapter.searchText) {
+            snippet = await adapter.searchText(s.nativeSessionId, match, signal)
+          } else {
+            const view = await adapter.view(s.nativeSessionId)
+            snippet = match(view.live)
+            for (let i = view.messages.length - 1; !snippet && i >= 0; i--) snippet = match(view.messages[i]!.text)
+            if (!snippet && view.hasMore) skipped++
+          }
+          if (snippet) hits.push({id, snippet})
+        } catch { skipped++ }
+      }
+    }
+    await Promise.all(Array.from({length: 3}, worker))
+    return {hits, skipped: skipped + queue.length}
+  }
+
   async models(runtime?: RuntimeId) {
     const dev = this.device()
     const list = runtime ? [[runtime, this.adapter(runtime)] as const] : [...this.adapters.entries()]
@@ -192,11 +231,16 @@ export class LocalRuntimeRegistry {
     const adapter = this.adapter(runtime)
     const raw = await adapter.view(nativeId)
     const nativeSessionId = raw.nativeSessionId ?? raw.id ?? nativeId
-    const permissions = runtime === 'dsh' ? raw.permissions :
-      this.permissions.get(runtime, adapter.permissionKey?.(nativeId) ?? nativeId) ?? raw.permissions ?? initialPermissions(runtime)
+    const override = runtime === 'dsh' ? undefined : this.permissions.get(runtime, adapter.permissionKey?.(nativeId) ?? nativeId)
+    const permissions = raw.permissions ?? override ?? initialPermissions(runtime)
+    const unreported = !raw.permissions && !override && (runtime === 'cursor' || runtime === 'claude')
+    const nextPermissions = override && raw.permissions && Object.entries(override).some(([key, value]) =>
+      value !== undefined && Reflect.get(raw.permissions!, key) !== value) ? override : undefined
     return {
       ...raw,
       permissions,
+      ...(unreported ? { permissionsUnreported: true } : {}),
+      ...(nextPermissions ? { nextPermissions } : {}),
       id: encodeSessionRef(dev.deviceId, runtime, nativeSessionId),
       nativeSessionId,
       runtime,

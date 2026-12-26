@@ -17,7 +17,8 @@ import type {
 } from '../app/federation-types.ts'
 import type { CreationPermissions } from '../app/federation-permissions.ts'
 import { CodexApprovalControl, PermissionFields, permissionLabel, SessionPermissionControl } from './federation-permissions.tsx'
-import { GroupDialog, SessionTree, type GroupDraft } from './federation-groups.tsx'
+import { buildSessionGroups, GroupDialog, SessionTree, type GroupDraft } from './federation-groups.tsx'
+import { useComposerKeys } from './federation-composer.tsx'
 import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } from './controls.tsx'
 import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
@@ -378,6 +379,7 @@ interface PersistedFederationNav {
   spaceId?: string
   pane?: Pane
   query?: string
+  searchScope?: 'metadata' | 'project' | 'content'
   deviceFilter?: string
   runtimeFilter?: string
   auditOpen?: boolean
@@ -2102,25 +2104,30 @@ function writeSavedScroll(sessionId: string, entry: SavedHistoryScroll): void {
 function teleportScrollTop(el: HTMLElement, top: number): void {
   const clamped = Math.max(0, Math.min(top, Math.max(0, el.scrollHeight - el.clientHeight)))
   if (typeof el.scrollTo === 'function') {
-    try { el.scrollTo({ top: clamped, behavior: 'instant' as ScrollBehavior }) } catch {}
+    try { el.scrollTo({ top: clamped, behavior: 'instant' as ScrollBehavior }); return } catch {}
   }
   el.scrollTop = clamped
 }
 
+function firstVisible(el: HTMLElement, y: number) {
+  const rows = el.querySelectorAll<HTMLElement>('article[data-seq]')
+  let lo = 0, hi = rows.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (rows[mid]!.getBoundingClientRect().bottom <= y) lo = mid + 1
+    else hi = mid
+  }
+  return rows[lo]
+}
+
 function captureTopAnchor(el: HTMLElement): SavedHistoryScroll {
-  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 2
   if (atBottom) return { follow: true }
   const hostRect = el.getBoundingClientRect()
-  const articles = el.querySelectorAll<HTMLElement>('article[data-seq]')
-  for (const art of articles) {
-    const rect = art.getBoundingClientRect()
-    if (rect.bottom > hostRect.top + 4) {
-      const seq = Number(art.dataset.seq)
-      if (Number.isFinite(seq)) {
-        return { follow: false, seq, offset: Math.round(hostRect.top - rect.top) }
-      }
-      break
-    }
+  const art = firstVisible(el, hostRect.top + 4)
+  if (art) {
+    const seq = Number(art.dataset.seq)
+    if (Number.isFinite(seq)) return { follow: false, seq, offset: hostRect.top - art.getBoundingClientRect().top }
   }
   return { follow: false }
 }
@@ -2161,11 +2168,18 @@ function History({
   const [follow, setFollow] = useState(startFollowing)
   const followRef = useRef(startFollowing)
   const programmaticUntil = useRef(0)
-  const restoreLock = useRef<{ seq: number; offset: number; until: number } | null>(
-    !startFollowing && initialSaved?.seq !== undefined
-      ? { seq: initialSaved.seq, offset: initialSaved.offset ?? 0, until: Date.now() + 1800 }
-      : null,
-  )
+  const reading = useRef<{ node: HTMLElement; offset: number; top: number } | null>(null)
+  const rememberReading = () => {
+    const el = feed.current
+    if (!el || followRef.current) { reading.current = null; return }
+    const top = el.getBoundingClientRect().top
+    const article = firstVisible(el, top + 4)
+    if (!article) { reading.current = null; return }
+    // Content above the viewport can change height even within one long reply.
+    const node = Array.from(article.querySelectorAll<HTMLElement>('.rf-byline, .dt-md > *, .dt-md li'))
+      .find(part => part.getBoundingClientRect().bottom > top + 4) ?? article
+    reading.current = { node, offset: node.getBoundingClientRect().top - top, top: el.scrollTop }
+  }
   const [flashSeq, setFlashSeq] = useState<number | null>(null)
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const runtimeLabel = RUNTIME_LABELS[view.runtime ?? 'dsh']
@@ -2203,11 +2217,17 @@ function History({
 
   const cancelAutoScrollLocks = () => {
     programmaticUntil.current = 0
-    restoreLock.current = null
+  }
+  const pauseFollow = () => {
+    cancelAutoScrollLocks()
+    if (!followRef.current) return
+    followRef.current = false
+    setFollow(false)
+    rememberReading()
   }
 
   const jumpToLatest = () => {
-    restoreLock.current = null
+    reading.current = null
     followRef.current = true
     setFollow(true)
     setFlashSeq(null)
@@ -2225,7 +2245,7 @@ function History({
   }
 
   const jumpToSeq = (seq: number, block: ScrollLogicalPosition = 'start') => {
-    restoreLock.current = null
+    reading.current = null
     followRef.current = false
     setFollow(false)
     const el = feed.current
@@ -2240,31 +2260,36 @@ function History({
       const targetTop = el.scrollTop + delta + offset
       programmaticUntil.current = Date.now() + 120
       teleportScrollTop(el, targetTop)
-      writeSavedScroll(view.id, { follow: false, seq, offset: Math.round(-offset) })
+      rememberReading()
+      writeSavedScroll(view.id, { follow: false, seq, offset })
       setFlashSeq(seq)
       if (flashTimer.current) clearTimeout(flashTimer.current)
       flashTimer.current = setTimeout(() => setFlashSeq(null), 1800)
     }
   }
 
-  // Observe both outer viewport and inner content height so lazy images, custom videos,
-  // and streaming tokens never strand a following view (or a just-restored anchor) off-target.
+  const syncSize = () => {
+    if (followRef.current) { pinToBottom(); return }
+    const el = feed.current
+    const saved = reading.current
+    // Never cancel scrolling that occurred between the last scroll event and layout.
+    if (!el || !saved || !el.contains(saved.node) || Math.abs(el.scrollTop - saved.top) > 1) {
+      rememberReading()
+      return
+    }
+    const delta = saved.node.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.offset
+    if (Math.abs(delta) >= 1) {
+      el.scrollTop += delta
+      saved.top = el.scrollTop
+      writeSavedScroll(view.id, captureTopAnchor(el))
+    }
+  }
+
   useEffect(() => {
     const el = feed.current
     const content = inner.current
     if (!el || typeof ResizeObserver === 'undefined') return
-    const sync = () => {
-      if (followRef.current) {
-        pinToBottom()
-      } else if (restoreLock.current) {
-        if (Date.now() <= restoreLock.current.until) {
-          alignToSeq(restoreLock.current.seq, restoreLock.current.offset)
-        } else {
-          restoreLock.current = null
-        }
-      }
-    }
-    const observer = new ResizeObserver(sync)
+    const observer = new ResizeObserver(syncSize)
     observer.observe(el)
     if (content) observer.observe(content)
     return () => observer.disconnect()
@@ -2275,8 +2300,8 @@ function History({
   useLayoutEffect(() => {
     if (!startFollowing && initialSaved?.seq !== undefined) {
       const ok = alignToSeq(initialSaved.seq, initialSaved.offset ?? 0)
-      if (!ok) {
-        restoreLock.current = null
+      if (ok) rememberReading()
+      else {
         followRef.current = true
         setFollow(true)
         writeSavedScroll(view.id, { follow: true })
@@ -2306,12 +2331,13 @@ function History({
   useEffect(() => {
     if (!jumpSignal || jumpSignal.tick === 0) return
     if (jumpSignal.action === 'top') {
-      restoreLock.current = null
+      reading.current = null
       followRef.current = false
       setFollow(false)
       if (feed.current) {
         programmaticUntil.current = Date.now() + 90
         teleportScrollTop(feed.current, 0)
+        rememberReading()
         writeSavedScroll(view.id, captureTopAnchor(feed.current))
       }
     } else if (jumpSignal.action === 'latest') {
@@ -2323,10 +2349,8 @@ function History({
   }, [jumpSignal?.tick])
 
   useLayoutEffect(() => {
-    followRef.current = follow
-    if (follow && feed.current) {
-      pinToBottom()
-    }
+    if (follow && followRef.current && feed.current) pinToBottom()
+    else if (!followRef.current) syncSize()
   }, [view.cursor, view.live, view.liveProgress, view.messages.length, lastMsg?.seq, lastMsgLen, follow])
 
   return <div className="rf-thread">
@@ -2368,31 +2392,24 @@ function History({
       </div>
     )}
     <div className="rf-history" ref={feed} aria-label={zh ? '会话历史' : 'Message history'} tabIndex={0}
-      onWheel={cancelAutoScrollLocks}
+      onWheel={e => { cancelAutoScrollLocks(); if (e.deltaY < 0) pauseFollow() }}
       onPointerDown={cancelAutoScrollLocks}
       onTouchStart={cancelAutoScrollLocks}
+      onTouchMove={pauseFollow}
       onKeyDown={e => {
         if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
           cancelAutoScrollLocks()
+          if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) pauseFollow()
         }
       }}
-      onLoadCapture={() => {
-        if (followRef.current) pinToBottom()
-        else if (restoreLock.current && Date.now() <= restoreLock.current.until) {
-          alignToSeq(restoreLock.current.seq, restoreLock.current.offset)
-        }
-      }}
-      onLoadedMetadataCapture={() => {
-        if (followRef.current) pinToBottom()
-        else if (restoreLock.current && Date.now() <= restoreLock.current.until) {
-          alignToSeq(restoreLock.current.seq, restoreLock.current.offset)
-        }
-      }}
+      onLoadCapture={syncSize}
+      onLoadedMetadataCapture={syncSize}
       onScroll={({ currentTarget: el }) => {
         if (Date.now() < programmaticUntil.current) return
         const snap = captureTopAnchor(el)
         followRef.current = snap.follow
         setFollow(snap.follow)
+        rememberReading()
         writeSavedScroll(view.id, snap)
       }}>
       <div className="rf-history-inner" ref={inner}>
@@ -2406,7 +2423,7 @@ function History({
         {view.messages.map(m => {
           const isHit = trimmedSearch ? matchedSeqs.includes(m.seq) : false
           const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
-          return <article key={m.seq} data-seq={m.seq} data-role={m.role} data-match={matchState} data-flash={flashSeq === m.seq ? 'true' : undefined} data-ctx-message-text={m.text}>
+          return <article key={m.nativeItemId || m.seq} data-seq={m.seq} data-role={m.role} data-match={matchState} data-flash={flashSeq === m.seq ? 'true' : undefined} data-ctx-message-text={m.text}>
             <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
             <SessionActivity text={m.progress} zh={zh} />
             <Markdown text={m.text} images={m.images} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
@@ -2916,7 +2933,8 @@ function MergePublishModal({
   )
 }
 
-function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, sessionsOpen, setSessionsOpen, openChat, openAgents, reload, post }: {
+function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, sessionsOpen, setSessionsOpen, openChat, openAgents, reload, post }: {
+  composerKeys: ReturnType<typeof useComposerKeys>
   sidebar: (onChoose: () => void) => React.ReactNode
   group: (draft: GroupDraft) => void
   newMember: (id: string) => void
@@ -3637,7 +3655,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
                 spaceMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
               }
             }}
-            onKeyDown={e => { spaceMention.handleKeyDown(e) }}
+            onKeyDown={e => composerKeys.handle(e, spaceMention.handleKeyDown, setRelayText)}
           />
           <div className="rf-row">
             <SelectMenu
@@ -3673,6 +3691,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
             >
               {spaceUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
             </Button>
+            {composerKeys.control}
             <div className="rf-actions">
               <Button type="submit" variant="primary" disabled={busy || !effectiveRelayTarget || spaceUploading || (!relayText.trim() && !relayAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送协作消息' : 'Send'}</Button>
             </div>
@@ -4049,6 +4068,12 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [section, setSection] = useState<Section>(initialSection)
   const [id, setId] = useState(hashSession || memory?.id || persisted.id || '')
   const [spaceId, setSpaceId] = useState(hashSpace || memory?.spaceId || persisted.spaceId || '')
+  const composerKeys = useComposerKeys(zh)
+  const [searchScope, setSearchScope] = useState<'metadata' | 'project' | 'content'>(persisted.searchScope ?? 'metadata')
+  const [contentHits, setContentHits] = useState<Map<string, string>>()
+  const [searchBusy, setSearchBusy] = useState(false)
+  const [skipped, setSkipped] = useState(0)
+  const searchRequest = useRef<AbortController | null>(null)
   const [query, setQuery] = useState(persisted.query ?? '')
   const [deviceFilter, setDeviceFilter] = useState(persisted.deviceFilter ?? '')
   const [runtimeFilter, setRuntimeFilter] = useState(persisted.runtimeFilter ?? '')
@@ -4098,7 +4123,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [chatModesById, setChatModesById] = usePersistedState<Record<string, Mode>>('fed:chat-modes-v1', {})
   useEffect(() => {
     if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId })
-    writePersistedNav({ section, id, spaceId, pane, query, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen })
+    writePersistedNav({ section, id, spaceId, pane, query: searchScope === 'content' ? '' : query, searchScope, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen })
     const nonEmpty: Array<[string, string]> = []
     for (const [k, v] of drafts.entries()) {
       if (v) nonEmpty.push([k, v])
@@ -4115,7 +4140,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
         try { window.history.replaceState(null, '', nextHash) } catch {}
       }
     }
-  }, [memory, id, paused, drafts, section, spaceId, pane, query, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen])
+  }, [memory, id, paused, drafts, section, spaceId, pane, query, searchScope, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen])
   useEffect(() => {
     if (!navOpen) return
     const dismiss = (e: PointerEvent) => {
@@ -4196,10 +4221,57 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       return copy
     })
   }
+  useEffect(() => {
+    setContentHits(undefined); setSearchBusy(false); setSkipped(0)
+    return () => { searchRequest.current?.abort(); searchRequest.current = null }
+  }, [query, searchScope, deviceFilter, runtimeFilter, paused])
+  const inScope = (s: NativeSession) => (!deviceFilter || s.deviceId === deviceFilter) &&
+    (!runtimeFilter || (s.runtime ?? 'dsh') === runtimeFilter)
+  const term = query.trim().toLowerCase()
+  const projectNames = new Map<string, string[]>()
+  if (term && searchScope !== 'content') {
+    for (const {space, rows} of buildSessionGroups(index?.spaces ?? [], sessions).groups) {
+      for (const row of rows) for (const s of [row.session, ...row.auditors]) {
+        projectNames.set(s.id, [...(projectNames.get(s.id) ?? []), space.name, space.cwd ?? ''])
+      }
+    }
+  }
   const matches = (s: NativeSession) => {
-    if (deviceFilter && s.deviceId !== deviceFilter) return false
-    if (runtimeFilter && (s.runtime ?? 'dsh') !== runtimeFilter) return false
-    return [s.title, s.cwd, s.id, s.model, s.deviceName, s.runtime].join(' ').toLowerCase().includes(query.trim().toLowerCase())
+    if (!inScope(s)) return false
+    if (!term) return true
+    if (searchScope === 'content') return !!contentHits?.has(s.id)
+    const fields = [s.cwd, ...(projectNames.get(s.id) ?? [])]
+    if (searchScope === 'metadata') fields.push(s.title, s.id, s.model, s.deviceName, s.runtime)
+    return fields.some(field => field?.toLowerCase().replaceAll('\\', '/').includes(term.replaceAll('\\', '/')))
+  }
+  const searchContent = async () => {
+    if (!term || paused || searchBusy || searchScope !== 'content') return
+    searchRequest.current?.abort()
+    const request = new AbortController()
+    searchRequest.current = request
+    setSearchBusy(true); setContentHits(new Map()); setSkipped(0)
+    const groups = new Map<string, string[]>()
+    for (const session of sessions.filter(inScope)) {
+      const key = session.deviceId ?? ''
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key)!.push(session.id)
+    }
+    await Promise.all([...groups.values()].map(async group => {
+      for (let i = 0; i < group.length && !request.signal.aborted; i += 512) {
+        const ids = group.slice(i, i + 512)
+        try {
+          const result = await standaloneFetch<{ hits: {id: string; snippet: string}[]; skipped: number }>(
+            api + 'search', 'POST', {ids, query: query.trim()}, AbortSignal.any([request.signal, AbortSignal.timeout(35_000)]))
+          if (request.signal.aborted) return
+          const entries = result.hits.filter(hit => ids.includes(hit.id)).map(hit => [hit.id, hit.snippet] as const)
+          setContentHits(prev => new Map([...(prev ?? []), ...entries]))
+          setSkipped(n => n + result.skipped)
+        } catch {
+          if (!request.signal.aborted) setSkipped(n => n + ids.length)
+        }
+      }
+    }))
+    if (!request.signal.aborted) setSearchBusy(false)
   }
   const visible = sessions.filter(matches)
   const active = view ?? sessions.find(s => s.id === id)
@@ -4220,6 +4292,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const modelOptions: SelectMenuOption[] = (() => {
     const opts: SelectMenuOption[] = []
     const multiProvider = new Set(availableModels.map(m => m.provider)).size > 1
+    if (!active?.model && availableModels.length) opts.push({value: '', label: zh ? '平台未返回模型' : 'Model unavailable'})
     if (active?.model && !currentModelEntry) {
       opts.push({ value: currentModelKey, label: active.model })
     }
@@ -4231,10 +4304,13 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     }
     return opts
   })()
-  const effortOptions: SelectMenuOption[] = currentModelEntry?.efforts?.length
+  const currentEffort = view?.effort || currentModelEntry?.defaultEffort || ''
+  const efforts = [...new Set([...(currentModelEntry?.efforts ?? []), ...(currentEffort ? [currentEffort] : [])])]
+  const effortOptions: SelectMenuOption[] = efforts.length
     ? [
-        { value: '', label: zh ? '默认推理' : 'Default effort' },
-        ...currentModelEntry.efforts.map(eff => ({ value: eff, label: eff })),
+        { value: '', label: currentModelEntry?.defaultEffort ? (zh ? '跟随模型 · ' : 'Model · ') + currentModelEntry.defaultEffort
+          : (zh ? '平台未返回推理等级' : 'Effort unavailable') },
+        ...efforts.map(eff => ({ value: eff, label: eff })),
       ]
     : []
   const runSessionControl = async (endpoint: string, body: object) => {
@@ -4323,20 +4399,21 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   })
 
   // Retry only an explicit pre-send writer conflict, never an ambiguous timeout.
-  const [writerWait, setWriterWait] = useState<{requestId:string; key:string; until:number} | null>(null)
-  const writerBlocked = activeRuntime === 'codex' && failure.includes('Codex 原对话正由其他客户端占用')
+  const [writerWait, setWriterWait] = useState<{requestId:string; key:string; until:number; idleOnly?:boolean} | null>(null)
+  const isWriterConflict = (msg: string) => msg.includes('Codex 原对话正由其他客户端占用') || msg.includes('Codex 暂未释放原对话的写入权')
+  const writerBlocked = activeRuntime === 'codex' && isWriterConflict(failure)
   const draftKey = JSON.stringify([id, draft, chatRefs, chatAttachments, mode])
   const waiting = writerWait && writerWait.key === draftKey && section === 'chats'
   useEffect(() => {
     if (!writerWait) return
-    if (!waiting || paused || Date.now() >= writerWait.until) {
+    if (!waiting || paused || Date.now() >= writerWait.until || (writerWait.idleOnly && view?.running)) {
       setWriterWait(null)
       return
     }
     if (disabled) return
     const timer = setTimeout(() => void send(writerWait.requestId), 5000)
     return () => clearTimeout(timer)
-  }, [writerWait, waiting, paused, disabled])
+  }, [writerWait, waiting, paused, disabled, view?.running])
 
   const forkCodex = async () => {
     if (busy || !writerBlocked) return
@@ -4394,15 +4471,19 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     } catch (err) {
       const message = errorText(err)
       setFailure(message)
-      if (!message.includes('Codex 原对话正由其他客户端占用')) setWriterWait(null)
+      if (!isWriterConflict(message)) setWriterWait(null)
       else if (retryId) setWriterWait(prev => prev && {...prev})
-      else if (sendMode === 'queue') {
-        setWriterWait({requestId:payload.requestId, key:draftKey, until:Date.now()+15*60_000})
+      else if (sendMode === 'queue' || (!active?.running && message.includes('Codex 暂未释放原对话的写入权'))) {
+        // Allow for the native idle unload grace period without retrying a submitted turn.
+        setWriterWait({requestId:payload.requestId, key:draftKey, idleOnly:sendMode === 'steer',
+          until:Date.now() + (sendMode === 'queue' ? 15 * 60_000 : 90_000)})
       }
     } finally { setBusy(false) }
   }
 
-  const search = zh ? '搜索标题、目录或设备' : 'Search title, folder or device'
+  const search = searchScope === 'project' ? (zh ? '搜索项目目录或协作空间' : 'Search folders or spaces')
+    : searchScope === 'content' ? (zh ? '输入正文，按回车搜索' : 'Search messages with Enter')
+    : (zh ? '搜索标题、目录或设备' : 'Search title, folder or device')
   const audit = zh ? '协作' : 'Review'
   const decision = index?.bindings.some(b => b.phase === 'asked' && (b.executor === id || b.auditor === id))
   const onlineRuntimes = index?.runtimes?.filter(r => r.available).length ?? 0
@@ -4454,16 +4535,28 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           ]}
         />
       </div>}
-      <div className="rf-session-search">
-        <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query} onChange={e => setQuery(e.target.value)} />
-        {query && <button type="button" aria-label={zh ? '清空搜索' : 'Clear search'}
-          onClick={e => { setQuery(''); e.currentTarget.parentElement?.querySelector('input')?.focus() }}>
-          <Icon name="close" size={14} />
-        </button>}
+      <SegmentedControl<'metadata' | 'project' | 'content'> label={zh ? '搜索范围' : 'Search in'} value={searchScope} onChange={setSearchScope}
+        options={[{value: 'metadata', label: zh ? '会话' : 'Chats'}, {value: 'project', label: zh ? '项目' : 'Project'},
+          {value: 'content', label: zh ? '内容' : 'Content'}]} />
+      <div className="rf-search-row">
+        <div className="rf-session-search">
+          <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query}
+            maxLength={searchScope === 'content' ? 180 : undefined}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) void searchContent() }}
+            onChange={e => setQuery(e.target.value)} />
+          {query && <button type="button" aria-label={zh ? '清空搜索' : 'Clear search'}
+            onClick={e => { setQuery(''); e.currentTarget.parentElement?.querySelector('input')?.focus() }}>
+            <Icon name="close" size={14} />
+          </button>}
+        </div>
+        {searchScope === 'content' && <Button size="sm" disabled={!term || searchBusy || paused} onClick={() => void searchContent()}>
+          {searchBusy ? (zh ? '搜索中' : 'Searching') : (zh ? '搜索' : 'Search')}
+        </Button>}
       </div>
+      {skipped > 0 && <small role="status">{zh ? `有 ${skipped} 个会话未能完整搜索` : `${skipped} chats could not be fully searched`}</small>}
       <div className="rf-list">
         {!index && !error && <p>{zh ? '正在发现原生会话…' : 'Discovering native sessions…'}</p>}
-        {index && !visible.length && <p>{query || deviceFilter || runtimeFilter ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
+        {index && !visible.length && !searchBusy && (searchScope !== 'content' || contentHits) && <p>{query || deviceFilter || runtimeFilter ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
         {index && <SessionTree spaces={index.spaces ?? []} sessions={sessions} matches={matches} zh={zh}
           filtering={Boolean(query.trim() || deviceFilter || runtimeFilter)}
           activeSpace={section === 'spaces' ? spaceId || index.spaces?.[0]?.id || '' : ''}
@@ -4473,7 +4566,13 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
             const running = s.id === view?.id ? view.running : s.running
             const selected = selection?.includes(s.id)
             const toggle = () => {
-              if (!selection) { open(s.id); return }
+              if (!selection) {
+                open(s.id)
+                if (searchScope === 'content' && contentHits?.has(s.id)) {
+                  setSearchOpen(true); setSearchText(query.trim()); setSearchJumpTick(t => t + 1)
+                }
+                return
+              }
               setSelection(selected ? selection.filter(k => k !== s.id) : [...selection, s.id])
             }
             return <button type="button" key={s.id} aria-current={section === 'chats' && s.id === id}
@@ -4483,6 +4582,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
               {selection ? <span className="rf-pick-mark" aria-hidden>{selected ? '✓' : ''}</span> : <StateDot state={running ? 'ongoing' : 'idle'} />}
               <span>{nameOf(s)}</span>
               <small>{[label, RUNTIME_LABELS[s.runtime ?? 'dsh'], s.deviceName, s.model || s.cwd].filter(Boolean).join(' · ')}</small>
+              {contentHits?.has(s.id) && <small className="rf-hit-snippet">{contentHits.get(s.id)}</small>}
             </button>
           }} />}
       </div>
@@ -4529,7 +4629,9 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       <Button size="sm" variant="outline" onClick={() => { setPaused(false); reload() }}>{zh ? '重连' : 'Reconnect'}</Button>
     </div>}
     {(failure || waiting) && <div className="rf-banner" role="alert">
-      {waiting ? (zh ? '等待 Codex 释放原对话，尚未发送。保留本页最多重试 15 分钟，切换对话或修改草稿会停止等待。' : 'Waiting for the original Codex thread. Keep this page open for up to 15 minutes. Editing or switching chats stops retries.') : failure}
+      {waiting ? (zh
+        ? `Codex 仍保留原对话的写入权，消息尚未发送。空闲后可能需要约一分钟。保留本页将自动重试，最长 ${writerWait.idleOnly ? '90 秒' : '15 分钟'}。切换对话或修改草稿会停止等待。`
+        : `Waiting for the Codex writer to be released. An idle thread may take a minute. Retrying for up to ${writerWait.idleOnly ? '90 seconds' : '15 minutes'}. Editing or switching chats stops retries.`) : failure}
       {writerBlocked && !waiting && <>
         <Button size="sm" disabled={disabled} onClick={() => setWriterWait({requestId:messageId(), key:draftKey, until:Date.now()+15*60_000})}>
           {zh ? '等待原对话可写后发送' : 'Wait and send'}
@@ -4543,7 +4645,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       </Button>
     </div>}
 
-    {section === 'spaces' && index && <SpacesWorkspace key={spaceId} sidebar={sidebar} group={setGroupDraft} newMember={newMember} index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} sessionsOpen={sessionsOpen} setSessionsOpen={setSessionsOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
+    {section === 'spaces' && index && <SpacesWorkspace key={spaceId} composerKeys={composerKeys} sidebar={sidebar} group={setGroupDraft} newMember={newMember} index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} sessionsOpen={sessionsOpen} setSessionsOpen={setSessionsOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
 
     {section === 'agents' && index && <AgentsAndRuntimesView index={index} lang={lang} openChat={open} reload={reload} post={post} />}
 
@@ -4766,13 +4868,11 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                     chatMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
                   }
                 }}
-                onKeyDown={e => {
-                  if (chatMention.handleKeyDown(e)) return
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void send() }
-                }}
+                onKeyDown={e => composerKeys.handle(e, chatMention.handleKeyDown, setDraft)}
               />
               {(view || modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
                 <div className="rf-compose-controls">
+                  {view?.nextModel && <small>{zh ? '下轮 · ' : 'Next · '}{[view.nextModel.model, view.nextModel.effort].filter(Boolean).join(' · ')}</small>}
                   {modelOptions.length > 0 && (
                     <SelectMenu
                       ariaLabel={zh ? '切换模型' : 'Switch model'}
@@ -4799,10 +4899,10 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                       ariaLabel={zh ? '推理等级' : 'Reasoning effort'}
                       className="rf-effort-select"
                       direction="up"
-                      value={view?.effort ?? ''}
+                      value={currentEffort}
                       options={effortOptions}
                       onChange={nextEffort => {
-                        const model = currentModelEntry?.id ?? active?.model
+                        const model = view?.nextModel?.model ?? currentModelEntry?.id ?? active?.model
                         const provider = currentModelEntry?.provider ?? view?.provider
                         if (!model) return
                         void runSessionControl('set-model', {
@@ -4818,7 +4918,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                     <CodexApprovalControl key={request.key} request={request} zh={zh} disabled={sessionControlBusy || disabled}
                       failure={failure} answer={accept => runSessionControl('codex-approval', { id, key: request.key, accept })} />)}
                   {view?.permissions && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&
-                    <SessionPermissionControl key={id} current={view.permissions} presets={view.permissionPresets} zh={zh}
+                    <SessionPermissionControl key={id} current={view.permissions} unreported={view.permissionsUnreported} next={view.nextPermissions} presets={view.permissionPresets} zh={zh}
                       disabled={sessionControlBusy || disabled} failure={failure}
                       apply={permissions => runSessionControl('set-permissions', { id, permissions })} />}
                   {view && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&
@@ -4877,6 +4977,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 >
                   {chatUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
                 </Button>
+                {composerKeys.control}
                 {!!view?.pending.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
                   {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id })}>{zh ? '停止' : 'Stop'}</Button>}

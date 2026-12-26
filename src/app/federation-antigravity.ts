@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { discoverAntigravity, findAntigravity } from './antigravity-driver.ts'
-import { agyPermissionArgs } from './federation-permissions.ts'
+import { agyPermissionArgs, permissionFields } from './federation-permissions.ts'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
@@ -173,7 +173,7 @@ export function parseAgyGoalFromTranscript(raw: string): NativeGoalInfo | undefi
   }
 }
 
-export function parseAgyTranscript(raw: string): NativeMessage[] {
+export function parseAgyTranscript(raw: string, settings?: Pick<NativeView,'model'|'effort'|'permissions'>): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
@@ -182,6 +182,12 @@ export function parseAgyTranscript(raw: string): NativeMessage[] {
     if (!line.trim()) continue
     let row: Record<string, unknown>
     try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+    if (settings) {
+      if (typeof row.model === 'string' && row.model.trim()) settings.model = row.model.trim()
+      if (typeof row.effort === 'string' && row.effort) settings.effort = row.effort
+      const agyMode = permissionFields.agyMode.safeParse(row.permissionMode ?? row.mode).data
+      if (agyMode && agyMode !== 'default') settings.permissions = {runtime:'antigravity', agyMode, agySandbox:row.sandbox === true}
+    }
     const type = String(row.type ?? '')
     if (row.source === 'MODEL' || row.role === 'assistant' || type === 'PLANNER_RESPONSE') {
       progress = appendProgress(progress, visibleActivity(row))
@@ -283,7 +289,6 @@ async function readDesktopSessionMeta(
         if (typeof row.model === 'string' && row.model.trim()) {
           model = row.model.trim()
         }
-        if (title && model) break
       }
     }
   } catch {}
@@ -490,13 +495,14 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     let goal: NativeGoalInfo | undefined
     let title = draft?.title
     let model = draft?.model
+    const settings: Pick<NativeView,'model'|'effort'|'permissions'> = {}
     const transcriptPath = findAgyTranscriptPath(nativeId, this.home)
     if (transcriptPath) {
       try {
         const info = await stat(transcriptPath)
         if (info.size <= 16 * 1024 * 1024) {
           const raw = await readFile(transcriptPath, 'utf8')
-          messages = parseAgyTranscript(raw)
+          messages = parseAgyTranscript(raw, settings)
           goal = parseAgyGoalFromTranscript(raw)
         }
       } catch {}
@@ -519,9 +525,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       ? last.seq
       : undefined
     const override = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
-    if (override) {
-      model = override.model
-    }
+    model = settings.model ?? override?.model ?? model
     const isPendingDraft = Boolean(draft && !draft.nativeId && !messages.length)
     return {
       id,
@@ -530,7 +534,10 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       title: title || `Antigravity · ${nativeId.slice(0, 8)}`,
       cwd: draft?.cwd,
       model,
-      ...((override?.effort ?? draft?.effort) ? { effort: override?.effort ?? draft?.effort } : {}),
+      permissions: settings.permissions,
+      effort: settings.effort ?? override?.effort ?? draft?.effort,
+      ...(override && (override.model !== model || (settings.effort && override.effort && settings.effort !== override.effort))
+        ? {nextModel:override} : {}),
       running,
       nativeHint: isPendingDraft
         ? '草稿 · 发送首条消息后由 agy 正式落盘'

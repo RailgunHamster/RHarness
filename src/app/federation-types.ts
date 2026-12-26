@@ -58,6 +58,7 @@ export interface NativeSession {
 export interface NativeMessage {
   seq: number
   role: 'user' | 'assistant'
+  nativeItemId?: string
   text: string
   at: number
   turn: number
@@ -106,6 +107,9 @@ export interface NativeView extends NativeSession {
   goalEditSupported?: boolean
   approvalRequests?: CodexApproval[]
   permissions?: NativePermissions
+  nextPermissions?: NativePermissions
+  permissionsUnreported?: boolean
+  nextModel?: { model: string; effort?: string }
   permissionPresets?: PermissionPreset[]
   messages: NativeMessage[]
   cursor: number
@@ -352,6 +356,7 @@ export interface NativeModel {
   id: string
   name: string
   efforts: string[]
+  defaultEffort?: string
   runtime?: RuntimeId
   deviceId?: string
 }
@@ -403,6 +408,7 @@ export interface SessionConnector {
 }
 
 export interface NativeRuntimeAdapter extends SessionConnector {
+  searchText?(id: string, match: (text: string) => string | undefined, signal: AbortSignal): Promise<string | undefined>
   setGoal?(id: string, edit: GoalEdit): Promise<NativeGoalInfo>
   permissionKey?(id: string): string
   setPermissions?(id: string, permissions: NativePermissions): Promise<NativePermissions>

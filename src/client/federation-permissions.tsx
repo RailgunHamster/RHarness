@@ -5,7 +5,7 @@ import { Button, Icon, Modal, Switch } from './controls.tsx'
 import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
 
 export function permissionLabel(runtime: RuntimeId, value: CreationPermissions, zh: boolean, presets?: PermissionPreset[]) {
-  const fallback = zh ? '原生默认' : 'Runtime default'
+  const fallback = zh ? '未提供权限信息' : 'Permissions unavailable'
   switch (runtime) {
     case 'dsh': return presets?.find(p => p.value === value.dshPreset)?.name ??
       (value.dshPreset === 'custom' ? (zh ? '自定义' : 'Custom') : value.dshPreset || fallback)
@@ -17,7 +17,10 @@ export function permissionLabel(runtime: RuntimeId, value: CreationPermissions, 
       }[value.sandbox]
       const reviewer = value.approvalPolicy !== 'never' && value.approvalsReviewer &&
         (value.approvalsReviewer === 'auto_review' ? (zh ? '自动审查' : 'Auto review') : (zh ? '人工审批' : 'Manual'))
-      return [sandbox, value.approvalPolicy, reviewer].filter(Boolean).join(' · ') || fallback
+      const policy = zh && value.approvalPolicy
+        ? { 'on-request': '按需确认', never: '不请求审批', untrusted: '非信任命令确认' }[value.approvalPolicy]
+        : value.approvalPolicy
+      return [sandbox, policy, reviewer].filter(Boolean).join(' · ') || fallback
     }
     case 'antigravity': {
       const mode = value.agyMode && value.agyMode !== 'default' ? value.agyMode === 'turbo' ? 'Turbo' : value.agyMode : fallback
@@ -88,7 +91,7 @@ export function PermissionFields({ runtime, value: v, onChange, zh, presets, edi
     </>}
     {runtime === 'antigravity' && <>
       {menu('agyMode', 'antigravity-mode', zh ? 'Antigravity 权限模式' : 'Antigravity permissions', [
-        ...(editing ? [{ value: 'default', label: zh ? '原生默认' : 'Runtime default' }] : []),
+        ...(editing ? [{ value: 'default', label: zh ? '跟随 agy 设置' : 'Use agy settings' }] : []),
         { value: 'plan', label: zh ? 'Plan · 规划' : 'Plan' },
         { value: 'accept-edits', label: zh ? 'Accept edits · 自动接受编辑' : 'Accept edits' },
         { value: 'auto', label: zh ? 'Auto · 自动模式' : 'Auto' },
@@ -171,8 +174,10 @@ export function CodexApprovalControl({ request, zh, disabled, answer, failure }:
   </>
 }
 
-export function SessionPermissionControl({ current, presets, disabled, zh, apply, failure }: {
+export function SessionPermissionControl({ current, next, unreported, presets, disabled, zh, apply, failure }: {
   current: NativePermissions
+  next?: NativePermissions
+  unreported?: boolean
   presets?: PermissionPreset[]
   disabled: boolean
   zh: boolean
@@ -183,7 +188,8 @@ export function SessionPermissionControl({ current, presets, disabled, zh, apply
   const [failed, setFailed] = useState(false)
   const { runtime } = current
   const title = zh ? '会话权限' : 'Session permissions'
-  const label = permissionLabel(runtime, current, zh, presets)
+  const label = unreported ? (zh ? '未提供权限信息' : 'Permissions unavailable') : permissionLabel(runtime, current, zh, presets)
+  const nextLabel = next && permissionLabel(runtime, next, zh, presets)
   const valid = draft && (runtime !== 'codex' || (draft.sandbox && draft.approvalPolicy)) &&
     (runtime !== 'dsh' || presets?.some(p => p.value === draft.dshPreset))
   async function save() {
@@ -195,8 +201,9 @@ export function SessionPermissionControl({ current, presets, disabled, zh, apply
   return <>
     <button type="button" className="rf-team-toggle rf-permission-toggle" data-elevated={elevated(current)}
       aria-label={title} aria-haspopup="dialog" title={title + ' · ' + label} disabled={disabled}
-      onClick={() => { setDraft(current); setFailed(false) }}>
+      onClick={() => { setDraft(next ?? current); setFailed(false) }}>
       <Icon name="shield" size={14} /><span>{label}</span>
+      {nextLabel && <span>{zh ? '下轮 · ' : 'Next · '}{nextLabel}</span>}
     </button>
     {draft && <Modal open title={title} closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog"
       onClose={() => setDraft(undefined)}
@@ -206,6 +213,7 @@ export function SessionPermissionControl({ current, presets, disabled, zh, apply
         <Button onClick={() => setDraft(undefined)}>{zh ? '取消' : 'Cancel'}</Button>
         <Button variant="primary" disabled={disabled || !valid} onClick={() => void save()}>{zh ? '应用权限' : 'Apply permissions'}</Button>
       </>}>
+      {nextLabel && <small>{zh ? '当前 · ' : 'Current · '}{label}</small>}
       <PermissionFields editing runtime={runtime} zh={zh} presets={presets} value={draft} onChange={setDraft} />
       {failed && <p role="alert">{failure || (zh ? '无法更新会话权限' : 'Failed to update permissions')}</p>}
     </Modal>}

@@ -87,6 +87,7 @@ interface ComposerMeta {
   createdAt?: number
   lastUpdatedAt?: number
   model?: string
+  mode?: 'ask' | 'plan' | 'normal'
 }
 
 function normalizeCursorSlug(rawPath: string): string {
@@ -252,9 +253,12 @@ export function readCursorComposerMeta(ids: string[], appDataDir?: string): Map<
             name?: unknown
             createdAt?: unknown
             lastUpdatedAt?: unknown
+            unifiedMode?: unknown
             modelConfig?: { modelName?: unknown }
           }
           out.set(id, {
+            ...(parsed.unifiedMode === 'agent' ? {mode:'normal' as const}
+              : parsed.unifiedMode === 'plan' || parsed.unifiedMode === 'ask' ? {mode:parsed.unifiedMode} : {}),
             ...(typeof parsed.name === 'string' && parsed.name.trim() ? { name: parsed.name.trim() } : {}),
             ...(typeof parsed.createdAt === 'number' && Number.isFinite(parsed.createdAt) ? { createdAt: parsed.createdAt } : {}),
             ...(typeof parsed.lastUpdatedAt === 'number' && Number.isFinite(parsed.lastUpdatedAt) ? { lastUpdatedAt: parsed.lastUpdatedAt } : {}),
@@ -549,12 +553,14 @@ export class CursorConnector implements NativeRuntimeAdapter {
       : undefined
     const caps = this.capabilities
     const ov = this.modelOverrides.get(id)
-    const effectiveModel = ov?.model ?? draft?.model ?? meta?.model
+    const effectiveModel = meta?.model ?? ov?.model ?? draft?.model
     return {
       id,
       nativeSessionId: id,
       runtime: 'cursor',
-      permissions: { runtime: 'cursor', cursorMode: draft?.cursorMode ?? 'agent', cursorTrust: (draft?.cursorMode ?? 'agent') === 'agent' },
+      permissions: meta?.mode ? {runtime:'cursor', cursorMode:meta.mode}
+        : draft?.cursorMode ? {runtime:'cursor', cursorMode:draft.cursorMode} : undefined,
+      ...(ov && effectiveModel !== ov.model ? {nextModel:ov} : {}),
       title,
       ...(cwd ? { cwd } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),

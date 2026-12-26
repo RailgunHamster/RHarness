@@ -1,3 +1,4 @@
+import { permissionFields } from './federation-permissions.ts'
 import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -95,7 +96,7 @@ export function parseClaudeGoalFromTranscript(raw: string): NativeGoalInfo | und
   }
 }
 
-export function parseClaudeTranscript(raw: string): NativeMessage[] {
+export function parseClaudeTranscript(raw: string, settings?: Pick<NativeView, 'model' | 'permissions'>): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
@@ -107,6 +108,11 @@ export function parseClaudeTranscript(raw: string): NativeMessage[] {
     const msg = (row.message && typeof row.message === 'object' ? row.message : row) as Record<string, unknown>
     const role = msg.role
     if (role !== 'user' && role !== 'assistant') continue
+    if (settings) {
+      const mode = permissionFields.permissionMode.safeParse(row.permissionMode).data
+      if (mode) settings.permissions = { runtime: 'claude', permissionMode: mode }
+      if (role === 'assistant' && typeof msg.model === 'string' && msg.model && !msg.model.startsWith('<')) settings.model = msg.model
+    }
     if (role === 'assistant') progress = appendProgress(progress, visibleActivity(msg.content))
     const text = extractText(msg.content).trim()
     if (!text) continue
@@ -259,11 +265,12 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     const draft = this.drafts.get(id)
     let messages: NativeMessage[] = draft ? [...draft.messages] : []
     let goal: NativeGoalInfo | undefined
+    const settings: Pick<NativeView, 'model' | 'permissions'> = {}
     const file = this.files.get(id)
     if (file) {
       try {
         const raw = await readFile(file, 'utf8')
-        const parsed = parseClaudeTranscript(raw)
+        const parsed = parseClaudeTranscript(raw, settings)
         if (parsed.length >= messages.length) messages = parsed
         goal = parseClaudeGoalFromTranscript(raw)
       } catch {}
@@ -278,10 +285,11 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       id,
       nativeSessionId: id,
       runtime: 'claude',
-      permissions: { runtime: 'claude', permissionMode: draft?.permissionMode ?? 'default' },
+      permissions: settings.permissions ?? (draft?.permissionMode ? { runtime: 'claude', permissionMode: draft.permissionMode } : undefined),
       title: draft?.title || `Claude · ${id.slice(0, 8)}`,
       cwd: draft?.cwd,
-      model: ov?.model ?? draft?.model,
+      model: settings.model ?? ov?.model ?? draft?.model,
+      ...(ov && settings.model && ov.model !== settings.model ? {nextModel:ov} : {}),
       ...(ov?.effort ? { effort: ov.effort } : {}),
       running: !!turn,
       createdAt: draft?.createdAt,

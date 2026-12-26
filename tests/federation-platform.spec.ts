@@ -2,6 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
+import { zstdCompressSync } from 'node:zlib'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,7 +16,7 @@ import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app
 import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
 import { agyPermissionArgs, cursorPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
-import { parseDshGoalFromJsonl, parseDshMetaFromJsonl } from '../src/app/federation-dsh.ts'
+import { parseDshGoalFromJsonl, parseDshMetaFromJsonl, searchDshMessages } from '../src/app/federation-dsh.ts'
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
@@ -163,6 +164,81 @@ it('applies explicit native permissions to new turns only and isolates session, 
   } finally { await registry.close(); await remote.close() }
 })
 
+it('reads latest native Codex settings across chunk boundaries and only searches public messages', async () => {
+  const path = join(makeDir(), 'log.jsonl')
+  const event = (payload: object) => JSON.stringify({type: 'event_msg', payload}) + '\n'
+  const context = (type: string) => JSON.stringify({type:'turn_context', payload:{
+    sandbox_policy: {type}, approval_policy:'on-request', approvals_reviewer:'auto_review',
+    effort:'high', model:'demo-native', instructions: 'hidden', padding: 'x'.repeat(68000),
+  }}) + '\n'
+  writeFileSync(path, context('read-only') + event({type:'agent_reasoning', text:'hidden'}) +
+    event({type:'item_completed', item:{type:'UserMessage', id:'one', content:[{type:'input_text',text:'Find my chat'}]}}) +
+    event({type:'agent_message', message:'Public reply'}) + event({type:'task_complete'}))
+  const thread = {id:'x', path}
+  const codex = new CodexConnector()
+  const rpc = vi.fn(async (method:string) => method === 'thread/list' ? {data:[thread]} : {thread})
+  Object.assign(codex, {rpc})
+  await codex.index()
+  expect(await codex.view('x')).toMatchObject({model:'demo-native',effort:'high',
+    permissions:{runtime:'codex', sandbox:'read-only', approvalPolicy:'on-request',approvalsReviewer:'auto_review'}})
+  appendFileSync(path, context('workspace-write') + '{"type":"turn_context"')
+  expect((await codex.view('x')).permissions).toMatchObject({sandbox:'workspace-write'})
+  const find = (q: string) => codex.searchText('x', t => t.includes(q) ? t : undefined, AbortSignal.timeout(3000))
+  expect(await find('hidden')).toBeUndefined()
+  expect(await find('chat')).toBe('Find my chat')
+  expect(await find('reply')).toBe('Public reply')
+  expect(rpc.mock.calls.some(([method]) => method === 'thread/resume')).toBe(false)
+  codex.close()
+})
+
+it('reads Claude model and permission labels and limits DSH search to visible text', () => {
+  const settings = {}
+  parseClaudeTranscript([
+    {type:'user',permissionMode:'plan',message:{role:'user',content:'hello'}},
+    {type:'assistant',message:{role:'assistant',model:'demo',content:'ok'}},
+  ].map(row => JSON.stringify(row)).join('\n'), settings)
+  expect(settings).toEqual({model:'demo',permissions:{runtime:'claude',permissionMode:'plan'}})
+  const log = [
+    {type:'user/message',data:{source:{kind:'internal'},content:[{type:'text',text:'secret'}]}},
+    {type:'assistant/message',data:{message:{content:[{type:'reasoning',text:'secret'},{type:'text',text:'public'}]}}},
+  ].map(row => JSON.stringify(row)).join('\n')
+  expect(searchDshMessages(log, s => s.includes('secret') ? s : undefined)).toBeUndefined()
+  expect(searchDshMessages(log, s => s.includes('public') ? s : undefined)).toBe('public')
+})
+
+it('serializes Codex writer handshakes and steers only after the first turn is accepted', async () => {
+  const codex = new CodexConnector()
+  let conflict = true
+  const rpc = vi.fn(async (method:string) => {
+    if (method === 'thread/resume' && conflict) { conflict = false; throw new Error('already has an active writer') }
+    if (method === 'turn/start') return {turn:{id:'now'}}
+    return {thread:{id:'x'}}
+  })
+  Object.assign(codex, {rpc})
+  await Promise.all([codex.send('x','one','first'),codex.send('x','two','second','steer')])
+  expect(rpc.mock.calls.map(([method]) => method)).toEqual(['thread/resume','thread/resume','turn/start','turn/steer'])
+  codex.close()
+})
+
+it('streams concatenated zstd frames, handles split UTF-8 records and invalidates cached search hits', async () => {
+  const path = join(makeDir(), 'rollout.jsonl')
+  const codex = new CodexConnector()
+  const thread = {id:'compressed',path}
+  Object.assign(codex, {rpc: async () => ({thread,data:[thread]})})
+  const frame = (s:string) => zstdCompressSync(Buffer.from(s))
+  const record = (text:string) => JSON.stringify({type:'event_msg',payload:{type:'agent_message',message:text}}) + '\n'
+  const context = JSON.stringify({type:'turn_context',payload:{approval_policy:'never',sandbox_policy:{type:'read-only'},effort:'medium'}})
+  writeFileSync(path+'.zst', Buffer.concat([frame(context+'\n'),frame(record('消息'.repeat(50000)+'标记'))]))
+  await codex.index()
+  const find = (q:string) => codex.searchText(thread.id,t => t.includes(q) ? q : undefined,AbortSignal.timeout(5000))
+  expect(await find('消息标记')).toBe('消息标记')
+  expect(await find('new')).toBeUndefined()
+  appendFileSync(path+'.zst',frame(record('new')))
+  expect(await find('new')).toBe('new')
+  expect(await codex.view(thread.id)).toMatchObject({effort:'medium',permissions:{sandbox:'read-only',approvalPolicy:'never'}})
+  codex.close()
+})
+
 it('does not submit to a locked Codex thread, retries resume after release and forks only on request', async () => {
   const codex = new CodexConnector()
   let locked = true
@@ -173,12 +249,12 @@ it('does not submit to a locked Codex thread, retries resume after release and f
     return {thread:{id:params.threadId}}
   })
   Object.assign(codex, {rpc})
-  await expect(codex.send('x','go','r1')).rejects.toThrow('其他客户端占用')
-  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume'])
+  await expect(codex.send('x','go','r1')).rejects.toThrow('active writer')
+  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/resume'])
   locked = false
   await Promise.all([codex.send('x','go','r1'), codex.send('x','go','r1')])
   await codex.send('x','go','r1')
-  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/resume','turn/start'])
+  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/resume','thread/resume','turn/start'])
   expect(rpc.mock.calls[1]?.[1]).toMatchObject({threadId:'x',excludeTurns:true})
   await codex.send('x','guide','r2','steer')
   expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({expectedTurnId:'running'})
@@ -386,6 +462,9 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
 
   const ix = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
   expect(ix.sessions.map(s => s.id)).toEqual(['local:dsh:exec-1', 'local:dsh:audit-1', 'local:dsh:design-1'])
+  await expect(fed.call('POST', 'search', { ids:[id,'local:dsh:unknown'], query:'FEATURE' }))
+    .resolves.toEqual({hits:[{id, snippet:'Build feature'}],skipped:1})
+  await expect(fed.call('POST', 'search', { ids:[id], query:'  ' })).rejects.toThrow()
 
   // Register persistent Agent Identity & create a multi-role Space
   await fed.call('POST', 'agent-upsert', { name: '技术总监', role: 'auditor', sessionRef: 'local:dsh:audit-1', notes: '严格验收' })
@@ -461,6 +540,7 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
     const reply = await receiver.receive(devB, [claimA], {
       index: async () => ({ url: '', runtimes: [], sessions: [{ id: 's1', title: 'Remote Session', running: false }] }),
       models: async () => ({ models: [] }),
+      search: async (ids, query) => ({hits: [{id:ids[0],snippet:query}],skipped:0}),
       view: async () => { throw new Error('unused') },
       create: async () => ({ id: 'created-remote' }),
       send: async (_rt, id, text) => { sentOnB.push(`${id}:${text}`) },
@@ -481,6 +561,8 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
   try {
     const idx = await callFederationPeer<{ sessions: Array<{ title: string }> }>(root, claimB, [endpoint], { kind: 'index' })
     expect(idx.sessions[0]?.title).toBe('Remote Session')
+    await expect(callFederationPeer(root, claimB, [endpoint], { kind: 'search', ids:['s1'], query:'test' }))
+      .resolves.toEqual({hits:[{id:'s1',snippet:'test'}],skipped:0})
 
     await callFederationPeer(root, claimB, [endpoint], { kind: 'send', runtime: 'dsh', id: 's1', text: 'hello peer', requestId: '11111111-1111-4111-8111-111111111111', mode: 'queue' })
     expect(sentOnB).toEqual(['s1:hello peer'])
