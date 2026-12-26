@@ -1,4 +1,5 @@
 import type {
+  GoalEdit,
   NativeCreation,
   NativeModel,
   NativePermissions,
@@ -268,6 +269,12 @@ export class LocalRuntimeRegistry {
     const adapter = this.adapter(runtime)
     if (!adapter.setTeamMode) throw new Error(`当前平台 ${adapter.label} 不支持智能体团队协作开关`)
     return adapter.setTeamMode(nativeId, enabled)
+  }
+
+  async setGoal(runtime: RuntimeId, nativeId: string, edit: GoalEdit) {
+    const adapter = this.adapter(runtime)
+    if (!adapter.setGoal) throw new Error('当前平台不支持编辑原生目标')
+    return adapter.setGoal(nativeId, edit)
   }
 
   async goalAction(runtime: RuntimeId, nativeId: string, action: 'pause' | 'resume' | 'complete' | 'clear') {

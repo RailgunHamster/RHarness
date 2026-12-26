@@ -1,3 +1,4 @@
+import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
@@ -123,6 +124,7 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number): Nat
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
+  let progress = ''
   let lastAt = fallbackTimeMs ?? Date.now()
 
   for (const line of raw.split(/\r?\n/)) {
@@ -136,6 +138,7 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number): Nat
     if (Array.isArray(content) && content.some(p => p && typeof p === 'object' && (p as { type?: string }).type === 'tool_result')) {
       continue
     }
+    if (role === 'assistant') progress = appendProgress(progress, visibleActivity(content))
     const textRaw = extractTextBlocks(content).trim()
     if (!textRaw) continue
 
@@ -150,11 +153,13 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number): Nat
         ? queries.join('\n')
         : textRaw.replace(/<timestamp>[\s\S]*?<\/timestamp>/gi, '').trim()
       if (!cleaned) continue
+      progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(cleaned)?.[1]
       messages.push({ seq: seq++, role: 'user', text: cleaned, at, turn, requestId: rhId })
     } else {
-      messages.push({ seq: seq++, role: 'assistant', text: textRaw, at, turn: Math.max(1, turn), final: true })
+      messages.push({ seq: seq++, role: 'assistant', text: textRaw, at, turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      progress = ''
     }
   }
   return messages.slice(-180)
@@ -360,7 +365,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
   readonly label = 'Cursor'
 
   private drafts = new Map<string, CursorDraft>()
-  private active = new Map<string, { abort: AbortController; live: string }>()
+  private active = new Map<string, { abort: AbortController; live: string; progress: string }>()
   private watched = new Set<string>()
   private sent = new Set<string>()
   private fileMap = new Map<string, ScannedCursorTranscript>()
@@ -561,6 +566,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       capabilities: caps,
       messages,
       cursor: last?.seq ?? 0,
+      liveProgress: turn?.progress,
       live: turn?.live ?? '',
       pending: [],
       delivered,
@@ -670,7 +676,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     ]
 
     const abort = new AbortController()
-    const activeTurn = { abort, live: '' }
+    const activeTurn = { abort, live: '', progress: '' }
     this.active.set(id, activeTurn)
     this.sent.add(dedup)
     this.cachedIndex = undefined
@@ -694,7 +700,12 @@ export class CursorConnector implements NativeRuntimeAdapter {
     })
     rl.on('line', line => {
       if (!line.trim()) return
-      try { collector.event(JSON.parse(line)) } catch {}
+      try {
+        const ev = JSON.parse(line)
+        activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity(ev), ev.subtype === 'delta')
+        if (ev.type === 'assistant') activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity(ev.message?.content))
+        collector.event(ev)
+      } catch {}
     })
     let settled = false
     child.on('close', code => {
@@ -708,6 +719,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
         draft!.messages.push({
           seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
           role: 'assistant',
+          progress: activeTurn.progress,
           text: body,
           at: Date.now(),
           turn: turnNo,

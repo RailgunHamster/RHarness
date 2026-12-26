@@ -6,7 +6,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { decodeZstdLog } from './dsh-log.ts'
-import type { NativePermissions, PermissionPreset } from './federation-types.ts'
+import type { GoalEdit, NativePermissions, PermissionPreset } from './federation-types.ts'
 import type { NativeCreation, NativeGoalInfo, NativeGoalStep, NativeIndex, NativeModel, NativeRuntimeAdapter, NativeView, RuntimeCapabilities } from './federation-types.ts'
 
 function mapGoalPhase(raw: unknown): NativeGoalInfo['phase'] {
@@ -14,6 +14,7 @@ function mapGoalPhase(raw: unknown): NativeGoalInfo['phase'] {
   if (s === 'completed' || s === 'complete' || s === 'done') return 'completed'
   if (s === 'paused' || s === 'pause' || s === 'suspended') return 'paused'
   if (s === 'cancelled' || s === 'canceled' || s === 'stopped' || s === 'deleted') return 'cancelled'
+  if (s === 'blocked') return 'blocked'
   if (s === 'failed' || s === 'error') return 'failed'
   return 'active'
 }
@@ -349,8 +350,8 @@ export class DshConnector implements NativeRuntimeAdapter {
     const view = await this.call<NativeView>('view',{id})
     const meta = await this.readLocalSessionMeta(view.nativeSessionId ?? id)
     const mergedGoal = view.goal
-      ? (meta.goal?.steps ? { ...view.goal, steps: meta.goal.steps } : view.goal)
-      : meta.goal
+      ? { ...view.goal, phase: mapGoalPhase(view.goal.phase), ...(meta.goal?.steps ? { steps: meta.goal.steps } : {}) }
+      : view.goalControlSupported && meta.goal?.autonomous ? undefined : meta.goal
     return {
       ...view,
       ...(view.provider ? {} : meta.provider ? { provider: meta.provider } : {}),
@@ -385,6 +386,11 @@ export class DshConnector implements NativeRuntimeAdapter {
       }
       throw err
     }
+  }
+  async setGoal(id: string, edit: GoalEdit) {
+    const res = await this.call<{goal:NativeGoalInfo}>('set_goal', { id, edit })
+    this.goalCache.delete(id)
+    return { ...res.goal, phase: mapGoalPhase(res.goal.phase) }
   }
   async goalAction(id:string, action:'pause'|'resume'|'complete'|'clear') {
     try {

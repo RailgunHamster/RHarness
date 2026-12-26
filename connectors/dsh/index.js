@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import { project, summary } from './surface.js'
+import { chatActivity, project, streamProgress, summary } from './surface.js'
 
 export const inject = ['sessionController', 'modelController', 'workspaceRegistry', 'webApp', 'llm', 'systemPrompt', 'connection']
 const idPattern = /^[\w-]{1,128}$/
@@ -21,26 +21,29 @@ function views(controller) {
     async function run() {
       const address = {kind:'session', sessionId:id}
       const stream = controller.follow({address, maxMessages:limit, assistantStream:true}, abort.signal)
-      let history, live = '', attempt
+      let history, live = '', progress = '', attempt
       for await (const frame of stream) {
         if (frame.type === 'snapshot') {
           const initial = frame.assistantStream?.activeAttempt
           history = {cursor:frame.cursor, hasMore:frame.hasMore, records:[]}
           for (const {event} of frame.records) fold(history, event)
           attempt = initial?.attemptId
-          live = initial ? project({records:[],assistantStream:frame.assistantStream},{pendingInput:[]},{}).live : ''
-          resolve(() => ({history, live}))
+          const active = initial && project({records:[],assistantStream:frame.assistantStream},{pendingInput:[],running:true},{})
+          live = active?.live ?? ''
+          progress = (initial?.stream ?? []).reduce((prev, item) => appendChatProgress(prev, item.chunk ?? item), '')
+          resolve(() => ({history, live, progress}))
         } else if (frame.type === 'event') {
           if (frame.event.seq <= history.cursor) continue
           history.cursor = frame.event.seq
           fold(history, frame.event)
-          if (frame.event.type === 'assistant/message' || frame.event.type === 'turn/end') live = ''
+          if (frame.event.type === 'assistant/message' || frame.event.type === 'turn/end') live = progress = ''
         } else if (frame.type === 'assistant-stream') {
           const f = frame.frame
-          if (f.type === 'start') { attempt = f.attemptId; live = '' }
+          if (f.type === 'start') { attempt = f.attemptId; live = progress = '' }
           if (attempt !== f.attemptId) continue
           if (f.type === 'chunk' && f.chunk?.type === 'text-delta') live += f.chunk.text
-          if (f.type === 'end') { live = ''; attempt = undefined }
+          if (f.type === 'chunk') progress = appendChatProgress(progress, f.chunk)
+          if (f.type === 'end') { live = progress = ''; attempt = undefined }
         }
       }
       throw new Error('DSH 会话已断开')
@@ -62,8 +65,17 @@ function views(controller) {
     history.records.push({event:{type,seq,time,data:safe}})
     if (history.records.length > limit * 3) { history.records.shift(); history.hasMore = true }
   }
+  function appendChatProgress(previous, block) {
+    const piece = chatActivity(block)
+    return streamProgress(previous, piece ? {type:'reasoning-summary-delta',text:piece} : block)
+  }
   function publicContent(blocks) {
-    return blocks.flatMap(b => b.type === 'text' ? [{type:'text',text:b.text}] : b.type === 'tool-call' ? [{type:b.type}] : [])
+    return blocks.flatMap(b => {
+      if (b.type === 'text') return [{type:'text',text:b.text}]
+      const display = chatActivity(b)
+      if (b.type === 'tool-call') return [{type:b.type, name:display.slice(2)}]
+      return display ? [{type:'reasoning-summary',text:display.slice(-32000)}] : []
+    })
   }
   const sweep = setInterval(() => {
     for (const [id,lease] of leases) if (Date.now() - lease.touched > 25_000) {leases.delete(id); lease.abort.abort()}
@@ -75,10 +87,11 @@ function views(controller) {
       lease.touched = Date.now()
       const snapshot = await lease.promise
       const state = await controller.state({sessionId:info.id}, signal)
-      const {history,live} = snapshot()
+      const {history,live,progress} = snapshot()
       const result = project(history, state, info)
       if (state.cursor > result.cursor) result.pending.push('syncing')
-      return {...result, live:state.running ? live : ''}
+      const liveProgress = [result.liveProgress, progress].filter(Boolean).join('\n\n').slice(-32000)
+      return {...result, live:state.running ? live : '', liveProgress:state.running ? liveProgress : undefined}
     },
     close() {clearInterval(sweep); for (const lease of leases.values()) lease.abort.abort(); leases.clear()},
   }
@@ -175,6 +188,7 @@ export async function apply(ctx) {
       const out = {
         teamModeSupported: Boolean(agentTeams),
         goalControlSupported: Boolean(goals),
+        goalEditSupported: Boolean(goals?.edit && goals?.create),
       }
       try {
         const res = await controller.resolveAgent(sessionId)
@@ -229,6 +243,7 @@ export async function apply(ctx) {
         ...(extra.teamMode !== undefined ? { teamMode: extra.teamMode } : {}),
         teamModeSupported: extra.teamModeSupported,
         goalControlSupported: extra.goalControlSupported,
+        goalEditSupported: extra.goalEditSupported,
         ...(extra.goal ? { goal: extra.goal } : {}),
       }
     }
@@ -265,17 +280,30 @@ export async function apply(ctx) {
       await agentTeams.setEnabled(result.agent, enabled, signal)
       return { ok: true, teamMode: enabled }
     }
-    if (action === 'goal_action') {
+    if (action === 'goal_action' || action === 'set_goal') {
       const goals = ctx.get('goals')
       if (!goals) throw new Error('当前 DSH 实例未启用任务目标服务')
-      const op = b.action
-      if (!['pause', 'resume', 'complete', 'clear'].includes(op)) throw new Error('无效的目标操作')
+      const op = action === 'set_goal' ? 'edit' : b.action
+      if (action === 'goal_action' && !['pause', 'resume', 'complete', 'clear'].includes(op)) throw new Error('无效的目标操作')
       const result = await controller.resolveAgent(b.id)
       if (result.error) throw result.error
       const current = goals.get(result.agent)
-      if (!current) throw new Error('当前会话没有可操作的任务目标')
-      const ref = { id: current.id, revision: current.revision }
-      const updated = goals[op](result.agent, ref)
+      let updated
+      if (action === 'set_goal') {
+        const {objective, expected} = b.edit ?? {}
+        if (typeof objective !== 'string' || !objective.trim() || objective.length > 8000) throw new Error('目标内容无效')
+        if (current?.id !== expected?.id || current?.revision !== expected?.revision || current?.objective !== expected?.objective) {
+          throw new Error('目标已更新，请重新打开编辑器')
+        }
+        const input = { objective: objective.trim() }
+        updated = current
+          ? await goals.edit(result.agent, { id: current.id, revision: current.revision }, input)
+          : await goals.create(result.agent, input)
+        if (!updated?.objective) throw new Error('DSH 未返回保存后的目标')
+      } else {
+        if (!current) throw new Error('当前会话没有可操作的任务目标')
+        updated = await goals[op](result.agent, { id: current.id, revision: current.revision })
+      }
       if (op === 'pause') {
         await controller.cancel({ sessionId: b.id }).catch(() => {})
       }

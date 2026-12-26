@@ -1,3 +1,4 @@
+import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
@@ -98,6 +99,7 @@ export function parseClaudeTranscript(raw: string): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
+  let progress = ''
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue
     let row: Record<string, unknown>
@@ -105,15 +107,18 @@ export function parseClaudeTranscript(raw: string): NativeMessage[] {
     const msg = (row.message && typeof row.message === 'object' ? row.message : row) as Record<string, unknown>
     const role = msg.role
     if (role !== 'user' && role !== 'assistant') continue
+    if (role === 'assistant') progress = appendProgress(progress, visibleActivity(msg.content))
     const text = extractText(msg.content).trim()
     if (!text) continue
     const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : Date.now()
     if (role === 'user') {
+      progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
       messages.push({ seq: seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
     } else {
-      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true })
+      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      progress = ''
     }
   }
   return messages.slice(-180)
@@ -125,7 +130,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
   readonly label = 'Claude Code'
   readonly capabilities = CLAUDE_CAPABILITIES
 
-  private active = new Map<string, { abort: AbortController; live: string }>()
+  private active = new Map<string, { abort: AbortController; live: string; progress: string }>()
   private drafts = new Map<string, {
     id: string
     title: string
@@ -284,6 +289,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       capabilities: CLAUDE_CAPABILITIES,
       messages,
       cursor: last?.seq ?? 0,
+      liveProgress: turn?.progress,
       live: turn?.live ?? '',
       pending: [],
       delivered,
@@ -341,7 +347,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     draft.updatedAt = now
     this.persistDrafts()
     const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
-    const args = ['-p', payload, '--output-format', 'stream-json', '--verbose']
+    const args = ['-p', payload, '--output-format', 'stream-json', '--verbose', '--include-partial-messages']
     if (this.files.has(id) || draft.messages.length > 1) args.push('--resume', id)
     const effectiveModel = this.modelOverrides.get(id)?.model ?? draft.model
     if (effectiveModel) args.push('--model', effectiveModel)
@@ -350,7 +356,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     if (draft.systemPrompt) args.push('--append-system-prompt', draft.systemPrompt)
 
     const abort = new AbortController()
-    const activeTurn = { abort, live: '' }
+    const activeTurn = { abort, live: '', progress: '' }
     this.active.set(id, activeTurn)
     this.sent.add(dedup)
     const child = spawn(bin, args, { cwd: draft.cwd || process.cwd(), signal: abort.signal, windowsHide: true })
@@ -363,7 +369,13 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     rl.on('line', line => {
       try {
         const ev = JSON.parse(line) as Record<string, unknown>
-        if (ev.type === 'assistant' && ev.message && typeof ev.message === 'object') {
+        if (ev.type === 'stream_event' && ev.event && typeof ev.event === 'object') {
+          const part = ev.event as { delta?: { type?: string; text?: string }; content_block?: unknown }
+          activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity(part.content_block))
+          activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity(part.delta), true)
+          if (part.delta?.type === 'text_delta' && part.delta.text) activeTurn.live += part.delta.text
+        } else if (ev.type === 'assistant' && ev.message && typeof ev.message === 'object') {
+          activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity((ev.message as {content?:unknown}).content))
           const t = extractText((ev.message as { content?: unknown }).content)
           if (t) activeTurn.live = t
         } else if (ev.type === 'result' && typeof ev.result === 'string') {
@@ -381,6 +393,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
         draft!.messages.push({
           seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
           role: 'assistant',
+          progress: activeTurn.progress,
           text: body,
           at: Date.now(),
           turn: turnNo,

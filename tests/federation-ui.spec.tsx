@@ -1514,6 +1514,40 @@ it('shows the native permission picker without a model list, requires Apply, and
   expect(control().textContent).toContain('Turbo')
 })
 
+it('clears search, displays attached images and original numbering, and edits a Codex goal directly', async () => {
+  const s = {...first, runtime:'codex' as const, deviceName:'Peer', deviceId:'dev1'}
+  index = {...index, sessions:[s]}
+  transport.mockImplementation(async url => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?')) return Response.json({
+      ...view(), ...s, goalEditSupported:true, goalControlSupported:true,
+      goal:{id:'g',objective:'Old',phase:'blocked',autonomous:true,source:'Codex'},
+      messages:[
+        {seq:1,role:'user',text:'3. A\n4. B',images:['C:/Temp/shot.png'],at:1000,turn:1},
+        {seq:2,role:'assistant',text:'Done',progress:'Visible summary',at:2000,turn:1},
+      ],
+    })
+    if (url.startsWith(server + 'models')) return Response.json({models:[]})
+    return Response.json({ok:true})
+  })
+  await mount()
+  const clear = () => host.querySelector<HTMLButtonElement>('.rf-session-search button')
+  expect(clear()).toBeNull()
+  await fill('.rf-session-search input', 'zzz')
+  await act(async () => { clear()!.click() })
+  expect(clear()).toBeNull()
+  expect(document.activeElement).toBe(host.querySelector('.rf-session-search input'))
+  await selectSession('Implementation')
+  expect(host.querySelector<HTMLOListElement>('article ol')?.start).toBe(3)
+  expect(host.querySelector('article img')?.getAttribute('src')).toContain('node=Peer')
+  expect(host.querySelector('article .rf-progress')?.textContent).toContain('Visible summary')
+  await click('修改目标')
+  await fill('.rf-dialog textarea', 'New')
+  await click('保存目标')
+  expect(bodies('set-goal')).toEqual([{id:s.id, edit:{objective:'New',expected:{id:'g',objective:'Old'}}}])
+  expect(bodies('send')).toHaveLength(0)
+})
+
 it('renders model/effort SelectMenus, DSH 智能体团队协作 toggle with disable confirmation, and goal pause/resume controls', async () => {
   const s = { id: 'dsh-ctl', title: 'DSH Control', running: false, runtime: 'dsh' as const, deviceId: 'dev1', model: 'deepseek-flash' }
   index = {

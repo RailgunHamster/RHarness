@@ -298,11 +298,13 @@ export function Inlines({
 
 export function MarkdownText({
   text,
+  images,
   idPrefix = 'md',
   basePath,
   sourceNode,
 }: {
   text: string
+  images?: string[]
   idPrefix?: string
   basePath?: string
   sourceNode?: string
@@ -311,6 +313,7 @@ export function MarkdownText({
   const onZoom = (src: string, alt: string) => setZoom({ src, alt })
   return (
     <div className="dt-md">
+      {images?.map(src => <MediaFigure key={src} src={src} alt="" basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} />)}
       {markdownBlocks(text).map((block, index) => {
         if (block.kind === 'code') {
           return (
@@ -379,7 +382,7 @@ export function MarkdownText({
         const items = block.items.map((item, at) => (
           <li key={at}><Inlines parts={inlines(item)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></li>
         ))
-        return block.ordered ? <ol key={index}>{items}</ol> : <ul key={index}>{items}</ul>
+        return block.ordered ? <ol key={index} start={block.start}>{items}</ol> : <ul key={index}>{items}</ul>
       })}
       {zoom && typeof document !== 'undefined' && createPortal(
         <div className="dt-md-lightbox" role="dialog" aria-modal="true" aria-label={zoom.alt} onClick={() => setZoom(null)}>

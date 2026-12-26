@@ -1,3 +1,4 @@
+import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -73,6 +74,7 @@ interface DraftConversation {
 interface ActiveTurn {
   abort: AbortController
   live: string
+  progress?: string
   userMessage?: NativeMessage
 }
 
@@ -175,11 +177,18 @@ export function parseAgyTranscript(raw: string): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
+  let progress = ''
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue
     let row: Record<string, unknown>
     try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
     const type = String(row.type ?? '')
+    if (row.source === 'MODEL' || row.role === 'assistant' || type === 'PLANNER_RESPONSE') {
+      progress = appendProgress(progress, visibleActivity(row))
+      if (Array.isArray(row.tool_calls)) for (const call of row.tool_calls) {
+        progress = appendProgress(progress, visibleActivity({ ...call, type: 'tool_call' }))
+      }
+    }
     const at = typeof row.created_at === 'string'
       ? Date.parse(row.created_at)
       : typeof row.timestamp === 'number'
@@ -188,12 +197,14 @@ export function parseAgyTranscript(raw: string): NativeMessage[] {
     if (type === 'USER_INPUT' && row.source === 'USER_EXPLICIT' && typeof row.content === 'string') {
       const inner = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(row.content)?.[1]?.trim() ?? row.content.trim()
       if (!inner) continue
+      progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(inner)?.[1]
       messages.push({ seq: seq++, role: 'user', text: inner, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
     } else if (row.role === 'user' && typeof (row.text ?? row.content) === 'string') {
       const text = String(row.text ?? row.content).trim()
       if (!text) continue
+      progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
       messages.push({ seq: seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
@@ -203,14 +214,16 @@ export function parseAgyTranscript(raw: string): NativeMessage[] {
     ) {
       const text = String(row.content ?? row.response ?? row.text).trim()
       if (!text) continue
-      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true })
+      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      progress = ''
     } else if (
       (type === 'ASSISTANT_OUTPUT' || type === 'MODEL_RESPONSE' || row.role === 'assistant' || row.role === 'model') &&
       typeof (row.text ?? row.content ?? row.response) === 'string'
     ) {
       const text = String(row.text ?? row.content ?? row.response).trim()
       if (!text) continue
-      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true })
+      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      progress = ''
     }
   }
   return messages.slice(-180)
@@ -528,6 +541,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       messages,
       cursor: last?.seq ?? 0,
       live: runningTurn?.live ?? '',
+      liveProgress: runningTurn?.progress,
       pending: [],
       delivered,
       lastEnd: running ? undefined : last ? 'completed' : undefined,
@@ -634,10 +648,13 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
           draft!.updatedAt = Date.now()
           this.persistDrafts()
         }
+        turnState.progress = appendProgress(turnState.progress, visibleActivity(ev))
         if (ev.event === 'delta' && typeof ev.text === 'string') {
           turnState.live += ev.text
         } else if (ev.event === 'step_update') {
-          const update = ev.step_update as { text?: string; delta?: string } | undefined
+          const update = ev.step_update as { type?: string; text?: string; delta?: string } | undefined
+          turnState.progress = appendProgress(turnState.progress, visibleActivity(update))
+          if (/reasoning|think|thought|tool/i.test(update?.type ?? '')) return
           if (typeof update?.delta === 'string') turnState.live += update.delta
           else if (typeof update?.text === 'string' && update.text.length > turnState.live.length) turnState.live = update.text
         } else if (ev.event === 'result') {
@@ -662,6 +679,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       draft!.messages.push({
         seq,
         role: 'assistant',
+        progress: turnState.progress,
         text: msg,
         at: Date.now(),
         turn: nextTurn,

@@ -8,7 +8,7 @@ export type Inline =
 export type Block =
   | { kind: 'heading'; level: number; text: string; line?: number }
   | { kind: 'paragraph'; text: string }
-  | { kind: 'list'; ordered: boolean; items: string[] }
+  | { kind: 'list'; ordered: boolean; start?: number; items: string[] }
   | { kind: 'code'; language?: string; text: string }
   | { kind: 'table'; headers: string[]; rows: string[][] }
   | { kind: 'blockquote'; lines: string[] }
@@ -173,7 +173,10 @@ export function markdownBlocks(text: string): Block[] {
     const item = /^\s*[-*+]\s+(.*)$/.exec(line) ?? /^\s*\d+[.)]\s+(.*)$/.exec(line)
     if (item) {
       const ordered = !/^\s*[-*+]/.test(line)
-      if (!list || list.ordered !== ordered) blocks.push(list = { kind: 'list', ordered, items: [] })
+      if (!list || list.ordered !== ordered) {
+        const start = ordered ? Number.parseInt(line, 10) : 1
+        blocks.push(list = { kind: 'list', ordered, ...(Number.isSafeInteger(start) && start !== 1 ? { start } : {}), items: [] })
+      }
       list.items.push(item[1]!)
       continue
     }

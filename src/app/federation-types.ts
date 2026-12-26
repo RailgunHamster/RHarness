@@ -63,6 +63,9 @@ export interface NativeMessage {
   turn: number
   requestId?: string
   final?: boolean
+  /** Display-only activity, separate from the text used by audits and relays. */
+  progress?: string
+  images?: string[]
 }
 
 export interface NativeGoalStep {
@@ -70,10 +73,19 @@ export interface NativeGoalStep {
   status: 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped'
 }
 
+export interface GoalEdit {
+  objective: string
+  expected?: { id?: string; revision?: number; updatedAt?: number; objective: string }
+}
+
 export interface NativeGoalInfo {
   id?: string
+  revision?: number
+  tokensUsed?: number
+  tokenBudget?: number
+  timeUsedSeconds?: number
   objective: string
-  phase: 'active' | 'completed' | 'paused' | 'cancelled' | 'failed'
+  phase: 'active' | 'completed' | 'paused' | 'cancelled' | 'failed' | 'blocked' | 'usageLimited' | 'budgetLimited'
   round?: number
   maxRounds?: number
   /** True only for harness-native autonomous multi-round targets (e.g. DSH Goal), false for simple step checklists. */
@@ -90,6 +102,8 @@ export interface CodexApproval {
 }
 
 export interface NativeView extends NativeSession {
+  liveProgress?: string
+  goalEditSupported?: boolean
   approvalRequests?: CodexApproval[]
   permissions?: NativePermissions
   permissionPresets?: PermissionPreset[]
@@ -385,6 +399,7 @@ export interface SessionConnector {
 }
 
 export interface NativeRuntimeAdapter extends SessionConnector {
+  setGoal?(id: string, edit: GoalEdit): Promise<NativeGoalInfo>
   permissionKey?(id: string): string
   setPermissions?(id: string, permissions: NativePermissions): Promise<NativePermissions>
   answerApproval?(id: string, key: string, accept: boolean): Promise<void>
