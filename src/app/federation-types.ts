@@ -246,6 +246,8 @@ export interface SpaceTrackAuditor {
 }
 
 export interface SpaceTrack {
+  /** A reference to an existing chat. Its audit bindings belong to the chat, never the space. */
+  native?: boolean
   id: string
   name: string
   goal: string
@@ -277,6 +279,9 @@ export interface SpaceEvent {
 }
 
 export interface CollaborationSpace {
+  /** Optional, on-demand coordination by an existing member. */
+  leadRef?: string
+  shareHistory?: boolean
   id: string
   name: string
   goal: string

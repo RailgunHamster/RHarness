@@ -18,8 +18,8 @@ import { parseDshGoalFromJsonl, parseDshMetaFromJsonl } from '../src/app/federat
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
-import { FederationSpaces } from '../src/app/federation-spaces.ts'
-import { decodeSessionRef, encodeSessionRef, type NativeRuntimeAdapter, type NativeView } from '../src/app/federation-types.ts'
+import { FederationSpaces, spaceRecipients } from '../src/app/federation-spaces.ts'
+import { decodeSessionRef, encodeSessionRef, type CollaborationSpace, type NativeIndex, type NativeRuntimeAdapter, type NativeView, type SessionConnector } from '../src/app/federation-types.ts'
 import { FEDERATION_MCP_TOOLS } from '../src/server/federation-mcp.ts'
 import { Federation, federationPlugin } from '../src/server/federation.ts'
 
@@ -31,6 +31,103 @@ const makeDir = () => {
 }
 afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+function groupFixture() {
+  const dir = makeDir()
+  const send = vi.fn<SessionConnector['send']>(async () => {})
+  const connector: SessionConnector = {
+    index: async () => ({ url: '', sessions: ['ecs', 'render', 'aud', 'other'].map(id => ({ id, title: id.toUpperCase(), running: false })) }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, running: false, pending: [], live: '', cursor: 2,
+      messages: [
+        { seq: 1, role: 'user', text: 'question', turn: 1, at: 1 },
+        { seq: 2, role: 'assistant', text: 'reply', turn: 1, at: 2 },
+      ] }),
+    send, create: async () => ({ id: 'new' }), cancel: async () => {}, watch: async () => {},
+  }
+  const start = () => new Federation(dir, connector)
+  return { start, send }
+}
+
+it('keeps native bindings, pause state and history across grouping, restarts, removal and deletion', async () => {
+  const { start, send } = groupFixture()
+  let fed = start()
+  const index = () => fed.call('GET', 'index', {}) as Promise<NativeIndex>
+  try {
+    await index()
+    await fed.call('POST', 'bind', { executor: 'ecs', auditor: 'aud', auto: true, prompt: 'custom', maxReworks: 7 })
+    await fed.call('POST', 'action', { executor: 'ecs', action: 'pause' })
+    const { bindings } = await index()
+    const { space } = await fed.call('POST', 'space-create', { name: 'engine', sessionRefs: ['ecs', 'ecs'] }) as { space: CollaborationSpace }
+    expect(space.goal).toBe('')
+    expect(space.tracks).toHaveLength(1)
+    expect(space.tracks![0]).toMatchObject({ native: true, name: 'ECS', phase: 'paused', auditors: [{ sessionRef: 'aud' }] })
+    const action = (input: object) => fed.call('POST', 'space-action', { spaceId: space.id, ...input })
+    await action({ action: 'add_sessions', sessionRefs: ['ecs', 'render'] })
+    await action({ action: 'set_lead', sessionRef: 'ecs' })
+    await action({ action: 'add_criterion', text: 'compatible' })
+    expect(fed.spaces.getSpace(space.id)?.tracks?.[0]?.auditors).toEqual([])
+    await fed.close()
+    fed = start()
+    const restored = (await index()).spaces![0]!
+    expect(restored.tracks).toHaveLength(2)
+    expect(restored.leadRef).toBe('ecs')
+    const sameTitle = { ...restored, tracks: restored.tracks!.map(t => ({ ...t, executor: { ...t.executor, name: 'render' } })) }
+    expect(spaceRecipients(sameTitle, 'render').map(p => p.sessionRef)).toEqual(['render'])
+    for (const t of sameTitle.tracks) t.executor.name = 'same'
+    expect(() => spaceRecipients(sameTitle, 'same')).toThrow('重名')
+    expect((await index()).bindings).toEqual(bindings)
+    await action({ action: 'remove_track', trackId: restored.tracks![0]!.id })
+    expect(fed.spaces.getSpace(space.id)?.leadRef).toBeUndefined()
+    await action({ action: 'add_sessions', sessionRefs: ['ecs'] })
+    await action({ action: 'delete' })
+    const after = await index()
+    expect(after.spaces).toEqual([])
+    expect(after.bindings).toEqual(bindings)
+    expect(after.sessions).toHaveLength(4)
+    expect(send).not.toHaveBeenCalled()
+  } finally { await fed.close() }
+})
+
+it('supports direct collaboration, opt-in member history and one replaceable on-demand lead', async () => {
+  const { start, send } = groupFixture()
+  const fed = start()
+  try {
+    const { space } = await fed.call('POST', 'space-create', { name: 'engine', sessionRefs: ['ecs', 'render'] }) as { space: CollaborationSpace }
+    const action = (input: object) => fed.call('POST', 'space-action', { spaceId: space.id, ...input })
+    const mcp = (tool: string, args = {}) => fed.mcp.callTool(tool, { space_id: space.id, ...args })
+    await expect(action({ action: 'set_lead', sessionRef: 'other' })).rejects.toThrow('组内')
+    await action({ action: 'set_lead', sessionRef: 'render' })
+    await action({ action: 'set_lead', sessionRef: 'ecs' })
+    expect(await mcp('rh_get_participants')).toMatchObject({
+      lead_ref: 'ecs', participants: [{ role: 'coordinator' }, { role: 'executor' }],
+    })
+    await expect(mcp('rh_read_session', { session_ref: 'render' })).rejects.toThrow('历史共享')
+    await expect(mcp('rh_submit_delivery', { summary: 'missing' })).rejects.toThrow('track_id')
+    await expect(mcp('rh_submit_delivery', { track_id: 'unknown', summary: 'invalid' })).rejects.toThrow('track_id')
+    await fed.call('POST', 'bind', { executor: 'render', auditor: 'aud', auto: false, prompt: 'review', maxReworks: 1 })
+    await action({ action: 'edit_group', shareHistory: true })
+    await expect(mcp('rh_read_session', { session_ref: 'aud' })).rejects.toThrow('组内')
+    await expect(mcp('rh_read_session', { session_ref: 'other' })).rejects.toThrow('组内')
+    expect(await mcp('rh_read_session', { session_ref: 'render', limit: 1 })).toMatchObject({
+      messages: [{ text: 'reply' }], next_before_seq: 2,
+    })
+    expect(await mcp('rh_read_session', { session_ref: 'ecs', before_seq: 2 })).toMatchObject({ messages: [{ text: 'question' }] })
+    expect(send).not.toHaveBeenCalled()
+    await mcp('rh_send_message', { to: 'render', text: 'check interface' })
+    await mcp('rh_request_help', { target_role: 'coordinator', request: 'coordinate' })
+    expect(send.mock.calls.map(([id]) => id)).toEqual(['render', 'ecs'])
+    await action({ action: 'consult_role', sessionRef: 'ecs' })
+    expect(send.mock.calls.at(-1)?.[1]).toContain('rh_read_session')
+    expect(send.mock.calls.at(-1)?.[1]).not.toContain('reply')
+    await action({ action: 'edit_group', shareHistory: false })
+    await expect(mcp('rh_read_session', { session_ref: 'render' })).rejects.toThrow('历史共享')
+    await action({ action: 'set_lead' })
+    expect(await mcp('rh_get_participants')).toMatchObject({ lead_ref: null })
+    await expect(mcp('rh_request_help', { target_role: 'coordinator', request: 'coordinate' })).rejects.toThrow('未指定总负责人')
+    expect(send).toHaveBeenCalledTimes(3)
+  } finally { await fed.close() }
 })
 
 it('encodes and decodes cross-device composite session refs cleanly', () => {
@@ -191,7 +288,7 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
   // Verify MCP tools/list returns all 15 roadmap + self-bootstrap tools
   const listResp = await fed.mcp.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: Array<{ name: string }> } }
   expect(listResp.result.tools.map(t => t.name)).toEqual(FEDERATION_MCP_TOOLS.map(t => t.name))
-  expect(listResp.result.tools).toHaveLength(15)
+  expect(listResp.result.tools.map(t => t.name)).toContain('rh_read_session')
 
   // Call MCP tools end-to-end
   await fed.mcp.callTool('rh_update_criteria', { space_id: spaceId, text: '移动端完整可用', source: 'ChatGPT 审计员' })

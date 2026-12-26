@@ -123,6 +123,11 @@ export function GlobalContextMenu({
       }
       if (sessionRef) {
         push({
+          id: 'group-session',
+          label: zh ? '加入或创建协作空间…' : 'Add to or create a space…',
+          action: () => { window.dispatchEvent(new CustomEvent('rharness:group-session', { detail: { sessionRef } })) },
+        })
+        push({
           id: 'rename-session',
           label: zh ? '重命名对话' : 'Rename conversation',
           action: () => {

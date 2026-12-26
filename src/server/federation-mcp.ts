@@ -3,10 +3,11 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import type { AgentRole, CollaborationSpace, NativeView, VisualQaReport } from '../app/federation-types.ts'
-import { collectSpaceParticipants, type FederationSpaces } from '../app/federation-spaces.ts'
+import { collectSpaceParticipants, spaceRecipients, type FederationSpaces } from '../app/federation-spaces.ts'
 
 export interface McpFederationBridge {
   spaces: FederationSpaces
+  project?(space: CollaborationSpace): CollaborationSpace
   viewSession(sessionRef: string): Promise<NativeView>
   sendToSession(sessionRef: string, text: string, requestId: string, mode?: 'steer' | 'queue'): Promise<void>
   submitSpaceDelivery(spaceId: string, summary: string, actor?: string, trackId?: string): Promise<CollaborationSpace>
@@ -47,11 +48,23 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'rh_get_participants',
-    description: '查看协作空间中所有公共角色及各任务线执行者/审计员的角色、设备、运行时与原生会话标识。',
+    description: '发现组内的原生对话、执行者、审计员和可选的总负责人。技术沟通可直接用 rh_send_message 指定 sessionRef。',
     inputSchema: {
       type: 'object',
       properties: { space_id: { type: 'string' }, track_id: { type: 'string' } },
       required: ['space_id'],
+    },
+  },
+  {
+    name: 'rh_read_session',
+    description: '按需查看已允许共享历史的组内对话。只读用户和助手的可见消息，按 before_seq 向前翻页。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        space_id: { type: 'string' }, session_ref: { type: 'string' },
+        before_seq: { type: 'integer' }, limit: { type: 'integer', minimum: 1, maximum: 30 },
+      },
+      required: ['space_id', 'session_ref'],
     },
   },
   {
@@ -88,7 +101,7 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'rh_request_help',
-    description: '向协作空间内的其他角色（如 designer/advisor）正式发起协助请求。',
+    description: '向组内角色请求协助。跨任务协调可指定 coordinator，未指定总负责人时请直接联系对话或询问用户。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -319,7 +332,7 @@ export class FederationMcpServer {
       const id = str('space_id')
       const space = id ? this.bridge.spaces.getSpace(id) : this.bridge.spaces.listSpaces()[0]
       if (!space) throw new Error(id ? `未找到协作空间：${id}` : '当前没有任何协作空间')
-      return space
+      return this.bridge.project?.(space) ?? space
     }
 
     switch (name) {
@@ -358,11 +371,31 @@ export class FederationMcpServer {
         return {
           space_id: s.id,
           participants: collectSpaceParticipants(s),
+          lead_ref: s.leadRef ?? s.participants.find(p => p.role === 'coordinator')?.sessionRef ?? null,
+          history_enabled: Boolean(s.shareHistory),
           shared_roles: s.participants,
           tracks: (tr ? [tr] : (s.tracks ?? [])).map(t => ({
             id: t.id, name: t.name, executor: t.executor, auditors: t.auditors,
           })),
         }
+      }
+      case 'rh_read_session': {
+        if (!str('space_id') || !str('session_ref')) throw new Error('请指定空间和对话')
+        const s = requireSpace()
+        const ref = str('session_ref')
+        // Auditors may be shared with unrelated projects. Only explicitly grouped chats are readable.
+        if (!s.shareHistory || !s.tracks?.some(t => t.executor.sessionRef === ref)) {
+          throw new Error('该空间未开启历史共享或目标不是组内对话')
+        }
+        const view = await this.bridge.viewSession(ref)
+        const before = typeof args.before_seq === 'number' ? args.before_seq : Infinity
+        const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.max(1, Math.min(30, args.limit)) : 10
+        const available = view.messages.filter(m => m.seq < before && m.final !== false)
+        const messages = available.slice(-limit).map(({ seq, role, at, text }) => ({
+          seq, role, at, text: text.slice(0, 4000), truncated: text.length > 4000,
+        }))
+        return { space_id: s.id, session_ref: ref, running: view.running, goal: view.goal,
+          messages, next_before_seq: available.length > limit ? messages[0]?.seq : null }
       }
       case 'rh_get_progress': {
         const s = requireSpace()
@@ -382,18 +415,8 @@ export class FederationMcpServer {
         const text = str('text')
         const from = str('from') || 'MCP Agent'
         if (!to || !text) throw new Error('to 和 text 不能为空')
-        const allMembers = collectSpaceParticipants(s)
-        let targets = allMembers
-        if (to !== 'all') {
-          if (to.startsWith('track:')) {
-            const tid = to.slice('track:'.length)
-            const tr = (s.tracks ?? []).find(t => t.id === tid || t.name === tid)
-            const refs = tr ? new Set([tr.executor.sessionRef, ...tr.auditors.map(a => a.sessionRef)]) : new Set<string>()
-            targets = allMembers.filter(p => refs.has(p.sessionRef))
-          } else {
-            targets = allMembers.filter(p => p.role === to || p.sessionRef === to || p.name === to)
-          }
-        }
+        const targets = spaceRecipients(s, to)
+        if (!targets.length) throw new Error('未找到接收对话')
         const recorded = this.bridge.spaces.recordMessage({ spaceId: s.id, from, to, text })
         this.bridge.spaces.addEvent(s.id, 'message_relayed', from, `→ ${to}：${text}`)
         const delivered: string[] = []
@@ -405,7 +428,7 @@ export class FederationMcpServer {
             'queue',
           ).then(() => delivered.push(t.sessionRef)).catch(() => {})
         }
-        return { ok: true, message: recorded, delivered }
+        return { ok: delivered.length === targets.length, message: recorded, delivered }
       }
       case 'rh_read_messages': {
         const s = requireSpace()
@@ -419,6 +442,8 @@ export class FederationMcpServer {
         const from = str('from') || '执行者'
         if (!targetRole || !request) throw new Error('target_role 和 request 不能为空')
         const targets = collectSpaceParticipants(s).filter(p => p.role === targetRole)
+        if (!targets.length) throw new Error(targetRole === 'coordinator' ? '该空间未指定总负责人' : '未找到协作角色')
+        const notified: string[] = []
         this.bridge.spaces.recordMessage({ spaceId: s.id, from, to: targetRole, text: `[协助请求] ${request}` })
         this.bridge.spaces.addEvent(s.id, 'help_requested', from, `请求 ${targetRole} 协助：${request}`)
         for (const t of targets) {
@@ -427,9 +452,9 @@ export class FederationMcpServer {
             `[RH:HELP:${s.id}] 来自 ${from} 的协助请求（空间：${s.name}）：\n${request}`,
             randomUUID(),
             'queue',
-          ).catch(() => {})
+          ).then(() => notified.push(t.sessionRef)).catch(() => {})
         }
-        return { ok: true, notified: targets.map(t => t.sessionRef) }
+        return { ok: notified.length === targets.length, notified }
       }
       case 'rh_ask_user': {
         const s = requireSpace()
