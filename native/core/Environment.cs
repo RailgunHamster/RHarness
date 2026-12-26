@@ -161,6 +161,22 @@ public static class WorkerEnvironment
         return values;
     }
 
+    /// <summary>
+    /// Applies environment overrides and prepends worker shims to the current process PATH, returning a restore callback.
+    /// </summary>
+    public static Action ApplyEnvironment(IReadOnlyDictionary<string, string?> variables, string stateDir, string path)
+    {
+        var values = Overlay(variables, stateDir, path);
+        var previous = new Dictionary<string, string?>();
+        foreach (var name in values.Keys) previous[name] = Environment.GetEnvironmentVariable(name);
+        void Apply(IReadOnlyDictionary<string, string?> env)
+        {
+            foreach (var (name, value) in env) Environment.SetEnvironmentVariable(name, value);
+        }
+        Apply(values);
+        return () => Apply(previous);
+    }
+
     /// <summary>Verifies that worker git invocations resolve the deployment's GitHub credential helper.</summary>
     public static async Task VerifyEnvironmentAsync(Deployment deployment, CancellationToken signal)
     {
