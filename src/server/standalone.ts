@@ -558,7 +558,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
   const repoDir = resolve(options.repoDir ?? process.cwd())
   const liveAgents = options.liveAgents ?? true
-  const startVideo = isMain && liveAgents && process.platform === 'win32' ? videoTransferPriority() : undefined
+  const prioritizePlayback = isMain && liveAgents && process.platform === 'win32' ? videoTransferPriority() : undefined
   let federationFork: { dispose(): void } | undefined
   const getFederation = () => (host.ctx as unknown as { get(key: string): Federation | undefined }).get('federation')
   const pullUrl = options.pullHub?.url ?? (liveAgents ? process.env.RHARNESS_PULL_HUB : undefined)
@@ -7410,7 +7410,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               sendJson(res, 400, { error: `不支持的媒体或附件格式：${ext || '(无扩展名)'}` })
               return
             }
-            if (req.method === 'GET' && ASSET_MIME[ext]!.startsWith('video/')) startVideo?.(res)
+            if (req.method === 'GET' && ASSET_MIME[ext]!.startsWith('video/')) prioritizePlayback?.(res)
           } else {
             if (!READABLE_TEXT_EXTS.has(ext)) {
               sendJson(res, 400, { error: 'Only safe .md or text/code document paths are allowed' })
@@ -7745,6 +7745,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const httpServer = createServer(handleHttpRequest)
+  // Keep a Windows gateway responsive between seeks. It may be starved before
+  // the very first HTTP callback if the scheduled task runs BelowNormal.
+  if (prioritizePlayback && isDataCenterNode(runtime.store.get(KV.deviceGroup.identity)?.tags ?? [])) {
+    prioritizePlayback(httpServer)
+  }
   const listenHost = options.host ?? process.env.DSH_SUPERAGENT_HOST ?? '0.0.0.0'
   await new Promise<void>((resolveListen, rejectListen) => {
     httpServer.once('error', rejectListen)

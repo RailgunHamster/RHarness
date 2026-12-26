@@ -1,4 +1,5 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import type { NativeGoalInfo, NativeView } from './federation-types.ts'
 import { permissionFields } from './federation-permissions.ts'
 
@@ -31,32 +32,61 @@ export function boundary(type: string): Status | undefined {
   if (type === 'turn_failed') return { running: false, end: 'failed' }
 }
 
-/** Another app-server reports Desktop-owned threads as notLoaded. Read lifecycle records
- * backwards, without loading a whole conversation for every sidebar row. */
+type ActivityEntry = {
+  size: number; mtime: number; ino: number; birth: number; resumeAt: number; status?: Status
+}
+
+/** Desktop-owned threads appear as notLoaded in another app-server. A single
+ * turn can span tens of MB, including when this process has just restarted.
+ * Scan backwards asynchronously until a real boundary, not a fixed window. */
 export class RolloutStatus {
-  private cache = new Map<string, { size: number; mtime: number; status?: Status }>()
-  get(path?: string | null): Status | undefined {
+  private cache = new Map<string, ActivityEntry>()
+  async get(path?: string | null): Promise<Status | undefined> {
     if (!path) return
     try {
-      const stat = statSync(path, { throwIfNoEntry: false })
-      if (!stat?.isFile() || !stat.size) return
+      const info = await stat(path)
+      if (!info.isFile() || !info.size) {
+        this.cache.delete(path)
+        return
+      }
       const prev = this.cache.get(path)
-      if (prev && prev.mtime === stat.mtimeMs && prev.size === stat.size) return prev.status
-      const fd = openSync(path, 'r')
+      const same = prev && prev.ino === info.ino && prev.birth === info.birthtimeMs
+      if (same && prev.mtime === info.mtimeMs && prev.size === info.size) return prev.status
+      const appended = same && prev.size < info.size ? prev : undefined
+      const floor = appended?.resumeAt ?? 0
+      const fd = await open(path, 'r')
       let status: Status | undefined
+      let resumeAt: number | undefined
       try {
-        let end = stat.size
-        const floor = Math.max(0, end - 8 * 1024 * 1024)
-        const buf = Buffer.allocUnsafe(Math.min(64 * 1024, end))
-        let partial = ''
+        let end = info.size
+        const buf = Buffer.allocUnsafe(Math.min(64 * 1024, end - floor))
+        const fragments: string[] = []
+        let partialBytes = 0
+        const maxEvent = 2 * 1024 * 1024
         while (end > floor && !status) {
           const length = Math.min(end - floor, buf.length)
           end -= length
-          const bytes = readSync(fd, buf, 0, length, end)
-          const lines = (buf.toString('latin1', 0, bytes) + partial).split('\n')
-          partial = end ? (lines.shift() ?? '').slice(0, 4096) : ''
+          const { bytesRead } = await fd.read(buf, 0, length, end)
+          if (bytesRead !== length) return // file truncated mid-read
+          const chunk = buf.toString('latin1', 0, length)
+          // Re-read an unfinished final record after the writer appends to it.
+          const newline = chunk.lastIndexOf('\n')
+          if (newline >= 0) resumeAt ??= end + newline + 1
+          const lines = chunk.split('\n')
           for (let i = lines.length - 1; i >= 0; i--) {
-            const line = lines[i]!
+            let line = lines[i]!
+            if (i === 0 && end > floor) {
+              partialBytes += line.length
+              if (partialBytes <= maxEvent) fragments.push(line)
+              break
+            }
+            if (partialBytes) {
+              // Never reconstruct giant tool outputs or base64 attachments.
+              if (partialBytes + line.length <= maxEvent && /event_msg/.test(line + (fragments.at(-1) ?? ''))) {
+                line += fragments.reverse().join('')
+              } else line = ''
+              fragments.length = partialBytes = 0
+            }
             if (!/task_started|task_complete|turn_(started|aborted|complete|interrupted|failed)/.test(line)) continue
             try {
               const row = JSON.parse(line)
@@ -64,14 +94,16 @@ export class RolloutStatus {
               if (status) break
             } catch { /* partial final record */ }
           }
-          if (!status && prev && prev.size < stat.size && end < prev.size && prev.status) status = prev.status
         }
-        if (!status && floor > 0 && prev && prev.size < stat.size) status = prev.status
-      } finally { closeSync(fd) }
+        status ??= appended?.status
+      } finally { await fd.close() }
       if (this.cache.size > 256) this.cache.clear()
-      this.cache.set(path, { size: stat.size, mtime: stat.mtimeMs, status })
+      if (this.cache.get(path) === prev) this.cache.set(path, {
+        size: info.size, mtime: info.mtimeMs, ino: info.ino, birth: info.birthtimeMs,
+        resumeAt: resumeAt ?? floor, status,
+      })
       return status
-    } catch { return }
+    } catch { this.cache.delete(path); return }
   }
 }
 

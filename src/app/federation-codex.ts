@@ -677,12 +677,13 @@ export class CodexConnector implements NativeRuntimeAdapter {
       throw err
     }
     const byId = new Map<string, NativeSession>()
+    const threads = (res.data ?? []).filter(t => t.id && !t.parentThreadId)
+    const states = await Promise.all(threads.map(t => this.isRunning(t)))
     this.rolloutPaths.clear()
-    for (const t of res.data ?? []) {
-      if (!t.id || t.parentThreadId) continue
+    for (const [index, t] of threads.entries()) {
       if (t.path) this.rolloutPaths.set(t.id, t.path)
       const updatedAt = (t.updatedAt ?? t.createdAt ?? 0) * 1000
-      const running = this.isRunning(t)
+      const running = states[index]!
       const prev = byId.get(t.id)
       if (!prev || updatedAt > (prev.updatedAt ?? 0) || (running && !prev.running)) {
         byId.set(t.id, {
@@ -765,9 +766,9 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { models }
   }
 
-  private isRunning(thread: CodexThreadRow) {
+  private async isRunning(thread: CodexThreadRow) {
     return !!(this.live.get(thread.id)?.running || thread.status?.type === 'active' ||
-      (this.activity.get(thread.path)?.running ?? (thread.turns?.at(-1)?.status === 'inProgress')))
+      ((await this.activity.get(thread.path))?.running ?? (thread.turns?.at(-1)?.status === 'inProgress')))
   }
 
   private readFromRolloutCached(thread: CodexThreadRow): NativeView | undefined {
@@ -863,18 +864,18 @@ export class CodexConnector implements NativeRuntimeAdapter {
       const st = statSync(metaPath, { throwIfNoEntry: false })
       if (st?.isFile() && st.size > LARGE_ROLLOUT_BYTES) {
         const fast = this.readFromRolloutCached(meta.thread)
-        if (fast) return current({ ...fast, running: this.isRunning(meta.thread) || fast.running })
+        if (fast) return current({ ...fast, running: await this.isRunning(meta.thread) || fast.running })
       }
     }
     try {
       const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true }, 8_000)
       const thread = { ...res.thread, path: res.thread.path ?? metaPath }
-      const running = this.isRunning(thread)
+      const running = await this.isRunning(thread)
       return current({ ...projectCodexThread(thread, { running, live: '' }), running })
     } catch (err) {
       if (meta?.thread) {
         const fallback = this.readFromRolloutCached(meta.thread)
-        if (fallback) return current({ ...fallback, running: this.isRunning(meta.thread) || fallback.running })
+        if (fallback) return current({ ...fallback, running: await this.isRunning(meta.thread) || fallback.running })
       }
       throw err
     }

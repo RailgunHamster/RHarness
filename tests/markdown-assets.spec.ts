@@ -59,6 +59,25 @@ it('restores inherited scheduling only after the last stream and the gap between
   } finally { vi.useRealTimers() }
 })
 
+it('keeps the Windows gateway responsive before the first request and between streams', () => {
+  vi.useFakeTimers()
+  try {
+    let level: number = constants.priority.PRIORITY_BELOW_NORMAL
+    const start = videoTransferPriority({read: () => level, write: value => { level = value }})
+    const hub = createServer()
+    start(hub)
+    expect(level).toBe(constants.priority.PRIORITY_NORMAL)
+    const response = new PassThrough()
+    start(response)
+    response.emit('close')
+    vi.advanceTimersByTime(60000)
+    expect(level).toBe(constants.priority.PRIORITY_NORMAL)
+    hub.emit('close')
+    vi.advanceTimersByTime(5000)
+    expect(level).toBe(constants.priority.PRIORITY_BELOW_NORMAL)
+  } finally { vi.useRealTimers() }
+})
+
 it('leaves manual priority changes and other scheduling levels alone and tolerates denied adjustments', () => {
   vi.useFakeTimers()
   try {

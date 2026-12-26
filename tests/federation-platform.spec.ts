@@ -14,6 +14,7 @@ import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrac
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
+import { RolloutStatus } from '../src/app/federation-codex-state.ts'
 import { agyPermissionArgs, cursorPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
 import { parseDshGoalFromJsonl, parseDshMetaFromJsonl, searchDshMessages } from '../src/app/federation-dsh.ts'
@@ -767,6 +768,51 @@ it('refreshes goals and lifecycle on cached, Desktop-owned Codex rollouts, witho
   appendFileSync(path, event('task_started') + event('turn_aborted'))
   expect(await codex.view(thread.id)).toMatchObject({running:false, lastEnd:'aborted'})
   codex.close()
+})
+
+it('finds a Desktop-owned turn beyond the visible tail on a cold index and view', async () => {
+  const path = join(makeDir(), 'open.jsonl')
+  const thread = {id:'long', path, status:{type:'notLoaded'}}
+  const event = (type:string, fields = {}) => JSON.stringify({type:'event_msg',payload:{type,...fields}}) + '\n'
+  const filler = JSON.stringify({type:'response_item', payload:{type:'task_complete',text:'x'.repeat(9 * 1024 * 1024)}})
+  const messages = Array.from({length:8}, (_,i) => event('agent_message', {message:'step ' + i})).join('')
+  writeFileSync(path, event('task_started') + filler + '\n' + messages)
+  const codex = new CodexConnector()
+  Object.assign(codex, {rpc:async (method:string) => {
+    if (method === 'thread/list') return {data:[thread]}
+    if (method === 'thread/read') return {thread}
+    if (method === 'thread/queue/list') return {data:[]}
+    throw new Error('unsupported')
+  }})
+  try {
+    expect((await codex.index()).sessions[0]?.running).toBe(true)
+    expect(await codex.view(thread.id)).toMatchObject({
+      running:true, codexExternal:true, codexQueue:[], capabilities:{steer:false, cancel:false},
+    })
+    appendFileSync(path, event('task_complete'))
+    expect((await codex.index()).sessions[0]?.running).toBe(false)
+    expect((await codex.view(thread.id)).running).toBe(false)
+  } finally { codex.close() }
+})
+
+it('reads split Codex boundaries and only consumes complete events across appends and truncation', async () => {
+  const path = join(makeDir(), 'activity.jsonl')
+  const state = new RolloutStatus()
+  const event = (type:string) => JSON.stringify({type:'event_msg',payload:{type}})
+  // Split right inside "event_msg", followed by a large non-lifecycle record.
+  writeFileSync(path, event('turn_started') + '\r\n' + 'x'.repeat(65536 - event('turn_started').length + 12 - 2))
+  expect(await state.get(path)).toEqual({running:true})
+  appendFileSync(path, '\n' + JSON.stringify({type:'event_msg',payload:{type:'agent_message',message:event('task_complete')}}) +
+    '\n' + event('turn_interrupted').slice(0, -1))
+  expect(await state.get(path)).toEqual({running:true})
+  appendFileSync(path, '}')
+  expect(await state.get(path)).toEqual({running:false,end:'aborted'})
+  appendFileSync(path, '\n' + event('task_started') + '\n')
+  expect(await state.get(path)).toEqual({running:true})
+  writeFileSync(path, event('turn_failed') + '\n')
+  expect(await state.get(path)).toEqual({running:false,end:'failed'})
+  writeFileSync(path, '')
+  expect(await state.get(path)).toBeUndefined()
 })
 
 it('tracks Codex live summary deltas and ignores private deltas across turn changes', async () => {

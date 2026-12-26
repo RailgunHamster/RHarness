@@ -2,7 +2,7 @@ import { createReadStream, type Stats } from 'node:fs'
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { constants, getPriority, setPriority } from 'node:os'
-import { pipeline, type Writable } from 'node:stream'
+import { pipeline } from 'node:stream'
 import { buildNodeCandidateEndpoints, type GroupClaim } from '../app/device-group.ts'
 import type { WorkerNodeRecord } from '../app/worker-nodes.ts'
 
@@ -15,14 +15,15 @@ const baseHeaders = {
 /**
  * Windows Task Scheduler can launch the web worker at BelowNormal. On a
  * saturated host even tiny ranges then wait seconds for the event loop.
- * Borrow normal scheduling for playback only, across overlapping seeks.
+ * Cover the hub listener (otherwise even accepting a first request can
+ * starve) or the lifetime of overlapping playback requests on a peer.
  */
 export function videoTransferPriority(priority = { read: () => getPriority(), write: (n: number) => setPriority(n) }) {
   const { PRIORITY_BELOW_NORMAL: background, PRIORITY_NORMAL: normal } = constants.priority
   let active = 0
   let restore: NodeJS.Timeout | undefined
-  return (res: Writable) => {
-    if (res.destroyed) return
+  return (resource: { destroyed?: boolean; once(event: 'close', listener: () => void): unknown }) => {
+    if (resource.destroyed) return
     if (restore) {
       clearTimeout(restore)
       restore = undefined
@@ -33,7 +34,7 @@ export function videoTransferPriority(priority = { read: () => getPriority(), wr
       } catch { return } // Scheduling is optional, including under a restricted service account.
     }
     active++
-    res.once('close', () => {
+    resource.once('close', () => {
       if (--active) return
       restore = setTimeout(() => {
         restore = undefined
