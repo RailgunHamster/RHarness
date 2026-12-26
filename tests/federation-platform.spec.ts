@@ -967,6 +967,67 @@ it('preserves paused space tracks against stale bindings and suppresses transien
   }
 })
 
+it('decouples space pause (auto-review gate only) from stop_executor (halts executor without pausing track)', async () => {
+  const dir = makeDir()
+  const cancelled: string[] = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [
+        { id: 'exec-d', title: 'Exec', runtime: 'dsh', cwd: 'D:\\repo', running: true },
+        { id: 'aud-d', title: 'Aud', runtime: 'dsh', cwd: 'D:\\repo', running: false },
+      ],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, runtime: 'dsh', running: id === 'exec-d', cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async id => { cancelled.push(id) },
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    const created = await fed.call('POST', 'space-create', {
+      name: 'Decouple Test',
+      goal: 'Keep concerns separate',
+      participants: [],
+      tracks: [{
+        name: 'T1',
+        executor: { sessionRef: 'local:dsh:exec-d', name: 'Exec' },
+        auditors: [{ sessionRef: 'local:dsh:aud-d', name: 'Aud' }],
+      }],
+    }) as { space: { id: string; tracks: Array<{ id: string }> } }
+    const spaceId = created.space.id
+    const trackId = created.space.tracks[0]!.id
+
+    // pause only pauses auto-review, MUST NOT cancel executor
+    const pausedRes = await fed.call('POST', 'space-action', { spaceId, action: 'pause', trackId }) as { space: { tracks: Array<{ phase: string }> } }
+    expect(pausedRes.space.tracks[0]!.phase).toBe('paused')
+    expect(cancelled).toEqual([])
+
+    // resume returns track to waiting
+    const resumedRes = await fed.call('POST', 'space-action', { spaceId, action: 'resume', trackId }) as { space: { tracks: Array<{ phase: string }> } }
+    expect(resumedRes.space.tracks[0]!.phase).toBe('waiting')
+
+    // stop_executor cancels executor WITHOUT pausing track
+    const stoppedRes = await fed.call('POST', 'space-action', { spaceId, action: 'stop_executor', trackId }) as { space: { tracks: Array<{ phase: string }> } }
+    expect(cancelled).toEqual(['exec-d'])
+    expect(stoppedRes.space.tracks[0]!.phase).toBe('waiting')
+  } finally {
+    await fed.close()
+  }
+})
+
 it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd, and detects CLI vs read-only mode', async () => {
   expect(decodeCursorProjectCwd('d-git-RHarness', ['d:\\git\\RHarness @ RailgunHamster'])).toBe('d:\\git\\RHarness')
   const parsedMsgs = parseCursorTranscript([
@@ -1467,7 +1528,7 @@ it('parses native goals/steps across DSH, Antigravity, and Claude, supports prom
   try {
     await audit.bind({ executor: 'exec-1', auditor: 'agy-draft-old', prompt: '严格审查', auto: true, maxReworks: 3 })
     await audit.action('exec-1', 'submit', undefined, 'agy-draft-old', { allowRunning: true })
-    expect(sentAudit[0]?.text).toContain('【阶段抽检】')
+    expect(sentAudit[0]?.text).toContain('【运行中目标巡检】')
 
     await audit.tick()
     expect(sentAudit).toHaveLength(2)
@@ -1508,6 +1569,8 @@ it('parses native goals/steps across DSH, Antigravity, and Claude, supports prom
       tracks: [{ name: 'T1', executor: { sessionRef: 'local:dsh:exec-p', name: 'Exec P' } }],
     }) as { space: { id: string; tracks: Array<{ id: string }> } }
     await fed.call('POST', 'space-action', { spaceId: sp.space.id, action: 'pause', trackId: sp.space.tracks[0]!.id })
+    expect(cancelled).toEqual([])
+    await fed.call('POST', 'space-action', { spaceId: sp.space.id, action: 'stop_executor', trackId: sp.space.tracks[0]!.id })
     expect(cancelled).toEqual(['exec-p'])
   } finally {
     await fed.close()

@@ -190,6 +190,7 @@ export async function apply(ctx) {
                 phase: g.phase,
                 round: g.roundsStarted,
                 maxRounds: g.maxGoalRounds,
+                autonomous: true,
                 updatedAt: g.updatedAt,
                 source: 'DSH',
               }
@@ -266,6 +267,7 @@ export async function apply(ctx) {
           phase: updated.phase,
           round: updated.roundsStarted,
           maxRounds: updated.maxGoalRounds,
+          autonomous: true,
           updatedAt: updated.updatedAt,
           source: 'DSH',
         },

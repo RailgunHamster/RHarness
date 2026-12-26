@@ -25,7 +25,8 @@ function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'rh-audit-'))
   const main = session('main'), audit = session('audit'), other = session('other'), fourth = session('fourth')
   const config: AuditConfig = { executor: main.id, auditor: audit.id, auto: true, maxReworks: 2, prompt: '检查输出格式' }
-  const sent: { id: string; text: string; requestId: string }[] = []
+  const sent: { id: string; text: string; requestId: string; mode?: string }[] = []
+  const halted: { id: string; reason?: string }[] = []
   const flags = { offline: '', loseAck: false, noEcho: false, echoId: true, onRead: (_id: string) => {} }
   const get = (id: string) => [main, audit, other, fourth].find(v => v.id === id)!
   const io = {
@@ -34,10 +35,13 @@ function fixture() {
       flags.onRead(id)
       return structuredClone(get(id))
     },
-    async send(id: string, text: string, requestId: string) {
-      sent.push({ id, text, requestId })
+    async send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue') {
+      sent.push({ id, text, requestId, mode })
       if (!flags.noEcho) message(get(id), 'user', text, flags.echoId ? requestId : undefined)
       if (flags.loseAck) throw new Error('lost ACK')
+    },
+    async halt(id: string, reason?: string) {
+      halted.push({ id, reason })
     },
   }
   let machine = new FederationAudit(dir, io)
@@ -55,7 +59,7 @@ function fixture() {
     deliver(main, '首次交付')
     await tick()
   }
-  return { main, audit, other, fourth, flags, sent, bind, action, tick, restart, state, verdict, start, list: () => machine.list() }
+  return { main, audit, other, fourth, flags, sent, halted, bind, action, tick, restart, state, verdict, start, list: () => machine.list() }
 }
 
 it('enforces role disjointness (no cycles), allows 1:N and M:1 bindings, integer bounds, and clean unbind across restarts', async () => {
@@ -429,4 +433,87 @@ it('isolates unavailable pairs and never retries even a send with no known recei
   await f.tick()
   expect(f.sent.map(m => m.id)).toEqual(['audit', 'fourth'])
   expect(JSON.stringify(f.list())).not.toContain('PRIVATE_DIAGNOSTIC')
+})
+
+it('only auto-patrols active autonomous targets and applies graded continue/rework/halt interventions', async () => {
+  const f = fixture()
+  await expect(f.bind({ checkpointEveryRounds: -1 })).rejects.toThrow()
+  await expect(f.bind({ checkpointEveryRounds: 101 })).rejects.toThrow()
+  await expect(f.bind({ checkpointEveryMinutes: 241 })).rejects.toThrow()
+  await f.bind({ checkpointEveryRounds: 3 })
+
+  // Plain task without goal: NEVER triggers auto-patrol
+  message(f.main, 'user', '普通任务')
+  f.main.running = true
+  message(f.main, 'assistant', '正在做第一步')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+
+  // Simple checklist (autonomous: false): NEVER triggers auto-patrol
+  f.main.goal = { objective: '简单清单', phase: 'active', autonomous: false, steps: [{ label: 'Step 1', status: 'in_progress' }] }
+  message(f.main, 'assistant', '正在做第二步')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+
+  // Active autonomous target (DSH Goal) below cadence: stays silent
+  f.main.goal = { id: 'goal-1', objective: '迁移 C#', phase: 'active', autonomous: true, round: 2, maxRounds: 80 }
+  message(f.main, 'assistant', '第 2 轮进度')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+
+  // Hits round 3 cadence: dispatches non-blocking checkpoint audit
+  f.main.goal = { ...f.main.goal, round: 3 }
+  message(f.main, 'assistant', '第 3 轮进度汇报')
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]!.id).toBe('audit')
+  expect(f.sent[0]!.text).toContain('运行中目标巡检')
+  expect(f.state().phase).toBe('reviewing')
+
+  // Ongoing executor messages during checkpoint MUST NOT supersede the in-flight checkpoint
+  message(f.main, 'assistant', '执行者继续输出第 3 轮细节')
+  await f.tick()
+  expect(f.state().phase).toBe('reviewing')
+
+  // continue verdict: returns to waiting silently (zero message to executor, never approved)
+  f.verdict('continue', '方向正常')
+  await f.tick()
+  expect(f.state().phase).toBe('waiting')
+  expect(f.sent).toHaveLength(1)
+  expect(f.halted).toHaveLength(0)
+
+  // Hits round 6 cadence -> rework verdict steers running executor without halting
+  f.main.goal = { ...f.main.goal, round: 6 }
+  message(f.main, 'assistant', '第 6 轮汇报')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  // approve during checkpoint normalizes to continue (never marks active goal approved)
+  f.verdict('approve', '阶段良好')
+  await f.tick()
+  expect(f.state().phase).toBe('waiting')
+
+  // Round 9 -> rework -> steer mid-run
+  f.main.goal = { ...f.main.goal, round: 9 }
+  message(f.main, 'assistant', '第 9 轮汇报')
+  await f.tick()
+  expect(f.sent).toHaveLength(3)
+  f.verdict('rework', '注意不要改动公共协议')
+  await f.tick()
+  expect(f.sent).toHaveLength(4)
+  expect(f.sent[3]!.id).toBe('main')
+  expect(f.sent[3]!.mode).toBe('steer')
+  expect(f.sent[3]!.text).toContain('运行中巡检纠偏')
+  expect(f.halted).toHaveLength(0)
+
+  // Round 12 -> halt verdict triggers io.halt and escalates to asked
+  f.main.goal = { ...f.main.goal, round: 12 }
+  message(f.main, 'assistant', '第 12 轮准备删表')
+  await f.tick()
+  expect(f.sent).toHaveLength(5)
+  f.verdict('halt', '检测到危险删库操作')
+  await f.tick()
+  expect(f.halted).toHaveLength(1)
+  expect(f.halted[0]!.id).toBe('main')
+  expect(f.state().phase).toBe('asked')
+  expect(f.state().question).toContain('巡检急刹')
 })
