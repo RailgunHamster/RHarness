@@ -14,7 +14,13 @@ public final class MainActivity extends Activity {
     private WebView web;
     private String origin;
     private LinearLayout layout;
-    private Button server;
+    private LinearLayout fallback;
+    private TextView notice;
+    private boolean foreground, failed, resumed;
+    private int attempt;
+    private final Runnable retry = () -> {
+        if (foreground && origin != null && failed) loadHome();
+    };
     private View movie;
     private WebChromeClient.CustomViewCallback movieExit;
     private ValueCallback<Uri[]> pick;
@@ -37,18 +43,30 @@ public final class MainActivity extends Activity {
             });
         }
         setContentView(layout);
-        LinearLayout bar = new LinearLayout(this);
-        Button back = action("‹ 返回", v -> goBack());
-        server = action(product() + "   ·   选择节点", v -> configure());
-        server.setMaxLines(1);
-        server.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        bar.addView(back);
-        bar.addView(server, new LinearLayout.LayoutParams(0,-2,1));
-        bar.addView(action("刷新", v -> { if (origin == null) configure(); else web.reload(); }));
-        layout.addView(bar);
+        if (Build.VERSION.SDK_INT >= 30) {
+            int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(light, light);
+        } else {
+            getWindow().setStatusBarColor(Color.WHITE);
+            getWindow().setNavigationBarColor(Color.WHITE);
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
+        // Let the workspace own its header. Even if the node is offline, settings remain reachable.
+        fallback = new LinearLayout(this);
+        fallback.setOrientation(LinearLayout.VERTICAL);
+        fallback.setGravity(Gravity.CENTER);
+        notice = new TextView(this);
+        notice.setGravity(Gravity.CENTER);
+        notice.setText(product());
+        fallback.addView(notice);
+        fallback.addView(action("设置节点", v -> configure()));
+        fallback.addView(action("重新连接", v -> { if (origin == null) configure(); else loadHome(); }));
+        layout.addView(fallback,new LinearLayout.LayoutParams(-1,0,1));
         web = new WebView(this);
+        web.setVisibility(View.GONE);
         layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));
         WebSettings settings = web.getSettings();
+        settings.setUserAgentString(settings.getUserAgentString() + " CordisAndroid/1");
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
@@ -60,18 +78,36 @@ public final class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                 if (!req.isForMainFrame()) return false;
                 Uri u = req.getUrl();
+                if (origin != null && (origin + "/__cordis_client__/settings").equals(u.toString())) {
+                    if (req.hasGesture()) configure();
+                    return true;
+                }
                 if (origin != null && origin.equals(u.getScheme() + "://" + u.getAuthority())) return false;
                 if (req.hasGesture()) external(u);
                 return true;
             }
             @Override public void onPageFinished(WebView v, String url) {
-                if (origin != null && url.startsWith(origin + "/")) {
+                if (!failed && origin != null && url.startsWith(origin + "/") && url.equals(v.getUrl())) {
+                    attempt = 0;
+                    layout.removeCallbacks(retry);
+                    fallback.setVisibility(View.GONE);
+                    web.setVisibility(View.VISIBLE);
                     getSharedPreferences("node",MODE_PRIVATE).edit().putString("origin",origin).apply();
                     CookieManager.getInstance().flush();
                 }
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError error) {
-                if (req.isForMainFrame()) Toast.makeText(MainActivity.this,"连接失败，可点击顶部地址更换节点",Toast.LENGTH_LONG).show();
+                if (req.isForMainFrame()) showFailure(req.getUrl(),true);
+            }
+            @Override public void onReceivedHttpError(WebView v, WebResourceRequest req, WebResourceResponse response) {
+                if (req.isForMainFrame()) showFailure(req.getUrl(), response.getStatusCode() >= 500);
+            }
+            @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
+                layout.removeView(v);
+                v.destroy();
+                web = null;
+                if (!isFinishing() && !isDestroyed()) recreate();
+                return true;
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -96,6 +132,26 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerBack();
         String saved = getSharedPreferences("node",MODE_PRIVATE).getString("origin","");
         if (!connect(saved)) configure();
+    }
+
+    private void loadHome() {
+        layout.removeCallbacks(retry);
+        failed = false;
+        notice.setText("正在连接…");
+        if (web != null) {
+            // Drop focus and keep an explicit escape hatch during a slow or failed first navigation.
+            if (!web.isShown()) fallback.setVisibility(View.VISIBLE);
+            web.loadUrl(home());
+        }
+    }
+    private void showFailure(Uri uri, boolean retryable) {
+        if (origin == null || !uri.toString().startsWith(origin + "/") || web == null) return;
+        failed = true;
+        web.setVisibility(View.GONE);
+        fallback.setVisibility(View.VISIBLE);
+        notice.setText(retryable ? "连接暂时中断，正在重试…" : "无法打开节点，请检查地址和访问权限");
+        layout.removeCallbacks(retry);
+        if (retryable && foreground) layout.postDelayed(retry, 1000L << Math.min(5, attempt++));
     }
 
     @android.annotation.TargetApi(33)
@@ -136,8 +192,8 @@ public final class MainActivity extends Activity {
             int port = u.getPort();
             origin = scheme + "://" + u.getHost().toLowerCase(java.util.Locale.ROOT)
                 + (port==-1 || port==("https".equals(scheme)?443:80) ? "" : ":"+port);
-            server.setText(product()+"   ·   "+u.getAuthority());
-            web.loadUrl(home());
+            attempt = 0;
+            loadHome();
             return true;
         } catch (IllegalArgumentException e) { return false; }
     }
@@ -174,7 +230,8 @@ public final class MainActivity extends Activity {
         }
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(product()+" 节点")
             .setMessage("输入可信节点的完整地址。远程连接请使用 HTTPS。")
-            .setView(input).setNegativeButton("取消",null).setPositiveButton("连接",null).show();
+            .setView(input).setNegativeButton("取消",null).setPositiveButton("连接",null)
+            .setNeutralButton("刷新页面",(d,which) -> { if (origin != null) loadHome(); }).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             if (connect(input.getText().toString())) dialog.dismiss();
             else input.setError("请输入 http(s)://主机:端口");
@@ -188,7 +245,8 @@ public final class MainActivity extends Activity {
     }
     private void goBack() {
         if (movie != null) { exitMovie(); return; }
-        if (waiting) return;
+        if (web == null || waiting) return;
+        if (web.getVisibility() != View.VISIBLE) { moveTaskToBack(true); return; }
         waiting=true;
         web.evaluateJavascript("typeof window.appBack === 'function' && window.appBack()", result -> {
             waiting=false;
@@ -196,10 +254,28 @@ public final class MainActivity extends Activity {
         });
     }
     @Override public void onBackPressed() { goBack(); }
-    @Override protected void onPause() { web.onPause(); super.onPause(); }
-    @Override protected void onResume() { super.onResume(); web.onResume(); }
+    @Override protected void onPause() {
+        foreground=false;
+        layout.removeCallbacks(retry);
+        if (web != null) web.onPause();
+        super.onPause();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        foreground=true;
+        waiting=false;
+        if (web == null) return;
+        web.onResume();
+        if (failed) layout.postDelayed(retry, 350);
+        else if (resumed && web.isShown()) {
+            web.evaluateJavascript("window.dispatchEvent(new Event('cordis-resume'))", null);
+        }
+        resumed=true;
+    }
     @Override protected void onDestroy() {
         if (pick != null) pick.onReceiveValue(null);
-        layout.removeView(web); web.destroy(); super.onDestroy();
+        layout.removeCallbacks(retry);
+        if (web != null) { layout.removeView(web); web.destroy(); }
+        super.onDestroy();
     }
 }

@@ -59,6 +59,66 @@ afterEach(async () => {
   host.remove(); vi.useRealTimers(); vi.unstubAllGlobals()
 })
 
+it('suspends background reads, resumes once after duplicate foreground events and never submits the draft', async () => {
+  await mount()
+  await selectSession(first.title)
+  await fill('.rf-compose textarea', 'draft during app switch')
+  const hidden = vi.spyOn(document, 'hidden', 'get')
+  try {
+    const signal = transport.mock.calls.find(([path]) => path.startsWith(server + 'view?'))![1].signal!
+    hidden.mockReturnValue(true)
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(signal.aborted).toBe(true)
+    transport.mockClear()
+    await tick(15000)
+    expect(transport).not.toHaveBeenCalled()
+    hidden.mockReturnValue(false)
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      window.dispatchEvent(new Event('cordis-resume'))
+      window.dispatchEvent(new Event('online'))
+    })
+    transport.mockRejectedValueOnce(new Error('network waking up'))
+    await tick(200)
+    expect(host.querySelector('.rf-banner')).toBeNull()
+    expect(transport.mock.calls.filter(([url]) => url.startsWith(server + 'view?'))).toHaveLength(1)
+    await tick(950)
+    expect(transport.mock.calls.every(([,req]) => req.method === 'GET')).toBe(true)
+    expect(reply().value).toBe('draft during app switch')
+    expect(host.querySelector('.rf-history article')?.textContent).toContain('Message')
+  } finally { hidden.mockRestore() }
+})
+
+it('preserves native selection on touch and desktop context actions on mouse', async () => {
+  await act(async () => root.render(<><GlobalContextMenu lang="zh" /><MarkdownText text="Choose **this**" /><textarea /></>))
+  const menu = (pointerType:string) => Object.assign(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}),{pointerType})
+  const text = host.querySelector('.dt-md strong')!
+  const touch = menu('touch')
+  await act(async () => { text.dispatchEvent(touch); host.querySelector('textarea')!.dispatchEvent(menu('touch')) })
+  expect(touch.defaultPrevented).toBe(false)
+  expect(document.querySelector('.dt-ctx-menu')).toBeNull()
+  const mouse = menu('mouse')
+  await act(async () => { text.dispatchEvent(mouse) })
+  expect(mouse.defaultPrevented).toBe(true)
+  expect(document.querySelector('.dt-ctx-menu')).toBeTruthy()
+})
+
+it('renders nested GFM safely in chats including non-one ordinals, emphasis and tables', async () => {
+  const text = ['### 标题 **加粗和 `代码`**', '', '3. *保留*', '   - [x] 已完成', '4. ~~结束~~', '',
+    '项目 | 值','--- | ---:','x | y\\|z','', '[**参考**](https://example.org/test_(2))', '',
+    '[拒绝](javascript:alert(1))','<script>bad()</script>'].join('\n')
+  await act(async () => root.render(<MarkdownText text={text} />))
+  expect(host.querySelector('h3 strong code')?.textContent).toBe('代码')
+  expect(host.querySelector('ol')?.start).toBe(3)
+  expect(host.querySelector('ol em')?.textContent).toBe('保留')
+  expect(host.querySelector('ol ul input:disabled:checked')).toBeTruthy()
+  expect(host.querySelector('ol li del')?.textContent).toBe('结束')
+  expect(host.querySelector('tbody td:last-child')?.textContent).toBe('y|z')
+  expect(host.querySelector('a strong')?.textContent).toBe('参考')
+  expect(host.querySelector('a')?.href).toBe('https://example.org/test_(2)')
+  expect(host.querySelector('script, a[href^="javascript"]')).toBeNull()
+})
+
 it('keeps the list after Back and reload, preserves drafts and respects an explicit chat link', async () => {
   await mount()
   await selectSession(first.title)

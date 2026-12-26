@@ -1,5 +1,5 @@
 import type { HistoryPrompt, HistoryRequest } from '../app/federation-history.ts'
-import { useBackAction } from './app-back.ts'
+import { clientSettingsLink, useBackAction } from './app-back.ts'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
   AgentRole,
@@ -542,7 +542,7 @@ function SessionActivity({ text, zh, live = false }: {text?: string; zh: boolean
   if (!text) return null
   return <details className="rf-progress" open={live || undefined}>
     <summary>{text === '…' ? (zh ? '思考中…' : 'Thinking…') : (zh ? '思考摘要与工具进度' : 'Thinking summary and tools')}</summary>
-    {text !== '…' && <div>{text}</div>}
+    {text !== '…' && <div><Markdown text={text} idPrefix="progress" /></div>}
   </details>
 }
 
@@ -608,6 +608,9 @@ function NativeGoalBanner({
       </div>
       {expanded && (
         <div className="rf-goal-banner-body">
+          {(roundLabel || totalSteps > 0) && <small className="rf-goal-details">
+            {[roundLabel, totalSteps ? `${doneSteps}/${totalSteps}` : ''].filter(Boolean).join(' · ')}
+          </small>}
           <div className="rf-goal-md">
             <Markdown text={goal.objective} idPrefix="native-goal" basePath={basePath} />
           </div>
@@ -935,6 +938,37 @@ function useMentionComposer({
   }
 }
 
+// Keep the last snapshot on screen. An Android WebView may freeze a stream indefinitely
+// while backgrounded, without an EOF, error or an online event. Reconnect only readers.
+function useForegroundReader(subscribe: (returning: boolean) => void | (() => void), deps: readonly unknown[]) {
+  useEffect(() => {
+    let stop: void | (() => void)
+    let timer: ReturnType<typeof setTimeout>
+    const suspend = () => { clearTimeout(timer); stop?.(); stop = undefined }
+    const resume = () => {
+      suspend()
+      if (!document.hidden) timer = setTimeout(() => {
+        if (!document.hidden) stop = subscribe(true)
+      }, 120)
+    }
+    const show = (event: PageTransitionEvent) => { if (event.persisted) resume() }
+    if (!document.hidden) stop = subscribe(false)
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('cordis-resume', resume)
+    window.addEventListener('online', resume)
+    window.addEventListener('pagehide', suspend)
+    window.addEventListener('pageshow', show)
+    return () => {
+      suspend()
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('cordis-resume', resume)
+      window.removeEventListener('online', resume)
+      window.removeEventListener('pagehide', suspend)
+      window.removeEventListener('pageshow', show)
+    }
+  }, deps)
+}
+
 // Each endpoint returns a complete snapshot. Never append a partial reply or let a slow
 // response replace another session. Always fetches the initial snapshot immediately over standard
 // HTTP (never blocked by SSE buffering or connection pool limits), and attaches a single
@@ -950,7 +984,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
     pages.set(result.path, result.data)
     if (pages.size > 4) pages.delete(pages.keys().next().value!)
   }, [result])
-  useEffect(() => {
+  useForegroundReader(returning => {
     if (!path || paused) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
@@ -980,13 +1014,14 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           const msg = errorText(error)
           setResult(old => {
             const hasWarm = old.path === path && old.data !== undefined
-            if (hasWarm && consecutiveErrors < 2 && /timeout|aborted/i.test(msg)) {
+            if (hasWarm && consecutiveErrors < 2 && (returning || /timeout|aborted/i.test(msg))) {
               return old
             }
             return { path, error: msg, data: hasWarm ? old.data : undefined }
           })
         }
       }
+      if (returning && consecutiveErrors === 1) delay = 750
       if (scheduleNext && !controller.signal.aborted && !path.startsWith('models')) {
         timer = setTimeout(() => { void load(true) }, delay)
       }
@@ -1001,7 +1036,10 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           signal: controller.signal,
         })
         if (!res.ok || !res.body) {
-          if (!controller.signal.aborted) timer = setTimeout(() => { void load(true) }, 1500)
+          if (!controller.signal.aborted) timer = setTimeout(() => {
+            if (res.status === 404 || res.status === 405) void load(true)
+            else void reconnect()
+          }, 1500)
           return
         }
         const reader = res.body.getReader()
@@ -1009,6 +1047,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
         let buffer = ''
         while (!controller.signal.aborted) {
           const { done, value } = await reader.read()
+          if (controller.signal.aborted) return
           if (done) break
           buffer += decoder.decode(value, { stream: true })
           let sep: number
@@ -1039,7 +1078,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
                 consecutiveErrors++
                 setResult(old => {
                   const hasWarm = old.path === path && old.data !== undefined
-                  if (hasWarm && consecutiveErrors < 2 && /timeout|aborted/i.test(msg)) return old
+                  if (hasWarm && consecutiveErrors < 2 && (returning || /timeout|aborted/i.test(msg))) return old
                   return { path, error: msg, data: hasWarm ? old.data : undefined }
                 })
               } catch {}
@@ -1050,16 +1089,20 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           timer = setTimeout(() => { void streamViewLoop() }, 1500)
         }
       } catch {
-        if (!controller.signal.aborted) timer = setTimeout(() => { void load(true) }, 2000)
+        if (!controller.signal.aborted) timer = setTimeout(() => { void reconnect() }, 850)
       }
+    }
+
+    async function reconnect() {
+      // A transient network failure should not downgrade the session to polling forever.
+      await load(false)
+      if (!controller.signal.aborted) void streamViewLoop()
     }
 
     if (canStreamView) {
       // A refresh must never replace live controls with the abbreviated first paint.
-      if (recent.current.has(path)) void streamViewLoop()
-      else void load(false).then(() => {
-        if (!controller.signal.aborted) void streamViewLoop()
-      })
+      if (!returning && recent.current.has(path)) void streamViewLoop()
+      else void reconnect()
     } else {
       void load(true)
     }
@@ -4848,6 +4891,8 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           { value: 'agents', label: zh ? `智能体与连接 (${onlineRuntimes})` : `Agents & Runtimes (${onlineRuntimes})` },
         ]}
       />
+      {clientSettingsLink() && location.pathname.startsWith('/rteam') && <a href={clientSettingsLink()} className="rf-settings"
+        aria-label={zh ? '客户端设置' : 'Client settings'}><Icon name="settings" size={18} /></a>}
       <div className="rf-topbar-meta">
         {index?.devices && <small>{zh ? `设备组 ${index.devices.filter(d => d.online).length}/${index.devices.length} 在线` : `${index.devices.filter(d => d.online).length}/${index.devices.length} devices online`}</small>}
         {index?.mcp?.enabled && <Button size="sm" variant="ghost" onClick={() => setSection('agents')}>MCP ✓</Button>}

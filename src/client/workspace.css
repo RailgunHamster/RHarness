@@ -163,7 +163,8 @@ body:has(.dt-palette) { --dsw-alias-label-primary: var(--ink); --dsw-alias-label
   [data-layout] .dt-workspace-tabs { display: contents; }
   [data-layout] .dt-workspace-tabs .dt-mode-tab, [data-layout] .dt-nav-more { flex: 1; min-width: 0; flex-direction: column; justify-content: center; align-items: center; gap: 4px; padding: 3px 1px; font-size: 11px; line-height: 1.1; text-align: center; font-weight: 500; }
   [data-layout] .dt-workspace-tabs small, [data-layout] .dt-layout-switch svg { display: none; }
-  [data-layout] .dt-standalone-actions { grid-column: 1; gap: 2px; padding: 6px 8px; min-height: 48px; }
+  [data-layout] .dt-standalone-actions { grid-column: 1; grid-row: 1; position: relative; align-self: start; gap: 2px; padding: 6px 8px; min-height: 48px; }
+  [data-layout] .dt-standalone-actions > :is(.dt-btn, .dt-model-pill) { max-width: 100%; white-space: normal; height: auto; min-height: 30px; overflow-wrap: anywhere; }
   [data-layout] .dt-standalone-actions > .dt-approval-trigger[data-pending] { order: 0; }
   [data-layout] .dt-layout-switch button { padding: 6px 8px; font-size: 12px; }
   [data-layout] .dt-runtime-menu { position: static; }
@@ -191,6 +192,11 @@ body:has(.dt-palette) { --dsw-alias-label-primary: var(--ink); --dsw-alias-label
   [data-layout] .dt-assistant-shell:not([data-fullscreen]), [data-layout] .dt-panel-conversation { padding-bottom: 5px; }
   [data-layout] .dt-assistant-turn .dt-msg-head-actions .dt-btn { min-height: 32px; }
   [data-layout] .dt-assistant-shell:not([data-fullscreen])::after, [data-layout] .dt-panel-conversation::after { content: ''; order: 6; flex: none; height: var(--bottom-nav); margin-bottom: calc(-1 * var(--bottom-nav)); pointer-events: none; }
+}
+@media (max-width: 800px) and (max-height: 510px) {
+  .dt-standalone-root[data-layout]:has(.rf-compose textarea:focus) { --bottom-nav: 0px; }
+  [data-layout]:has(.rf-compose textarea:focus) :is(.dt-standalone-brand, .dt-standalone-actions) { display:none; }
+  [data-layout]:has(.rf-compose textarea:focus) .dt-workbench-grid { grid-row: 2; }
 }
 @media (max-width: 375px) {
   [data-layout] .dt-composer-actions .dt-btn-icon { display: none; }

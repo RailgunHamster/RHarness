@@ -52,9 +52,9 @@ function stripDestination(raw: string): string {
   return titled ? titled[1]! : s
 }
 
-function isSafeDestination(dest: string, allowDataImage = false): boolean {
+export function isSafeDestination(dest: string, allowDataImage = false): boolean {
   const s = dest.trim()
-  if (!s) return false
+  if (!s || /[\u0000-\u001f\u007f]/.test(s)) return false
   // Windows drive path (e.g. C:/... or D:\...)
   if (/^[a-zA-Z]:[\\/]/.test(s)) return true
   if (/^(?:https?:\/\/|file:\/\/|mailto:|codex:\/\/|#)/i.test(s)) return true

@@ -1,8 +1,9 @@
 import { useBackAction } from './app-back.ts'
 /** Context-free renderer for the panel's safe Markdown subset, GFM tables, rich local/remote media (images, videos, audio), and document links. */
-import { Fragment, createElement, useState, type ReactNode } from 'react'
+import { Fragment, createElement, useMemo, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { inlines, markdownBlocks, type Inline } from './markdown.ts'
+import { marked, type MarkedToken, type Token, type Tokens } from 'marked'
+import { inlines, isSafeDestination, type Inline } from './markdown.ts'
 import { HtmlSnippet } from './html-preview.tsx'
 import { CustomVideoPlayer } from './video-player.tsx'
 
@@ -196,13 +197,20 @@ export function headingAnchorId(prefix: string, index: number): string {
   return `${prefix}-heading-${index}`
 }
 
+export function markdownTokens(text: string): Token[] {
+  try { return marked.lexer(text.replace(/^\uFEFF/, ''), {gfm:true, breaks:true}) }
+  catch { return [{ type:'text', text, raw:text }] }
+}
+
 export function Inlines({
   parts,
+  label,
   basePath,
   sourceNode,
   onZoom,
 }: {
   parts: Inline[]
+  label?: ReactNode
   basePath?: string
   sourceNode?: string
   onZoom?: (src: string, alt: string) => void
@@ -237,6 +245,7 @@ export function Inlines({
       return <MediaFigure key={index} src={part.src} alt={part.alt} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} />
     }
     if (part.kind === 'link') {
+      const content = label ?? part.text
       const target = part.url
       if (/^#(?:federation|spaces)(?:\?|$)/i.test(target.trim())) {
         let sessionRefAttr: string | undefined
@@ -257,7 +266,7 @@ export function Inlines({
               if (typeof window !== 'undefined') window.location.hash = target.trim()
             }}
           >
-            {part.text}
+            {content}
           </button>
         )
       }
@@ -273,7 +282,7 @@ export function Inlines({
           const href = buildAssetUrl(target, basePath, sourceNode)
           return (
             <a key={index} className="dt-inline-link" href={href} title={cleaned} data-ctx-file-path={cleaned} {...external}>
-              {part.text}
+              {content}
             </a>
           )
         }
@@ -291,18 +300,18 @@ export function Inlines({
                 openMarkdownViewer(cleaned, { basePath, sourceNode })
               }}
             >
-              {part.text}
+              {content}
             </button>
           )
         }
         const href = buildAssetUrl(target, basePath, sourceNode)
         return (
           <a key={index} className="dt-inline-link" href={href} title={cleaned} data-ctx-file-path={cleaned} {...external}>
-            {part.text}
+            {content}
           </a>
         )
       }
-      return <a key={index} className="dt-inline-link" href={target} title={target} {...external}>{part.text}</a>
+      return <a key={index} className="dt-inline-link" href={target} title={target} {...external}>{content}</a>
     }
     return <Fragment key={index}>{renderTextWithMdLinks(part.text, basePath, sourceNode)}</Fragment>
   })}</>
@@ -324,80 +333,84 @@ export function MarkdownText({
   const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null)
   useBackAction(!!zoom, 150, () => setZoom(null))
   const onZoom = (src: string, alt: string) => setZoom({ src, alt })
+  const props = {basePath, sourceNode, onZoom}
+  // Use the lexer only. Never insert the parser's HTML into the document.
+  function render(tokens: Token[], depth = 0, inLink = false): ReactNode {
+    if (depth > 32) return tokens.map(t => t.raw).join('')
+    return tokens.map((value, index) => {
+      const token = value as MarkedToken
+      const children = (nested: Token[]) => render(nested, depth + 1, inLink)
+      const part = (item: Inline, label?: ReactNode) =>
+        <Inlines key={index} parts={[item]} {...props} label={label} />
+      switch (token.type) {
+        case 'space': case 'def': return null
+        case 'br': return <br key={index} />
+        case 'hr': return <hr key={index} className="dt-md-hr" />
+        case 'heading':
+          return createElement('h' + Math.max(2,token.depth), {
+            key:index, id:depth ? undefined : headingAnchorId(idPrefix,index),
+            className:'dt-md-heading', 'data-level':token.depth,
+          }, children(token.tokens))
+        case 'paragraph':
+          return <div className="dt-md-p" key={index}>{children(token.tokens)}</div>
+        case 'blockquote':
+          return <blockquote key={index} className="dt-md-blockquote">{children(token.tokens)}</blockquote>
+        case 'strong': return <strong key={index}>{children(token.tokens)}</strong>
+        case 'em': return <em key={index}>{children(token.tokens)}</em>
+        case 'del': return <del key={index}>{children(token.tokens)}</del>
+        case 'escape': return token.text
+        case 'codespan': return inLink ? <code key={index} className="dt-code">{token.text}</code> : part({kind:'code',text:token.text})
+        case 'code': {
+          const language = token.lang?.split(/\s+/)[0]
+          if (/^html?$/i.test(language ?? '')) return <HtmlSnippet key={index} source={token.text} />
+          return <pre key={index} className="dt-md-pre">
+            {language && <span className="dt-md-code-lang">{language}</span>}
+            <code>{token.text}</code>
+          </pre>
+        }
+        case 'list': {
+          const items = token.items.map((item,i) => <li key={i} data-task={item.task || undefined}>{children(item.tokens)}</li>)
+          return token.ordered ? <ol key={index} start={Number(token.start)}>{items}</ol> : <ul key={index}>{items}</ul>
+        }
+        case 'checkbox': return <input key={index} type="checkbox" checked={token.checked} disabled />
+        case 'table': {
+          const cells = (tag:'th'|'td', row:Tokens.TableCell[]) => row.map((cell,i) =>
+            createElement(tag,{key:i,style:{textAlign:cell.align ?? undefined}},children(cell.tokens)))
+          return <div key={index} className="dt-md-table-wrap">
+            <table className="dt-table dt-md-table">
+              <thead><tr>{cells('th',token.header)}</tr></thead>
+              <tbody>{token.rows.map((row,i) => <tr key={i}>{cells('td',row)}</tr>)}</tbody>
+            </table>
+          </div>
+        }
+        case 'link':
+          if (inLink || !isSafeDestination(token.href)) return token.raw
+          return part({kind:'link',text:token.text,url:token.href}, render(token.tokens,depth+1,true))
+        case 'image':
+          return isSafeDestination(token.href,true) ? part({kind:'image',alt:token.text,src:token.href}) : token.raw
+        case 'html':
+          if (/^<br\s*\/?\s*>$/i.test(token.raw)) return <br key={index} />
+          if (/^<\/video>$/i.test(token.raw)) return null
+          if (/^<(?:img|video)\b[^>]*>(?:<\/video>)?\s*$/i.test(token.raw)) {
+            const media = inlines(token.raw.trim())[0]
+            if (media?.kind === 'image') return part(media)
+          }
+          return token.raw
+        case 'text':
+          if (token.tokens) return <Fragment key={index}>{children(token.tokens)}</Fragment>
+          if (inLink) return token.text
+          // Keep native links to unescaped Windows paths with spaces from older transcripts.
+          if (/\]\([A-Za-z]:[\\/]/.test(token.text)) return <Inlines key={index} parts={inlines(token.text)} {...props} />
+          return part({kind:'text',text:token.text})
+        default: return value.raw
+      }
+    })
+  }
+  const tokens = useMemo(() => markdownTokens(text),[text])
   return (
     <div className="dt-md">
-      {images?.map(src => <MediaFigure key={src} src={src} alt="" basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} />)}
-      {markdownBlocks(text).map((block, index) => {
-        if (block.kind === 'code') {
-          if (/^html?$/i.test(block.language ?? '')) return <HtmlSnippet key={index} source={block.text} />
-          return (
-            <pre key={index} className="dt-md-pre">
-              {block.language && <div className="dt-md-code-lang">{block.language}</div>}
-              <code>{block.text}</code>
-            </pre>
-          )
-        }
-        if (block.kind === 'heading') {
-          const level = Math.min(6, Math.max(1, block.level))
-          return createElement(
-            `h${Math.min(6, Math.max(2, level))}`,
-            { key: index, id: headingAnchorId(idPrefix, index), className: 'dt-md-heading', 'data-level': level },
-            <Inlines parts={inlines(block.text)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} />,
-          )
-        }
-        if (block.kind === 'blockquote') {
-          return (
-            <blockquote key={index} className="dt-md-blockquote">
-              {block.lines.map((line, lIdx) => (
-                <p key={lIdx}><Inlines parts={inlines(line)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></p>
-              ))}
-            </blockquote>
-          )
-        }
-        if (block.kind === 'hr') {
-          return <hr key={index} className="dt-md-hr" />
-        }
-        if (block.kind === 'table') {
-          return (
-            <div key={index} className="dt-md-table-wrap">
-              <table className="dt-table dt-md-table">
-                <thead>
-                  <tr>
-                    {block.headers.map((h, hIdx) => (
-                      <th key={hIdx}><Inlines parts={inlines(h)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {block.rows.map((row, rIdx) => (
-                    <tr key={rIdx}>
-                      {row.map((cell, cIdx) => (
-                        <td key={cIdx}><Inlines parts={inlines(cell)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )
-        }
-        if (block.kind !== 'list') {
-          const parts = inlines(block.text)
-          const hasMedia = parts.some(
-            p =>
-              p.kind === 'image' ||
-              (p.kind === 'link' && (VIDEO_EXT.test(cleanTargetPath(p.url)) || AUDIO_EXT.test(cleanTargetPath(p.url)) || (isLocalPath(p.url) && IMAGE_EXT.test(cleanTargetPath(p.url))))),
-          )
-          if (hasMedia) {
-            return <div key={index} className="dt-md-p"><Inlines parts={parts} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></div>
-          }
-          return <p key={index}><Inlines parts={parts} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></p>
-        }
-        const items = block.items.map((item, at) => (
-          <li key={at}><Inlines parts={inlines(item)} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} /></li>
-        ))
-        return block.ordered ? <ol key={index} start={block.start}>{items}</ol> : <ul key={index}>{items}</ul>
-      })}
+      {images?.map(src => <MediaFigure key={src} src={src} alt="" {...props} />)}
+      {render(tokens)}
       {zoom && typeof document !== 'undefined' && createPortal(
         <div className="dt-md-lightbox" role="dialog" aria-modal="true" aria-label={zoom.alt} onClick={() => setZoom(null)}>
           <div className="dt-md-lightbox-inner" onClick={e => e.stopPropagation()}>

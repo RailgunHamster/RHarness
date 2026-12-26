@@ -47,7 +47,7 @@ put(src,'package.json',{...base, scripts:{
   build:'tsdown --config rteam.config.ts', start:'node lib/rteam.js', test:'vitest run', clients:'node apps/build.mjs',
   check:'tsc --noEmit && npm test && npm run build',
 }, dependencies:deps(['@deepseek-ai/cordis','react','react-dom','ws','zod']),
-devDependencies:deps(['typescript','tsdown','vitest','@types/node','@types/ws','@types/react','@types/react-dom'])})
+devDependencies:deps(['marked','typescript','tsdown','vitest','@types/node','@types/ws','@types/react','@types/react-dom'])})
 put(src,'tsconfig.json',{...JSON.parse(readFileSync('tsconfig.json','utf8')), include:['src','tests','rteam.config.ts']})
 put(node,'package.json',{...base, scripts:{start:'node rteam.js'}})
 for (const name of ['rteam.js','rteam-web.js']) {
@@ -68,7 +68,7 @@ function license(name, from = import.meta.url) {
 }
 license('@deepseek-ai/cosmokit',license('@deepseek-ai/cordis'))
 license('scheduler',license('react-dom'))
-for (const name of ['react','ws','zod']) license(name)
+for (const name of ['react','ws','zod','marked']) license(name)
 for (const dir of [src,node]) {
   put(dir,'LICENSE')
   put(dir,'THIRD-PARTY.txt',notices)

@@ -21,6 +21,11 @@ export function useBackAction(enabled: boolean, priority: number, close: () => v
   }, [enabled, priority])
 }
 
+export function clientSettingsLink() {
+  return typeof navigator !== 'undefined' && /\bCordisAndroid\/1\b/.test(navigator.userAgent)
+    ? '/__cordis_client__/settings' : undefined
+}
+
 export function useAppNavigation() {
   useEffect(() => {
     const shell = window as Window & { appBack?: typeof applicationBack }
@@ -38,7 +43,7 @@ export function useAppNavigation() {
       const point = event.changedTouches[0]
       const origin = start
       cancel()
-      if (!origin || !point || event.defaultPrevented || event.touches.length) return
+      if (!origin || !point || event.defaultPrevented || event.touches.length || window.getSelection()?.isCollapsed === false) return
       const distance = point.clientX - origin.x
       if (distance > 72 && distance > 2 * Math.abs(point.clientY - origin.y)) applicationBack()
     }

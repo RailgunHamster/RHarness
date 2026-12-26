@@ -13,6 +13,7 @@ internal sealed class Client : Form, IMessageFilter
     readonly ToolStrip bar = new() { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(5), BackColor = Color.White };
     readonly ToolStripTextBox address = new() { AutoSize = false, Width = 320, ToolTipText = "服务器地址" };
     readonly ToolStripLabel status = new();
+    readonly ToolStripButton connectButton = new("连接");
     Uri? node;
 
     [STAThread]
@@ -47,8 +48,11 @@ internal sealed class Client : Form, IMessageFilter
         bar.Items.Add("← 返回", null, async (_, _) => await GoBack());
         bar.Items.Add("刷新", null, (_, _) => view.CoreWebView2?.Reload());
         bar.Items.Add(new ToolStripSeparator());
+        bar.Items.Add("节点设置", null, (_, _) => ShowSettings(!address.Available));
         bar.Items.Add(address);
-        bar.Items.Add("连接", null, (_, _) => Connect());
+        connectButton.Click += (_, _) => Connect();
+        bar.Items.Add(connectButton);
+        ShowSettings(false);
         bar.Items.Add(status);
         address.Text = File.Exists(Config) ? File.ReadAllText(Config) : "http://127.0.0.1:" + (Product == "RTeam" ? "4328" : "4318");
         address.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Connect(); } };
@@ -111,14 +115,23 @@ internal sealed class Client : Form, IMessageFilter
             Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
     }
 
+    void ShowSettings(bool show)
+    {
+        address.Available = connectButton.Available = show;
+        if (show) { address.Focus(); address.SelectAll(); }
+        else if (node != null) address.Text = node.GetLeftPart(UriPartial.Authority);
+    }
+
     void Connect()
     {
         if (!Uri.TryCreate(address.Text.Trim(), UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https")
             || u.UserInfo.Length > 0 || u.Host.Length == 0 || u.Query.Length > 0 || u.Fragment.Length > 0 || u.AbsolutePath is not ("/" or "/rteam/" or "/rteam")) {
+            ShowSettings(true);
             status.Text = "请输入 http(s)://主机:端口";
             return;
         }
         node = new Uri(u, Product == "RTeam" ? "/rteam/" : "/");
+        ShowSettings(false);
         view.CoreWebView2?.Navigate(node.AbsoluteUri);
     }
 
@@ -126,8 +139,8 @@ internal sealed class Client : Form, IMessageFilter
     {
         if (view.CoreWebView2 is not { } core) return;
         if (await core.ExecuteScriptAsync("window.appBack?.() === true") == "true") return;
-        address.Focus();
-        address.SelectAll();
+        if (address.Available) ShowSettings(false);
+        else if (core.CanGoBack) core.GoBack();
     }
 
     public bool PreFilterMessage(ref Message m)
@@ -138,6 +151,8 @@ internal sealed class Client : Form, IMessageFilter
 
     protected override bool ProcessCmdKey(ref Message msg, Keys key)
     {
+        if (key == (Keys.Control | Keys.L)) { ShowSettings(true); return true; }
+        if (key == Keys.Escape && address.Available) { ShowSettings(false); return true; }
         if (key == (Keys.Alt | Keys.Left) || key == Keys.BrowserBack) { _ = GoBack(); return true; }
         return base.ProcessCmdKey(ref msg, key);
     }

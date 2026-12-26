@@ -1,9 +1,21 @@
 .dt-segmented { width: 100%; max-width: 420px; box-sizing: border-box; display: inline-grid; gap: 2px; padding: 3px; border-radius: 9px; background: var(--dsw-alias-interactive-bg-hover); }
 .dt-hint { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
 .dt-error { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-state-error-primary); }
+.dt-md, .dt-md :is(pre, code, p, li, th, td), [data-ctx-message-text] { -webkit-user-select: text; user-select: text; }
 .dt-md { display: flex; flex-direction: column; gap: 8px; font-size: 13px; line-height: 21px; overflow-wrap: anywhere; }
 .dt-md p, .dt-md ul, .dt-md ol { margin: 0; }
-.dt-md ul, .dt-md ol { padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.dt-md ul, .dt-md ol { padding-inline-start: 1.7em; }
+.dt-md ol { list-style: decimal outside; }
+.dt-md ul { list-style: disc outside; }
+.dt-md li + li, .dt-md li :is(ul,ol), .dt-md li > .dt-md-p + .dt-md-p { margin-block-start: 4px; }
+.dt-md li[data-task] { list-style: none; }
+.dt-md li[data-task] input { margin-inline: -1.4em 0.4em; }
+.dt-md .dt-md-heading { display: block; }
+.dt-md .dt-md-table { border-collapse: collapse; width: 100%; table-layout: auto; overflow-wrap: normal; }
+.dt-md .dt-md-table :is(th,td) { text-align: start; min-width: 4em; }
+.dt-md .dt-md-p, .dt-md .dt-md-blockquote { min-width: 0; }
+.dt-md > *, .dt-md .dt-md-pre, .dt-md .dt-md-table-wrap { box-sizing: border-box; max-width: 100%; flex-shrink: 0; }
+.dt-md .dt-md-code-lang { display: block; }
 .dt-md-heading { margin: 10px 0 2px; font-size: 14px; line-height: 22px; font-weight: 600; color: var(--dsw-alias-label-primary); scroll-margin-top: 16px; }
 .dt-md-heading[data-level='1'] { margin: 6px 0 4px; padding-bottom: 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); font-size: 20px; line-height: 28px; font-weight: 700; }
 .dt-md-heading[data-level='2'] { margin: 14px 0 4px; padding-bottom: 5px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); font-size: 16px; line-height: 24px; font-weight: 700; }

@@ -21,6 +21,7 @@ final class Client: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     let web = WKWebView(frame: .zero)
     let address = NSTextField()
     let status = NSTextField(labelWithString: "")
+    lazy var connectButton = NSButton(title: "连接", target: self, action: #selector(connect))
     var window: NSWindow!
     var node: URL?
 
@@ -62,7 +63,8 @@ final class Client: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         let bar = NSStackView(views: [
             NSButton(title: "← 返回", target: self, action: #selector(back)),
             NSButton(title: "刷新", target: self, action: #selector(reload)),
-            address, NSButton(title: "连接", target: self, action: #selector(connect)), status,
+            NSButton(title: "节点设置", target: self, action: #selector(toggleSettings)),
+            address, connectButton, status,
         ])
         bar.orientation = .horizontal
         guard let view = window.contentView else { return }
@@ -89,7 +91,19 @@ final class Client: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         if address.stringValue.isEmpty { focus() } else { connect() }
     }
 
-    @objc func focus() { address.selectText(self) }
+    @objc func focus() {
+        address.isHidden = false
+        connectButton.isHidden = false
+        window.makeFirstResponder(address)
+        address.selectText(self)
+    }
+    @objc func toggleSettings() {
+        if address.isHidden || node == nil { focus(); return }
+        address.stringValue = node?.absoluteString ?? ""
+        address.isHidden = true
+        connectButton.isHidden = true
+        window.makeFirstResponder(web)
+    }
     @objc func reload() { if web.url == nil { connect() } else { web.reload() } }
     @objc func back() {
         web.evaluateJavaScript("window.appBack?.() === true") { [weak self] value, _ in
@@ -102,6 +116,9 @@ final class Client: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
               url.path.isEmpty || url.path == "/" else { status.stringValue = "请输入节点源地址"; return }
         node = base
         address.stringValue = base.absoluteString
+        address.isHidden = true
+        connectButton.isHidden = true
+        window.makeFirstResponder(web)
         status.stringValue = "连接中…"
         web.load(URLRequest(url: base.appendingPathComponent(team ? "rteam" : "", isDirectory: true)))
     }
@@ -136,6 +153,9 @@ final class Client: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
         alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if node != nil { connect() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

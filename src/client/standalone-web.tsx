@@ -1,4 +1,4 @@
-import { useAppNavigation, useBackAction } from './app-back.ts'
+import { clientSettingsLink, useAppNavigation, useBackAction } from './app-back.ts'
 import { HtmlPreview } from './html-preview.tsx'
 /** Standalone workspace: 3-column coordinated workbench, RHFiles/RHRemote-style multi-address device group, per-role N-segment time-window model profiles, 4-stage pipeline audit, and session console. */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
@@ -26,7 +26,7 @@ import { readTextDraft, useGlobalInputDrafts, useTextDraft, writeTextDraft } fro
 import { LiveWorkspace, SessionActivity, useLiveSession } from './standalone-activity.tsx'
 import { TicketActivity } from './ticket-activity.tsx'
 import { MarkdownText as MarkdownLite, headingAnchorId, openMarkdownViewer, type OpenMarkdownEventDetail } from './markdown-view.tsx'
-import { markdownBlocks } from './markdown.ts'
+import { markdownTokens } from './markdown-view.tsx'
 import {
   BUILTIN_UI_VIEW_SLOTS,
   ClawFeedNotificationsSlotView,
@@ -2637,9 +2637,9 @@ function MarkdownReaderModal({
 
   const headings = useMemo(() => {
     if (!doc?.content || !/\.(?:md|markdown)$/i.test(doc.path)) return []
-    const blocks = markdownBlocks(doc.content)
+    const blocks = markdownTokens(doc.content)
     return blocks.flatMap((b, index) =>
-      b.kind === 'heading' ? [{ index, level: b.level, text: b.text, id: headingAnchorId('md-reader', index) }] : [],
+      b.type === 'heading' ? [{ index, level: b.depth, text: b.text, id: headingAnchorId('md-reader', index) }] : [],
     )
   }, [doc?.content, doc?.path])
 
@@ -3158,6 +3158,7 @@ export function StandaloneRoot() {
     ? `${onlineNodes}/${nodeHealth.nodes.length} ${lang === 'zh' ? '在线' : 'online'}`
     : healthFailed ? (lang === 'zh' ? '状态未知' : 'Unknown') : (lang === 'zh' ? '检测中' : 'Checking')
   const utilities = <>
+    {clientSettingsLink() && <a className="dt-btn dt-btn-outline dt-btn-sm" href={clientSettingsLink()}>{lang === 'zh' ? '客户端设置' : 'Client settings'}</a>}
     <Button variant="outline" size="sm" onClick={() => { setMoreOpen(false); setMdReaderOpen(true) }} data-testid="open-markdown-reader-btn">
       {lang === 'zh' ? '文档' : 'Documents'}
     </Button>

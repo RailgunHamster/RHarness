@@ -76,10 +76,19 @@ export function GlobalContextMenu({
   }
 
   useEffect(() => {
+    // Some Android WebViews still dispatch contextmenu as a MouseEvent after a touch.
+    let lastTouch = -Infinity
+    const touch = () => { lastTouch = performance.now() }
     const onContextMenu = (event: MouseEvent) => {
       // Allow Shift + Right-Click to open native browser menu (e.g. Inspect Element)
       if (event.shiftKey) return
       const target = event.target instanceof HTMLElement ? event.target : null
+      const pointer = (event as PointerEvent).pointerType
+      const finger = pointer === 'touch' || (!pointer &&
+        (performance.now() - lastTouch < 2500 || window.matchMedia?.('(pointer: coarse)').matches))
+      if (finger && target?.closest('input, textarea, [contenteditable=true]')) return
+      if (finger && (window.getSelection()?.isCollapsed === false ||
+        (!target?.closest('button, img, video, audio, [role=button]') && target?.textContent?.trim()))) return
       event.preventDefault()
 
       const items: ContextMenuItem[] = []
@@ -319,12 +328,14 @@ export function GlobalContextMenu({
 
     const close = () => setMenu(null)
     const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenu(null) }
+    window.addEventListener('touchstart', touch, {passive:true, capture:true})
     window.addEventListener('contextmenu', onContextMenu)
     window.addEventListener('click', close)
     window.addEventListener('scroll', close, true)
     window.addEventListener('blur', close)
     window.addEventListener('keydown', onKeyDown)
     return () => {
+      window.removeEventListener('touchstart', touch, true)
       window.removeEventListener('contextmenu', onContextMenu)
       window.removeEventListener('click', close)
       window.removeEventListener('scroll', close, true)
