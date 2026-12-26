@@ -1,37 +1,15 @@
-import { execFile, spawn } from 'node:child_process'
-import { statSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { promisify, stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
-import type { CatalogGroup, runDshTurn } from './local-drivers.ts'
+import type { runDshTurn } from './local-drivers.ts'
 import { messageText } from './local-images.ts'
 import { scopedSession } from './model-profiles.ts'
 
-export function findAntigravity(): string | undefined {
-  const override = process.env.RHARNESS_ANTIGRAVITY_COMMAND
-  const executable = process.platform === 'win32' ? 'agy.exe' : 'agy'
-  const folders = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    folders.push(join(process.env.LOCALAPPDATA, 'agy', 'bin'), join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'))
-  } else folders.push(join(homedir(), '.local', 'bin'))
-  const candidates = override ? [override] : folders.map(dir => join(dir, executable))
-  return candidates.find(path => isAbsolute(path) && statSync(path, { throwIfNoEntry: false })?.isFile())
-}
-
-export async function discoverAntigravity(): Promise<CatalogGroup | undefined> {
-  const command = findAntigravity()
-  if (!command) return undefined
-  const { stdout: output } = await promisify(execFile)(command, ['models'], { windowsHide: true, timeout: 20_000, encoding: 'utf8' })
-  const models = stripVTControlCharacters(output).split(/\r?\n/).flatMap(line => {
-    const match = /^([\w][\w./:-]*)(?:\t+| {2,})(.+)$/.exec(line.trim())
-    return match ? [{ id: match[1]!, name: match[2]!.trim() }] : []
-  })
-  if (!models.length) throw new Error('agy models returned no model IDs. Check Antigravity CLI sign-in.')
-  return { id: 'antigravity', name: 'Antigravity CLI (agy)', models }
-}
+import { findAntigravity } from './native-catalog.ts'
+export { discoverAntigravity, findAntigravity } from './native-catalog.ts'
 
 const actionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('reply'), text: z.string().min(1) }),

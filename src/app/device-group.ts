@@ -2,7 +2,7 @@
  * Decentralized Device Groups, Multi-Address Discovery (LAN IP + Invariant Hostname + Tailscale IP + MagicDNS FQDN),
  * and One-Use Invitation Handshake (modeled after `RHFiles` `groups.rs`/`invitations.rs` and `RHRemote` `network.rs`).
  *
- * Address Resilience (modeled after `D:\git\RHRemote\client\crates\rhremote-ui\src\network.rs`):
+ * Address resilience uses the addresses below.
  * Every device and worker node records all 4 categories of addresses so DHCP LAN IP changes never break connectivity:
  * 1. `lanIps`: Local LAN IPv4 addresses (e.g. `192.168.1.50`)
  * 2. `hostname`: Invariant OS machine name (e.g. `dev-workstation`, `build-node`)
@@ -14,7 +14,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { existsSync } from 'node:fs'
 import { hostname, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
-import type { WorkerNodeRecord } from './worker-nodes.ts'
+import type { WorkerNodeRecord } from './node-record.ts'
 
 export const INVITATION_PREFIX = 'rharness-group-invite:v1:'
 const DOMAIN_PREFIX = Buffer.from('RHarness-Group-v1\0', 'utf8')

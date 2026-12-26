@@ -1,3 +1,4 @@
+import { useBackAction } from './app-back.ts'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
   AgentRole,
@@ -33,7 +34,7 @@ import {
 } from './resource-picker.tsx'
 import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
 import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
-import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
+import { formatSmartTimestamp, standaloneFetch, type Lang } from './node-api.ts'
 import styles from './federation.css?raw'
 
 type Models = { models: NativeModel[]; permissionPresets?: PermissionPreset[] }
@@ -2048,7 +2049,7 @@ function sessionCtxAttrs(
   const nativeId = nativeSessionIdOf(s)
   const rt = s.runtime ?? 'dsh'
   const deepLink = s.url || (rt === 'codex' ? `codex://threads/${nativeId}` : rt === 'dsh' && fallbackUrl ? `${fallbackUrl}/#rh-session=${encodeURIComponent(nativeId)}` : '')
-  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+  const origin = typeof window !== 'undefined' ? window.location.origin + (window.location.pathname.startsWith('/rteam') ? '/rteam' : '') : ''
   const rharnessLink = origin ? `${origin}/#federation?session=${encodeURIComponent(s.id)}` : ''
   return {
     'data-ctx-session-ref': s.id,
@@ -4179,6 +4180,12 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     setSection('chats'); setId(''); setPane('sessions'); setSessionsOpen(true)
     setAuditOpen(false); setSearchOpen(false); setNavOpen(false); setFailure('')
   }
+  useBackAction(navOpen || searchOpen, 40, () => navOpen ? setNavOpen(false) : setSearchOpen(false))
+  useBackAction(section === 'chats' && pane !== 'sessions' && (pane === 'audit' || auditOpen), 30, () => {
+    setAuditOpen(false)
+    setPane('chat')
+  })
+  useBackAction(section !== 'chats' || pane !== 'sessions', 20, backToList)
   useEffect(() => {
     const onHash = () => {
       const next = federationRoute()

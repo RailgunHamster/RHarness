@@ -3,7 +3,7 @@ import type { CollaborationSpace, NativeIndex, NativeSession, SpaceParticipant, 
 import { Button, Input, Modal, Switch } from './controls.tsx'
 import { SelectMenu } from './select-menu.tsx'
 import { SessionPickerModal } from './session-picker.tsx'
-import { standaloneFetch, type Lang } from './standalone-api.ts'
+import { standaloneFetch, type Lang } from './node-api.ts'
 import { usePersistedState } from './panel-draft.ts'
 
 interface Row {

@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { DeviceIdentityRecord, GroupClaim } from '../app/device-group.ts'
-import { sameOrigin } from '../app/http.ts'
+import { sameOrigin } from '../app/same-origin.ts'
 import { FederationAudit } from '../app/federation-audit.ts'
 import {
   buildBootstrapProtocolMessage,
@@ -327,7 +327,9 @@ export interface FederationPeerContext {
 export interface FederationOptions {
   stateDir: string
   connector?: SessionConnector
+  baseUrl?: () => string
   registry?: LocalRuntimeRegistry
+  cursor?: import('../app/federation-cursor.ts').CursorConnector
   peers?: FederationPeerContext
 }
 
@@ -339,6 +341,7 @@ export class Federation {
   readonly registry?: LocalRuntimeRegistry
   readonly spaces: FederationSpaces
   readonly mcp: FederationMcpServer
+  private readonly baseUrl: () => string
   private readonly stateDir: string
   private readonly audit: FederationAudit
   private readonly peerReceiver = new FederationPeerReceiver()
@@ -365,10 +368,11 @@ export class Federation {
     const opts: FederationOptions = typeof dirOrOptions === 'string'
       ? { stateDir: dirOrOptions, connector: legacyConnector }
       : dirOrOptions
+    this.baseUrl = opts.baseUrl ?? (() => opts.peers?.baseUrl() ?? "http://127.0.0.1:4318")
     this.peers = opts.peers
     this.stateDir = opts.stateDir
     this.legacyConnector = opts.connector
-    this.registry = opts.registry ?? (opts.connector ? undefined : new LocalRuntimeRegistry(opts.stateDir, () => this.localDevice()))
+    this.registry = opts.registry ?? (opts.connector ? undefined : new LocalRuntimeRegistry(opts.stateDir, () => this.localDevice(), { cursor: opts.cursor }))
     this.spaces = new FederationSpaces(opts.stateDir)
 
     const auditIo = {
@@ -1091,7 +1095,7 @@ export class Federation {
       sessions: dedupedSessions,
       ...this.spaceIndex(),
       agents: this.spaces.listAgents(),
-      mcp: this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318'),
+      mcp: this.mcp.info(this.baseUrl()),
       chatgpt: this.registry!.chatgpt.summary(),
     }
   }
@@ -1796,7 +1800,7 @@ export class Federation {
   private async injectSpaceProtocols(spaceId: string, trackId?: string): Promise<{ notified: string[]; space: CollaborationSpace }> {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到对应的协作空间')
-    const mcpUrl = this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318').url
+    const mcpUrl = this.mcp.info(this.baseUrl()).url
     const targetTracks = (space.tracks ?? []).filter(t => !t.native && (trackId ? t.id === trackId : t.iterationConfig?.enabled))
     if (!targetTracks.length) throw new Error('请指定工程任务线')
     const notified: string[] = []
@@ -1997,7 +2001,7 @@ export class Federation {
       }
       if (op === 'mcp-config') {
         return {
-          ...this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318'),
+          ...this.mcp.info(this.baseUrl()),
           token: this.mcp.revealToken(),
         }
       }
@@ -2397,7 +2401,7 @@ export class Federation {
             pushOrigin: a.pushOrigin ?? true,
             publishCluster: a.publishCluster ?? true,
             cleanupWorktree: a.cleanupWorktree ?? false,
-            publishEndpoint: this.peers?.baseUrl() ?? 'http://127.0.0.1:4318',
+            publishEndpoint: this.baseUrl(),
           })
           const updated = this.spaces.addEvent(
             a.spaceId,
@@ -2749,7 +2753,7 @@ export class Federation {
         throw new Error('未知协作空间操作')
       }
       case 'mcp-rotate': {
-        return { ok: true, ...this.mcp.rotateToken(), url: this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318').url }
+        return { ok: true, ...this.mcp.rotateToken(), url: this.mcp.info(this.baseUrl()).url }
       }
       case 'chatgpt': {
         if (!this.registry) throw new Error('当前模式不支持 ChatGPT Workspace 配置')

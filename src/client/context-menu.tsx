@@ -1,8 +1,9 @@
+import { useBackAction } from './app-back.ts'
 /** Full-page desktop-style custom context menu for RHarness, unifying session ID, deep-link, file path, message, and clipboard actions. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { openMarkdownViewer } from './markdown-view.tsx'
-import type { Lang } from './standalone-api.ts'
+import type { Lang } from './node-api.ts'
 
 export interface ContextMenuItem {
   id: string
@@ -57,6 +58,7 @@ export function GlobalContextMenu({
 }) {
   const zh = lang === 'zh'
   const [menu, setMenu] = useState<MenuState | null>(null)
+  useBackAction(!!menu, 200, () => setMenu(null))
   const [toast, setToast] = useState('')
   const menuRef = useRef<HTMLDivElement>(null)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)

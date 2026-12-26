@@ -1,12 +1,7 @@
-import { readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { raw, teamClient } from './rteam.config.ts'
 import { defineConfig } from 'tsdown'
-// `?raw` imports a file as its text, as Vite and vitest do; tsdown refuses `.css` ids without @tsdown/css, so this loads them.
-const raw = { name: 'raw',
-  resolveId: (source: string, importer?: string) => source.endsWith('?raw') && importer ? resolve(dirname(importer), source) : undefined,
-  load: (id: string) => id.endsWith('?raw') ? { code: `export default ${JSON.stringify(readFileSync(id.slice(0, -4), 'utf8'))}`, moduleType: 'js' as const }
-    : undefined }
 export default defineConfig([
+  { ...teamClient, plugins: [raw] },
   // The per-user bridge is copied outside the checkout and must be independently runnable.
   { entry: { 'codex-bridge': 'src/app/codex-bridge.ts' }, outDir: 'lib', format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: false, clean: false },
   { entry: { index: 'src/index.ts', 'github-watch': 'src/sources/github.ts', 'feishu-watch': 'src/sources/feishu.ts', 'panel-watch': 'src/sources/panel.ts', standalone: 'src/server/standalone.ts', cli: 'src/cli.ts' }, outDir: 'lib', format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: true, clean: true, deps: { alwaysBundle: ['ws'], neverBundle: [/^@deepseek-ai\//, 'zod', 'proper-lockfile'] } },

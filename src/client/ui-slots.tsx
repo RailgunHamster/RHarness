@@ -1,3 +1,5 @@
+import { useBackAction } from './app-back.ts'
+import { usePlaybackVisibility } from './video-visibility.ts'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { MessageApprovals, useMessageApprovals } from './workspace-records.tsx'
@@ -2860,6 +2862,7 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
   const [playerRetryNonce, setPlayerRetryNonce] = useState(0)
   const [rotatedDims, setRotatedDims] = useState<{ width: number; height: number } | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  usePlaybackVisibility(videoRef, playingFile?.relativePath + "#" + playerRetryNonce)
   const touchStartRef = useRef<{ x: number; y: number; ignore: boolean } | null>(null)
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null)
   const [newFolderName, setNewFolderName] = useState('')
@@ -3137,6 +3140,8 @@ export function RHToolkitSlotView({ lang }: { lang: Lang }) {
     setPlayerRotated(false)
     setRotatedDims(null)
   }
+
+  useBackAction(!!playingFile, 105, closePlayer)
 
   const navigatePlayer = (delta: number) => {
     if (playableList.length <= 1) return

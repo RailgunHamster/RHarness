@@ -14,7 +14,7 @@ const targets = process.argv.includes('--cluster') ? new Set(['win-x64', 'linux-
 mkdirSync(output,{recursive:true})
 // Non-plugin runtime inputs may be cached by the web gateway, even if its bundled JavaScript is identical.
 const tracked = execFileSync('git',['ls-files','-z','--','src','prompts','skills','locale','scripts','native/kernel',
-  'native/Cargo.toml','native/Cargo.lock','package.json','pnpm-lock.yaml','cordis.patch.yml','tsdown.config.ts'],{cwd:repo})
+  'native/Cargo.toml','native/Cargo.lock','package.json','pnpm-lock.yaml','cordis.patch.yml','tsdown.config.ts','rteam.config.ts'],{cwd:repo})
 const sourceHash = createHash('sha256')
 for (const path of tracked.toString().split('\0').filter(Boolean)) {
   sourceHash.update(path).update('\0').update(createHash('sha256').update(readFileSync(join(repo,path))).digest())

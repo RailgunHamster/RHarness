@@ -1,0 +1,27 @@
+body {
+  margin:0; background:#fff; color:var(--ink); font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;
+  --ink:#1d2b35; --ink-2:#334652; --muted:#5d6d76; --rail:#f5f7f8; --line:#dfe5e8; --accent:#11675e; --wash:#e0f2ed;
+  --radius:9px; --reading:880px;
+  --dsw-alias-label-primary-foreground:#fff; --dsw-alias-label-caption:var(--muted); --dsw-alias-label-dimmed:#667880;
+  --dsw-alias-button-ghost-active-border:var(--wash); --dsw-alias-interactive-bg-active:var(--wash); --dsw-alias-bg-module-platform:var(--rail);
+  --dsw-alias-state-business-primary:var(--accent); --dsw-alias-state-idle-primary:#82989a;
+  --dsw-alias-label-primary:var(--ink); --dsw-alias-label-secondary:var(--muted); --dsw-alias-label-tertiary:var(--muted);
+  --dsw-alias-brand-primary:var(--accent); --dsw-alias-link:var(--accent);
+  --dsw-alias-state-error-primary:#b92c28; --dsw-alias-state-warn-primary:#a05b11; --dsw-alias-state-success-primary:var(--accent);
+  --dsw-alias-border-l2:var(--line); --dsw-alias-border-l3:#c8d1d5; --dsw-alias-border-l4:#b0babe;
+  --dsw-alias-bg-base:#fff; --dsw-alias-bg-layer-1:#fff; --dsw-alias-bg-layer-2:#fff; --dsw-alias-bg-layer-3:var(--rail);
+  --dsw-alias-bg-mask-1:rgb(13 30 42 / 36%); --dsw-alias-bg-interactive-hover:var(--rail);
+  --dsw-alias-button-primary-fill:var(--accent); --dsw-alias-button-primary-hover:#0c524c; --dsw-alias-button-ghost-active-fill:var(--wash);
+  --dsw-elevation-soft:0 4px 16px #14232c18; --dsw-elevation-prominent:0 12px 44px #14232c24;
+}
+button,input,textarea,select {font:inherit;color:inherit}
+button {cursor:pointer}
+.team {display:flex; flex-direction:column; height:100vh; height:100dvh; padding:12px; box-sizing:border-box}
+.team .rf-topbar {justify-content:flex-start}
+.team .rf-topbar::before {content:'RTeam'; font-weight:700; font-size:18px; margin-inline:5px 14px}
+.team .rf-topbar-meta {margin-left:auto}
+.dt-modal.team-reader {width:min(1100px,100%);overflow-wrap:anywhere}
+.team-reader pre {white-space:pre-wrap}
+.dt-inline-link {color:var(--accent);text-decoration:underline;cursor:pointer}
+.dt-mode-tab {border:none;background:var(--rail);padding:5px 9px;border-radius:5px}
+@media(max-width:680px){.team{padding:6px}.dt-modal-root{padding:8px}.team .rf-topbar::before{display:none}.team .dt-segment{padding-inline:8px}}

@@ -1,5 +1,16 @@
 # RHarness (`dsh-superagent`)
 
+## Windows 和 Android 客户端
+
+Windows 运行对应的 `*-Setup.exe`，Android 安装对应的 APK。填写已有可信 RHarness 节点的源地址。RHarness 打开完整工作区，RTeam 打开 `/rteam/`，两者在同一节点共用一套协调中介、原生会话和审计记录。安装任一客户端都不会在设备上启动新的协调中介。Windows 使用 Edge WebView2，Android 使用系统 WebView。按返回键或从屏幕左侧向右滑，依次退出弹层、审计面板和当前对话。
+
+* 执行 `pnpm build:clients` 生成 Windows x64 和 Android 安装包。可单独运行 `node apps/build.mjs windows` 或 `node apps/build.mjs android`。
+* 执行 `pnpm pack:rteam` 生成独立的协调中介服务包和可单独构建的源码包。`pnpm start:rteam` 优先复用本机在运行的节点。
+* 构建产物位于 `.artifacts/apps/release`。Android 签名材料保存在独立的私有目录，发布前请备份。详见 [RTeam 部署、端口与构建](apps/RTeam.md)。
+
+视频完全移出可视区后暂停。对话里的本地 HTML 文件、资源选择器中的 HTML 和带语言标记的 HTML 代码块可在沙箱内静态预览。
+
+
 > **迈向更自主的智能体系统（Towards a More Autonomous Agent System）。** 基于 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) 架构构建，支持独立常驻服务、全模块化插件架构（涵盖 **个人助理 Claw**、**工程对话**、**长期记忆**、**前端 UI 视图插槽 `ctx.slots`**、**RHFiles/RHRemote 多路径分布式设备组** 与 **角色分时模型配置组**），并支持在 **DSH**、**Antigravity CLI**、**Cursor** 与 **Human（人工控制台）** 之间按角色独立选型。
 
 `RHarness`（`dsh-superagent`）是一套主动式研发与日常协同智能体系统：

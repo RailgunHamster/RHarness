@@ -4,7 +4,7 @@ import { request as httpsRequest } from 'node:https'
 import { constants, getPriority, setPriority } from 'node:os'
 import { pipeline } from 'node:stream'
 import { buildNodeCandidateEndpoints, type GroupClaim } from '../app/device-group.ts'
-import type { WorkerNodeRecord } from '../app/worker-nodes.ts'
+import type { WorkerNodeRecord } from '../app/node-record.ts'
 
 const baseHeaders = {
   'accept-ranges': 'bytes',

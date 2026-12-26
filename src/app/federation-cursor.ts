@@ -10,11 +10,11 @@ import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import {
-  discoverCursorCatalog,
+  queryCursorCatalog as discoverCursorCatalog,
   findCursorAgentBundle,
-  resolveCursorAuthToken,
+  cursorEnvironmentToken as resolveCursorAuthToken,
   type CatalogGroup,
-} from './local-drivers.ts'
+} from './native-catalog.ts'
 import { createCursorEventCollector } from './session-events.ts'
 import { cursorPermissionArgs } from './federation-permissions.ts'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'

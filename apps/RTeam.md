@@ -1,0 +1,42 @@
+# RTeam
+
+RTeam 用同一个界面管理不同原生客户端里的对话。直接给执行者发消息，按需把已有对话加入协作空间，指定审计员，跨任务线协调时再启用总负责人。需要先在服务器上安装和登录要使用的原生工具。Cursor CLI 使用当前进程已配置的 CURSOR_API_KEY 或 CURSOR_AUTH_TOKEN。
+
+## 连接已有节点
+
+在 Windows 或 Android 客户端中填入可信节点的源地址，例如 `https://node.example.org`。浏览器可直接打开该地址下的 `/rteam/`。客户端加载节点提供的界面，所以更新节点后刷新即可。Windows 上首次运行会优先使用同一用户的 RHarness 客户端保存的地址，随后探测本机默认端口。Android 端在两个应用签名相同时可预填 RHarness 的地址，点击连接后才使用。两端分别保存用户选择，点击顶部地址可更换节点。
+
+RHarness 节点同时提供完整界面和 RTeam 界面，两个入口共用协调服务、原生会话、协作空间和审计任务。客户端不启动后台代理。精简页面本身不构成权限隔离，给其他人开放使用时请单独部署服务。
+
+## 独立服务
+
+运行环境为 Node.js 24 或更新版。解压服务端包，执行 `node rteam.js`，Windows 可双击 `Start.cmd`。浏览器打开终端打印的地址。停止时按 Ctrl+C。服务包包含 Cordis、协调中介、连接与界面适配依赖，无需安装 RHarness 或运行 npm install。
+
+默认先尝试本机 RHarness 端口 4318，再尝试 RTeam 端口 4328。已有兼容服务时打印地址并退出。连接被拒绝时才会尝试下一项。已有服务超时、协议不匹配、或插件停用时请先检查该服务。独立服务使用自己的状态目录，不合并两台服务的空间或审计记录。先启动独立服务后再安装 RHarness 时，应先停止独立服务，再将客户端切到 RHarness 节点。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| RHARNESS_PORT | 本机已有节点的监听端口 |
+| RTEAM_PORT | 独立节点的监听端口，默认 4328 |
+| RTEAM_STATE | 私有状态目录，默认用户主目录下的 .rteam |
+| RTEAM_INDEPENDENT | 仅在明确需要独立实例时设为 1，跳过复用探测 |
+| RTEAM_ORIGIN | 启用外部访问时填入唯一源地址，包含协议和非标准端口，结尾不加斜线 |
+| RTEAM_TOKEN | 启用外部访问时指定至少 20 字符的随机访问口令，通过环境安全注入 |
+
+默认仅监听 127.0.0.1，适合同一用户的可信设备。配置外部地址和口令后才监听 0.0.0.0。远程使用建议将 HTTPS 反向代理放在服务前面，保留 Host，关闭事件流缓冲，防火墙限制后端端口。远端需要在登录页输入口令，浏览器会话有效期为一天，服务重启后需重新登录。MCP 使用自己的令牌。访问者可以操作本机原生会话、调用工具和读写该用户可访问的文件，请勿直接公开到互联网，勿与不受信任的用户共用。
+
+## 界面与返回
+
+Android 支持系统返回、左侧边缘右滑和顶部返回按钮。Windows 支持 Alt + 左箭头、鼠标后退键和顶部返回。返回优先关闭弹层，然后关闭审计面板、返回会话列表。在列表根部，Android 系统返回将应用置于后台。视频完全滚出可视区后暂停，重新可见时可从原时间继续。HTML 文件和 HTML 代码块支持静态预览与源码查看，预览不运行脚本、提交表单或加载外部资源。
+
+## 从源码构建
+
+源码包在独立目录内运行 `pnpm install`、`npm run check`、`npm start`。核心由 `@deepseek-ai/cordis` 提供，服务入口 `src/server/rteam.ts` 只注册协调插件和 HTTP 界面适配插件。原生会话、权限、审计、空间协议在 federation 系列文件中实现。客户端入口为 `src/client/rteam-web.tsx`。
+
+* Windows x64 使用 .NET 10 SDK 和 WebView2，运行 `npm run clients -- windows`。安装程序按当前用户写入本地应用目录并创建开始菜单快捷方式。卸载时先退出客户端，删除该快捷方式和当前用户本地应用目录内的 RTeam/Client 文件夹。
+* Android 使用 JDK 21、ANDROID_HOME、Android SDK Platform 35 和 Build Tools 35.0.0，运行 `npm run clients -- android`。支持 Android 8 及更新的系统，建议使用最新系统 WebView。可通过 CLIENT_KEYSTORE 和 CLIENT_PASS 指定自有的 PKCS12 签名。没有指定时自动生成本地签名，妥善备份 .artifacts/apps/private，后续升级需使用相同签名。切勿把私钥、密码或服务状态目录上传到仓库。
+* 客户端输出位于 `.artifacts/apps/release`。源码包仅构建 RTeam 客户端。
+
+## 许可
+
+沿用仓库的 MIT 许可。第三方组件归各自权利人所有，见 LICENSE 和 THIRD-PARTY.txt。

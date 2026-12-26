@@ -3,7 +3,7 @@ import type { NativeDeviceInfo, NativeSession, RuntimeId } from '../app/federati
 import { Button, Icon, Input, Modal, StateDot } from './controls.tsx'
 import { usePersistedState } from './panel-draft.ts'
 import { SelectMenu } from './select-menu.tsx'
-import { formatSmartTimestamp, type Lang } from './standalone-api.ts'
+import { formatSmartTimestamp, type Lang } from './node-api.ts'
 
 const RUNTIME_LABELS: Record<RuntimeId, string> = {
   dsh: 'DSH',

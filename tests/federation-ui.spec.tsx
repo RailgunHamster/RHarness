@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { NativeIndex, NativeView } from '../src/app/federation-types.ts'
+import { applicationBack, useAppNavigation } from '../src/client/app-back.ts'
 import { GlobalContextMenu } from '../src/client/context-menu.tsx'
 import { FederationView } from '../src/client/federation.tsx'
 import { buildSessionGroups } from '../src/client/federation-groups.tsx'
@@ -1019,6 +1020,75 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   await act(async () => { targetBtn.click() })
   expect(host.querySelector('[role="listbox"][aria-label="target"]')).toBeNull()
   expect([...host.querySelectorAll<HTMLButtonElement>('.rf-track-card button')].some(b => b.textContent?.includes('合入并发布'))).toBe(true)
+})
+
+it('pauses only on complete exit without losing position or restarting on re-entry', async () => {
+  let report: (ratio: number) => void = () => {}
+  const disconnect = vi.fn()
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private cb: (entries: { isIntersecting: boolean; intersectionRatio: number }[]) => void,
+      private options: IntersectionObserverInit) {}
+    observe() {
+      const send = (ratio: number) => this.cb([{ isIntersecting: ratio >= 0, intersectionRatio: ratio }])
+      if (this.options.rootMargin) send(1)
+      else report = send
+    }
+    disconnect() { if (!this.options.rootMargin) disconnect() }
+  })
+  await act(async () => root.render(<MarkdownText text="![clip](movie.mp4)" />))
+  const video = host.querySelector('video')!
+  const pause = vi.fn()
+  const play = vi.fn()
+  Object.defineProperties(video, { pause: { value: pause }, play: { value: play }, paused: { value: false }, currentTime: { value: 23 } })
+  report(0.001)
+  expect(pause).not.toHaveBeenCalled()
+  report(0)
+  expect(pause).toHaveBeenCalledTimes(1)
+  report(1)
+  expect(play).not.toHaveBeenCalled()
+  expect(video.currentTime).toBe(23)
+  expect(video.src).toContain('movie.mp4')
+  await act(async () => root.render(null))
+  expect(disconnect).toHaveBeenCalledTimes(1)
+})
+
+it('opens local HTML links and renders only isolated static content on request', async () => {
+  const open = vi.fn()
+  window.addEventListener('rharness:open-markdown', open, { once: true })
+  const text = '[Report](./report.htm)\n\n```html\n<h1>Hello</h1><meta http-equiv="refresh" content="0;url=https://example.org"><img src="https://example.org" onload="run()"><script>run()</script><iframe></iframe><a href="https://example.org">link</a>\n```'
+  await act(async () => root.render(<MarkdownText text={text} />))
+  host.querySelector<HTMLButtonElement>('[data-ctx-file-path]')!.click()
+  expect(open).toHaveBeenCalledOnce()
+  expect(host.querySelector('iframe')).toBeNull()
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-expanded]')!.click())
+  const frame = host.querySelector('iframe')!
+  expect(frame.getAttribute('sandbox')).toBe('')
+  expect(frame.srcdoc).toContain("default-src 'none'")
+  expect(frame.srcdoc).toContain('<h1>Hello</h1>')
+  expect(frame.srcdoc).not.toMatch(/https:|onload|run\(|<script|<iframe|refresh/)
+})
+
+it('routes native back and edge swipes through the visible layers once', async () => {
+  function Shell() {
+    useAppNavigation()
+    return <FederationView lang="zh" />
+  }
+  await act(async () => root.render(<Shell />))
+  await selectSession(first.title)
+  expect(window.location.hash).toContain('session=')
+  const swipe = (x: number, y: number) => {
+    const send = (type: string, data: object) => window.dispatchEvent(Object.assign(new Event(type), data))
+    send('touchstart', { touches: [{ clientX: 10, clientY: 100 }] })
+    send('touchend', { touches: [], changedTouches: [{ clientX: x, clientY: y }] })
+  }
+  await act(async () => swipe(88, 300))
+  expect(window.location.hash).toContain('session=')
+  await act(async () => swipe(130, 105))
+  expect(window.location.hash).toBe('#federation')
+  expect(applicationBack()).toBe(false)
+  await selectSession(first.title)
+  await act(async () => { expect(applicationBack()).toBe(true) })
+  expect(window.location.hash).toBe('#federation')
 })
 
 it('defers offscreen video metadata and commits just one seek per drag, including pointer cancellation', async () => {

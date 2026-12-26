@@ -1,7 +1,9 @@
+import { useBackAction } from './app-back.ts'
 /** Context-free renderer for the panel's safe Markdown subset, GFM tables, rich local/remote media (images, videos, audio), and document links. */
 import { Fragment, createElement, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { inlines, markdownBlocks, type Inline } from './markdown.ts'
+import { HtmlSnippet } from './html-preview.tsx'
 import { CustomVideoPlayer } from './video-player.tsx'
 
 const external = { target: '_blank', rel: 'noopener noreferrer' } as const
@@ -81,7 +83,7 @@ export function openMarkdownViewer(rawTarget: string, extra?: { basePath?: strin
 export function isMarkdownFilePath(value: string): boolean {
   const s = cleanTargetPath(value)
   if (!s || /^https?:\/\//i.test(s) || (/^[a-z]+:/i.test(s) && !/^[a-zA-Z]:[\\/]/.test(s))) return false
-  return /\.md(?::\d+(?:-\d+)?)?(?:#[\w-]+)?$/i.test(s)
+  return /\.(?:md|html?)(?::\d+(?:-\d+)?)?(?:#[\w-]+)?$/i.test(s)
 }
 
 function isLocalPath(value: string): boolean {
@@ -95,7 +97,7 @@ function isLocalPath(value: string): boolean {
 
 function renderTextWithMdLinks(text: string, basePath?: string, sourceNode?: string): ReactNode[] {
   // Match bare file paths ending in `.md` (with optional `:line`), without breaking words
-  const pattern = /(?<![\w/\\.-])((?:[a-zA-Z]:[\\/]|(?:\.{0,2}[\\/])?[\w.-]+[\\/])[\w./\\-]*\.md(?::\d+(?:-\d+)?)?|\b(?:README|SETUP|AGENTS)\.md\b)/gi
+  const pattern = /(?<![\w/\\.-])((?:[a-zA-Z]:[\\/]|(?:\.{0,2}[\\/])?[\w.-]+[\\/])[\w./\\-]*\.(?:md|html?)(?::\d+(?:-\d+)?)?|\b(?:README|SETUP|AGENTS)\.md\b|[\w.-]+\.html?\b)/gi
   const nodes: ReactNode[] = []
   let lastIndex = 0
   let match: RegExpExecArray | null
@@ -119,7 +121,7 @@ function renderTextWithMdLinks(text: string, basePath?: string, sourceNode?: str
             openMarkdownViewer(targetPath, { basePath, sourceNode })
           }}
         >
-          📄 {targetPath}
+          {targetPath}
         </button>,
       )
     } else {
@@ -224,7 +226,7 @@ export function Inlines({
                 openMarkdownViewer(part.text, { basePath, sourceNode })
               }}
             >
-              📄 {part.text}
+              {part.text}
             </button>
           </code>
         )
@@ -255,7 +257,7 @@ export function Inlines({
               if (typeof window !== 'undefined') window.location.hash = target.trim()
             }}
           >
-            💬 {part.text}
+            {part.text}
           </button>
         )
       }
@@ -271,7 +273,7 @@ export function Inlines({
           const href = buildAssetUrl(target, basePath, sourceNode)
           return (
             <a key={index} className="dt-inline-link" href={href} title={cleaned} data-ctx-file-path={cleaned} {...external}>
-              📕 {part.text}
+              {part.text}
             </a>
           )
         }
@@ -289,14 +291,14 @@ export function Inlines({
                 openMarkdownViewer(cleaned, { basePath, sourceNode })
               }}
             >
-              📄 {part.text}
+              {part.text}
             </button>
           )
         }
         const href = buildAssetUrl(target, basePath, sourceNode)
         return (
           <a key={index} className="dt-inline-link" href={href} title={cleaned} data-ctx-file-path={cleaned} {...external}>
-            📎 {part.text}
+            {part.text}
           </a>
         )
       }
@@ -320,12 +322,14 @@ export function MarkdownText({
   sourceNode?: string
 }) {
   const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null)
+  useBackAction(!!zoom, 150, () => setZoom(null))
   const onZoom = (src: string, alt: string) => setZoom({ src, alt })
   return (
     <div className="dt-md">
       {images?.map(src => <MediaFigure key={src} src={src} alt="" basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} />)}
       {markdownBlocks(text).map((block, index) => {
         if (block.kind === 'code') {
+          if (/^html?$/i.test(block.language ?? '')) return <HtmlSnippet key={index} source={block.text} />
           return (
             <pre key={index} className="dt-md-pre">
               {block.language && <div className="dt-md-code-lang">{block.language}</div>}

@@ -1,3 +1,4 @@
+import { useBackAction } from './app-back.ts'
 /** Custom themed dropdown menu replacing native `<select>` elements so clicks always toggle cleanly across browsers/modals. */
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { Icon } from './controls.tsx'
@@ -24,6 +25,7 @@ export function SelectMenu({
   disabled?: boolean
 }) {
   const [open, setOpen] = useState(false)
+  useBackAction(open, 160, () => setOpen(false))
   const [activeIdx, setActiveIdx] = useState(0)
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(undefined)
   const [effectiveDir, setEffectiveDir] = useState<'down' | 'up'>(direction)

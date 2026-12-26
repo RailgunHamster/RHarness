@@ -443,6 +443,19 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
 | `src/server/markdown-assets.ts` | Local byte ranges and cross-node media streaming with backpressure, seek cancellation and stall detection |
+| `src/app/native-catalog.ts` | Shared CLI discovery and model metadata for native Cursor and Antigravity connectors |
+| `src/app/node-record.ts` | Shared device address and node metadata contract |
+| `src/app/same-origin.ts` | Loopback origin and request header checks |
+| `src/server/federation-http.ts` | Shared coordinator API, streaming, uploads and MCP transport |
+| `src/server/team-web.ts` | RTeam page and web bundle served by both node hosts |
+| `src/server/rteam.ts` | Minimal Cordis node, listener discovery, login and local document delivery |
+| `src/client/rteam-web.tsx` | RTeam client root with the coordinator, context menu and isolated reader |
+| `src/client/rteam.css` | RTeam shell layout and palette |
+| `src/client/shared-controls.css` | Shared primitive, media, document and menu styles |
+| `src/client/html-preview.tsx` | Inert HTML file and code fence preview with sandbox and restrictive CSP |
+| `src/client/node-api.ts` | Same-origin fetch, language and timestamp helpers |
+| `src/client/video-visibility.ts` | Pause on complete viewport exit, preserving playback position |
+| `src/client/app-back.ts` | Back action ordering and mobile edge gesture handling |
 | `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
 | `src/server/federation-mcp.ts` | Streamable HTTP JSON-RPC 2.0 MCP server for collaboration, opt-in member history via `rh_read_session`, preview verification and backlog management |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
@@ -554,6 +567,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
 | `tests/markdown-assets.spec.ts` | Media route preference, range forwarding, stream cancellation and interrupted transfers |
 | `tests/federation-audit.spec.ts` | Review correlation, restarts, invalidated results and rework budget |
+| `tests/team.spec.ts` | RTeam Cordis composition, node reuse, access checks, document preview and isolation |
 | `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |
 | `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
 | `tests/federation-platform.spec.ts` | Cordis `dsh-federation` plugin, multi-runtime adapters (Codex/AGY/Claude/ChatGPT), 13-tool MCP Server and signed cross-device peer RPC |

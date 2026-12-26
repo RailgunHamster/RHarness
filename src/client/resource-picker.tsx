@@ -1,14 +1,15 @@
+import { useBackAction } from './app-back.ts'
 /** Cross-node media/file resource picker with image/video thumbnails, Android/mobile file upload, attachment chips, and rich Markdown sub-goal editor. */
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { DeviceFileEntry, DeviceFileKind, DirectoryListing } from '../app/federation-fs.ts'
 import type { NativeDeviceInfo, NativeSession, RuntimeId } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
-import { buildAssetUrl, MarkdownText } from './markdown-view.tsx'
+import { buildAssetUrl, MarkdownText, openMarkdownViewer } from './markdown-view.tsx'
 import { SelectMenu } from './select-menu.tsx'
 import { SessionPickerModal } from './session-picker.tsx'
-import { formatSmartTimestamp, type Lang } from './standalone-api.ts'
-import { standaloneFetch } from './standalone-api.ts'
+import { formatSmartTimestamp, type Lang } from './node-api.ts'
+import { standaloneFetch } from './node-api.ts'
 import { CustomVideoPlayer, VideoThumbnail } from './video-player.tsx'
 
 export interface ResourceAttachment {
@@ -210,6 +211,7 @@ export function ResourcePickerModal({
   const [uploadIntoCurrentDir, setUploadIntoCurrentDir] = useState(false)
   const [uploadingText, setUploadingText] = useState('')
   const [preview, setPreview] = useState<ResourceAttachment | null>(null)
+  useBackAction(!!preview, 150, () => setPreview(null))
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -408,7 +410,7 @@ export function ResourcePickerModal({
               ref={fileInputRef}
               type="file"
               multiple={multiple}
-              accept="image/*,video/*,audio/*,.pdf,.md,.txt,.json,.log,*/*"
+              accept="image/*,video/*,audio/*,.pdf,.md,.html,.htm,.txt,.json,.log,*/*"
               style={{ display: 'none' }}
               onChange={e => void handleUploadFiles(e.target.files)}
             />
@@ -583,18 +585,19 @@ export function ResourcePickerModal({
                           </div>
                         )}
                         <span className="rf-res-check" aria-hidden="true">{active ? '✓' : ''}</span>
-                        {(file.kind === 'image' || file.kind === 'video') && (
+                        {(file.kind === 'image' || file.kind === 'video' || /\.html?$/i.test(file.name)) && (
                           <button
                             type="button"
                             className="rf-res-preview-btn"
-                            title={zh ? '预览大图 / 播放视频' : 'Preview'}
+                            title={zh ? '预览' : 'Preview'}
                             aria-label={zh ? `预览 ${file.name}` : `Preview ${file.name}`}
                             onClick={e => {
                               e.stopPropagation()
-                              setPreview(att)
+                              if (/\.html?$/i.test(file.name)) openMarkdownViewer(att.path, { sourceNode: att.deviceName })
+                              else setPreview(att)
                             }}
                           >
-                            👁
+                            <Icon name="expand" size={14} />
                           </button>
                         )}
                       </div>
@@ -726,7 +729,7 @@ export function RichGoalEditor({
           ref={fileInputRef}
           type="file"
           multiple
-          accept="image/*,video/*,audio/*,.pdf,.md,.txt,.json,.log,*/*"
+          accept="image/*,video/*,audio/*,.pdf,.md,.html,.htm,.txt,.json,.log,*/*"
           style={{ display: 'none' }}
           onChange={e => void handleFilesUpload(e.target.files)}
         />

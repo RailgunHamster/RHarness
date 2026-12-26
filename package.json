@@ -51,6 +51,10 @@
     "manifestVersion": 1
   },
  "scripts": {
+ "build:clients": "node apps/build.mjs",
+ "pack:rteam": "pnpm build:rteam && node apps/export-team.mjs",
+ "build:rteam": "tsdown --config rteam.config.ts",
+ "start:rteam": "node lib/rteam.js",
  "build": "tsdown && node scripts/build-managed.mjs --install",
  "build:cluster": "tsdown && node scripts/build-managed.mjs --install --cluster",
  "typecheck": "tsc --noEmit",

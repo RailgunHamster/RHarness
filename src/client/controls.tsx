@@ -1,3 +1,4 @@
+import { useBackAction } from './app-back.ts'
 /**
  * Context-free UI primitives styled with `--dsw-alias-*` tokens.
  * Mirrors DSH ui-primitives markup and keyboard behavior without coupling to its internal package API.
@@ -216,6 +217,7 @@ export function Modal({ open, onClose, title, closeLabel, description, footer, c
 }) {
   const dialog = useRef<HTMLDivElement>(null)
   // Keep `onClose` in a ref so parent re-renders (e.g., background polls) do not re-run the effect and reset focus.
+  useBackAction(open, 100, onClose)
   const close = useRef(onClose)
   close.current = onClose
   useEffect(() => {

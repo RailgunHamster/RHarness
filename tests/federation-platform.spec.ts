@@ -1741,21 +1741,9 @@ it('persists Antigravity drafts across restarts, resolves draft and nativeId vie
   const fakeHome = makeDir()
   const stateDir = makeDir()
   const binDir = makeDir()
-  const fakeAgy = join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy.sh')
-  if (process.platform === 'win32') {
-    writeFileSync(
-      fakeAgy,
-      '@echo off\r\nif "%1"=="conversations" exit /b 0\r\necho auth expired 1>&2\r\nexit /b 1\r\n',
-      'utf8',
-    )
-  } else {
-    writeFileSync(
-      fakeAgy,
-      '#!/bin/sh\nif [ "$1" = "conversations" ]; then exit 0; fi\necho "auth expired" >&2\nexit 1\n',
-      { mode: 0o755 },
-    )
-  }
-  const conn1 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const fakeAgy = join(binDir, 'agy.cjs')
+  writeFileSync(fakeAgy, "if (process.argv[2] !== 'conversations') { console.error('auth expired'); process.exitCode = 1 }")
+  const conn1 = new AntigravityConnector(fakeHome, () => process.execPath, stateDir, [fakeAgy])
   const { id } = await conn1.create({
     title: 'My Persistent AGY Draft',
     cwd: stateDir,
@@ -1769,7 +1757,7 @@ it('persists Antigravity drafts across restarts, resolves draft and nativeId vie
   conn1.close()
 
   // Simulate full process restart with a brand new connector instance sharing stateDir
-  const conn2 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const conn2 = new AntigravityConnector(fakeHome, () => process.execPath, stateDir, [fakeAgy])
   const idx = await conn2.index()
   const listed = idx.sessions.find(s => s.id === id)
   expect(listed).toBeDefined()
@@ -1804,7 +1792,7 @@ it('persists Antigravity drafts across restarts, resolves draft and nativeId vie
   const rawDrafts = JSON.parse((await import('node:fs')).readFileSync(draftsFile, 'utf8')) as Array<Record<string, unknown>>
   rawDrafts[0]!.nativeId = nativeId
   writeFileSync(draftsFile, JSON.stringify(rawDrafts, null, 2), 'utf8')
-  const conn3 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const conn3 = new AntigravityConnector(fakeHome, () => process.execPath, stateDir, [fakeAgy])
   const byDraftId = await conn3.view(id)
   const byNativeId = await conn3.view(nativeId)
   expect(byDraftId.nativeSessionId).toBe(nativeId)
@@ -1823,7 +1811,7 @@ it('persists Antigravity drafts across restarts, resolves draft and nativeId vie
   expect((await reg.view('antigravity', nativeId)).permissions).toEqual(permissions)
   await reg.close()
   const restarted = new LocalRuntimeRegistry(stateDir, () => ({ deviceId: 'devX', deviceName: 'DevX' }), {
-    antigravity: new AntigravityConnector(fakeHome, () => fakeAgy, stateDir),
+    antigravity: new AntigravityConnector(fakeHome, () => process.execPath, stateDir, [fakeAgy]),
   })
   expect((await restarted.view('antigravity', id)).permissions).toEqual(permissions)
   await restarted.close()
@@ -1833,9 +1821,8 @@ it('safely deletes empty drafts and dismisses empty sessions while rejecting non
   const dir = makeDir()
   const fakeHome = makeDir()
   const binDir = makeDir()
-  const fakeAgy = join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy.sh')
-  writeFileSync(fakeAgy, process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-
+  const fakeAgy = join(binDir, 'agy.cjs')
+  writeFileSync(fakeAgy, 'process.exitCode = 0')
   const dshSessions = [
     { id: 'dsh-empty', title: 'Empty DSH', running: false },
     { id: 'dsh-nonempty', title: 'Used DSH', running: false },
@@ -1861,7 +1848,7 @@ it('safely deletes empty drafts and dismisses empty sessions while rejecting non
     cancel: async () => {},
     watch: async () => {},
   }
-  const agy = new AntigravityConnector(fakeHome, () => fakeAgy, dir)
+  const agy = new AntigravityConnector(fakeHome, () => process.execPath, dir, [fakeAgy])
   const offline = (runtime: 'codex' | 'cursor' | 'claude'): NativeRuntimeAdapter => ({
     ...fakeDsh,
     runtime,

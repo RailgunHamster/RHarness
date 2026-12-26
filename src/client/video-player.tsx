@@ -1,3 +1,4 @@
+import { usePlaybackVisibility } from './video-visibility.ts'
 /**
  * Themed custom HTML5 video player for Markdown media in RHarness.
  * Replaces inconsistent browser-native `<video controls>` with direct, first-class controls
@@ -132,6 +133,7 @@ export function CustomVideoPlayer({
 }) {
   const rootRef = useRef<HTMLDivElement>(null)
   const { ref: videoRef, visible } = useVideoVisibility()
+  usePlaybackVisibility(visible ? videoRef : undefined)
   const dragPointer = useRef<number | null>(null)
   const scrubRef = useRef<HTMLDivElement>(null)
   const speedWrapRef = useRef<HTMLDivElement>(null)

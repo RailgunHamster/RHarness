@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
-import { discoverAntigravity, findAntigravity } from './antigravity-driver.ts'
+import { discoverAntigravity, findAntigravity } from './native-catalog.ts'
 import { agyPermissionArgs, permissionFields } from './federation-permissions.ts'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
@@ -359,6 +359,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     private readonly home = homedir(),
     private readonly findBin: () => string | undefined = findAntigravity,
     private readonly stateDir?: string,
+    private readonly commandPrefix: readonly string[] = [],
   ) {
     for (const d of loadPersistedDrafts<DraftConversation>(this.stateDir, 'antigravity')) {
       if (d?.id) {
@@ -410,7 +411,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     if (this.cachedIndex && Date.now() - this.cachedIndex.at < 4000) {
       listed = this.cachedIndex.sessions
     } else if (bin) {
-      const { stdout } = await execFileAsync(bin, ['conversations', 'list', '--sort', 'age', '--limit', '0'], {
+      const { stdout } = await execFileAsync(bin, [...this.commandPrefix, 'conversations', 'list', '--sort', 'age', '--limit', '0'], {
         windowsHide: true,
         timeout: 15_000,
         maxBuffer: 16 * 1024 * 1024,
@@ -636,7 +637,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     this.sent.add(dedup)
     this.cachedIndex = undefined
 
-    const child = spawn(bin, args, {
+    const child = spawn(bin, [...this.commandPrefix, ...args], {
       cwd: draft.cwd || process.cwd(),
       signal: abort.signal,
       windowsHide: true,

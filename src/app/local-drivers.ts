@@ -40,27 +40,8 @@ export function runNativeModelTurn(input: Parameters<typeof runDshTurn>[0]): Pro
   })
 }
 
-export interface CatalogEffort {
-  id: string
-  name: string
-  description?: string
-}
-
-export interface CatalogModel {
-  id: string
-  name: string
-  description?: string
-  reasoning?: {
-    efforts: CatalogEffort[]
-    defaultEffort?: string
-  }
-}
-
-export interface CatalogGroup {
-  id: string
-  name: string
-  models: CatalogModel[]
-}
+import { type CatalogEffort, type CatalogGroup, type CatalogModel, findCursorAgentBundle, queryCursorCatalog } from './native-catalog.ts'
+export { type CatalogEffort, type CatalogGroup, type CatalogModel, findCursorAgentBundle } from './native-catalog.ts'
 
 export const LOCAL_CATALOG_VERSION = 3
 
@@ -352,38 +333,6 @@ export async function discoverDshCatalog(): Promise<{
   }
 }
 
-/** Locate the local Cursor Agent CLI bundle (`node.exe` + `index.js`) managed by Cursor Desktop. */
-export function findCursorAgentBundle(): { nodeExe: string; indexJs: string; version: string } | undefined {
-  const roots = [
-    process.env.RHARNESS_CURSOR_AGENT_DIR,
-    process.env.APPDATA
-      ? join(process.env.APPDATA, 'Cursor', 'User', 'globalStorage', 'anysphere.cursor-agent-worker', 'agent-cli', '.local', 'share', 'cursor-agent', 'versions')
-      : undefined,
-    join(homedir(), '.local', 'share', 'cursor-agent', 'versions'),
-  ].filter((p): p is string => !!p && existsSync(p))
-
-  for (const versionsDir of roots) {
-    try {
-      const entries = readdirSync(versionsDir, { withFileTypes: true })
-        .filter(e => e.isDirectory())
-        .map(e => ({ name: e.name, dir: join(versionsDir, e.name), mtime: statSync(join(versionsDir, e.name)).mtimeMs }))
-        .sort((a, b) => b.mtime - a.mtime)
-      for (const entry of entries) {
-        const indexJs = join(entry.dir, 'index.js')
-        const nodeExe = join(entry.dir, process.platform === 'win32' ? 'node.exe' : 'node')
-        if (existsSync(indexJs)) {
-          return {
-            nodeExe: existsSync(nodeExe) ? nodeExe : process.execPath,
-            indexJs,
-            version: entry.name,
-          }
-        }
-      }
-    } catch { /* ignore unreadable dir */ }
-  }
-  return undefined
-}
-
 let cachedCursorToken: string | undefined
 
 /** Resolve the local Cursor authentication token from env or Cursor Desktop's `state.vscdb` + `Local State` DPAPI key. */
@@ -436,40 +385,8 @@ export function resolveCursorAuthToken(): string | undefined {
   }
 }
 
-/** Query the local Cursor Agent CLI (`cursor-agent models`) for the account's live model list. */
 export async function discoverCursorCatalog(): Promise<CatalogGroup | undefined> {
-  const bundle = findCursorAgentBundle()
-  const token = resolveCursorAuthToken()
-  if (!bundle || !token) return undefined
-
-  try {
-    const out = execFileSync(bundle.nodeExe, [bundle.indexJs, 'models'], {
-      windowsHide: true,
-      encoding: 'utf8',
-      timeout: 20_000,
-      env: { ...process.env, CURSOR_AUTH_TOKEN: token },
-    })
-    const models: CatalogModel[] = []
-    for (const rawLine of out.split(/\r?\n/)) {
-      const line = rawLine.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
-      const match = /^([a-z0-9._-]+)\s+-\s+(.+)$/i.exec(line)
-      if (!match) continue
-      const [, id, label] = match
-      if (!id || !label) continue
-      models.push({
-        id,
-        name: label.trim(),
-      })
-    }
-    if (!models.length) return undefined
-    return {
-      id: 'cursor',
-      name: `Cursor Agent (本地 CLI ${bundle.version})`,
-      models,
-    }
-  } catch {
-    return undefined
-  }
+  return queryCursorCatalog(resolveCursorAuthToken())
 }
 
 /** Discover configured DSH/API models, installed CLI hosts, Ollama and the Human Console. */

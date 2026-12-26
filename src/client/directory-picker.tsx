@@ -4,7 +4,7 @@ import type { DirectoryListing } from '../app/federation-fs.ts'
 import type { NativeDeviceInfo } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
 import { SelectMenu } from './select-menu.tsx'
-import { standaloneFetch } from './standalone-api.ts'
+import { standaloneFetch } from './node-api.ts'
 
 interface RemoteDirectoryListing extends DirectoryListing {
   deviceId: string

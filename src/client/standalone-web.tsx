@@ -1,3 +1,5 @@
+import { useAppNavigation, useBackAction } from './app-back.ts'
+import { HtmlPreview } from './html-preview.tsx'
 /** Standalone workspace: 3-column coordinated workbench, RHFiles/RHRemote-style multi-address device group, per-role N-segment time-window model profiles, 4-stage pipeline audit, and session console. */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -2253,8 +2255,8 @@ function MemoryAndPluginsSection({
         <div>
           <h2>
             {lang === 'zh'
-              ? '📚 思源双实例知识库 (SiYuan Knowledge Base · 🏠 共享库 siyuan + 🔒 私有库 siyuan_rh)'
-              : '📚 SiYuan Dual-Instance Knowledge Base (siyuan + siyuan_rh)'}
+              ? '思源双实例知识库 (SiYuan Knowledge Base · 🏠 共享库 siyuan + 🔒 私有库 siyuan_rh)'
+              : 'SiYuan Dual-Instance Knowledge Base (siyuan + siyuan_rh)'}
           </h2>
           <span className="dt-hint">
             {lang === 'zh'
@@ -2622,6 +2624,7 @@ function MarkdownReaderModal({
       .then(res => {
         if (cancelled) return
         setDoc(res)
+        setMode(/\.(?:md|markdown|html?)$/i.test(res.path) ? "rendered" : "raw")
       })
       .catch(err => {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err))
@@ -2633,12 +2636,12 @@ function MarkdownReaderModal({
   }, [open, target?.path, target?.line, target?.basePath, target?.sourceNode])
 
   const headings = useMemo(() => {
-    if (!doc?.content) return []
+    if (!doc?.content || !/\.(?:md|markdown)$/i.test(doc.path)) return []
     const blocks = markdownBlocks(doc.content)
     return blocks.flatMap((b, index) =>
       b.kind === 'heading' ? [{ index, level: b.level, text: b.text, id: headingAnchorId('md-reader', index) }] : [],
     )
-  }, [doc?.content])
+  }, [doc?.content, doc?.path])
 
   const scrollToHeading = (id: string) => {
     const el = document.getElementById(id)
@@ -2656,7 +2659,7 @@ function MarkdownReaderModal({
 
   const downloadMarkdown = () => {
     if (!doc?.content) return
-    const blob = new Blob([doc.content], { type: 'text/markdown;charset=utf-8' })
+    const blob = new Blob([doc.content], { type: /\.html?$/i.test(doc.path) ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -2674,11 +2677,11 @@ function MarkdownReaderModal({
       className="dt-fullscreen-modal"
       open={open}
       onClose={onClose}
-      title={doc ? `📄 ${doc.title}` : (lang === 'zh' ? '📄 Markdown 文档阅读器' : '📄 Markdown Reader')}
+      title={doc ? doc.title : (lang === 'zh' ? '文档阅读器' : 'Document viewer')}
       closeLabel={lang === 'zh' ? '关闭 (ESC)' : 'Close (ESC)'}
       description={
         doc
-          ? `${doc.path}${doc.sourceNode ? ` · 🖥 来源节点：${doc.sourceNode}` : ''} · ${lineCount} 行 · ${formatSmartTimestamp(doc.updatedAt, lang)}`
+          ? `${doc.path}${doc.sourceNode ? ` · 节点 ${doc.sourceNode}` : ''} · ${lineCount} 行 · ${formatSmartTimestamp(doc.updatedAt, lang)}`
           : (lang === 'zh' ? '点击文档外、按 Esc 或使用关闭按钮退出' : 'Click outside the document or press Esc to close')
       }
       footer={
@@ -2692,7 +2695,7 @@ function MarkdownReaderModal({
                 aria-selected={mode === 'rendered'}
                 onClick={() => setMode('rendered')}
               >
-                {lang === 'zh' ? '📖 渲染视图 (含表格与目录)' : '📖 Rendered GFM'}
+                {lang === 'zh' ? '预览' : 'Preview'}
               </button>
               <button
                 type="button"
@@ -2701,7 +2704,7 @@ function MarkdownReaderModal({
                 aria-selected={mode === 'raw'}
                 onClick={() => setMode('raw')}
               >
-                {lang === 'zh' ? '📝 原始 Markdown' : '📝 Raw Markdown'}
+                {lang === 'zh' ? '源码' : 'Source'}
               </button>
             </div>
             {doc && (
@@ -2710,7 +2713,7 @@ function MarkdownReaderModal({
                   {copied ? (lang === 'zh' ? '✓ 已复制全文' : '✓ Copied') : (lang === 'zh' ? '复制全文' : 'Copy')}
                 </Button>
                 <Button size="sm" variant="outline" onClick={downloadMarkdown}>
-                  {lang === 'zh' ? '下载 .md' : 'Download .md'}
+                  {lang === 'zh' ? '下载' : 'Download'}
                 </Button>
               </>
             )}
@@ -2740,7 +2743,7 @@ function MarkdownReaderModal({
               </optgroup>
             )}
             {docsList.length > 0 && (
-              <optgroup label={lang === 'zh' ? '📚 项目与架构文档 (docs)' : '📚 Project & Architecture Docs'}>
+              <optgroup label={lang === 'zh' ? '项目与架构文档 (docs)' : 'Project & Architecture Docs'}>
                 {docsList.map(item => (
                   <option key={item.path} value={item.path}>
                     {item.title} ({item.path})
@@ -2752,7 +2755,7 @@ function MarkdownReaderModal({
           <Input
             value={customPath}
             onChange={e => setCustomPath(e.target.value)}
-            placeholder={lang === 'zh' ? '输入或粘贴任意 .md 路径（支持本机或跨节点路径如 C:/AI/.../*.md）…' : 'Enter any .md path…'}
+            placeholder={lang === 'zh' ? '输入 Markdown、HTML 或文本文件路径…' : 'Enter a document path…'}
             onKeyDown={e => {
               if (e.key === 'Enter' && customPath.trim()) {
                 e.preventDefault()
@@ -2771,13 +2774,13 @@ function MarkdownReaderModal({
         </div>
 
         {error && <p className="dt-error" role="status">{error}</p>}
-        {loading && <p className="dt-hint">{lang === 'zh' ? '正在加载文档内容（支持跨机穿透读取）…' : 'Loading document…'}</p>}
+        {loading && <p className="dt-hint">{lang === 'zh' ? '正在加载文档…' : 'Loading document…'}</p>}
 
         {doc && (
-          <div className="dt-workbench-chat-grid">
-            <aside className="dt-topic-sidebar" aria-label={lang === 'zh' ? '章节目录大纲' : 'Table of contents'}>
+          <div className="dt-workbench-chat-grid" style={headings.length ? undefined : { gridTemplateColumns: "minmax(0, 1fr)" }}>
+            {headings.length > 0 && <aside className="dt-topic-sidebar" aria-label={lang === 'zh' ? '章节目录大纲' : 'Table of contents'}>
               <div className="dt-topic-sidebar-head">
-                <span>{lang === 'zh' ? '📑 章节目录 (TOC)' : '📑 Outline (TOC)'}</span>
+                <span>{lang === 'zh' ? '目录' : 'Contents'}</span>
                 <span className="dt-mono">{headings.length}</span>
               </div>
               <div className="dt-topic-list" style={{ maxHeight: '62vh' }}>
@@ -2800,10 +2803,10 @@ function MarkdownReaderModal({
                   ))
                 )}
               </div>
-            </aside>
+            </aside>}
 
             <div className="dt-chat-stage">
-              {mode === 'raw' || (doc.path && !/\.(?:md|markdown)$/i.test(doc.path)) ? (
+              {mode === "rendered" && /\.html?$/i.test(doc.path) ? <HtmlPreview source={doc.content} /> : mode === 'raw' || (doc.path && !/\.(?:md|markdown)$/i.test(doc.path)) ? (
                 <pre className="dt-raw-events" style={{ maxHeight: '66vh', fontSize: 13, lineHeight: '21px' }}>
                   {doc.content}
                 </pre>
@@ -2824,6 +2827,7 @@ export function StandaloneRoot() {
   // Every text input on the page auto-saves its draft (refresh-safe); explicit useTextDraft
   // fields and [data-draft-managed] composers manage their own keys.
   useGlobalInputDrafts()
+  useAppNavigation()
   const [lang, setLang] = useState<'zh' | 'en'>('zh')
   const [activeSession, setActiveSession] = useState<string>()
   const [inspectedSession, setInspectedSession] = useState<string>()
@@ -2883,7 +2887,7 @@ export function StandaloneRoot() {
     catch (err) { setDiagnosticError(String(err)); setDiagnosticBusy(false) }
   }
   const [mdReaderOpen, setMdReaderOpen] = useState(false)
-  const [viewMode, setViewMode] = useState<MainViewSlotId>(() => {
+  const [viewMode, selectView] = useState<MainViewSlotId>(() => {
     if (typeof window !== 'undefined') {
       if (/^#(?:federation|spaces|agents)(?:[/?]|$)/i.test(window.location.hash)) return 'federation'
       try {
@@ -2893,6 +2897,19 @@ export function StandaloneRoot() {
     }
     return 'assistant'
   })
+  const previousViews = useRef<MainViewSlotId[]>([])
+  const currentView = useRef(viewMode)
+  const setViewMode = useCallback((next: MainViewSlotId) => {
+    const before = currentView.current
+    if (before === next) return
+    previousViews.current = [...previousViews.current.slice(-19), before]
+    currentView.current = next
+    selectView(next)
+  }, [])
+  useBackAction(previousViews.current.length > 0, 5, () => {
+    currentView.current = previousViews.current.pop() ?? viewMode
+    selectView(currentView.current)
+  })
   useEffect(() => {
     try { window.localStorage.setItem('rharness:standalone:view-mode-v1', viewMode) } catch {}
     if (viewMode !== 'federation' && /^#(?:federation|spaces|agents)(?:[/?]|$)/i.test(window.location.hash)) {
@@ -2900,6 +2917,7 @@ export function StandaloneRoot() {
     }
   }, [viewMode])
   const { layout, chooseLayout, mobile, moreOpen, setMoreOpen } = useWorkspaceLayout()
+  useBackAction(moreOpen, 50, () => setMoreOpen(false))
   const [hasSnapshot, setHasSnapshot] = useState(false)
   const [snapshotError, setSnapshotError] = useState('')
   const [snapshotRetry, setSnapshotRetry] = useState(0)
