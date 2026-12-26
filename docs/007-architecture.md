@@ -345,7 +345,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-search.ts` | Streaming local search over plain and compressed native session records with a bounded text cache |
-| `src/app/federation-codex.ts` | Codex App Server adapter. A conflicting native writer blocks delivery before turn creation. Only a user action can fork the thread. |
+| `src/app/federation-codex.ts` | Codex App Server adapter. It uses the native queue for threads held by another client and supports explicit user-requested forks. |
+| `src/app/federation-codex-queue.ts` | Native Codex submission receipts, pending message previews, ownership checks and withdrawal |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
 | `src/app/federation-cursor.ts` | Native Cursor Desktop transcript discovery (`state.vscdb` titles/timestamps) and Cursor Agent CLI (`--resume --output-format stream-json`) streaming adapter |
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
@@ -437,6 +438,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel-images.ts` | Validates panel image uploads, stores immutable local image references and restores images for conversation history |
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
+| `src/server/markdown-assets.ts` | Local byte ranges and cross-node media streaming with backpressure, seek cancellation and stall detection |
 | `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
 | `src/server/federation-mcp.ts` | Streamable HTTP JSON-RPC 2.0 MCP server for collaboration, opt-in member history via `rh_read_session`, preview verification and backlog management |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
@@ -546,10 +548,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/persona-ambient.spec.tsx` | Persona presets & prompt, sticker gallery file CRUD and marker/cooldown policy, persona learning extraction/dedupe, lunar/solar-term/weather/news ambient helpers, Assistant-only persona tools, and the 🎭 Persona/Sticker/Learning/Home-City workbench UI |
 | `tests/panel-draft.spec.ts` | Text and preference storage recovery, topic/path isolation, corrupt/unavailable storage and ordered image transactions; generic field drafts and the global input-draft safety net (save-on-type, refill-after-remount, programmatic-clear sync) |
 | `tests/standalone.spec.ts` | The standalone server, multi-provider catalog, Local Panel Source and Session Console |
+| `tests/markdown-assets.spec.ts` | Media route preference, range forwarding, stream cancellation and interrupted transfers |
 | `tests/federation-audit.spec.ts` | Review correlation, restarts, invalidated results and rework budget |
 | `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |
 | `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
 | `tests/federation-platform.spec.ts` | Cordis `dsh-federation` plugin, multi-runtime adapters (Codex/AGY/Claude/ChatGPT), 13-tool MCP Server and signed cross-device peer RPC |
+| `tests/federation-codex-queue.spec.ts` | Desktop-owned and local Codex queue delivery, setting changes, durable receipts and withdrawal |
 | `tests/conversations.spec.ts` | External conversation discovery, scope enforcement, pagination, formats and historical records |
 | `tests/native-gateway.spec.ts` | Rust gateway continuity, signed-build compatibility, rejected plugin profiles and cold recovery |
 | `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |

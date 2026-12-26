@@ -102,10 +102,23 @@ export interface CodexApproval {
   details: string
 }
 
+export interface CodexQueuedMessage {
+  id: string
+  preview: string
+  canWithdraw: boolean
+}
+
+/** Native acceptance is distinct from a turn having started. */
+export interface NativeSendReceipt {
+  codexQueued: { id: string; clientUserMessageId: string }
+}
+
 export interface NativeView extends NativeSession {
   liveProgress?: string
   goalEditSupported?: boolean
   approvalRequests?: CodexApproval[]
+  codexQueue?: CodexQueuedMessage[]
+  codexExternal?: boolean
   permissions?: NativePermissions
   nextPermissions?: NativePermissions
   permissionsUnreported?: boolean
@@ -401,7 +414,7 @@ export interface SessionConnector {
   models(): Promise<{ models: NativeModel[]; permissionPresets?: PermissionPreset[] }>
   view(id: string): Promise<NativeView>
   create(options: NativeCreation): Promise<{ id: string }>
-  send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void>
+  send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue', permissions?: NativePermissions, allowNativeSettings?: boolean): Promise<void | NativeSendReceipt>
   cancel(id: string): Promise<void>
   watch(executors: string[]): Promise<void>
   close?(): Promise<void> | void
@@ -413,6 +426,7 @@ export interface NativeRuntimeAdapter extends SessionConnector {
   permissionKey?(id: string): string
   setPermissions?(id: string, permissions: NativePermissions): Promise<NativePermissions>
   answerApproval?(id: string, key: string, accept: boolean): Promise<void>
+  withdrawQueued?(id: string, queuedSubmissionId: string): Promise<void>
   readonly runtime: RuntimeId
   readonly label: string
   readonly capabilities: RuntimeCapabilities

@@ -43,7 +43,7 @@ export class LocalRuntimeRegistry {
   ) {
     this.permissions = new SessionPermissions(stateDir)
     this.dsh = (overrides.dsh as DshConnector | undefined) ?? new DshConnector()
-    this.codex = (overrides.codex as CodexConnector | undefined) ?? new CodexConnector()
+    this.codex = (overrides.codex as CodexConnector | undefined) ?? new CodexConnector(undefined, stateDir)
     this.antigravity = (overrides.antigravity as AntigravityConnector | undefined) ?? new AntigravityConnector(undefined, undefined, stateDir)
     this.cursor = (overrides.cursor as CursorConnector | undefined) ?? new CursorConnector(undefined, undefined, undefined, undefined, undefined, stateDir)
     this.claude = (overrides.claude as ClaudeConnector | undefined) ?? new ClaudeConnector(undefined, undefined, stateDir)
@@ -262,11 +262,21 @@ export class LocalRuntimeRegistry {
     return { id: encodeSessionRef(dev.deviceId, runtime, created.id) }
   }
 
-  async send(runtime: RuntimeId, nativeId: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') {
+  async send(runtime: RuntimeId, nativeId: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', allowNativeSettings?: boolean) {
     const adapter = this.adapter(runtime)
     const value = this.permissions.get(runtime, adapter.permissionKey?.(nativeId) ?? nativeId)
-    if (value) await adapter.send(nativeId, text, requestId, mode, value)
-    else await adapter.send(nativeId, text, requestId, mode)
+    if (allowNativeSettings) {
+      if (runtime !== 'codex') throw new Error('仅支持 Codex 原生队列设置')
+      return adapter.send(nativeId, text, requestId, mode, value, true)
+    }
+    return value ? adapter.send(nativeId, text, requestId, mode, value) : adapter.send(nativeId, text, requestId, mode)
+  }
+
+  async withdrawQueued(id: string, queuedSubmissionId: string) {
+    const adapter = this.adapter('codex')
+    if (!adapter.withdrawQueued) throw new Error('当前 Codex 不支持撤回消息')
+    await adapter.withdrawQueued(id, queuedSubmissionId)
+    return {ok: true}
   }
 
   async answerApproval(id: string, key: string, accept: boolean) {

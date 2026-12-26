@@ -7,7 +7,7 @@ import { GlobalContextMenu } from '../src/client/context-menu.tsx'
 import { FederationView } from '../src/client/federation.tsx'
 import { buildSessionGroups } from '../src/client/federation-groups.tsx'
 import { MarkdownText } from '../src/client/markdown-view.tsx'
-import { formatVideoTime, readVideoPrefs, VIDEO_PREFS_STORAGE_KEY } from '../src/client/video-player.tsx'
+import { VideoThumbnail, formatVideoTime, readVideoPrefs, VIDEO_PREFS_STORAGE_KEY } from '../src/client/video-player.tsx'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 
@@ -77,6 +77,72 @@ it('filters projects and searches message content only on submission, with a sni
   await fill('.rf-session-search input', '')
   expect(host.querySelector('.rf-hit-snippet')).toBeNull()
   expect(host.querySelectorAll('.rf-list .rf-session')).toHaveLength(2)
+})
+
+it('sends into a busy desktop queue, refreshes the receipt and only offers withdrawal on web entries', async () => {
+  const item = {id:'web',preview:'next question',canWithdraw:true}
+  let pending = false
+  transport.mockImplementation(async (url, req) => {
+    if (url === server+'index') return Response.json(index)
+    if (url.startsWith(server+'view?')) return Response.json({...view(),runtime:'codex',running:true,codexExternal:true,
+      capabilities:{steer:false,cancel:false}, codexQueue:[
+        {id:'a',preview:'from desktop',canWithdraw:false}, ...(pending ? [item] : []),
+      ]})
+    if (url === server+'send') {
+      pending = true
+      return Response.json({ok:true,codexQueued:{id:item.id,clientUserMessageId:JSON.parse(String(req.body)).requestId}})
+    }
+    if (url === server+'codex-withdraw') pending = false
+    return Response.json({ok:true})
+  })
+  await mount()
+  await selectSession(first.title)
+  expect(host.querySelector('.rf-owner-mode')?.textContent).toContain('本轮结束后')
+  expect(button('即时引导')).toBeFalsy()
+  expect(button('停止')).toBeFalsy()
+  await fill('.rf-compose textarea',item.preview)
+  await click('发送')
+  expect(reply().value).toBe('')
+  expect(bodies('send')).toMatchObject([{id:first.id,text:item.preview,mode:'queue'}])
+  expect(host.querySelector('.rf-native-queue')?.textContent).toContain('next question')
+  expect(host.querySelectorAll('.rf-native-queue button')).toHaveLength(1)
+  await click('撤回')
+  expect(bodies('codex-withdraw')).toEqual([{id:first.id,queuedSubmissionId:item.id}])
+  expect(host.querySelector('.rf-native-queue')?.textContent).not.toContain('next question')
+  expect(host.querySelector('.rf-native-queue')?.textContent).toContain('from desktop')
+  await tick(6000)
+  expect(bodies('send')).toHaveLength(1)
+  expect(bodies('codex-fork')).toHaveLength(0)
+})
+
+it('retains the same request after an uncertain reply and binds native-settings confirmation to the draft', async () => {
+  let attempts = 0
+  transport.mockImplementation(async (url,req) => {
+    if (url === server+'index') return Response.json(index)
+    if (url.startsWith(server+'view?')) return Response.json({...view(),runtime:'codex',codexQueue:[]})
+    if (url === server+'send') {
+      if (++attempts === 1) throw new Error('network timeout')
+      if (!JSON.parse(String(req.body)).allowNativeSettings) {
+        return Response.json({error:'Codex 原生队列会沿用原对话的模型和权限，消息未发送。'},{status:400})
+      }
+    }
+    return Response.json({ok:true})
+  })
+  await mount()
+  await selectSession(first.title)
+  await fill('.rf-compose textarea','question')
+  await click('发送')
+  expect(reply().value).toBe('question')
+  await click('发送')
+  expect(bodies('send')[0]).toEqual(bodies('send')[1])
+  expect(button('按原对话设置发送')).toBeTruthy()
+  await fill('.rf-compose textarea','new question')
+  expect(button('按原对话设置发送')).toBeFalsy()
+  await click('发送')
+  expect(bodies('send')[2].requestId).not.toBe(bodies('send')[1].requestId)
+  await click('按原对话设置发送')
+  expect(bodies('send')[3]).toEqual({...bodies('send')[2],allowNativeSettings:true})
+  expect(reply().value).toBe('')
 })
 
 it('automatically retries an idle native writer refusal with the same request ID, stopping on edit', async () => {
@@ -868,6 +934,47 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   await act(async () => { targetBtn.click() })
   expect(host.querySelector('[role="listbox"][aria-label="target"]')).toBeNull()
   expect([...host.querySelectorAll<HTMLButtonElement>('.rf-track-card button')].some(b => b.textContent?.includes('合入并发布'))).toBe(true)
+})
+
+it('defers offscreen video metadata and commits just one seek per drag, including pointer cancellation', async () => {
+  const reveal = new Map<Element, () => void>()
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private cb: (entries: {isIntersecting:boolean}[]) => void) {}
+    observe(el: Element) { reveal.set(el, () => this.cb([{isIntersecting:true}])) }
+    disconnect() {}
+  })
+  await act(async () => { root.render(<>
+    <MarkdownText text="![clip](C:/videos/sample.mp4)" />
+    <VideoThumbnail src="/movie.mp4" />
+  </>) })
+  const video = host.querySelector<HTMLVideoElement>('.dt-vp-video')!
+  const thumbnail = host.querySelector<HTMLVideoElement>('video:not(.dt-vp-video)')!
+  expect(video.preload).toBe('none')
+  expect(thumbnail.hasAttribute('src')).toBe(false)
+  await act(async () => { reveal.get(video)!() })
+  expect(video.preload).toBe('metadata')
+  expect(thumbnail.hasAttribute('src')).toBe(false)
+  await act(async () => { reveal.get(thumbnail)!() })
+  expect(thumbnail.getAttribute('src')).toBe('/movie.mp4')
+  const seek = vi.fn()
+  Object.defineProperties(video, {duration:{value:100},currentTime:{get:() => 0,set:seek}})
+  await act(async () => { video.dispatchEvent(new Event('loadedmetadata')) })
+  const bar = host.querySelector<HTMLElement>('.dt-vp-scrub')!
+  bar.getBoundingClientRect = () => ({left:0,width:100} as DOMRect)
+  const pointer = (type:string,x:number) => act(async () => {
+    const event = new MouseEvent(type, {clientX:x,bubbles:true})
+    Object.defineProperty(event, 'pointerId', {value:1})
+    bar.dispatchEvent(event)
+  })
+  await pointer('pointerdown',10)
+  for (const x of [15,30,45,60]) await pointer('pointermove',x)
+  expect(seek).not.toHaveBeenCalled()
+  expect(bar.getAttribute('aria-valuenow')).toBe('60')
+  await pointer('pointerup',75)
+  expect(seek).toHaveBeenCalledExactlyOnceWith(75)
+  await pointer('pointerdown',12)
+  await pointer('pointercancel',0)
+  expect(seek).toHaveBeenCalledTimes(1)
 })
 
 it('renders themed custom video player with global persisted volume, speed, loop, and direct download instead of native controls', async () => {

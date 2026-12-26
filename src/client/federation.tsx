@@ -8,6 +8,7 @@ import type {
   NativeGoalInfo,
   NativeIndex,
   NativeModel,
+  NativeSendReceipt,
   NativeSession,
   PermissionPreset,
   NativeView,
@@ -4403,6 +4404,23 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const isWriterConflict = (msg: string) => msg.includes('Codex 原对话正由其他客户端占用') || msg.includes('Codex 暂未释放原对话的写入权')
   const writerBlocked = activeRuntime === 'codex' && isWriterConflict(failure)
   const draftKey = JSON.stringify([id, draft, chatRefs, chatAttachments, mode])
+  const nativeAttempt = useRef<{ key: string; requestId: string } | null>(null)
+  const [nativeSettingsKey, setNativeSettingsKey] = useState('')
+  const [accepted, setAccepted] = useState<{session: string; id: string; requestId: string; preview: string}>()
+  const queued = view?.codexQueue ?? []
+  // Bridge the short gap between a confirmed API receipt and the next native snapshot.
+  const awaitingSnapshot = accepted?.session === id && (viewStale || !view?.codexQueue) &&
+    !queued.some(item => item.id === accepted.id) && !view?.messages.some(m => m.requestId === accepted.requestId)
+  const displayedQueue = awaitingSnapshot ? [...queued, {id: accepted.id, preview: accepted.preview, canWithdraw: false}] : queued
+  useEffect(() => {
+    if (!accepted) return
+    if (accepted.session !== id || (view && !viewStale && view.codexQueue)) {
+      setAccepted(undefined)
+      return
+    }
+    const timer = setTimeout(() => setAccepted(undefined), 12000)
+    return () => clearTimeout(timer)
+  }, [accepted, id, viewStale, view?.codexQueue])
   const waiting = writerWait && writerWait.key === draftKey && section === 'chats'
   useEffect(() => {
     if (!writerWait) return
@@ -4443,24 +4461,33 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     finally { setBusy(false) }
   }
 
-  async function send(retryId?: string) {
+  async function send(retryId?: string, allowNativeSettings = false) {
     if (disabled || (waiting && !retryId) || (!draft.trim() && !chatAttachments.length)) return
     if (retryId && (!waiting || writerWait.requestId !== retryId || writerWait.until <= Date.now())) {
       setWriterWait(null)
       return
     }
     const sendMode: Mode = active?.capabilities?.steer === false ? 'queue' : mode
+    const requestId = retryId ?? (activeRuntime === 'codex' && nativeAttempt.current?.key === draftKey
+      ? nativeAttempt.current.requestId : messageId())
+    if (activeRuntime === 'codex') nativeAttempt.current = {key: draftKey, requestId}
     const payload = {
       id,
       text: draft.trim(),
       mode: sendMode,
-      requestId: retryId ?? messageId(),
+      requestId,
+      ...(allowNativeSettings ? {allowNativeSettings: true} : {}),
       ...(chatRefs.length ? { references: chatRefs } : {}),
       ...(chatAttachments.length ? { attachments: chatAttachments.map(({ path, name, kind, deviceId, deviceName }) => ({ path, name, kind, ...(deviceId ? { deviceId } : {}), ...(deviceName ? { deviceName } : {}) })) } : {}),
     }
     setBusy(true)
     try {
-      await standaloneFetch(api + 'send', 'POST', payload, AbortSignal.timeout(45000))
+      const result = await standaloneFetch<{ok: boolean} & Partial<NativeSendReceipt>>(api + 'send', 'POST', payload, AbortSignal.timeout(45000))
+      if (result?.codexQueued) {
+        setAccepted({session:id, id:result.codexQueued.id, requestId, preview:draft.trim().slice(0, 160)})
+      }
+      nativeAttempt.current = null
+      setNativeSettingsKey('')
       setWriterWait(null)
       setFailure('')
       reload()
@@ -4471,6 +4498,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     } catch (err) {
       const message = errorText(err)
       setFailure(message)
+      setNativeSettingsKey(activeRuntime === 'codex' && message.includes('Codex 原生队列会沿用原对话') ? draftKey : '')
       if (!isWriterConflict(message)) setWriterWait(null)
       else if (retryId) setWriterWait(prev => prev && {...prev})
       else if (sendMode === 'queue' || (!active?.running && message.includes('Codex 暂未释放原对话的写入权'))) {
@@ -4632,6 +4660,10 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       {waiting ? (zh
         ? `Codex 仍保留原对话的写入权，消息尚未发送。空闲后可能需要约一分钟。保留本页将自动重试，最长 ${writerWait.idleOnly ? '90 秒' : '15 分钟'}。切换对话或修改草稿会停止等待。`
         : `Waiting for the Codex writer to be released. An idle thread may take a minute. Retrying for up to ${writerWait.idleOnly ? '90 seconds' : '15 minutes'}. Editing or switching chats stops retries.`) : failure}
+      {nativeSettingsKey === draftKey && failure.includes('Codex 原生队列会沿用原对话') && !waiting &&
+        <Button size="sm" disabled={disabled} onClick={() => void send(undefined, true)}>
+          {zh ? '按原对话设置发送' : 'Send with native settings'}
+        </Button>}
       {writerBlocked && !waiting && <>
         <Button size="sm" disabled={disabled} onClick={() => setWriterWait({requestId:messageId(), key:draftKey, until:Date.now()+15*60_000})}>
           {zh ? '等待原对话可写后发送' : 'Wait and send'}
@@ -4672,7 +4704,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 <small title={active?.cwd}>{[active?.deviceName, active?.model, active?.cwd].filter(Boolean).join(' · ')}</small>
               </div>
               {view && (viewStale || error || view.running || view.pending.length > 0 || (view.lastEnd && view.lastEnd !== 'completed')) && (
-                <Tag tone={view.running ? 'info' : 'neutral'}>{viewStale || error ? (zh ? '历史快照' : 'Snapshot') : view.running ? (zh ? '运行中' : 'Running') : view.pending.length ? (zh ? '有待办' : 'Pending') : (zh ? '未完成' : 'Incomplete')}</Tag>
+                <Tag tone={view.running ? 'info' : 'neutral'}>{viewStale || error ? (zh ? '历史快照' : 'Snapshot') : view.running ? (zh ? '运行中' : 'Running') : view.codexQueue?.length ? (zh ? '待发送' : 'Queued') : view.pending.length ? (zh ? '有待办' : 'Pending') : (zh ? '未完成' : 'Incomplete')}</Tag>
               )}
               <div className="rf-header-tools">
                 <Button
@@ -4796,6 +4828,20 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
               />
             ) : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
             <form ref={chatMention.wrapRef} className="rf-compose" onSubmit={e => { e.preventDefault(); void send() }}>
+              {!!displayedQueue.length && <div className="rf-native-queue" role="status" aria-live="polite">
+                <div className="rf-native-queue-title"><Icon name="clock" size={14} />
+                  <strong>{zh ? 'Codex 原生队列' : 'Codex queue'} · {displayedQueue.length}</strong>
+                  <span>{view?.running ? (zh ? '本轮结束后接续' : 'After this turn')
+                    : (zh ? '等待原客户端接收' : 'Awaiting native client')}</span>
+                </div>
+                <ol>{displayedQueue.map(item => <li key={item.id}>
+                  <span title={item.preview}>{item.preview || (zh ? '非文本消息' : 'Non-text message')}</span>
+                  {item.canWithdraw && <Button size="sm" type="button" variant="ghost" disabled={sessionControlBusy || disabled}
+                    onClick={() => void runSessionControl('codex-withdraw', {id, queuedSubmissionId:item.id})}>
+                    {zh ? '撤回' : 'Withdraw'}
+                  </Button>}
+                </li>)}</ol>
+              </div>}
               {chatMention.open && (
                 <MentionPopover
                   sessions={chatMention.candidates}
@@ -4949,9 +4995,13 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 </div>
               )}
               <div className="rf-row">
-                <SegmentedControl<Mode> label={zh ? '发送方式' : 'Delivery'} value={active?.capabilities?.steer === false ? 'queue' : mode} onChange={setMode} options={[
-                  { value: 'steer', label: zh ? '即时引导' : 'Steer' }, { value: 'queue', label: zh ? '排队' : 'Queue' },
-                ]} />
+                {view?.codexExternal
+                  ? <span className="rf-owner-mode"><Icon name="clock" size={14} />
+                    {view.running ? (zh ? '原客户端 · 本轮结束后发送' : 'Native client · After this turn')
+                      : (zh ? '原客户端 · 排队' : 'Native client · Queue')}</span>
+                  : <SegmentedControl<Mode> label={zh ? '发送方式' : 'Delivery'} value={active?.capabilities?.steer === false ? 'queue' : mode} onChange={setMode} options={[
+                      { value: 'steer', label: zh ? '即时引导' : 'Steer' }, { value: 'queue', label: zh ? '排队' : 'Queue' },
+                    ]} />}
                 <Button
                   type="button"
                   size="sm"
@@ -4978,7 +5028,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   {chatUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
                 </Button>
                 {composerKeys.control}
-                {!!view?.pending.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
+                {!!view?.pending.length && !view.codexQueue?.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
                   {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id })}>{zh ? '停止' : 'Stop'}</Button>}
                   <Button type="submit" size="sm" variant="primary" disabled={disabled || !!waiting || chatUploading || (!draft.trim() && !chatAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
