@@ -8,7 +8,7 @@ import {
   type GroupClaim,
   type PeerOperation,
 } from './device-group.ts'
-import type { NativeCreation, RuntimeId } from './federation-types.ts'
+import type { NativeCreation, NativeSendReceipt, RuntimeId } from './federation-types.ts'
 import { permissionFields, permissionsSchema, type NativePermissions } from './federation-permissions.ts'
 import type { SpacesSyncSnapshot } from './federation-spaces.ts'
 
@@ -50,6 +50,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     text: z.string().trim().min(1).max(100000),
     requestId: z.string().min(1).max(128),
     mode: z.enum(['steer', 'queue']).default('queue'),
+    allowNativeSettings: z.literal(true).optional(),
   }),
   z.object({ kind: z.literal('cancel'), runtime: runtimeSchema, id: nativeIdSchema }),
   z.object({ kind: z.literal('delete_empty'), runtime: runtimeSchema, id: nativeIdSchema }),
@@ -65,6 +66,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('set_team_mode'), runtime: runtimeSchema, id: nativeIdSchema, enabled: z.boolean() }),
   z.object({ kind: z.literal('set_permissions'), runtime: runtimeSchema, id: nativeIdSchema, permissions: permissionsSchema }).strict(),
   z.object({ kind: z.literal('codex_approval'), id: nativeIdSchema, key: z.string().uuid(), accept: z.boolean() }).strict(),
+  z.object({ kind: z.literal('codex_withdraw'), id: nativeIdSchema, queuedSubmissionId: z.uuid() }).strict(),
   z.object({ kind: z.literal('set_goal'), runtime: runtimeSchema, id: nativeIdSchema, edit: goalEditSchema }).strict(),
   z.object({ kind: z.literal('goal_action'), runtime: runtimeSchema, id: nativeIdSchema, action: z.enum(['pause', 'resume', 'complete', 'clear']) }),
   z.object({
@@ -116,6 +118,7 @@ const isWrite = (cmd: FederationPeerCommand) =>
   cmd.kind === 'set_model' ||
   cmd.kind === 'set_permissions' ||
   cmd.kind === 'codex_approval' ||
+  cmd.kind === 'codex_withdraw' ||
   cmd.kind === 'set_team_mode' ||
   cmd.kind === 'set_goal' ||
   cmd.kind === 'goal_action' ||
@@ -132,7 +135,8 @@ export interface FederationPeerExecutor {
   search?(ids: string[], query: string): Promise<unknown>
   view(runtime: RuntimeId, id: string): Promise<unknown>
   create(runtime: RuntimeId, options: NativeCreation): Promise<unknown>
-  send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue'): Promise<void>
+  send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue', allowNativeSettings?: boolean): Promise<void | NativeSendReceipt>
+  withdrawQueued?(id: string, queuedSubmissionId: string): Promise<unknown>
   cancel(runtime: RuntimeId, id: string): Promise<void>
   deleteEmpty?(runtime: RuntimeId, id: string): Promise<void>
   rename?(runtime: RuntimeId, id: string, title: string): Promise<void>
@@ -196,7 +200,15 @@ export class FederationPeerReceiver {
             break
           case 'view': result = { value: await executor.view(command.runtime, command.id) }; break
           case 'create': result = { value: await executor.create(command.runtime, command.options) }; break
-          case 'send': await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode); result = { value: { ok: true } }; break
+          case 'send': {
+            const receipt = await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode, command.allowNativeSettings)
+            result = {value: {ok:true, ...receipt}}
+            break
+          }
+          case 'codex_withdraw':
+            if (!executor.withdrawQueued) throw new Error('远程设备不支持撤回 Codex 消息')
+            result = {value: await executor.withdrawQueued(command.id, command.queuedSubmissionId)}
+            break
           case 'cancel': await executor.cancel(command.runtime, command.id); result = { value: { ok: true } }; break
           case 'delete_empty': await executor.deleteEmpty?.(command.runtime, command.id); result = { value: { ok: true } }; break
           case 'rename': await executor.rename?.(command.runtime, command.id, command.title); result = { value: { ok: true } }; break

@@ -7,10 +7,10 @@ import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import { Readable } from 'node:stream'
+import { markdownEndpoints, proxyMarkdownAsset, serveMarkdownAsset } from './markdown-assets.ts'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { Federation, federationPlugin } from './federation.ts'
@@ -1190,6 +1190,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       .finally(() => { stickerJob = undefined })
     return stickerJob
   }
+  const markdownRoutes = new Map<string, string>()
   const getRegisteredNodes = (): WorkerNodeRecord[] => {
     const local = defaultLocalNode(actualPort)
     if (!runtime) return [local]
@@ -7286,7 +7287,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           return
         }
 
-        if (req.method === 'GET' && (sub === 'markdown/read' || sub === 'markdown/asset')) {
+        if ((req.method === 'GET' && sub === 'markdown/read') ||
+            ((req.method === 'GET' || req.method === 'HEAD') && sub === 'markdown/asset')) {
           const isAsset = sub === 'markdown/asset'
           const rawPath = String(url.searchParams.get('path') ?? '').trim()
           const rawBase = String(url.searchParams.get('base') ?? '').trim()
@@ -7480,41 +7482,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                 const st = statSync(candidate)
                 if (!st.isFile()) continue
                 if (isAsset) {
-                  const mime = ASSET_MIME[ext]!
-                  const headers: Record<string, string | number> = {
-                    'content-type': mime,
-                    'accept-ranges': 'bytes',
-                    'cache-control': 'private, max-age=30',
-                    'x-content-type-options': 'nosniff',
-                  }
-                  if (ext === '.svg' || ext === '.html') {
-                    headers['content-security-policy'] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
-                  }
-                  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined
-                  const rangeMatch = rangeHeader ? /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim()) : null
-                  if (rangeMatch && st.size > 0) {
-                    let start = rangeMatch[1] ? Number(rangeMatch[1]) : 0
-                    let end = rangeMatch[2] ? Number(rangeMatch[2]) : st.size - 1
-                    if (!rangeMatch[1] && rangeMatch[2]) {
-                      const suffix = Number(rangeMatch[2])
-                      start = Math.max(0, st.size - suffix)
-                      end = st.size - 1
-                    }
-                    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size) {
-                      res.writeHead(416, { 'content-range': `bytes */${st.size}` })
-                      res.end()
-                      return true
-                    }
-                    end = Math.min(end, st.size - 1)
-                    headers['content-range'] = `bytes ${start}-${end}/${st.size}`
-                    headers['content-length'] = end - start + 1
-                    res.writeHead(206, headers)
-                    createReadStream(candidate, { start, end }).pipe(res)
-                  } else {
-                    headers['content-length'] = st.size
-                    res.writeHead(200, headers)
-                    createReadStream(candidate).pipe(res)
-                  }
+                  serveMarkdownAsset(req, res, candidate, st, ASSET_MIME[ext]!)
                   return true
                 }
                 if (st.size > 4 * 1024 * 1024) {
@@ -7561,40 +7529,28 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             const qs = new URLSearchParams({ path: cleanPath, localOnly: '1' })
             if (cleanBase) qs.set('base', cleanBase)
             for (const node of remoteNodes) {
-              for (const ep of buildNodeCandidateEndpoints(node)) {
+              const routeKey = node.deviceId || node.id
+              const endpoints = markdownEndpoints(buildNodeCandidateEndpoints(node), node.tailscaleIps, markdownRoutes.get(routeKey))
+              for (const ep of endpoints) {
+                if (res.destroyed) return
                 try {
                   const baseUrl = ep.replace(/\/+$/, '')
-                  const reqHeaders: Record<string, string> = { 'x-orchestrator-request': '1' }
-                  if (isAsset && typeof req.headers.range === 'string') reqHeaders.range = req.headers.range
-                  const remoteRes = await fetch(
-                    `${baseUrl}/orchestrator/standalone/${sub}?${qs.toString()}`,
-                    {
-                      headers: reqHeaders,
-                      signal: AbortSignal.timeout(isAsset ? 30_000 : 6_000),
-                    },
-                  )
-                  if (remoteRes.ok || remoteRes.status === 206) {
-                    if (isAsset) {
-                      const outHeaders: Record<string, string> = {
-                        'content-type': remoteRes.headers.get('content-type') ?? ASSET_MIME[ext]!,
-                        'accept-ranges': remoteRes.headers.get('accept-ranges') ?? 'bytes',
-                        'cache-control': 'private, max-age=30',
-                        'x-content-type-options': 'nosniff',
-                      }
-                      const cr = remoteRes.headers.get('content-range')
-                      const cl = remoteRes.headers.get('content-length')
-                      const csp = remoteRes.headers.get('content-security-policy')
-                      if (cr) outHeaders['content-range'] = cr
-                      if (cl) outHeaders['content-length'] = cl
-                      if (csp) outHeaders['content-security-policy'] = csp
-                      res.writeHead(remoteRes.status, outHeaders)
-                      if (remoteRes.body) {
-                        Readable.fromWeb(remoteRes.body as unknown as Parameters<typeof Readable.fromWeb>[0]).pipe(res)
-                      } else {
-                        res.end(Buffer.from(await remoteRes.arrayBuffer()))
-                      }
+                  const remoteUrl = `${baseUrl}/orchestrator/standalone/${sub}?${qs.toString()}`
+                  if (isAsset) {
+                    const outcome = await proxyMarkdownAsset(req, res, remoteUrl, ASSET_MIME[ext]!)
+                    if (outcome === 'served') {
+                      if (res.headersSent && !res.destroyed) markdownRoutes.set(routeKey, ep)
                       return
                     }
+                    if (outcome === 'missing') break
+                    continue
+                  }
+                  const remoteRes = await fetch(remoteUrl, {
+                    headers: { 'x-orchestrator-request': '1' },
+                    signal: AbortSignal.timeout(6000),
+                  })
+                  if (remoteRes.ok) {
+                    markdownRoutes.set(routeKey, ep)
                     const data = await remoteRes.json() as {
                       path: string
                       resolvedPath: string
@@ -7612,7 +7568,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
                     })
                     return
                   }
-                } catch {}
+                } catch {
+                  if (res.destroyed || res.headersSent) return
+                }
               }
             }
           }

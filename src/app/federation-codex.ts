@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { codexPermissionParams } from './federation-permissions.ts'
+import { CodexNativeQueue } from './federation-codex-queue.ts'
 import { appendProgress, codexUserContent, visibleActivity } from './federation-activity.ts'
 import { boundary, codexSettings, projectCodexGoal, RolloutSettings, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
 import type {
@@ -18,6 +19,7 @@ import type {
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
+  NativeSendReceipt,
   NativeSession,
   NativeView,
   RuntimeCapabilities,
@@ -351,7 +353,8 @@ export function projectCodexRolloutTail(
           const user = codexUserContent(extractRolloutText(item), item.content)
           if (!user.text && !user.images?.length) continue
           const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(user.text)?.[1]
-          itemMsgs.push({ seq: seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'user', ...user, at, turn, requestId: rhId })
+          itemMsgs.push({ seq: seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'user', ...user, at, turn,
+            requestId: rhId ?? (typeof item.client_id === 'string' ? item.client_id : undefined) })
           lastItemAssistant = undefined
           itemDelivered = undefined
           localLastEnd = undefined
@@ -440,15 +443,16 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }>()
   private loaded = new Set<string>()
   private watched = new Set<string>()
-  private sent = new Set<string>()
+  private sent = new Map<string, NativeSendReceipt | void>()
+  private readonly nativeQueue: CodexNativeQueue
   private live = new Map<string, CodexLive>()
   private activity = new RolloutStatus()
   private settings = new RolloutSettings()
   private sessionSettings = new Map<string, ReturnType<typeof codexSettings>>()
   private rolloutPaths = new Map<string, string>()
-  private writes = new Map<string, Promise<void>>()
+  private writes = new Map<string, Promise<unknown>>()
   private idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private sending = new Map<string, Promise<void>>()
+  private sending = new Map<string, Promise<void | NativeSendReceipt>>()
   private goals = new Map<string, NativeGoalInfo | null>()
   private search = new MessageSearch()
   private compressed = new Map<string, {stamp: string; settings: ReturnType<typeof codexSettings>}>()
@@ -457,7 +461,9 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private lastIndexCache?: { at: number; sessions: NativeSession[] }
   private closed = false
 
-  constructor(private readonly findBinary: () => string | undefined = findCodexBinary) {}
+  constructor(private readonly findBinary: () => string | undefined = findCodexBinary, stateDir?: string) {
+    this.nativeQueue = new CodexNativeQueue((method, params, timeout) => this.rpc(method, params, timeout), stateDir)
+  }
 
   async probe() {
     const bin = this.findBinary()
@@ -479,6 +485,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     this.ready = (async () => {
       const child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       this.proc = child
+      this.nativeQueue.resetConnection()
       const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity })
       rl.on('line', line => {
         if (!line.trim()) return
@@ -495,8 +502,8 @@ export class CodexConnector implements NativeRuntimeAdapter {
           this.pending.delete(msg.id)
           clearTimeout(entry.timer)
           if (msg.error) {
-            const errObj = msg.error as { message?: string }
-            entry.reject(new Error(errObj.message || 'Codex app-server error'))
+            const errObj = msg.error as { message?: string; code?: number }
+            entry.reject(Object.assign(new Error(errObj.message || 'Codex app-server error'), {code: errObj.code}))
           } else {
             entry.resolve(msg.result)
           }
@@ -821,15 +828,19 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   async view(id: string): Promise<NativeView> {
-    const [base, goalEditSupported] = await Promise.all([
+    const [base, goalEditSupported, queue] = await Promise.all([
       this.readView(id), this.nativeGoal(id).then(() => true, () => false),
+      this.nativeQueue.list(id).catch(() => undefined),
     ])
     const live = this.live.get(id)
     const goal = this.goals.get(id)
     const plan = live?.plan ?? base.goal
     const running = base.running || !!live?.running
+    const external = !this.loaded.has(id) && (running || !!queue?.length)
     return this.applyModelOverride(id, {
-      ...base, running, delivered: running ? undefined : base.delivered,
+      ...base, running, delivered: running || queue?.length ? undefined : base.delivered,
+      ...(queue ? {codexQueue: queue, pending: queue.map(item => item.id)} : {}),
+      ...(external ? {codexExternal: true, capabilities: {...CODEX_CAPABILITIES, steer: false, cancel: false}} : {}),
       lastEnd: running ? undefined : base.lastEnd ?? live?.lastEnd,
       live: running ? live?.live || base.live : '',
       liveProgress: running ? live?.progress || base.liveProgress : undefined,
@@ -899,23 +910,29 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { id: threadId }
   }
 
-  async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', permissions?: NativePermissions): Promise<void> {
+  async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue',
+    permissions?: NativePermissions, allowNativeSettings = false): Promise<void | NativeSendReceipt> {
     const dedup = `${id}:${requestId}`
-    if (this.sent.has(dedup)) return
+    if (this.sent.has(dedup)) return this.sent.get(dedup)
     const existing = this.sending.get(dedup)
     if (existing) return existing
-    const request = this.exclusive(id, () => this.sendOnce(id, text, requestId, mode, permissions))
+    const request = this.exclusive(id, () => this.sendOnce(id, text, requestId, mode, permissions, allowNativeSettings))
     this.sending.set(dedup, request)
     try {
-      await request
-      if (this.sent.size >= 2048) this.sent.delete(this.sent.values().next().value!)
-      this.sent.add(dedup)
+      const result = await request
+      if (this.sent.size >= 2048) this.sent.delete(this.sent.keys().next().value!)
+      this.sent.set(dedup, result)
+      return result
     } finally {
       this.sending.delete(dedup)
     }
   }
 
-  private exclusive(id: string, work: () => Promise<void>) {
+  async withdrawQueued(id: string, queuedSubmissionId: string) {
+    return this.exclusive(id, () => this.nativeQueue.withdraw(id, queuedSubmissionId))
+  }
+
+  private exclusive<T>(id: string, work: () => Promise<T>) {
     const previous = this.writes.get(id)
     const next = (previous ?? Promise.resolve()).then(work, work)
     this.writes.set(id, next)
@@ -947,34 +964,60 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   private async resumeForSend(id: string) {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const resumed = await this.rpc<{thread?: CodexThreadRow}>('thread/resume', {threadId: id, excludeTurns: true}, 15_000)
-        if (resumed?.thread?.id !== id) throw new Error('Codex 未确认恢复目标对话')
-        this.sessionSettings.set(id, codexSettings(resumed))
-        this.loaded.add(id)
-        return
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        if (!/already has an active writer/i.test(message)) {
-          throw Object.assign(new Error('Codex 恢复对话失败，消息未发送。' + message), {notSent: true})
-        }
-        // A new turn has not been submitted. Only retry the ownership handshake.
-        if (!attempt) {
-          await new Promise(resolve => setTimeout(resolve, 650))
-          continue
-        }
-        throw Object.assign(new Error('Codex 暂未释放原对话的写入权（active writer），消息未发送。对话空闲时也可能保留写入权，草稿已保留。'), {notSent: true})
-      }
+    try {
+      const resumed = await this.rpc<{thread?: CodexThreadRow}>('thread/resume', {threadId: id, excludeTurns: true}, 15_000)
+      if (resumed?.thread?.id !== id) throw new Error('Codex 未确认恢复目标对话')
+      this.sessionSettings.set(id, codexSettings(resumed))
+      this.loaded.add(id)
+      return true
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (/already has an active writer/i.test(message)) return false
+      throw Object.assign(new Error('Codex 恢复对话失败，消息未发送。' + message), {notSent: true})
     }
   }
 
-  private async sendOnce(id: string, text: string, requestId: string, mode: 'steer' | 'queue', permissions?: NativePermissions) {
-    if (!this.loaded.has(id)) await this.resumeForSend(id)
+  // A queued submission has input only. It cannot carry a model, sandbox or approval override.
+  private async checkQueueSettings(id: string, permissions?: NativePermissions) {
+    const ov = this.modelOverrides.get(id)
+    if (!ov && !permissions) return
+    const current = await this.readView(id)
+    const permissionChange = permissions?.runtime === 'codex' && Object.entries(permissions).some(([key, value]) =>
+      value !== undefined && (!current.permissions || Reflect.get(current.permissions, key) !== value))
+    if (permissionChange || (ov && (ov.model !== current.model || (ov.effort && ov.effort !== current.effort)))) {
+      throw Object.assign(new Error('Codex 原生队列会沿用原对话的模型和权限，无法应用网页设置的下轮参数。消息尚未发送。'), {notSent: true})
+    }
+  }
+
+  private async sendOnce(id: string, text: string, requestId: string, mode: 'steer' | 'queue',
+    permissions: NativePermissions | undefined, allowNativeSettings: boolean) {
+    const previous = await this.nativeQueue.previous(id, requestId, async client =>
+      (await this.readView(id)).messages.some(m => m.role === 'user' && m.requestId === client))
+    if (previous) return previous === true ? undefined : previous
     const payload =
       this.watched.has(id) && !text.startsWith('[RH:')
         ? text + DELIVERY_HINT
         : text
+    const externalWriter = !this.loaded.has(id) && !await this.resumeForSend(id)
+    if (externalWriter || (mode === 'queue' && this.live.get(id)?.running)) {
+      const queued = await this.nativeQueue.add(id, requestId, payload, async () => {
+        if (!allowNativeSettings) await this.checkQueueSettings(id, permissions)
+      })
+      if (queued) return queued
+      if (allowNativeSettings) throw Object.assign(new Error('原生队列暂不可用，未按网页设置代发。请核对设置后重新发送。'), {notSent: true})
+      // Only clients without the native queue reach the pre-send writer fallback.
+      if (externalWriter) {
+        await new Promise(resolve => setTimeout(resolve, 650))
+        if (!await this.resumeForSend(id)) {
+          throw Object.assign(new Error('Codex 暂未释放原对话的写入权（active writer），此版本不支持原生队列。消息未发送，草稿已保留。'), {notSent: true})
+        }
+      }
+    } else if (allowNativeSettings) {
+      // Ownership can change while the user reviews the confirmation. Never
+      // silently apply the web overrides to a native-settings-only request.
+      this.releaseWhenIdle(id)
+      throw Object.assign(new Error('原对话已切换到网页接管，请核对当前设置后重新发送。'), {notSent: true})
+    }
     const isRunning = this.live.get(id)?.running === true
     const input = [{ type: 'text', text: payload }]
     const clientId = /^[a-f\d-]{36}$/i.test(requestId) ? {clientUserMessageId: requestId} : {}
@@ -1031,6 +1074,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     this.closed = true
     this.clearIdleTimers()
     this.approvals.clear()
+    this.nativeQueue.close()
     if (this.proc && !this.proc.killed) {
       try { this.proc.kill() } catch {}
     }

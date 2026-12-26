@@ -9,7 +9,7 @@ import { SelectMenu } from './select-menu.tsx'
 import { SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, type Lang } from './standalone-api.ts'
 import { standaloneFetch } from './standalone-api.ts'
-import { CustomVideoPlayer } from './video-player.tsx'
+import { CustomVideoPlayer, VideoThumbnail } from './video-player.tsx'
 
 export interface ResourceAttachment {
   path: string
@@ -145,7 +145,7 @@ export function AttachmentChips({
               <img className="rf-attach-chip-thumb" src={thumbUrl} alt={att.name} loading="lazy" />
             ) : att.kind === 'video' && thumbUrl ? (
               <span className="rf-attach-chip-thumb rf-attach-chip-video" aria-hidden="true">
-                <video src={thumbUrl} preload="metadata" muted playsInline />
+                <VideoThumbnail src={thumbUrl} />
                 <span>▶</span>
               </span>
             ) : (
@@ -573,7 +573,7 @@ export function ResourcePickerModal({
                           <img src={mediaUrl} alt={file.name} loading="lazy" />
                         ) : file.kind === 'video' && mediaUrl ? (
                           <>
-                            <video src={mediaUrl} preload="metadata" muted playsInline />
+                            <VideoThumbnail src={mediaUrl} />
                             <span className="rf-res-video-badge" aria-hidden="true">▶</span>
                           </>
                         ) : (

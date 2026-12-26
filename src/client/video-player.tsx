@@ -97,6 +97,30 @@ function PlayerSvg({ path, size = 15 }: { path: string; size?: number }) {
   )
 }
 
+// A long chat or file grid can contain hundreds of videos. Let the browser
+// discover metadata near the viewport, and never reset a player on scroll.
+function useVideoVisibility() {
+  const ref = useRef<HTMLVideoElement>(null)
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
+  useEffect(() => {
+    if (visible || !ref.current) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect()
+        setVisible(true)
+      }
+    }, { rootMargin: '200px 0px' })
+    observer.observe(ref.current)
+    return () => observer.disconnect()
+  }, [visible])
+  return { ref, visible }
+}
+
+export function VideoThumbnail({ src }: { src: string }) {
+  const { ref, visible } = useVideoVisibility()
+  return <video ref={ref} src={visible ? src : undefined} preload="metadata" muted playsInline />
+}
+
 export function CustomVideoPlayer({
   src,
   title,
@@ -107,7 +131,8 @@ export function CustomVideoPlayer({
   filePath?: string
 }) {
   const rootRef = useRef<HTMLDivElement>(null)
-  const videoRef = useRef<HTMLVideoElement>(null)
+  const { ref: videoRef, visible } = useVideoVisibility()
+  const dragPointer = useRef<number | null>(null)
   const scrubRef = useRef<HTMLDivElement>(null)
   const speedWrapRef = useRef<HTMLDivElement>(null)
 
@@ -221,24 +246,26 @@ export function CustomVideoPlayer({
 
   const onScrubPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
+    if (dragPointer.current !== null) return
+    dragPointer.current = e.pointerId
     e.currentTarget.setPointerCapture?.(e.pointerId)
     setDragging(true)
-    const frac = fracFromClientX(e.clientX)
-    setHoverFrac(frac)
-    seekToFraction(frac)
+    setHoverFrac(fracFromClientX(e.clientX))
   }
 
   const onScrubPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    const frac = fracFromClientX(e.clientX)
-    setHoverFrac(frac)
-    if (dragging) seekToFraction(frac)
+    if (dragPointer.current === null || dragPointer.current === e.pointerId) setHoverFrac(fracFromClientX(e.clientX))
   }
 
   const onScrubPointerUp = (e: PointerEvent<HTMLDivElement>) => {
-    if (dragging) {
-      e.currentTarget.releasePointerCapture?.(e.pointerId)
-      setDragging(false)
-    }
+    if (dragPointer.current !== e.pointerId) return
+    dragPointer.current = null
+    // A currentTime assignment can initiate a remote Range request. Only commit
+    // the final position, never the intermediate pointer positions.
+    if (e.type === 'pointerup') seekToFraction(fracFromClientX(e.clientX))
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId)
+    setDragging(false)
+    setHoverFrac(null)
   }
 
   const toggleFullscreen = async () => {
@@ -307,7 +334,8 @@ export function CustomVideoPlayer({
     }
   }
 
-  const progressPct = duration > 0 ? clamp((currentTime / duration) * 100, 0, 100) : 0
+  const shownTime = dragging && hoverFrac !== null ? hoverFrac * duration : currentTime
+  const progressPct = duration > 0 ? clamp((shownTime / duration) * 100, 0, 100) : 0
   const bufferedPct = duration > 0 ? clamp((bufferedEnd / duration) * 100, 0, 100) : 0
   const effectiveVolume = prefs.muted ? 0 : prefs.volume
   const volumePct = Math.round(effectiveVolume * 100)
@@ -337,7 +365,7 @@ export function CustomVideoPlayer({
           className="dt-vp-video"
           src={src}
           playsInline
-          preload="metadata"
+          preload={playing ? 'auto' : visible ? 'metadata' : 'none'}
           loop={prefs.loop}
           onLoadedMetadata={e => {
             const v = e.currentTarget
@@ -365,9 +393,9 @@ export function CustomVideoPlayer({
             }
           }}
           onPlay={() => { setPlaying(true); setEnded(false); setErrorMsg(''); syncVideoElement(prefs) }}
-          onPause={() => setPlaying(false)}
-          onEnded={() => { setPlaying(false); setEnded(true) }}
-          onWaiting={() => setBuffering(true)}
+          onPause={() => { setPlaying(false); setBuffering(false) }}
+          onEnded={() => { setPlaying(false); setEnded(true); setBuffering(false) }}
+          onWaiting={e => setBuffering(!e.currentTarget.paused)}
           onCanPlay={() => setBuffering(false)}
           onPlaying={() => setBuffering(false)}
           onError={() => {
@@ -409,12 +437,13 @@ export function CustomVideoPlayer({
           aria-label="播放进度"
           aria-valuemin={0}
           aria-valuemax={Math.round(duration)}
-          aria-valuenow={Math.round(currentTime)}
+          aria-valuenow={Math.round(shownTime)}
           tabIndex={0}
           onPointerDown={onScrubPointerDown}
           onPointerMove={onScrubPointerMove}
           onPointerUp={onScrubPointerUp}
           onPointerCancel={onScrubPointerUp}
+          onLostPointerCapture={onScrubPointerUp}
           onPointerLeave={() => { if (!dragging) setHoverFrac(null) }}
         >
           <div className="dt-vp-track">
@@ -451,7 +480,7 @@ export function CustomVideoPlayer({
             </button>
 
             <span className="dt-vp-time">
-              {formatVideoTime(currentTime)} <small>/</small> {formatVideoTime(duration)}
+              {formatVideoTime(shownTime)} <small>/</small> {formatVideoTime(duration)}
             </span>
 
             <div className="dt-vp-volume" title={`全局默认音量 ${volumePct}%（修改后对所有视频生效）`}>

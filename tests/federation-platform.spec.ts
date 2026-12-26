@@ -206,17 +206,18 @@ it('reads Claude model and permission labels and limits DSH search to visible te
   expect(searchDshMessages(log, s => s.includes('public') ? s : undefined)).toBe('public')
 })
 
-it('serializes Codex writer handshakes and steers only after the first turn is accepted', async () => {
+it('serializes legacy Codex writer handshakes and steers only after the first turn is accepted', async () => {
   const codex = new CodexConnector()
   let conflict = true
   const rpc = vi.fn(async (method:string) => {
     if (method === 'thread/resume' && conflict) { conflict = false; throw new Error('already has an active writer') }
+    if (method === 'thread/queue/list') throw Object.assign(new Error('Method not found'), {code:-32601})
     if (method === 'turn/start') return {turn:{id:'now'}}
     return {thread:{id:'x'}}
   })
   Object.assign(codex, {rpc})
   await Promise.all([codex.send('x','one','first'),codex.send('x','two','second','steer')])
-  expect(rpc.mock.calls.map(([method]) => method)).toEqual(['thread/resume','thread/resume','turn/start','turn/steer'])
+  expect(rpc.mock.calls.map(([method]) => method)).toEqual(['thread/resume','thread/queue/list','thread/resume','turn/start','turn/steer'])
   codex.close()
 })
 
@@ -239,23 +240,24 @@ it('streams concatenated zstd frames, handles split UTF-8 records and invalidate
   codex.close()
 })
 
-it('does not submit to a locked Codex thread, retries resume after release and forks only on request', async () => {
+it('does not submit to a locked Codex thread without native queue support, retries resume after release and forks only on request', async () => {
   const codex = new CodexConnector()
   let locked = true
   const rpc = vi.fn(async (method:string, params: {threadId?:string}) => {
     if (method === 'thread/resume' && locked) throw new Error('thread x already has an active writer')
+    if (method === 'thread/queue/list') throw Object.assign(new Error('Method not found'), {code:-32601})
     if (method === 'thread/fork') return {thread:{id:'fork'}}
     if (method === 'turn/start') return {turn:{id:'running'}}
     return {thread:{id:params.threadId}}
   })
   Object.assign(codex, {rpc})
   await expect(codex.send('x','go','r1')).rejects.toThrow('active writer')
-  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/resume'])
+  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/queue/list','thread/resume'])
   locked = false
   await Promise.all([codex.send('x','go','r1'), codex.send('x','go','r1')])
   await codex.send('x','go','r1')
-  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/resume','thread/resume','turn/start'])
-  expect(rpc.mock.calls[1]?.[1]).toMatchObject({threadId:'x',excludeTurns:true})
+  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/queue/list','thread/resume','thread/resume','turn/start'])
+  expect(rpc.mock.calls[2]?.[1]).toMatchObject({threadId:'x',excludeTurns:true})
   await codex.send('x','guide','r2','steer')
   expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({expectedTurnId:'running'})
   await expect(codex.create({codexForkFrom:'x'})).resolves.toEqual({id:'fork'})
@@ -533,6 +535,8 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
   const receiver = new FederationPeerReceiver()
   const sentOnB: string[] = []
   const changePermissions = vi.fn(async (_runtime: string, _id: string, value: unknown) => value)
+  const withdrawQueued = vi.fn(async () => ({ok: true}))
+  const queueItem = '22222222-2222-4222-8222-222222222222'
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const c of req) chunks.push(c as Buffer)
@@ -543,7 +547,11 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
       search: async (ids, query) => ({hits: [{id:ids[0],snippet:query}],skipped:0}),
       view: async () => { throw new Error('unused') },
       create: async () => ({ id: 'created-remote' }),
-      send: async (_rt, id, text) => { sentOnB.push(`${id}:${text}`) },
+      send: async (runtime, id, text, requestId, _mode, allowNative) => {
+        sentOnB.push(`${id}:${text}`)
+        if (runtime === 'codex' && allowNative) return {codexQueued: {id: queueItem, clientUserMessageId: requestId}}
+      },
+      withdrawQueued,
       setPermissions: changePermissions,
       cancel: async () => {},
       watch: async () => {},
@@ -566,6 +574,14 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
 
     await callFederationPeer(root, claimB, [endpoint], { kind: 'send', runtime: 'dsh', id: 's1', text: 'hello peer', requestId: '11111111-1111-4111-8111-111111111111', mode: 'queue' })
     expect(sentOnB).toEqual(['s1:hello peer'])
+    const client = '11111111-1111-4111-8111-111111111112'
+    await expect(callFederationPeer(root, claimB, [endpoint], {
+      kind: 'send', runtime: 'codex', id: 's2', text: 'use native', requestId: client, mode: 'queue', allowNativeSettings: true,
+    })).resolves.toEqual({ok: true, codexQueued: {id: queueItem, clientUserMessageId: client}})
+    await expect(callFederationPeer(root, claimB, [endpoint], {
+      kind: 'codex_withdraw', id: 's2', queuedSubmissionId: queueItem,
+    })).resolves.toEqual({ok: true})
+    expect(withdrawQueued).toHaveBeenCalledWith('s2', queueItem)
     const permissions = { runtime: 'claude', permissionMode: 'plan' } as const
     await expect(callFederationPeer(root, claimB, [endpoint], { kind: 'set_permissions', runtime: 'claude', id: 's1', permissions })).resolves.toEqual(permissions)
     expect(changePermissions).toHaveBeenCalledWith('claude', 's1', permissions)

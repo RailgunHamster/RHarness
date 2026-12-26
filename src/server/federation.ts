@@ -42,6 +42,7 @@ import {
   type NativeIndex,
   type NativeModel,
   type PermissionPreset,
+  type NativeSendReceipt,
   type NativeSession,
   type NativeView,
   type RuntimeId,
@@ -93,6 +94,7 @@ const message = z.object({
   text: z.string().trim().max(100000),
   requestId: z.uuid(),
   mode: z.enum(['steer', 'queue']),
+  allowNativeSettings: z.literal(true).optional(),
   references: z.array(sessionRefSchema).max(5).optional(),
   attachments: z.array(attachmentSchema).max(12).optional(),
 }).strict()
@@ -369,7 +371,9 @@ export class Federation {
 
     const auditIo = {
       view: (ref: string) => this.viewSession(ref),
-      send: (ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') => this.sendSession(ref, text, requestId, mode),
+      send: async (ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') => {
+        await this.sendSession(ref, text, requestId, mode)
+      },
       halt: async (ref: string) => { await this.haltExecutor(ref) },
     }
     this.audit = new FederationAudit(opts.stateDir, auditIo)
@@ -377,7 +381,7 @@ export class Federation {
       spaces: this.spaces,
       project: space => this.projectNativeTracks(space),
       viewSession: ref => this.viewSession(ref),
-      sendToSession: (ref, text, requestId, mode) => this.sendSession(ref, text, requestId, mode),
+      sendToSession: async (ref, text, requestId, mode) => { await this.sendSession(ref, text, requestId, mode) },
       submitSpaceDelivery: (spaceId, summary, actor, trackId) => this.submitSpaceDelivery(spaceId, summary, actor, trackId),
       submitSpaceVerdict: (spaceId, decision, text, actor, trackId) => this.submitSpaceVerdict(spaceId, decision, text, actor, trackId),
       getEvidence: (spaceId, trackId) => this.getSpaceEvidence(spaceId, trackId),
@@ -557,21 +561,22 @@ export class Federation {
     })
   }
 
-  private async sendSession(ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue'): Promise<void> {
+  private async sendSession(ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue',
+    allowNativeSettings?: boolean): Promise<void | NativeSendReceipt> {
     if (this.legacyConnector) return this.legacyConnector.send(ref, text, requestId, mode)
     const target = this.resolveTarget(ref)
-    if (target.local) {
-      await this.registry!.send(target.runtime, target.nativeId, text, requestId, mode)
-      return
-    }
-    await callFederationPeer(
+    if (allowNativeSettings && target.runtime !== 'codex') throw new Error('仅支持 Codex 原生队列设置')
+    if (target.local) return this.registry!.send(target.runtime, target.nativeId, text, requestId, mode, allowNativeSettings)
+    const receipt = await callFederationPeer<Partial<NativeSendReceipt>>(
       this.peers!.identity(),
       target.peer!,
       this.endpointsFor(target.peer!),
-      { kind: 'send', runtime: target.runtime, id: target.nativeId, text, requestId, mode },
+      { kind: 'send', runtime: target.runtime, id: target.nativeId, text, requestId, mode,
+        ...(allowNativeSettings ? {allowNativeSettings: true} : {}) },
       undefined,
       ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
     )
+    if (receipt?.codexQueued) return {codexQueued: receipt.codexQueued}
   }
 
   private async cancelSession(ref: string): Promise<void> {
@@ -796,7 +801,8 @@ export class Federation {
         this.localIndexCache = undefined
         return res
       },
-      send: (runtime, id, text, requestId, mode) => this.registry!.send(runtime, id, text, requestId, mode),
+      send: (runtime, id, text, requestId, mode, allowNativeSettings) => this.registry!.send(runtime, id, text, requestId, mode, allowNativeSettings),
+      withdrawQueued: (id, queuedSubmissionId) => this.registry!.withdrawQueued(id, queuedSubmissionId),
       cancel: (runtime, id) => this.registry!.cancel(runtime, id),
       deleteEmpty: async (runtime, id) => {
         await this.registry!.deleteEmpty(runtime, id)
@@ -1904,12 +1910,13 @@ export class Federation {
           const view = await this.viewSession(sessionId)
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
-          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify([view.permissions, view.nextPermissions, view.nextModel])}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify([view.permissions, view.nextPermissions, view.nextModel, view.codexQueue, view.codexExternal])}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
           if (sig !== lastSig) {
             lastSig = sig
             emit('view', view)
           }
           if (view.running || view.live) delay = 350
+          else if (view.codexQueue?.length) delay = 800
         } else {
           const idx = await this.aggregatedIndex()
           if (signal.aborted || this.closing) return
@@ -2004,8 +2011,8 @@ export class Federation {
           : { block: '' }
         const attBlock = m.attachments?.length ? formatResourceAttachments(m.attachments) : ''
         const parts = [m.text, attBlock, block].filter(Boolean)
-        await this.sendSession(m.id, parts.join('\n\n'), m.requestId, m.mode)
-        break
+        const receipt = await this.sendSession(m.id, parts.join('\n\n'), m.requestId, m.mode, m.allowNativeSettings)
+        return {ok:true, ...receipt}
       }
       case 'rename': {
         const r = renameSchema.parse(data)
@@ -2037,6 +2044,16 @@ export class Federation {
           if (cached) this.peerIndexCache.set(target.deviceId, { ...cached, at: 0 })
         }
         return { ok: true, ...(typeof res === 'object' && res ? res : {}) }
+      }
+      case 'codex-withdraw': {
+        const {id, queuedSubmissionId} = z.object({id: sessionRefSchema, queuedSubmissionId: z.uuid()}).strict().parse(data)
+        const target = this.resolveTarget(id)
+        if (!this.registry || target.runtime !== 'codex') throw new Error('仅可撤回 Codex 队列中的消息')
+        return target.local
+          ? this.registry.withdrawQueued(target.nativeId, queuedSubmissionId)
+          : callFederationPeer(this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
+              {kind:'codex_withdraw', id: target.nativeId, queuedSubmissionId},
+              undefined, ep => this.workingEndpoints.set(target.deviceId, ep))
       }
       case 'codex-approval': {
         const { id, key, accept } = z.object({ id: sessionRefSchema, key: z.string().uuid(), accept: z.boolean() }).strict().parse(data)
