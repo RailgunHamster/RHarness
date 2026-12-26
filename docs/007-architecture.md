@@ -348,6 +348,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-search.ts` | Streaming local search over plain and compressed native session records with a bounded text cache |
+| `src/app/federation-history.ts` | Native transcript windows, prompt and match lookup, bounded archive caching |
 | `src/app/federation-codex.ts` | Pages through the native Codex thread index. Steering and interruption require the app server running the turn. Other clients can add and withdraw their own queued messages. |
 | `src/app/federation-codex-queue.ts` | Native Codex submission receipts, pending message previews, ownership checks and withdrawal |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
@@ -572,6 +573,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/team.spec.ts` | RTeam Cordis composition, node reuse, access checks, document preview and isolation |
 | `tests/server-profile.spec.ts` | Signed role selection, hub protection, cluster/execution routes, isolation and restart |
 | `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |
+| `tests/federation-history.spec.ts` | Recent pages, cross-page navigation, archive completeness, stable UTF-8 and compressed log offsets |
 | `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
 | `tests/federation-platform.spec.ts` | Cordis `dsh-federation` plugin, multi-runtime adapters (Codex/AGY/Claude/ChatGPT), 13-tool MCP Server and signed cross-device peer RPC |
 | `tests/federation-codex-queue.spec.ts` | Desktop-owned and local Codex queue delivery, setting changes, durable receipts and withdrawal |

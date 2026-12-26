@@ -1,3 +1,4 @@
+import type { HistoryPage, HistoryRequest } from './federation-history.ts'
 /** A runtime owns its conversations. RHarness connects only their public, top-level surface. */
 import type { CreationPermissions, NativePermissions } from './federation-permissions.ts'
 export type { NativePermissions }
@@ -135,6 +136,7 @@ export interface NativeView extends NativeSession {
   delivered?: number
   lastEnd?: string
   hasMore?: boolean
+  history?: HistoryPage
   aliases?: string[]
   goal?: NativeGoalInfo
   provider?: string
@@ -417,7 +419,7 @@ export interface NativeIndex {
 export interface SessionConnector {
   index(): Promise<Omit<NativeIndex, 'bindings'>>
   models(): Promise<{ models: NativeModel[]; permissionPresets?: PermissionPreset[] }>
-  view(id: string): Promise<NativeView>
+  view(id: string, page?: HistoryRequest): Promise<NativeView>
   create(options: NativeCreation): Promise<{ id: string }>
   send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue', permissions?: NativePermissions, allowNativeSettings?: boolean): Promise<void | NativeSendReceipt>
   cancel(id: string): Promise<void>

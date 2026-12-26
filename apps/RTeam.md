@@ -10,7 +10,7 @@ RHarness 节点同时提供完整界面和 RTeam 界面，两个入口共用协�
 
 ## macOS
 
-在 macOS 13 及以上安装 Apple 命令行工具，在源码根目录运行 `bash apps/macos/build.sh --install`。脚本为当前 CPU 架构构建客户端，使用本机临时签名，安装到 `~/Applications`。同名应用升级前会先检查标识并保留上一版。分发包未经过 Apple 公证。首次运行输入节点地址，按 ⌘L 切换节点，⌘[ 返回，⌘R 刷新。
+在 macOS 13 及以上安装 Apple 命令行工具，在源码根目录运行 `bash apps/macos/build.sh --install-system` 安装到 `/Applications`。只为当前用户安装时使用 `bash apps/macos/build.sh --install`。当前用户的安装目录为 `~/Applications`。脚本为当前 CPU 架构构建客户端，使用本机临时签名。同名应用升级前会先检查标识并保留上一版。分发包未经过 Apple 公证。首次运行输入节点地址，按 ⌘L 切换节点，⌘[ 返回，⌘R 刷新。
 
 ## 独立服务
 

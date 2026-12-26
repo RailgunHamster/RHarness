@@ -1,3 +1,4 @@
+import { ArchiveCache, needsArchive, readTranscript, transcriptMessages, type HistoryRequest } from './federation-history.ts'
 import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { mapSessionFiles } from './federation-index.ts'
 import { execFile, spawn } from 'node:child_process'
@@ -122,14 +123,16 @@ function extractTextBlocks(content: unknown): string {
     .join('\n')
 }
 
-export function parseCursorTranscript(raw: string, fallbackTimeMs?: number): NativeMessage[] {
+export function parseCursorTranscript(raw: string, fallbackTimeMs?: number, offset?: number): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
   let progress = ''
   let lastAt = fallbackTimeMs ?? Date.now()
 
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of raw.split('\n')) {
+    const position = offset === undefined ? undefined : offset + 1
+    if (offset !== undefined) offset += Buffer.byteLength(line) + 1
     if (!line.trim()) continue
     let row: Record<string, unknown>
     try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
@@ -158,13 +161,13 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number): Nat
       progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(cleaned)?.[1]
-      messages.push({ seq: seq++, role: 'user', text: cleaned, at, turn, requestId: rhId })
+      messages.push({ seq: position ?? seq++, role: 'user', text: cleaned, at, turn, requestId: rhId })
     } else {
-      messages.push({ seq: seq++, role: 'assistant', text: textRaw, at, turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      messages.push({ seq: position ?? seq++, role: 'assistant', text: textRaw, at, turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
       progress = ''
     }
   }
-  return messages.slice(-180)
+  return offset === undefined ? messages.slice(-180) : messages
 }
 
 function readKnownCursorPaths(home: string): string[] {
@@ -526,7 +529,9 @@ export class CursorConnector implements NativeRuntimeAdapter {
     return { models }
   }
 
-  async view(id: string): Promise<NativeView> {
+  private archive = new ArchiveCache()
+  async view(id: string, page?: HistoryRequest): Promise<NativeView> {
+    let hasMore = false
     const draft = this.drafts.get(id)
     let scanned = this.fileMap.get(id)
     if (!scanned) {
@@ -537,9 +542,20 @@ export class CursorConnector implements NativeRuntimeAdapter {
     const meta = this.getMeta([id]).get(id)
     let messages: NativeMessage[] = draft ? [...draft.messages] : []
     if (scanned) {
-      const raw = await readTailUtf8(scanned.filePath)
-      const parsed = parseCursorTranscript(raw, scanned.updatedAt)
-      if (parsed.length >= messages.length) messages = parsed
+      if (page) {
+        const {raw, offset} = await readTranscript(scanned.filePath)
+        hasMore = offset > 0
+        let parsed = parseCursorTranscript(raw, scanned.updatedAt, offset)
+        if (hasMore && (needsArchive(page) || !parsed.length)) {
+          parsed = await this.archive.get(scanned.filePath, () => transcriptMessages(scanned.filePath, (line, start) => parseCursorTranscript(line, scanned!.updatedAt, start)))
+          hasMore = false
+        }
+        if (parsed.length >= messages.length || hasMore && parsed.length) messages = parsed
+      } else {
+        const raw = await readTailUtf8(scanned.filePath)
+        const parsed = parseCursorTranscript(raw, scanned.updatedAt)
+        if (parsed.length >= messages.length) messages = parsed
+      }
     }
     const turn = this.active.get(id)
     const knownPaths = await this.getKnownPaths()
@@ -572,6 +588,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       updatedAt: Math.max(draft?.updatedAt ?? 0, meta?.lastUpdatedAt ?? 0, scanned?.updatedAt ?? 0) || undefined,
       capabilities: caps,
       messages,
+      ...(hasMore ? {hasMore:true} : {}),
       cursor: last?.seq ?? 0,
       liveProgress: turn?.progress,
       live: turn?.live ?? '',

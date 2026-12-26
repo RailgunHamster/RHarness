@@ -1,3 +1,4 @@
+import { ArchiveCache, needsArchive, readTranscript, transcriptMessages, type HistoryRequest } from './federation-history.ts'
 import { permissionFields } from './federation-permissions.ts'
 import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { spawn } from 'node:child_process'
@@ -96,12 +97,14 @@ export function parseClaudeGoalFromTranscript(raw: string): NativeGoalInfo | und
   }
 }
 
-export function parseClaudeTranscript(raw: string, settings?: Pick<NativeView, 'model' | 'permissions'>): NativeMessage[] {
+export function parseClaudeTranscript(raw: string, settings?: Pick<NativeView, 'model' | 'permissions'>, offset?: number): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
   let progress = ''
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of raw.split('\n')) {
+    const position = offset === undefined ? undefined : offset + 1
+    if (offset !== undefined) offset += Buffer.byteLength(line) + 1
     if (!line.trim()) continue
     let row: Record<string, unknown>
     try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
@@ -121,13 +124,13 @@ export function parseClaudeTranscript(raw: string, settings?: Pick<NativeView, '
       progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
-      messages.push({ seq: seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
+      messages.push({ seq: position ?? seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
     } else {
-      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      messages.push({ seq: position ?? seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
       progress = ''
     }
   }
-  return messages.slice(-180)
+  return offset === undefined ? messages.slice(-180) : messages
 }
 
 /** Native Claude Code CLI runtime adapter for local project transcripts and streaming turns. */
@@ -261,7 +264,9 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     }
   }
 
-  async view(id: string): Promise<NativeView> {
+  private archive = new ArchiveCache()
+  async view(id: string, page?: HistoryRequest): Promise<NativeView> {
+    let hasMore = false
     const draft = this.drafts.get(id)
     let messages: NativeMessage[] = draft ? [...draft.messages] : []
     let goal: NativeGoalInfo | undefined
@@ -269,11 +274,23 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     const file = this.files.get(id)
     if (file) {
       try {
-        const raw = await readFile(file, 'utf8')
-        const parsed = parseClaudeTranscript(raw, settings)
-        if (parsed.length >= messages.length) messages = parsed
-        goal = parseClaudeGoalFromTranscript(raw)
-      } catch {}
+        if (page) {
+          const {raw, offset} = await readTranscript(file)
+          hasMore = offset > 0
+          let parsed = parseClaudeTranscript(raw, settings, offset)
+          if (hasMore && (needsArchive(page) || !parsed.length)) {
+            parsed = await this.archive.get(file, () => transcriptMessages(file, (line, start) => parseClaudeTranscript(line, undefined, start)))
+            hasMore = false
+          }
+          if (parsed.length >= messages.length || hasMore && parsed.length) messages = parsed
+          goal = parseClaudeGoalFromTranscript(raw)
+        } else {
+          const raw = await readFile(file, 'utf8')
+          const parsed = parseClaudeTranscript(raw, settings)
+          if (parsed.length >= messages.length) messages = parsed
+          goal = parseClaudeGoalFromTranscript(raw)
+        }
+      } catch (error) { if (page) throw error }
     }
     const turn = this.active.get(id)
     const last = messages.at(-1)
@@ -296,6 +313,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       updatedAt: last?.at ?? draft?.createdAt,
       capabilities: CLAUDE_CAPABILITIES,
       messages,
+      ...(hasMore ? {hasMore:true} : {}),
       cursor: last?.seq ?? 0,
       liveProgress: turn?.progress,
       live: turn?.live ?? '',

@@ -1,3 +1,4 @@
+import { historyPage, historyRequest, type HistoryRequest } from '../app/federation-history.ts'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -542,12 +543,12 @@ export class Federation {
     }
   }
 
-  private async viewSession(ref: string): Promise<NativeView> {
-    if (this.legacyConnector) return this.applyTitleOverride(await this.legacyConnector.view(ref))
+  private async viewSession(ref: string, page?: HistoryRequest): Promise<NativeView> {
+    if (this.legacyConnector) return this.applyTitleOverride(historyPage(await this.legacyConnector.view(ref), page))
     const target = this.resolveTarget(ref)
     const requestedCanonical = encodeSessionRef(target.deviceId, target.runtime, target.nativeId)
     if (target.local) {
-      const view = await this.registry!.view(target.runtime, target.nativeId)
+      const view = await this.registry!.view(target.runtime, target.nativeId, page)
       const resolvedCanonical = encodeSessionRef(target.deviceId, target.runtime, view.nativeSessionId ?? target.nativeId)
       const aliases = resolvedCanonical !== requestedCanonical
         ? [...new Set([...(view.aliases ?? []), requestedCanonical])]
@@ -558,7 +559,7 @@ export class Federation {
       this.peers!.identity(),
       target.peer!,
       this.endpointsFor(target.peer!),
-      { kind: 'view', runtime: target.runtime, id: target.nativeId },
+      { kind: 'view', runtime: target.runtime, id: target.nativeId, ...(page ? {page} : {}) },
       undefined,
       ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
     )
@@ -821,7 +822,7 @@ export class Federation {
       index: () => this.fetchLocalIndex(),
       models: runtime => this.registry!.models(runtime),
       search: (ids, query) => this.registry!.search(ids, query),
-      view: (runtime, id) => this.registry!.view(runtime, id),
+      view: (runtime, id, page) => this.registry!.view(runtime, id, page),
       create: async (runtime, options) => {
         const res = await this.registry!.create(runtime, options)
         this.localIndexCache = undefined
@@ -1940,7 +1941,7 @@ export class Federation {
       let delay = sessionId ? 2000 : 4000
       try {
         if (sessionId) {
-          const view = await this.viewSession(sessionId)
+          const view = await this.viewSession(sessionId, {mode:'latest'})
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
           const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify([view.permissions, view.nextPermissions, view.nextModel, view.codexQueue, view.codexExternal, view.codexSharedTurnId])}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
@@ -1980,7 +1981,10 @@ export class Federation {
     if (this.closing) throw new Error('服务正在停止')
     if (method === 'GET') {
       if (op === 'index') return this.aggregatedIndex()
-      if (op === 'view') return this.viewSession(z.object({ id: sessionRefSchema }).parse(data).id)
+      if (op === 'view') {
+        const {id, preview} = z.object({ id: sessionRefSchema, preview: z.string().optional() }).parse(data)
+        return this.viewSession(id, { mode: preview === '1' ? 'preview' : 'latest' })
+      }
       if (op === 'models') {
         const q = z.object({ deviceId: z.string().optional(), runtime: runtimeSchema.optional() }).parse(data)
         return this.aggregatedModels(q.deviceId || undefined, q.runtime)
@@ -2008,6 +2012,12 @@ export class Federation {
     }
     if (method !== 'POST') throw new Error('不支持的请求方式')
     switch (op) {
+      case 'history': {
+        const {id, page} = z.object({id:sessionRefSchema, page:historyRequest}).parse(data)
+        const view = await this.viewSession(id, page)
+        if (!view.history) throw Error('该节点尚未支持历史分页')
+        return {id:view.id, messages:view.messages, hasMore:view.hasMore, history:view.history}
+      }
       case 'search': {
         const { ids, query } = z.object({
           ids: z.array(sessionRefSchema).min(1).max(512), query: z.string().trim().min(1).max(180),

@@ -1,3 +1,4 @@
+import type { HistoryPrompt, HistoryRequest } from '../app/federation-history.ts'
 import { useBackAction } from './app-back.ts'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
@@ -940,6 +941,15 @@ function useMentionComposer({
 // authenticated SSE stream for live session view updates when supported.
 function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, refresh = 0, paused = false) {
   const [result, setResult] = useState<{ path: string; data?: T; error?: string; epoch?: number }>({ path })
+  // Reopening a recent chat paints the last known page while a fresh request is in flight.
+  const recent = useRef(new Map<string,T>())
+  useEffect(() => {
+    if (!result.data || !('history' in result.data) || !result.data.history) return
+    const pages = recent.current
+    pages.delete(result.path)
+    pages.set(result.path, result.data)
+    if (pages.size > 4) pages.delete(pages.keys().next().value!)
+  }, [result])
   useEffect(() => {
     if (!path || paused) return
     const controller = new AbortController()
@@ -952,7 +962,8 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
       let delay = path === 'index' ? 6000 : 2000
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)])
-        const data = await standaloneFetch<T>(api + path, 'GET', undefined, signal)
+        const preview = canStreamView && !scheduleNext && !recent.current.has(path)
+        const data = await standaloneFetch<T>(api + path + (preview ? '&preview=1' : ''), 'GET', undefined, signal)
         if (controller.signal.aborted) return
         if (path === 'index' && 'indexPending' in data && data.indexPending) delay = 1200
         if ('running' in data) {
@@ -962,7 +973,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           if (data.running) delay = 850
         }
         consecutiveErrors = 0
-        setResult({ path, data, epoch: refresh })
+        setResult({ path, data, epoch: preview ? undefined : refresh })
       } catch (error) {
         if (!controller.signal.aborted) {
           consecutiveErrors++
@@ -1044,8 +1055,9 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
     }
 
     if (canStreamView) {
-      // Load initial view immediately over standard HTTP, then keep live via a single SSE stream.
-      void load(false).then(() => {
+      // A refresh must never replace live controls with the abbreviated first paint.
+      if (recent.current.has(path)) void streamViewLoop()
+      else void load(false).then(() => {
         if (!controller.signal.aborted) void streamViewLoop()
       })
     } else {
@@ -1057,7 +1069,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
       clearTimeout(timer)
     }
   }, [path, refresh, paused])
-  return result.path === path ? { ...result, stale: paused || result.epoch !== refresh } : { path, stale: true }
+  return result.path === path ? { ...result, stale: paused || result.epoch !== refresh } : { path, data: recent.current.get(path), stale: true }
 }
 
 function CreateSession({
@@ -2139,6 +2151,14 @@ function captureTopAnchor(el: HTMLElement): SavedHistoryScroll {
   return { follow: false }
 }
 
+interface HistoryMeta {
+  matchedCount: number
+  activeMatchIdx: number
+  userTurns: HistoryPrompt[]
+  partial?: boolean
+  warning?: string
+}
+
 function History({
   view,
   lang,
@@ -2152,7 +2172,9 @@ function History({
   closeSearch,
   onMeta,
   jumpSignal,
+  navOpen,
 }: {
+  navOpen: boolean
   view: NativeView
   lang: Lang
   searchOpen: boolean
@@ -2163,14 +2185,14 @@ function History({
   searchJumpTick: number
   setSearchJumpTick: (fn: (t: number) => number) => void
   closeSearch: () => void
-  onMeta?: (meta: { matchedCount: number; activeMatchIdx: number; userTurns: NativeView['messages'] }) => void
+  onMeta?: (meta: HistoryMeta) => void
   jumpSignal?: { seq: number; tick: number; action?: 'top' | 'latest' }
 }) {
   const zh = lang === 'zh'
   const feed = useRef<HTMLDivElement>(null)
   const inner = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
-  const initialSaved = useRef<SavedHistoryScroll | undefined>(readSavedScroll(view.id)).current
+  const [initialSaved] = useState(() => readSavedScroll(view.id))
   const startFollowing = !initialSaved || initialSaved.follow || initialSaved.seq === undefined
   const [follow, setFollow] = useState(startFollowing)
   const followRef = useRef(startFollowing)
@@ -2191,14 +2213,138 @@ function History({
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const runtimeLabel = RUNTIME_LABELS[view.runtime ?? 'dsh']
 
+  const paged = !!view.history
+  const latest = { rows: view.messages, older: !!view.hasMore, newer: false }
+  const [range, setRange] = useState(latest)
+  const mounted = useRef(range)
+  mounted.current = range
+  const [loading, setLoading] = useState<HistoryRequest['mode']>()
+  const [pageError, setPageError] = useState('')
+  const pageRequest = useRef<AbortController | null>(null)
+  const pendingScroll = useRef<{seq:number; center?:boolean; restore?:number; top?:boolean} | null>(null)
+  const fetchPage = async (page: HistoryRequest, abort: AbortController) => {
+    const data = await standaloneFetch<Pick<NativeView, 'id' | 'messages' | 'history' | 'hasMore'>>(
+      api + 'history', 'POST', {id:view.id, page}, AbortSignal.any([abort.signal, AbortSignal.timeout(35000)]))
+    if (data.id !== view.id || !data.history) throw Error(zh ? '会话已变化，请重新打开' : 'Session changed. Reopen it.')
+    return data
+  }
+
+  const cancelPage = () => {
+    pageRequest.current?.abort()
+    pageRequest.current = null
+    pendingScroll.current = null
+    setLoading(undefined)
+    setPageError('')
+  }
+  const readPage = async (page: HistoryRequest, target?: typeof pendingScroll.current) => {
+    if (!paged) return
+    const extend = page.mode === 'before' || page.mode === 'after'
+    if (extend && pageRequest.current) return
+    cancelPage()
+    const controller = new AbortController()
+    pageRequest.current = controller
+    setLoading(page.mode)
+    pauseFollow()
+    try {
+      const data = await fetchPage(page, controller)
+      if (controller.signal.aborted) return
+      const current = mounted.current
+      const rows = data.messages
+      if (data.history?.incomplete) setPageError(zh ? '原生记录不完整' : 'Native history is incomplete')
+      if (extend) {
+        rememberReading()
+        const seen = new Set(current.rows.map(m => m.seq))
+        const add = rows.filter(m => !seen.has(m.seq))
+        const before = page.mode === 'before'
+        const merged = before ? [...add,...current.rows] : [...current.rows,...add]
+        const trim = merged.length > 128
+        setRange({
+          rows: trim ? (before ? merged.slice(0, 128) : merged.slice(-128)) : merged,
+          older: before ? !!data.hasMore && !!add.length : current.older || trim,
+          newer: before ? current.newer || trim : !!data.history?.newer && !!add.length,
+        })
+      } else {
+        if (!rows.length) throw Error(zh ? '未找到历史消息' : 'Message unavailable')
+        pendingScroll.current = target ?? {seq:rows[0]!.seq, top:true}
+        setRange({rows, older:!!data.hasMore, newer:!!data.history?.newer})
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        if (target?.restore !== undefined) jumpToLatest()
+        else setPageError(errorText(error))
+      }
+    } finally {
+      if (pageRequest.current === controller) { pageRequest.current = null; setLoading(undefined) }
+    }
+  }
+  const earlier = () => {
+    if (range.older && range.rows.length) void readPage({mode:'before',seq:range.rows[0]!.seq})
+  }
+  const later = () => {
+    if (range.newer && range.rows.length) void readPage({mode:'after',seq:range.rows.at(-1)!.seq})
+  }
+
+  useLayoutEffect(() => {
+    if (!paged) { setRange(latest); return }
+    setRange(current => {
+      if (current.newer) return current
+      const first = view.messages[0]
+      if (!first || !view.hasMore) return latest
+      const start = current.rows.findIndex(m => m.seq === first.seq)
+      if (start < 0 && current.rows.length && !followRef.current && current.rows.at(-1)!.seq < first.seq) {
+        return {...current, newer:true}
+      }
+      if (start <= 0) return latest
+      const merged = [...current.rows.slice(0,start), ...view.messages]
+      if (merged.length > 128 && !followRef.current) return {...current, newer:true}
+      return {rows:merged.slice(-128), older:current.older || merged.length > 128, newer:false}
+    })
+  }, [view.messages, view.hasMore, paged])
+
+  useEffect(() => () => {
+    pageRequest.current?.abort()
+    if (flashTimer.current) clearTimeout(flashTimer.current)
+  }, [])
+
   const trimmedSearch = searchText.trim().toLowerCase()
-  const matchedSeqs = trimmedSearch
-    ? view.messages.filter(m => m.text.toLowerCase().includes(trimmedSearch)).map(m => m.seq)
-    : []
+  const needIndex = paged && !!view.hasMore
+  const [prompts, setPrompts] = useState<{key:number; rows:HistoryPrompt[]; incomplete?:boolean}>()
+  const [hits, setHits] = useState<{query:string; rows:number[]; incomplete?:boolean}>()
+  const [searching, setSearching] = useState(false)
+  const [indexError, setIndexError] = useState('')
+  const [searchError, setSearchError] = useState('')
+  const revision = view.messages.at(-1)?.seq ?? view.cursor
+  useEffect(() => {
+    if (!needIndex || !navOpen || prompts?.key === revision) return
+    const controller = new AbortController()
+    setIndexError('')
+    void fetchPage({mode:'prompts'},controller).then(data => {
+      if (!controller.signal.aborted) setPrompts({key:revision, rows:data.history!.prompts ?? [], incomplete:data.history!.incomplete})
+    }).catch(error => { if (!controller.signal.aborted) setIndexError(errorText(error)) })
+    return () => controller.abort()
+  }, [needIndex,navOpen,revision,view.id])
+  useEffect(() => {
+    setSearchError('')
+    if (!needIndex || !trimmedSearch) { setSearching(false); setHits(undefined); return }
+    const controller = new AbortController()
+    setSearching(true)
+    const timer = setTimeout(() => {
+      void fetchPage({mode:'matches',query:trimmedSearch},controller).then(data => {
+        if (!controller.signal.aborted) setHits({query:trimmedSearch,rows:data.history!.matches ?? [], incomplete:data.history!.incomplete})
+      }).catch(error => { if (!controller.signal.aborted) setSearchError(errorText(error)) })
+        .finally(() => { if (!controller.signal.aborted) setSearching(false) })
+    }, 180)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [trimmedSearch, needIndex, revision, view.id])
+  const matchedSeqs = needIndex
+    ? hits?.query === trimmedSearch ? hits.rows : []
+    : trimmedSearch ? view.messages.filter(m => m.text.toLowerCase().includes(trimmedSearch)).map(m => m.seq) : []
+  const matched = new Set(matchedSeqs)
   const activeMatchIdx = matchedSeqs.length ? ((matchCursor % matchedSeqs.length) + matchedSeqs.length) % matchedSeqs.length : -1
   const activeMatchSeq = activeMatchIdx >= 0 ? matchedSeqs[activeMatchIdx] : undefined
-
-  const userTurns = view.messages.filter(m => m.role === 'user')
+  const indexed = needIndex && prompts?.key === revision
+  const userTurns = indexed ? prompts.rows : view.messages.filter(m => m.role === 'user')
+  const partial = needIndex && !indexed
   const lastMsg = view.messages.at(-1)
   const lastMsgLen = lastMsg?.text.length ?? 0
 
@@ -2234,6 +2380,8 @@ function History({
   }
 
   const jumpToLatest = () => {
+    cancelPage()
+    if (paged) setRange(latest)
     reading.current = null
     followRef.current = true
     setFollow(true)
@@ -2257,7 +2405,12 @@ function History({
     setFollow(false)
     const el = feed.current
     const node = el?.querySelector<HTMLElement>(`article[data-seq="${seq}"]`)
+    if (!node && paged) {
+      void readPage({mode:'around',seq}, {seq,center:block === 'center'})
+      return
+    }
     if (el && node) {
+      cancelPage()
       const hostRect = el.getBoundingClientRect()
       const nodeRect = node.getBoundingClientRect()
       const delta = nodeRect.top - hostRect.top
@@ -2308,7 +2461,10 @@ function History({
     if (!startFollowing && initialSaved?.seq !== undefined) {
       const ok = alignToSeq(initialSaved.seq, initialSaved.offset ?? 0)
       if (ok) rememberReading()
-      else {
+      else if (paged && view.hasMore) {
+        const seq = initialSaved.seq
+        void readPage({mode:'around',seq}, {seq,restore:initialSaved.offset ?? 0})
+      } else {
         followRef.current = true
         setFollow(true)
         writeSavedScroll(view.id, { follow: true })
@@ -2318,26 +2474,47 @@ function History({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  useLayoutEffect(() => {
+    const pending = pendingScroll.current
+    if (pending) {
+      pendingScroll.current = null
+      if (pending.top && feed.current) {
+        teleportScrollTop(feed.current, 0)
+        rememberReading()
+        writeSavedScroll(view.id, captureTopAnchor(feed.current))
+      } else if (pending.restore !== undefined) {
+        alignToSeq(pending.seq,pending.restore)
+        rememberReading()
+      } else jumpToSeq(pending.seq,pending.center ? 'center' : 'start')
+    } else if (followRef.current) pinToBottom()
+    else syncSize()
+  }, [range])
+
+  const handledSearch = useRef(0)
   // Only jump to a search match when the user explicitly edits the search query or clicks next/prev,
   // never on background SSE/poll refreshes after the user clicked "Jump to latest".
   useEffect(() => {
-    if (searchJumpTick === 0 || activeMatchSeq === undefined) return
+    if (!searchJumpTick || handledSearch.current === searchJumpTick || activeMatchSeq === undefined) return
+    handledSearch.current = searchJumpTick
     jumpToSeq(activeMatchSeq, 'center')
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchJumpTick])
+  }, [searchJumpTick,activeMatchSeq])
 
   useEffect(() => {
     if (searchOpen) searchInputRef.current?.focus()
   }, [searchOpen])
 
   useEffect(() => {
-    onMeta?.({ matchedCount: matchedSeqs.length, activeMatchIdx, userTurns })
+    onMeta?.({ matchedCount: matchedSeqs.length, activeMatchIdx, userTurns, partial,
+      warning: indexError || (prompts?.incomplete ? (zh ? '原生记录不完整' : 'Partial history') : '') })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchedSeqs.length, activeMatchIdx, userTurns.length, view.id, view.cursor])
+  }, [matchedSeqs.length, activeMatchIdx, userTurns.length, view.id, view.cursor, partial, prompts, indexError])
 
   useEffect(() => {
     if (!jumpSignal || jumpSignal.tick === 0) return
     if (jumpSignal.action === 'top') {
+      if (paged && range.older) { void readPage({mode:'first'}); return }
+      cancelPage()
       reading.current = null
       followRef.current = false
       setFollow(false)
@@ -2373,6 +2550,7 @@ function History({
             value={searchText}
             onChange={e => {
               const next = e.target.value
+              if (loading === 'around') cancelPage()
               setSearchText(next)
               setMatchCursor(() => 0)
               if (next.trim()) setSearchJumpTick(t => t + 1)
@@ -2389,7 +2567,7 @@ function History({
           />
           {trimmedSearch && (
             <>
-              <small aria-live="polite">{matchedSeqs.length ? `${activeMatchIdx + 1}/${matchedSeqs.length}` : '0/0'}</small>
+              <small aria-live="polite">{searchError || (searching ? (zh ? '全文搜索中…' : 'Searching…') : matchedSeqs.length ? `${activeMatchIdx + 1}/${matchedSeqs.length}` : '0/0')}{hits?.incomplete && (zh ? '（记录不完整）' : ' (partial)')}</small>
               <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '上一条匹配' : 'Previous match'} onClick={() => { setMatchCursor(c => c - 1); setSearchJumpTick(t => t + 1) }}>↑</Button>
               <Button size="sm" variant="ghost" disabled={!matchedSeqs.length} title={zh ? '下一条匹配' : 'Next match'} onClick={() => { setMatchCursor(c => c + 1); setSearchJumpTick(t => t + 1) }}>↓</Button>
             </>
@@ -2398,8 +2576,10 @@ function History({
         </div>
       </div>
     )}
+    {pageError && <small role="alert">{pageError}</small>}
+    {loading && loading !== 'before' && loading !== 'after' && <small role="status">{zh ? '定位消息…' : 'Locating message…'}</small>}
     <div className="rf-history" ref={feed} aria-label={zh ? '会话历史' : 'Message history'} tabIndex={0}
-      onWheel={e => { cancelAutoScrollLocks(); if (e.deltaY < 0) pauseFollow() }}
+      onWheel={e => { cancelAutoScrollLocks(); if (e.deltaY < 0) { pauseFollow(); if (e.currentTarget.scrollTop < 90) earlier() } }}
       onPointerDown={cancelAutoScrollLocks}
       onTouchStart={cancelAutoScrollLocks}
       onTouchMove={pauseFollow}
@@ -2414,21 +2594,26 @@ function History({
       onScroll={({ currentTarget: el }) => {
         if (Date.now() < programmaticUntil.current) return
         const snap = captureTopAnchor(el)
+        if (range.newer && snap.follow) { snap.follow = false; later() }
+        if (!snap.follow && el.scrollTop < 80 && !followRef.current) earlier()
         followRef.current = snap.follow
         setFollow(snap.follow)
         rememberReading()
         writeSavedScroll(view.id, snap)
       }}>
       <div className="rf-history-inner" ref={inner}>
-        {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
+        {paged && range.older && <button type="button" className="rf-history-page" disabled={!!loading} onClick={earlier}>
+          {loading === 'before' ? (zh ? '正在读取…' : 'Loading…') : (zh ? '加载更早的消息' : 'Load earlier messages')}
+        </button>}
+        {!paged && view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
         {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
           {(view.runtime === 'antigravity' || view.runtime === 'claude' || view.runtime === 'cursor')
             ? (zh
                 ? `草稿已持久化保存 · 发送第一条消息后将由 ${runtimeLabel} 正式创建原生会话`
                 : `Draft saved · Send the first message to create the native ${runtimeLabel} session`)
             : (zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.')}</div>}
-        {view.messages.map(m => {
-          const isHit = trimmedSearch ? matchedSeqs.includes(m.seq) : false
+        {range.rows.map(m => {
+          const isHit = trimmedSearch ? matched.has(m.seq) : false
           const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
           return <article key={m.nativeItemId || m.seq} data-seq={m.seq} data-role={m.role} data-match={matchState} data-flash={flashSeq === m.seq ? 'true' : undefined} data-ctx-message-text={m.text}>
             <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
@@ -2436,7 +2621,10 @@ function History({
             <Markdown text={m.text} images={m.images} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
           </article>
         })}
-        {(view.running || view.live) && <article className="rf-live" data-ctx-message-text={view.live}>
+        {range.newer && <button type="button" className="rf-history-page" disabled={!!loading} onClick={later}>
+          {loading === 'after' ? (zh ? '正在读取…' : 'Loading…') : (zh ? '加载后续消息' : 'Load newer messages')}
+        </button>}
+        {!range.newer && (view.running || view.live) && <article className="rf-live" data-ctx-message-text={view.live}>
           <div className="rf-byline"><strong>{runtimeLabel}</strong><StateDot state="ongoing" />{view.live ? (zh ? '回复中' : 'Responding') : (zh ? '执行中' : 'Working')}</div>
           <SessionActivity text={view.liveProgress} zh={zh} live />
           {view.live && <Markdown text={view.live} idPrefix="rf-live" basePath={view.cwd} sourceNode={view.deviceName} />}
@@ -4086,7 +4274,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [matchCursor, setMatchCursor] = useState(0)
   const [searchJumpTick, setSearchJumpTick] = useState(0)
   const [navOpen, setNavOpen] = useState(false)
-  const [navMeta, setNavMeta] = useState<{ matchedCount: number; activeMatchIdx: number; userTurns: NativeView['messages'] }>({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
+  const [navMeta, setNavMeta] = useState<HistoryMeta>({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
   const [jumpSignal, setJumpSignal] = useState<{ seq: number; tick: number; action?: 'top' | 'latest' }>({ seq: 0, tick: 0 })
   const navRef = useRef<HTMLDivElement>(null)
   const [creating, setCreating] = useState(false)
@@ -4345,6 +4533,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const reload = () => setRefresh(n => n + 1)
   const open = (next: string) => {
     setId(next); setSection('chats'); setPane('chat'); setFailure('')
+    setJumpSignal({seq:0,tick:0}); setSearchJumpTick(0)
     setSearchOpen(false); setSearchText(''); setMatchCursor(0); setNavOpen(false); setNavMeta({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
   }
   const openSpace = (nextSpaceId: string) => { setSpaceId(nextSpaceId); setSection('spaces'); setFailure('') }
@@ -4757,7 +4946,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   icon={<Icon name="search" size={14} />}
                   onClick={() => setSearchOpen(v => !v)}
                 />
-                {navMeta.userTurns.length > 0 && (
+                {(navMeta.userTurns.length > 0 || navMeta.partial || navOpen) && (
                   <div className="rf-history-nav-wrap" ref={navRef}>
                     <Button
                       size="sm"
@@ -4767,12 +4956,12 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                       title={zh ? `提问导航 (${navMeta.userTurns.length})` : `Prompts (${navMeta.userTurns.length})`}
                       onClick={() => setNavOpen(v => !v)}
                     >
-                      📍 {navMeta.userTurns.length}
+                      {navMeta.partial ? (zh ? '提问导航' : 'Prompts') : (zh ? '提问 ' : 'Prompts ') + navMeta.userTurns.length}
                     </Button>
                     {navOpen && (
                       <div className="rf-turn-popover" role="region" aria-label={zh ? '提问导航目录' : 'Prompt navigator'}>
                         <div className="rf-turn-popover-head">
-                          <strong>{zh ? `共 ${navMeta.userTurns.length} 条提问` : `${navMeta.userTurns.length} prompts`}</strong>
+                          <strong>{navMeta.warning || (navMeta.partial ? (zh ? '正在读取全部提问…' : 'Loading prompts…') : zh ? `共 ${navMeta.userTurns.length} 条提问` : `${navMeta.userTurns.length} prompts`)}</strong>
                           <div className="rf-actions">
                             <Button size="sm" variant="ghost" onClick={() => { setNavOpen(false); setJumpSignal(s => ({ seq: 0, tick: s.tick + 1, action: 'top' })) }}>
                               {zh ? '顶部' : 'Top'}
@@ -4783,7 +4972,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                           </div>
                         </div>
                         <div className="rf-turn-list">
-                          {navMeta.userTurns.map((m, idx) => {
+                          {!navMeta.partial && navMeta.userTurns.map((m, idx) => {
                             const isRh = Boolean(m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId))
                             const preview = m.text.replace(/\s+/g, ' ').trim().slice(0, 72)
                             return (
@@ -4845,6 +5034,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 closeSearch={() => { setSearchOpen(false); setSearchText(''); setMatchCursor(0) }}
                 onMeta={setNavMeta}
                 jumpSignal={jumpSignal}
+                navOpen={navOpen}
               />
             ) : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
             <form ref={chatMention.wrapRef} className="rf-compose" onSubmit={e => { e.preventDefault(); void send() }}>

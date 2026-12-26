@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { historyPage } from '../src/app/federation-history.ts'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -2060,4 +2061,82 @@ it('renders model/effort SelectMenus, DSH 智能体团队协作 toggle with disa
   const confirmOff = [...confirmDlg.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('确认关闭'))!
   await act(async () => { confirmOff.click() })
   expect(posted.at(-1)).toEqual({ url: 'set-team-mode', body: { id: 'dsh-ctl', enabled: false } })
+})
+
+it('pages backward without moving the visible anchor and jumps directly to unloaded prompts and search hits', async () => {
+  window.sessionStorage.clear()
+  const all: NativeView = {...view(),messages:Array.from({length:320},(_,i)=>({
+    role:i%2?'assistant':'user', seq:i+1, at:1000+i, turn:1+Math.floor(i/2), text:i===4?'early needle':'entry '+i,
+  }))}
+  const prior = transport.getMockImplementation()!
+  transport.mockImplementation(async (url, req) => {
+    if (url.startsWith(server+'view?')) return Response.json(historyPage(all,{mode:'latest'}))
+    if (url === server+'history') return Response.json(historyPage(all, JSON.parse(String(req.body)).page))
+    return prior(url,req)
+  })
+  await mount()
+  await selectSession(first.title)
+  const feed = host.querySelector<HTMLElement>('.rf-history')!
+  const rows = () => Array.from(feed.querySelectorAll<HTMLElement>('article'))
+  expect(rows()).toHaveLength(12)
+  expect(bodies('history')).toHaveLength(0)
+  const anchor = rows()[0]!
+  Object.defineProperties(feed,{scrollHeight:{get:()=>rows().length*120},clientHeight:{value:400}})
+  anchor.getBoundingClientRect = () => ({top:rows().indexOf(anchor)*120-feed.scrollTop,bottom:rows().indexOf(anchor)*120+120-feed.scrollTop} as DOMRect)
+  for (const el of rows().slice(1)) el.getBoundingClientRect = () => ({top:rows().indexOf(el)*120-feed.scrollTop,bottom:rows().indexOf(el)*120+120-feed.scrollTop} as DOMRect)
+  feed.scrollTop = 16
+  await act(async () => {
+    feed.dispatchEvent(new WheelEvent('wheel',{deltaY:-12,bubbles:true}))
+    feed.dispatchEvent(new WheelEvent('wheel',{deltaY:-12,bubbles:true}))
+  })
+  expect(bodies('history')).toHaveLength(1)
+  expect(rows()).toHaveLength(44)
+  expect(rows()[32]).toBe(anchor)
+  expect(feed.scrollTop).toBe(16+32*120)
+  await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="提问导航"]')!.click() })
+  expect(host.querySelectorAll('.rf-turn-item')).toHaveLength(160)
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-turn-item')!.click() })
+  expect(rows()[0]?.dataset.seq).toBe('1')
+  expect(rows()).toHaveLength(32)
+  await click('回到最新')
+  expect(rows().at(-1)?.dataset.seq).toBe('320')
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="搜索对话内容"]')!.click() })
+  await fill('input[aria-label="搜索对话内容"]','needle')
+  await tick(220)
+  expect(host.querySelector<HTMLElement>('.rf-history article[data-match=active]')?.dataset.seq).toBe('5')
+  expect(bodies('history').map(r=>r.page.mode)).toEqual(['before','prompts','around','matches','around'])
+  all.messages.push({seq:321,role:'user',text:'new live prompt',at:2000,turn:161})
+  await tick(2000)
+  expect(rows()[0]?.dataset.seq).toBe('1')
+  expect(feed.textContent).not.toContain('new live prompt')
+  await click('回到最新')
+  expect(rows().at(-1)?.dataset.seq).toBe('321')
+})
+
+it('ignores a slow stale search and prevents a pending page from undoing Jump to latest', async () => {
+  window.sessionStorage.clear()
+  const prior = transport.getMockImplementation()!
+  const {promise,resolve} = Promise.withResolvers<Response>()
+  const old = Promise.withResolvers<Response>()
+  const latest = {...view(), messages:[{...view().messages[0]!,seq:100,text:'last entry'}],hasMore:true,history:{newer:false}}
+  transport.mockImplementation(async (url,req)=>{
+    if (url.startsWith(server+'view?')) return Response.json(latest)
+    if (url !== server+'history') return prior(url,req)
+    const page = JSON.parse(String(req.body)).page
+    if (page.mode==='around') return old.promise
+    if (page.query==='slow') return promise
+    return Response.json({...latest,history:{newer:false,matches:[7]}})
+  })
+  await mount()
+  await selectSession(first.title)
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="搜索对话内容"]')!.click() })
+  await fill('input[aria-label="搜索对话内容"]','slow')
+  await tick(220)
+  await fill('input[aria-label="搜索对话内容"]','fast')
+  await tick(220)
+  await act(async () => { resolve(Response.json({...latest,history:{newer:false,matches:[1,2]}})) })
+  expect(host.querySelector('.rf-history-search')?.textContent).toContain('1/1')
+  await click('回到最新')
+  await act(async () => { old.resolve(Response.json({...latest,messages:[{...latest.messages[0],seq:7,text:'unwanted jump'}]})) })
+  expect(host.querySelector<HTMLElement>('.rf-history article')?.dataset.seq).toBe('100')
 })

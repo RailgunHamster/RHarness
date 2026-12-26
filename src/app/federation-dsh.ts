@@ -1,3 +1,4 @@
+import { ArchiveCache, needsArchive, type HistoryRequest } from './federation-history.ts'
 import { request } from 'node:http'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -5,7 +6,7 @@ import { join } from 'node:path'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { MessageSearch } from './federation-search.ts'
+import { MessageSearch, scanRecords } from './federation-search.ts'
 import { decodeZstdLog } from './dsh-log.ts'
 import type { GoalEdit, NativePermissions, PermissionPreset } from './federation-types.ts'
 import type { NativeCreation, NativeGoalInfo, NativeGoalStep, NativeIndex, NativeModel, NativeRuntimeAdapter, NativeView, RuntimeCapabilities } from './federation-types.ts'
@@ -368,8 +369,29 @@ export class DshConnector implements NativeRuntimeAdapter {
     return this.search.find(path, signal, /user\/message|assistant\/message/, line => searchDshMessages(line, text => text), match)
   }
 
-  async view(id:string) {
+  private archive = new ArchiveCache()
+  async view(id:string, page?: HistoryRequest) {
     const view = await this.call<NativeView>('view',{id})
+    if (view.hasMore && needsArchive(page)) {
+      const path = (await this.scanLocalSessionTimestamps()).get(view.nativeSessionId ?? id)?.logFile
+      if (path) {
+        const messages = await this.archive.get(path, async () => {
+          const rows: NativeView['messages'] = []
+          await scanRecords(path, AbortSignal.timeout(26000), /user\/message|assistant\/message/, line => {
+            let ev
+            try { ev = JSON.parse(line) } catch { return }
+            const text = searchDshMessages(line, text => text)
+            if (text && Number.isSafeInteger(ev.seq)) rows.push({seq:ev.seq, text, role:ev.type === 'user/message' ? 'user' : 'assistant',
+              turn:ev.data.turn ?? 0, at:ev.time, requestId:ev.data.source?.rpcId})
+          })
+          return rows
+        })
+        const combined = new Map([...messages, ...view.messages].map(m => [m.seq,m]))
+        view.hasMore = combined.size <= view.messages.length
+        view.messages = [...combined.values()].sort((a,b) => a.seq - b.seq)
+      }
+    }
+    if (page?.mode === 'preview' || needsArchive(page)) return view
     const meta = await this.readLocalSessionMeta(view.nativeSessionId ?? id)
     const mergedGoal = view.goal
       ? { ...view.goal, phase: mapGoalPhase(view.goal.phase), ...(meta.goal?.steps ? { steps: meta.goal.steps } : {}) }

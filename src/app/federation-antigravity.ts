@@ -1,3 +1,4 @@
+import { ArchiveCache, needsArchive, readTranscript, transcriptMessages, type HistoryRequest } from './federation-history.ts'
 import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { mapSessionFiles } from './federation-index.ts'
 import { execFile, spawn } from 'node:child_process'
@@ -174,12 +175,14 @@ export function parseAgyGoalFromTranscript(raw: string): NativeGoalInfo | undefi
   }
 }
 
-export function parseAgyTranscript(raw: string, settings?: Pick<NativeView,'model'|'effort'|'permissions'>): NativeMessage[] {
+export function parseAgyTranscript(raw: string, settings?: Pick<NativeView,'model'|'effort'|'permissions'>, offset?: number): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
   let turn = 0
   let progress = ''
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of raw.split('\n')) {
+    const position = offset === undefined ? undefined : offset + 1
+    if (offset !== undefined) offset += Buffer.byteLength(line) + 1
     if (!line.trim()) continue
     let row: Record<string, unknown>
     try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
@@ -207,21 +210,21 @@ export function parseAgyTranscript(raw: string, settings?: Pick<NativeView,'mode
       progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(inner)?.[1]
-      messages.push({ seq: seq++, role: 'user', text: inner, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
+      messages.push({ seq: position ?? seq++, role: 'user', text: inner, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
     } else if (row.role === 'user' && typeof (row.text ?? row.content) === 'string') {
       const text = String(row.text ?? row.content).trim()
       if (!text) continue
       progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
-      messages.push({ seq: seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
+      messages.push({ seq: position ?? seq++, role: 'user', text, at: Number.isFinite(at) ? at : Date.now(), turn, requestId: rhId })
     } else if (
       type === 'PLANNER_RESPONSE' &&
       typeof (row.content ?? row.response ?? row.text) === 'string'
     ) {
       const text = String(row.content ?? row.response ?? row.text).trim()
       if (!text) continue
-      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      messages.push({ seq: position ?? seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
       progress = ''
     } else if (
       (type === 'ASSISTANT_OUTPUT' || type === 'MODEL_RESPONSE' || row.role === 'assistant' || row.role === 'model') &&
@@ -229,11 +232,11 @@ export function parseAgyTranscript(raw: string, settings?: Pick<NativeView,'mode
     ) {
       const text = String(row.text ?? row.content ?? row.response).trim()
       if (!text) continue
-      messages.push({ seq: seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      messages.push({ seq: position ?? seq++, role: 'assistant', text, at: Number.isFinite(at) ? at : Date.now(), turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
       progress = ''
     }
   }
-  return messages.slice(-180)
+  return offset === undefined ? messages.slice(-180) : messages
 }
 
 function findAgyTranscriptPath(id: string, home = homedir()): string | undefined {
@@ -489,7 +492,9 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     return { models }
   }
 
-  async view(id: string): Promise<NativeView> {
+  private archive = new ArchiveCache()
+  async view(id: string, page?: HistoryRequest): Promise<NativeView> {
+    let hasMore = false
     const draft = this.findDraft(id)
     const activeKey = draft?.id ?? id
     const nativeId = draft?.nativeId ?? id
@@ -502,13 +507,25 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const transcriptPath = findAgyTranscriptPath(nativeId, this.home)
     if (transcriptPath) {
       try {
-        const info = await stat(transcriptPath)
-        if (info.size <= 16 * 1024 * 1024) {
-          const raw = await readFile(transcriptPath, 'utf8')
-          messages = parseAgyTranscript(raw, settings)
+        if (page) {
+          const {raw, offset} = await readTranscript(transcriptPath)
+          hasMore = offset > 0
+          let parsed = parseAgyTranscript(raw, settings, offset)
+          if (hasMore && (needsArchive(page) || !parsed.length)) {
+            parsed = await this.archive.get(transcriptPath, () => transcriptMessages(transcriptPath, (line, start) => parseAgyTranscript(line, undefined, start)))
+            hasMore = false
+          }
+          if (parsed.length >= messages.length || hasMore && parsed.length) messages = parsed
           goal = parseAgyGoalFromTranscript(raw)
+        } else {
+          const info = await stat(transcriptPath)
+          if (info.size <= 16 * 1024 * 1024) {
+            const raw = await readFile(transcriptPath, 'utf8')
+            messages = parseAgyTranscript(raw, settings)
+            goal = parseAgyGoalFromTranscript(raw)
+          }
         }
-      } catch {}
+      } catch (error) { if (page) throw error }
       if (!title || !model) {
         const meta = await readDesktopSessionMeta(nativeId, transcriptPath, this.home)
         if (!title && meta.title) title = meta.title
@@ -549,6 +566,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       updatedAt: draft?.updatedAt ?? last?.at ?? draft?.createdAt,
       capabilities: caps,
       messages,
+      ...(hasMore ? {hasMore:true} : {}),
       cursor: last?.seq ?? 0,
       live: runningTurn?.live ?? '',
       liveProgress: runningTurn?.progress,

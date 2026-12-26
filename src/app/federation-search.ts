@@ -7,7 +7,7 @@ const limit = 24 * 1024 * 1024
 
 // Reject irrelevant JSONL records before decoding large binary attachments or tool output.
 // Both Codex and DSH can store many concatenated Zstandard frames in one log.
-export async function scanRecords(path: string, signal: AbortSignal, relevant: RegExp, visit: (line: string) => void) {
+export async function scanRecords(path: string, signal: AbortSignal, relevant: RegExp, visit: (line: string, offset: number) => void) {
   const file = createReadStream(path, {signal, highWaterMark: block})
   const decoder = /\.zstd?$/i.test(path) ? createZstdDecompress({chunkSize: block}) : undefined
   const stream = decoder ?? file
@@ -16,7 +16,7 @@ export async function scanRecords(path: string, signal: AbortSignal, relevant: R
     file.pipe(decoder)
   }
   const parts: Buffer[] = []
-  let size = 0, ignore = false
+  let size = 0, ignore = false, position = 0, lineStart = 0
   try {
     for await (const chunk of stream) {
       signal.throwIfAborted()
@@ -33,16 +33,18 @@ export async function scanRecords(path: string, signal: AbortSignal, relevant: R
           if (newline < 0 || size) {
             parts.push(piece)
             size += piece.length
-            if (newline >= 0) visit(Buffer.concat(parts, size).toString())
-          } else visit(piece.toString())
+            if (newline >= 0) visit(Buffer.concat(parts, size).toString(), lineStart)
+          } else visit(piece.toString(), lineStart)
         }
         if (newline < 0) break
         start = newline + 1
+        lineStart = position + start
         ignore = false
         parts.length = size = 0
       }
+      position += chunk.length
     }
-    if (size) visit(Buffer.concat(parts, size).toString())
+    if (size) visit(Buffer.concat(parts, size).toString(), lineStart)
   } finally {
     file.destroy()
     stream.destroy()

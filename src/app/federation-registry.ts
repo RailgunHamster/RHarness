@@ -1,3 +1,4 @@
+import { historyPage, type HistoryRequest } from './federation-history.ts'
 import type {
   GoalEdit,
   NativeCreation,
@@ -217,7 +218,7 @@ export class LocalRuntimeRegistry {
           if (adapter.searchText) {
             snippet = await adapter.searchText(s.nativeSessionId, match, signal)
           } else {
-            const view = await adapter.view(s.nativeSessionId)
+            const view = await adapter.view(s.nativeSessionId, {mode:'matches', query})
             snippet = match(view.live)
             for (let i = view.messages.length - 1; !snippet && i >= 0; i--) snippet = match(view.messages[i]!.text)
             if (!snippet && view.hasMore) skipped++
@@ -249,10 +250,10 @@ export class LocalRuntimeRegistry {
     return { models, ...(permissionPresets ? { permissionPresets } : {}) }
   }
 
-  async view(runtime: RuntimeId, nativeId: string): Promise<NativeView> {
+  async view(runtime: RuntimeId, nativeId: string, page?: HistoryRequest): Promise<NativeView> {
     const dev = this.device()
     const adapter = this.adapter(runtime)
-    const raw = await adapter.view(nativeId)
+    const raw = historyPage(await adapter.view(nativeId, page), page)
     const nativeSessionId = raw.nativeSessionId ?? raw.id ?? nativeId
     const override = runtime === 'dsh' ? undefined : this.permissions.get(runtime, adapter.permissionKey?.(nativeId) ?? nativeId)
     const permissions = raw.permissions ?? override ?? initialPermissions(runtime)

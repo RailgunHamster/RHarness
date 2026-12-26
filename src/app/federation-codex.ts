@@ -1,3 +1,4 @@
+import { ArchiveCache, needsArchive, type HistoryRequest } from './federation-history.ts'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
@@ -251,6 +252,153 @@ function extractRolloutText(item: Record<string, unknown>): string {
   return ''
 }
 
+// One projector for incremental archive reads and fast tail snapshots. A byte offset
+// stays attached to the same event when another client appends to the rollout.
+function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
+  let openTurn: boolean | undefined
+  let progress = ''
+  let plan: NativeGoalInfo | undefined
+  const itemMsgs: NativeMessage[] = []
+  const legacyMsgs: NativeMessage[] = []
+  const turnIds = new Map<string, number>()
+  let turnCounter = 0
+  let seqItem = 1
+  let seqLegacy = 1
+  let lastItemAssistant: NativeMessage | undefined
+  let lastLegacyAssistant: NativeMessage | undefined
+  let localLastEnd = liveState?.lastEnd
+  let itemDelivered: number | undefined
+  let legacyDelivered: number | undefined
+
+  const turnNoOf = (turnId?: string): number => {
+    if (!turnId) return Math.max(1, turnCounter)
+    let num = turnIds.get(turnId)
+    if (!num) {
+      num = ++turnCounter
+      turnIds.set(turnId, num)
+    }
+    return num
+  }
+
+  function push(line: string, offset?: number) {
+    if (!line || !/item_completed|user_message|agent_message|task_start|task_complete|turn_(started|aborted|complete|interrupted|failed)|update_plan|agent_reasoning|summary_text/.test(line)) {
+      return
+    }
+    let row: Record<string, unknown>
+    try { row = JSON.parse(line) as Record<string, unknown> } catch { return }
+    if (!row.payload || typeof row.payload !== 'object') return
+    const payload = row.payload as Record<string, unknown>
+    const pType = String(payload.type ?? '')
+    if (row.type === 'response_item') {
+      if (pType === 'function_call' && payload.name === 'update_plan' && typeof payload.arguments === 'string') {
+        try {
+          const args = JSON.parse(payload.arguments)
+          plan = mapCodexPlanGoal(args.plan, args.explanation) ?? plan
+        } catch {}
+      }
+      if (pType === 'reasoning') progress = appendProgress(progress, visibleActivity(payload))
+      return
+    }
+    if (row.type !== 'event_msg') return
+    const state = boundary(pType)
+    if (state) {
+      openTurn = state.running
+      localLastEnd = state.end
+      if (state.running) {
+        progress = ''
+        lastItemAssistant = lastLegacyAssistant = undefined
+        itemDelivered = legacyDelivered = undefined
+      } else if (state.end === 'completed') {
+        if (lastItemAssistant) lastItemAssistant.final = true
+        if (lastLegacyAssistant) lastLegacyAssistant.final = true
+      } else {
+        itemDelivered = legacyDelivered = undefined
+      }
+      return
+    }
+    if (pType === 'agent_reasoning') progress = appendProgress(progress, visibleActivity({...payload, type:'summary_text'}))
+    const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
+    const at = Number.isFinite(ts) ? ts : (thread.updatedAt ?? thread.createdAt ?? Math.floor(Date.now() / 1000)) * 1000
+
+    if (pType === 'item_completed' && payload.item && typeof payload.item === 'object') {
+      const item = payload.item as Record<string, unknown>
+      const iType = String(item.type ?? '')
+      const turn = turnNoOf(typeof payload.turn_id === 'string' ? payload.turn_id : undefined)
+      if (iType === 'UserMessage') {
+        const user = codexUserContent(extractRolloutText(item), item.content)
+        if (!user.text && !user.images?.length) return
+        const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(user.text)?.[1]
+        itemMsgs.push({ seq: offset ?? seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'user', ...user, at, turn,
+          requestId: rhId ?? (typeof item.client_id === 'string' ? item.client_id : undefined) })
+        lastItemAssistant = undefined
+        itemDelivered = undefined
+        localLastEnd = undefined
+        progress = ''
+      } else if (iType === 'AgentMessage') {
+        const text = extractRolloutText(item)
+        if (!text) return
+        const msg: NativeMessage = { seq: offset ?? seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
+        progress = ''
+        itemMsgs.push(msg)
+        lastItemAssistant = msg
+        itemDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
+      } else {
+        progress = appendProgress(progress, visibleActivity(item))
+      }
+    } else if (pType === 'user_message' || pType === 'agent_message') {
+      const text = typeof payload.message === 'string' ? payload.message.trim() : ''
+      if (!text) return
+      if (pType === 'user_message') {
+        turnCounter++
+        const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
+        legacyMsgs.push({ seq: offset ?? seqLegacy++, role: 'user', ...codexUserContent(text, payload.local_images), at, turn: turnCounter, requestId: rhId })
+        localLastEnd = undefined
+        lastLegacyAssistant = undefined
+        legacyDelivered = undefined
+      } else {
+        const msg: NativeMessage = { seq: offset ?? seqLegacy++, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false, ...(progress ? { progress } : {}) }
+        progress = ''
+        legacyMsgs.push(msg)
+        lastLegacyAssistant = msg
+        legacyDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
+      }
+    }
+  }
+
+  function finish(paged: boolean) {
+    let chosen = itemMsgs.length ? itemMsgs : legacyMsgs
+    // Older threads can switch event formats mid-file. Only collapse adjacent echoes
+    // across formats, never two actual repeated prompts in the same format.
+    if (paged && itemMsgs.length && legacyMsgs.length) {
+      const items = new Set(itemMsgs)
+      chosen = []
+      for (const message of [...legacyMsgs,...itemMsgs].sort((a,b) => a.seq - b.seq)) {
+        const prev = chosen.at(-1)
+        if (prev && items.has(prev) !== items.has(message) && prev.role === message.role &&
+          prev.text === message.text && Math.abs(prev.at-message.at) <= 2000) {
+          const item = items.has(message) ? message : prev
+          item.progress ??= prev.progress ?? message.progress
+          item.images ??= prev.images ?? message.images
+          chosen[chosen.length-1] = item
+        } else chosen.push(message)
+      }
+    }
+    const chosenLast = itemMsgs.length ? lastItemAssistant : lastLegacyAssistant
+    if (chosenLast && localLastEnd === 'completed') chosenLast.final = true
+    const delivered = localLastEnd === 'completed' ? itemMsgs.length ? itemDelivered : legacyDelivered : undefined
+    return {messages:chosen, lastEnd:localLastEnd, delivered, progress, plan, openTurn}
+  }
+  return {push, finish}
+}
+
+export async function readCodexArchive(thread: CodexThreadRow, file: string) {
+  const projector = rolloutProjector(thread)
+  await scanRecords(file, AbortSignal.timeout(26000), /user_message|agent_message|item_completed|task_start|task_complete|turn_(?:started|aborted|complete|interrupted|failed)|agent_reasoning|response_item.*reasoning/, (line, offset) => {
+    projector.push(line, offset + 1)
+  })
+  return projector.finish(true).messages
+}
+
 /**
  * Fast tail reader for large Codex rollout `.jsonl` files (tens to hundreds of MB).
  * Avoids asking `codex app-server` to serialize hundreds of MB over a single stdio JSON-RPC line.
@@ -259,9 +407,10 @@ export function projectCodexRolloutTail(
   thread: CodexThreadRow,
   filePath: string,
   liveState?: CodexLive,
+  paged: boolean | 'preview' = false,
 ): NativeView {
   const st = statSync(filePath)
-  const windows = [8 * 1024 * 1024, 24 * 1024 * 1024]
+  const windows = paged ? [256 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 24 * 1024 * 1024] : [8 * 1024 * 1024, 24 * 1024 * 1024]
   let messages: NativeMessage[] = []
   let hasMore = false
   let lastEnd = liveState?.lastEnd
@@ -282,123 +431,24 @@ export function projectCodexRolloutTail(
     } finally {
       closeSync(fd)
     }
-    const rawLines = buf.toString('utf8').split(/\r?\n/)
-    const lines = hasMore ? rawLines.slice(1) : rawLines
-
-    const itemMsgs: NativeMessage[] = []
-    const legacyMsgs: NativeMessage[] = []
-    const turnIds = new Map<string, number>()
-    let turnCounter = 0
-    let seqItem = 1
-    let seqLegacy = 1
-    let lastItemAssistant: NativeMessage | undefined
-    let lastLegacyAssistant: NativeMessage | undefined
-    let localLastEnd = liveState?.lastEnd
-    let itemDelivered: number | undefined
-    let legacyDelivered: number | undefined
-
-    const turnNoOf = (turnId?: string): number => {
-      if (!turnId) return Math.max(1, turnCounter)
-      let num = turnIds.get(turnId)
-      if (!num) {
-        num = ++turnCounter
-        turnIds.set(turnId, num)
-      }
-      return num
+    // Split on bytes first so that a cut inside a multibyte character cannot move the cursor.
+    const first = hasMore ? buf.indexOf(10) + 1 : 0
+    if (hasMore && !first) continue
+    const parser = rolloutProjector(thread, liveState)
+    let offset = st.size - readSize + first
+    for (const line of buf.toString('utf8', first).split('\n')) {
+      parser.push(line, paged ? offset + 1 : undefined)
+      if (paged) offset += Buffer.byteLength(line) + 1
     }
-
-    for (const line of lines) {
-      if (!line || !/item_completed|user_message|agent_message|task_start|task_complete|turn_(started|aborted|complete|interrupted|failed)|update_plan|agent_reasoning|summary_text/.test(line)) {
-        continue
-      }
-      let row: Record<string, unknown>
-      try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
-      if (!row.payload || typeof row.payload !== 'object') continue
-      const payload = row.payload as Record<string, unknown>
-      const pType = String(payload.type ?? '')
-      if (row.type === 'response_item') {
-        if (pType === 'function_call' && payload.name === 'update_plan' && typeof payload.arguments === 'string') {
-          try {
-            const args = JSON.parse(payload.arguments)
-            plan = mapCodexPlanGoal(args.plan, args.explanation) ?? plan
-          } catch {}
-        }
-        if (pType === 'reasoning') progress = appendProgress(progress, visibleActivity(payload))
-        continue
-      }
-      if (row.type !== 'event_msg') continue
-      const state = boundary(pType)
-      if (state) {
-        openTurn = state.running
-        localLastEnd = state.end
-        if (state.running) {
-          progress = ''
-          lastItemAssistant = lastLegacyAssistant = undefined
-          itemDelivered = legacyDelivered = undefined
-        } else if (state.end === 'completed') {
-          if (lastItemAssistant) lastItemAssistant.final = true
-          if (lastLegacyAssistant) lastLegacyAssistant.final = true
-        } else {
-          itemDelivered = legacyDelivered = undefined
-        }
-        continue
-      }
-      if (pType === 'agent_reasoning') progress = appendProgress(progress, visibleActivity({...payload, type:'summary_text'}))
-      const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
-      const at = Number.isFinite(ts) ? ts : (thread.updatedAt ?? thread.createdAt ?? Math.floor(Date.now() / 1000)) * 1000
-
-      if (pType === 'item_completed' && payload.item && typeof payload.item === 'object') {
-        const item = payload.item as Record<string, unknown>
-        const iType = String(item.type ?? '')
-        const turn = turnNoOf(typeof payload.turn_id === 'string' ? payload.turn_id : undefined)
-        if (iType === 'UserMessage') {
-          const user = codexUserContent(extractRolloutText(item), item.content)
-          if (!user.text && !user.images?.length) continue
-          const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(user.text)?.[1]
-          itemMsgs.push({ seq: seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'user', ...user, at, turn,
-            requestId: rhId ?? (typeof item.client_id === 'string' ? item.client_id : undefined) })
-          lastItemAssistant = undefined
-          itemDelivered = undefined
-          localLastEnd = undefined
-          progress = ''
-        } else if (iType === 'AgentMessage') {
-          const text = extractRolloutText(item)
-          if (!text) continue
-          const msg: NativeMessage = { seq: seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
-          progress = ''
-          itemMsgs.push(msg)
-          lastItemAssistant = msg
-          itemDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
-        } else {
-          progress = appendProgress(progress, visibleActivity(item))
-        }
-      } else if (pType === 'user_message' || pType === 'agent_message') {
-        const text = typeof payload.message === 'string' ? payload.message.trim() : ''
-        if (!text) continue
-        if (pType === 'user_message') {
-          turnCounter++
-          const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
-          legacyMsgs.push({ seq: seqLegacy++, role: 'user', ...codexUserContent(text, payload.local_images), at, turn: turnCounter, requestId: rhId })
-          localLastEnd = undefined
-          lastLegacyAssistant = undefined
-          legacyDelivered = undefined
-        } else {
-          const msg: NativeMessage = { seq: seqLegacy++, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false, ...(progress ? { progress } : {}) }
-          progress = ''
-          legacyMsgs.push(msg)
-          lastLegacyAssistant = msg
-          legacyDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
-        }
-      }
-    }
-
-    const chosen = itemMsgs.length ? itemMsgs : legacyMsgs
-    const chosenLast = itemMsgs.length ? lastItemAssistant : lastLegacyAssistant
-    if (chosenLast && localLastEnd === 'completed') chosenLast.final = true
-    messages = chosen.slice(-160)
-    lastEnd = localLastEnd
-    delivered = lastEnd === 'completed' ? itemMsgs.length ? itemDelivered : legacyDelivered : undefined
-    if (messages.length >= 6 || !hasMore) break
+    const result = parser.finish(!!paged)
+    messages = result.messages.slice(-160)
+    lastEnd = result.lastEnd
+    delivered = result.delivered
+    progress = result.progress
+    plan = result.plan
+    openTurn = result.openTurn
+    hasMore ||= result.messages.length > messages.length
+    if (messages.length >= (paged === 'preview' ? 1 : paged ? 12 : 6) || !hasMore) break
   }
 
   const running = !!(liveState?.running || thread.status?.type === 'active' || openTurn)
@@ -452,6 +502,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private activity = new RolloutStatus()
   private settings = new RolloutSettings()
   private sessionSettings = new Map<string, ReturnType<typeof codexSettings>>()
+  private archives = new ArchiveCache()
   private rolloutPaths = new Map<string, string>()
   private writes = new Map<string, Promise<unknown>>()
   private idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -798,15 +849,17 @@ export class CodexConnector implements NativeRuntimeAdapter {
       ((await this.activity.get(thread.path))?.running ?? (thread.turns?.at(-1)?.status === 'inProgress')))
   }
 
-  private readFromRolloutCached(thread: CodexThreadRow): NativeView | undefined {
+  private readFromRolloutCached(thread: CodexThreadRow, paged: boolean | 'preview' = false): NativeView | undefined {
     const filePath = thread.path?.trim()
     if (!filePath) return undefined
     const st = statSync(filePath, { throwIfNoEntry: false })
     if (!st?.isFile()) return undefined
-    const cached = this.rolloutCache.get(thread.id)
+    const key = paged ? String(paged) + ':' + thread.id : thread.id
+    const cached = this.rolloutCache.get(key)
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.view
-    const view = projectCodexRolloutTail({ ...thread, status: null }, filePath)
-    this.rolloutCache.set(thread.id, { mtimeMs: st.mtimeMs, size: st.size, view })
+    const view = projectCodexRolloutTail({ ...thread, status: null }, filePath, undefined, paged)
+    if (this.rolloutCache.size >= 64) this.rolloutCache.delete(this.rolloutCache.keys().next().value!)
+    this.rolloutCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, view })
     return view
   }
 
@@ -855,9 +908,27 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { ok: true as const, goal }
   }
 
-  async view(id: string): Promise<NativeView> {
+  async view(id: string, page?: HistoryRequest): Promise<NativeView> {
+    let path = this.rolloutPaths.get(id)
+    if (!path && needsArchive(page)) {
+      const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5000).catch(() => undefined)
+      path = meta?.thread?.path?.trim()
+      if (path) this.rolloutPaths.set(id,path)
+    }
+    const session = this.lastIndexCache?.sessions.find(s => s.id === id)
+    if (path && page && (page.mode === 'preview' || needsArchive(page))) {
+      const thread = {id, path, name:session?.title, cwd: session?.cwd, updatedAt:session?.updatedAt ? session.updatedAt / 1000 : undefined}
+      const fast = this.readFromRolloutCached(thread, 'preview')
+      if (needsArchive(page) || (!fast && existsSync(path + '.zst'))) {
+        const log = existsSync(path) ? path : path + '.zst'
+        const messages = await this.archives.get(log, () => readCodexArchive(thread, log))
+        return { ...session, ...fast, id, title: session?.title ?? id, running: false, messages,
+          cursor: messages.at(-1)?.seq ?? 0, hasMore: false, live: '', pending: [] }
+      }
+      if (fast?.messages.length) return { ...fast, ...session, ...this.sessionSettings.get(id), running: !!(session?.running || fast.running) }
+    }
     const [base, goalEditSupported, queue, sharedTurn] = await Promise.all([
-      this.readView(id), this.nativeGoal(id).then(() => true, () => false),
+      this.readView(id, !!page), this.nativeGoal(id).then(() => true, () => false),
       this.nativeQueue.list(id).catch(() => undefined),
       this.loaded.has(id) ? undefined : this.shared.activeTurn(id),
     ])
@@ -881,21 +952,32 @@ export class CodexConnector implements NativeRuntimeAdapter {
     })
   }
 
-  private async readView(id: string): Promise<NativeView> {
+  private async readView(id: string, paged = false): Promise<NativeView> {
     // 1. Fetch lightweight metadata (~1ms) to check rollout size before asking app-server to parse 100MB+ files.
     const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5_000).catch(() => undefined)
-    const metaPath = meta?.thread?.path?.trim()
+    const metaPath = meta?.thread?.path?.trim() || this.rolloutPaths.get(id)
+    if (metaPath) this.rolloutPaths.set(id, metaPath)
     const settings = { ...this.sessionSettings.get(id), ...await this.readSettings(metaPath).catch(() => ({})) }
     const current = (view: NativeView): NativeView => ({
       ...view, ...settings,
       model: meta?.thread?.model || settings.model || view.model,
       effort: meta?.thread?.reasoningEffort || settings.effort || view.effort,
     })
-    if (meta?.thread && metaPath) {
+    if (paged && metaPath && !existsSync(metaPath) && existsSync(metaPath + '.zst')) {
+      const log = metaPath + '.zst'
+      const messages = await this.archives.get(log, () => readCodexArchive(meta?.thread ?? {id}, log))
+      return current({id, title:meta?.thread?.name ?? id, messages, running:false, pending:[], live:'', cursor:messages.at(-1)?.seq ?? 0})
+    }
+    if ((meta?.thread || paged) && metaPath) {
       const st = statSync(metaPath, { throwIfNoEntry: false })
-      if (st?.isFile() && st.size > LARGE_ROLLOUT_BYTES) {
-        const fast = this.readFromRolloutCached(meta.thread)
-        if (fast) return current({ ...fast, running: await this.isRunning(meta.thread) || fast.running })
+      if (st?.isFile() && (paged || st.size > LARGE_ROLLOUT_BYTES)) {
+        const thread = {id, ...meta?.thread, path:metaPath}
+        const fast = this.readFromRolloutCached(thread, paged)
+        if (fast && (!paged || fast.messages.length)) return current({ ...fast, running: await this.isRunning(thread) || fast.running })
+        if (paged && fast?.hasMore) {
+          const messages = await this.archives.get(metaPath, () => readCodexArchive(thread,metaPath))
+          if (messages.length) return current({...fast,messages,hasMore:false,cursor:messages.at(-1)!.seq + 1})
+        }
       }
     }
     try {
@@ -905,7 +987,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
       return current({ ...projectCodexThread(thread, { running, live: '' }), running })
     } catch (err) {
       if (meta?.thread) {
-        const fallback = this.readFromRolloutCached(meta.thread)
+        const fallback = this.readFromRolloutCached(meta.thread, paged)
         if (fallback) return current({ ...fallback, running: await this.isRunning(meta.thread) || fallback.running })
       }
       throw err
