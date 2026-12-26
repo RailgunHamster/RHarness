@@ -133,6 +133,42 @@ describe('cluster auto-update, supervisor lock safety, and data-center backup/im
     }
   })
 
+  it('stages a local Hub publication after responding and avoids restarting an up-to-date Hub', async () => {
+    const repoDir = join(stickerDir, 'hub-repo')
+    initTempGitRepo(repoDir, 'before')
+    let restarts = 0
+    const hub = await startStandaloneServer({
+      port: 0, host: '127.0.0.1', stateDir: join(stickerDir, 'hub-state'), repoDir, liveAgents: false,
+      onUpdateRestart: () => { restarts++ },
+    })
+    const request = async (path: string, body?: object) => {
+      const response = await fetch(hub.url + '/orchestrator/standalone/' + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { origin: hub.url, 'x-orchestrator-request': '1', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    try {
+      await request('device-group/retag', { addTags: [DATA_CENTER_TAG] })
+      writeFileSync(join(repoDir, 'lib', 'standalone.js'), 'export const VERSION = "after"')
+      const { buildId } = inspectLocalBuild(repoDir)
+      expect(await request('cluster-update/publish', {})).toMatchObject({
+        storedOn: 'local-datacenter', manifest: { buildId }, selfOutcome: { waiting: true },
+      })
+      expect(restarts).toBe(0)
+      expect(await request('cluster-update/latest')).toMatchObject({ manifest: { buildId } })
+      for (let i = 0; i < 60 && !restarts; i++) await new Promise(r => setTimeout(r, 100))
+      expect(restarts).toBe(1)
+      expect(await request('cluster-update/node-status')).toMatchObject({ buildId, stagedBuildId: null })
+      expect(await request('cluster-update/publish', {})).toMatchObject({ selfOutcome: { upToDate: true } })
+      expect(restarts).toBe(1)
+    } finally {
+      await hub.stop()
+    }
+  })
+
   it('distributes an update via the 数据中心 node to peers and exports/restores full Data-Center backups with sticker binaries', async () => {
     const repoDC = mkdtempSync(join(tmpdir(), 'rharness-dc-repo-'))
     const repoWorker = mkdtempSync(join(tmpdir(), 'rharness-wk-repo-'))
