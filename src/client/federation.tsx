@@ -9,10 +9,13 @@ import type {
   NativeIndex,
   NativeModel,
   NativeSession,
+  PermissionPreset,
   NativeView,
   RuntimeId,
   SpaceTrack,
 } from '../app/federation-types.ts'
+import type { CreationPermissions } from '../app/federation-permissions.ts'
+import { CodexApprovalControl, PermissionFields, permissionLabel, SessionPermissionControl } from './federation-permissions.tsx'
 import { GroupDialog, SessionTree, type GroupDraft } from './federation-groups.tsx'
 import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } from './controls.tsx'
 import { DirectoryInput } from './directory-picker.tsx'
@@ -30,7 +33,7 @@ import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
 import styles from './federation.css?raw'
 
-type Models = { models: NativeModel[] }
+type Models = { models: NativeModel[]; permissionPresets?: PermissionPreset[] }
 type Pane = 'sessions' | 'chat' | 'audit'
 type Section = 'chats' | 'spaces' | 'agents'
 type Mode = 'steer' | 'queue'
@@ -933,7 +936,8 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
             if (evName === 'view') {
               try {
                 const data = JSON.parse(rawData) as T
-                if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}`) continue
+                if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}` &&
+                  !data.aliases?.some(a => path === `view?id=${encodeURIComponent(a)}`)) continue
                 consecutiveErrors = 0
                 setResult({ path, data, epoch: refresh })
               } catch {}
@@ -1005,10 +1009,6 @@ function CreateSession({
     cwd?: string
     choice?: string
     effort?: string
-    approvalPolicy?: NonNullable<NativeCreation['approvalPolicy']> | ''
-    sandbox?: NonNullable<NativeCreation['sandbox']> | ''
-    permissionMode?: NonNullable<NativeCreation['permissionMode']> | ''
-    cursorMode?: NonNullable<NativeCreation['cursorMode']> | ''
     systemPrompt?: string
   }>('fed:create-session-draft') : undefined).current
   const devices = index?.devices?.filter(d => d.online) ?? []
@@ -1021,17 +1021,15 @@ function CreateSession({
   const [title, setTitle] = useState(initialTitle ?? savedDraft?.title ?? '')
   const [cwd, setCwd] = useState(initialCwd ?? savedDraft?.cwd ?? '')
   const [choice, setChoice] = useState(savedDraft?.choice ?? ''), [effort, setEffort] = useState(savedDraft?.effort ?? '')
-  const [approvalPolicy, setApprovalPolicy] = useState<NonNullable<NativeCreation['approvalPolicy']> | ''>(savedDraft?.approvalPolicy ?? '')
-  const [sandbox, setSandbox] = useState<NonNullable<NativeCreation['sandbox']> | ''>(savedDraft?.sandbox ?? '')
-  const [permissionMode, setPermissionMode] = useState<NonNullable<NativeCreation['permissionMode']> | ''>(savedDraft?.permissionMode ?? '')
-  const [cursorMode, setCursorMode] = useState<NonNullable<NativeCreation['cursorMode']> | ''>(savedDraft?.cursorMode ?? '')
+  // Permission grants belong to one session, never to the next saved creation draft.
+  const [permissions, setPermissions] = useState<CreationPermissions>({})
   const [systemPrompt, setSystemPrompt] = useState(savedDraft?.systemPrompt ?? '')
   useEffect(() => {
     if (!standalone) return
     writePersistedState('fed:create-session-draft', {
-      deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt,
+      deviceId, runtime, title, cwd, choice, effort, systemPrompt,
     })
-  }, [standalone, deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt])
+  }, [standalone, deviceId, runtime, title, cwd, choice, effort, systemPrompt])
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const selected = choice ? data?.models[Number(choice)] : undefined
   const defaults = zh ? '跟随默认设置' : 'Use runtime defaults'
@@ -1051,16 +1049,13 @@ function CreateSession({
         effort: effort || undefined,
         ...(deviceId ? { deviceId } : {}),
         ...(runtime !== 'dsh' || index?.runtimes?.length ? { runtime } : {}),
-        ...(runtime === 'codex' && approvalPolicy ? { approvalPolicy } : {}),
-        ...(runtime === 'codex' && sandbox ? { sandbox } : {}),
-        ...(runtime === 'claude' && permissionMode ? { permissionMode } : {}),
-        ...(runtime === 'cursor' && cursorMode ? { cursorMode } : {}),
+        ...permissions,
         ...(runtime !== 'dsh' && systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
       }
       const { id } = await standaloneFetch<{ id: string }>(api + 'create', 'POST', payload, AbortSignal.timeout(30000))
       if (standalone) {
         writePersistedState('fed:create-session-draft', {
-          deviceId, runtime, title: '', cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt: '',
+          deviceId, runtime, title: '', cwd, choice, effort, systemPrompt: '',
         })
       }
       created(id, {
@@ -1085,7 +1080,7 @@ function CreateSession({
             value: d.deviceId,
             label: `${d.deviceName}${d.local ? (zh ? '（本机）' : ' (Local)') : ''}`,
           }))}
-          onChange={v => { setDeviceId(v); setChoice(''); setEffort('') }}
+          onChange={v => { setDeviceId(v); setPermissions({}); setChoice(''); setEffort('') }}
         />
       </div>}
       {!!index?.runtimes?.length && <div className="rf-field"><span>{zh ? '智能体平台 (Harness)' : 'Runtime'}</span>
@@ -1096,7 +1091,7 @@ function CreateSession({
             const st = index.runtimes?.find(r => r.runtime === rt && (!deviceId || r.deviceId === deviceId))
             return { value: rt, label: `${RUNTIME_LABELS[rt]}${st ? (st.available ? '' : (zh ? '（未连接）' : ' (offline)')) : ''}` }
           })}
-          onChange={v => { setRuntime(v as RuntimeId); setChoice(''); setEffort('') }}
+          onChange={v => { setRuntime(v as RuntimeId); setPermissions({}); setChoice(''); setEffort('') }}
         />
       </div>}
       <div className="rf-role-hint">
@@ -1146,70 +1141,7 @@ function CreateSession({
           />
         </div>}
 
-        {runtime === 'codex' && (
-          <div className="rf-limits-grid">
-            <div className="rf-field"><span>{zh ? 'Codex 审批策略 (approvalPolicy)' : 'Codex approvalPolicy'}</span>
-              <SelectMenu
-                ariaLabel="codex-approval-policy"
-                value={approvalPolicy}
-                options={[
-                  { value: '', label: zh ? '沿用 ~/.codex/config.toml 默认' : 'Inherit ~/.codex/config.toml' },
-                  { value: 'on-request', label: 'on-request（按需确认）' },
-                  { value: 'on-failure', label: 'on-failure（失败时确认）' },
-                  { value: 'untrusted', label: 'untrusted（非信任命令确认）' },
-                  { value: 'never', label: 'never（全自动不询问）' },
-                ]}
-                onChange={v => setApprovalPolicy(v as typeof approvalPolicy)}
-              />
-            </div>
-            <div className="rf-field"><span>{zh ? 'Codex 沙箱权限 (sandbox)' : 'Codex sandbox'}</span>
-              <SelectMenu
-                ariaLabel="codex-sandbox"
-                value={sandbox}
-                options={[
-                  { value: '', label: zh ? '沿用 Codex 默认沙箱' : 'Inherit Codex default' },
-                  { value: 'read-only', label: 'read-only（只读）' },
-                  { value: 'workspace-write', label: 'workspace-write（工作区可写）' },
-                  { value: 'danger-full-access', label: 'danger-full-access（完全访问）' },
-                ]}
-                onChange={v => setSandbox(v as typeof sandbox)}
-              />
-            </div>
-          </div>
-        )}
-
-        {runtime === 'claude' && (
-          <div className="rf-field"><span>{zh ? 'Claude Code 权限模式 (--permission-mode)' : 'Claude permissionMode'}</span>
-            <SelectMenu
-              ariaLabel="claude-permission-mode"
-              value={permissionMode}
-              options={[
-                { value: '', label: zh ? '沿用本机 Claude Code 默认' : 'Inherit local default' },
-                { value: 'default', label: 'default（标准交互）' },
-                { value: 'acceptEdits', label: 'acceptEdits（自动允许文件编辑）' },
-                { value: 'plan', label: 'plan（只读规划模式）' },
-                { value: 'dontAsk', label: 'dontAsk（无询问自动拒绝未授权）' },
-                { value: 'bypassPermissions', label: 'bypassPermissions（跳过权限检查）' },
-              ]}
-              onChange={v => setPermissionMode(v as typeof permissionMode)}
-            />
-          </div>
-        )}
-
-        {runtime === 'cursor' && (
-          <div className="rf-field"><span>{zh ? 'Cursor 执行模式 (--mode)' : 'Cursor mode'}</span>
-            <SelectMenu
-              ariaLabel="cursor-mode"
-              value={cursorMode}
-              options={[
-                { value: '', label: zh ? 'agent（默认执行，--force --trust）' : 'agent (default)' },
-                { value: 'plan', label: 'plan（只读规划模式）' },
-                { value: 'ask', label: 'ask（只读问答模式）' },
-              ]}
-              onChange={v => setCursorMode(v as typeof cursorMode)}
-            />
-          </div>
-        )}
+        <PermissionFields runtime={runtime} zh={zh} presets={data?.permissionPresets} value={permissions} onChange={setPermissions} />
 
         {(runtime === 'codex' || runtime === 'claude' || runtime === 'antigravity' || runtime === 'cursor') && (
           <label>{zh ? '附加角色 / 系统指令（可选，直传底层 Harness）' : 'Additional role / system instructions (optional)'}
@@ -1236,17 +1168,9 @@ function CreateSession({
             <dd>{cwd.trim() || (zh ? '跟随该平台默认目录' : 'Runtime default')}</dd>
             <dt>{zh ? '模型 / 强度' : 'Model'}</dt>
             <dd>{selected ? `${selected.provider}/${selected.id}${effort ? ` · effort=${effort}` : ''}` : (zh ? '跟随该平台默认模型' : 'Runtime default')}</dd>
-            {runtime === 'codex' && <>
-              <dt>{zh ? '审批 / 沙箱' : 'Policy'}</dt>
-              <dd>{`approval=${approvalPolicy || 'config.toml 默认'} · sandbox=${sandbox || 'config.toml 默认'}`}</dd>
-            </>}
-            {runtime === 'claude' && <>
-              <dt>{zh ? '权限模式' : 'Permission'}</dt>
-              <dd>{permissionMode || 'CLI 默认'}</dd>
-            </>}
-            {runtime === 'cursor' && <>
-              <dt>{zh ? 'Cursor 模式' : 'Cursor mode'}</dt>
-              <dd>{cursorMode || 'agent (--force --trust)'}</dd>
+            {runtime !== 'chatgpt' && <>
+              <dt>{zh ? '会话权限' : 'Permissions'}</dt>
+              <dd>{permissionLabel(runtime, permissions, zh, data?.permissionPresets)}</dd>
             </>}
             {runtime !== 'dsh' && systemPrompt.trim() && <>
               <dt>{zh ? '附加指令' : 'Instructions'}</dt>
@@ -4807,7 +4731,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void send() }
                 }}
               />
-              {(modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
+              {(view?.permissions || modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
                 <div className="rf-compose-controls">
                   {modelOptions.length > 0 && (
                     <SelectMenu
@@ -4850,6 +4774,13 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                       }}
                     />
                   )}
+                  {activeRuntime === 'codex' && view?.id === id && view.approvalRequests?.map(request =>
+                    <CodexApprovalControl key={request.key} request={request} zh={zh} disabled={sessionControlBusy || disabled}
+                      failure={failure} answer={accept => runSessionControl('codex-approval', { id, key: request.key, accept })} />)}
+                  {view?.permissions && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&
+                    <SessionPermissionControl key={id} current={view.permissions} presets={view.permissionPresets} zh={zh}
+                      disabled={sessionControlBusy || disabled} failure={failure}
+                      apply={permissions => runSessionControl('set-permissions', { id, permissions })} />}
                   {activeRuntime === 'dsh' && (
                     <button
                       type="button"

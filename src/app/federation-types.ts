@@ -1,4 +1,12 @@
 /** A runtime owns its conversations. RHarness connects only their public, top-level surface. */
+import type { CreationPermissions, NativePermissions } from './federation-permissions.ts'
+export type { NativePermissions }
+
+export interface PermissionPreset {
+  value: string
+  name: string
+  description?: string
+}
 
 export type RuntimeId = 'dsh' | 'codex' | 'antigravity' | 'cursor' | 'claude' | 'chatgpt'
 export type AgentRole = 'executor' | 'auditor' | 'designer' | 'advisor' | 'coordinator' | 'assistant'
@@ -75,7 +83,16 @@ export interface NativeGoalInfo {
   source?: string
 }
 
+export interface CodexApproval {
+  key: string
+  kind: 'command' | 'files' | 'permissions'
+  details: string
+}
+
 export interface NativeView extends NativeSession {
+  approvalRequests?: CodexApproval[]
+  permissions?: NativePermissions
+  permissionPresets?: PermissionPreset[]
   messages: NativeMessage[]
   cursor: number
   live: string
@@ -322,7 +339,7 @@ export interface NativeModel {
   deviceId?: string
 }
 
-export interface NativeCreation {
+export interface NativeCreation extends CreationPermissions {
   cwd?: string
   title?: string
   provider?: string
@@ -330,14 +347,6 @@ export interface NativeCreation {
   effort?: string
   runtime?: RuntimeId
   deviceId?: string
-  /** Codex `thread/start.approvalPolicy` (e.g. untrusted, on-failure, on-request, never). */
-  approvalPolicy?: 'untrusted' | 'on-failure' | 'on-request' | 'never'
-  /** Codex `thread/start.sandbox` (read-only, workspace-write, danger-full-access). */
-  sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access'
-  /** Claude Code `--permission-mode`. */
-  permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'dontAsk' | 'bypassPermissions'
-  /** Cursor Agent CLI execution mode (`agent` default, `plan` read-only planning, `ask` read-only Q&A). */
-  cursorMode?: 'agent' | 'plan' | 'ask'
   /** Optional role/system instructions forwarded to Codex (`developerInstructions`), Claude (`--append-system-prompt`), or Antigravity first turn. */
   systemPrompt?: string
 }
@@ -366,16 +375,19 @@ export interface NativeIndex {
 
 export interface SessionConnector {
   index(): Promise<Omit<NativeIndex, 'bindings'>>
-  models(): Promise<{ models: NativeModel[] }>
+  models(): Promise<{ models: NativeModel[]; permissionPresets?: PermissionPreset[] }>
   view(id: string): Promise<NativeView>
   create(options: NativeCreation): Promise<{ id: string }>
-  send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue'): Promise<void>
+  send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void>
   cancel(id: string): Promise<void>
   watch(executors: string[]): Promise<void>
   close?(): Promise<void> | void
 }
 
 export interface NativeRuntimeAdapter extends SessionConnector {
+  permissionKey?(id: string): string
+  setPermissions?(id: string, permissions: NativePermissions): Promise<NativePermissions>
+  answerApproval?(id: string, key: string, accept: boolean): Promise<void>
   readonly runtime: RuntimeId
   readonly label: string
   readonly capabilities: RuntimeCapabilities

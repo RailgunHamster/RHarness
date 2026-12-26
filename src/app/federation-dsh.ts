@@ -6,6 +6,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { decodeZstdLog } from './dsh-log.ts'
+import type { NativePermissions, PermissionPreset } from './federation-types.ts'
 import type { NativeCreation, NativeGoalInfo, NativeGoalStep, NativeIndex, NativeModel, NativeRuntimeAdapter, NativeView, RuntimeCapabilities } from './federation-types.ts'
 
 function mapGoalPhase(raw: unknown): NativeGoalInfo['phase'] {
@@ -339,7 +340,11 @@ export class DshConnector implements NativeRuntimeAdapter {
   location() { return this.call<{url:string}>('location') }
   redeem(code:string) { return this.call<{ok:boolean}>('redeem',{code}) }
   localPairingCode() { return this.call<{code:string}>('code') }
-  models() { return this.call<{models:NativeModel[]}>('models') }
+  models() { return this.call<{models:NativeModel[];permissionPresets?:PermissionPreset[]}>('models') }
+  async setPermissions(id:string, value:NativePermissions) {
+    if (value.runtime !== 'dsh') throw new Error('请选择 DSH 权限预设')
+    return this.call<NativePermissions>('set_permissions', {id, dshPreset:value.dshPreset})
+  }
   async view(id:string) {
     const view = await this.call<NativeView>('view',{id})
     const meta = await this.readLocalSessionMeta(view.nativeSessionId ?? id)
@@ -395,7 +400,12 @@ export class DshConnector implements NativeRuntimeAdapter {
       throw err
     }
   }
-  create(options:NativeCreation) { return this.call<{id:string}>('create',options) }
+  async create(options:NativeCreation) {
+    if (options.dshPreset && !(await this.models()).permissionPresets?.some(o => o.value === options.dshPreset)) {
+      throw new Error('当前 DSH 原生会话桥未提供此权限预设，请重载插件并刷新列表')
+    }
+    return this.call<{id:string}>('create',options)
+  }
   async send(id:string,text:string,requestId:string,mode:'steer'|'queue'='queue') {
     const result = await this.call<{accepted:boolean}>('send',{id,text,requestId,mode})
     if (!result.accepted) throw new Error('DSH 未确认投递')

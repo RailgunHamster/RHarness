@@ -29,6 +29,7 @@ import {
   type FederationPeerExecutor,
 } from '../app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../app/federation-registry.ts'
+import { permissionFields, permissionsSchema } from '../app/federation-permissions.ts'
 import { aggregatePhase, collectSpaceParticipants, FederationSpaces, spaceRecipients, type SpacesSyncSnapshot } from '../app/federation-spaces.ts'
 import {
   decodeSessionRef,
@@ -39,6 +40,7 @@ import {
   type NativeDeviceInfo,
   type NativeIndex,
   type NativeModel,
+  type PermissionPreset,
   type NativeSession,
   type NativeView,
   type RuntimeId,
@@ -64,10 +66,7 @@ const creation = z.object({
   effort: label.optional(),
   runtime: runtimeSchema.optional(),
   deviceId: z.string().trim().min(1).max(128).optional(),
-  approvalPolicy: z.enum(['untrusted', 'on-failure', 'on-request', 'never']).optional(),
-  sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
-  permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']).optional(),
-  cursorMode: z.enum(['agent', 'plan', 'ask']).optional(),
+  ...permissionFields,
   systemPrompt: z.string().trim().min(1).max(8000).optional(),
 }).strict()
 const attachmentSchema = z.object({
@@ -601,10 +600,14 @@ export class Federation {
       ...(opts.provider ? { provider: opts.provider } : {}),
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.effort ? { effort: opts.effort } : {}),
-      ...(opts.approvalPolicy ? { approvalPolicy: opts.approvalPolicy } : {}),
-      ...(opts.sandbox ? { sandbox: opts.sandbox } : {}),
-      ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
-      ...(opts.cursorMode ? { cursorMode: opts.cursorMode } : {}),
+      ...(runtime === 'codex' && opts.approvalPolicy ? { approvalPolicy: opts.approvalPolicy } : {}),
+      ...(runtime === 'codex' && opts.approvalsReviewer ? { approvalsReviewer: opts.approvalsReviewer } : {}),
+      ...(runtime === 'codex' && opts.sandbox ? { sandbox: opts.sandbox } : {}),
+      ...(runtime === 'claude' && opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
+      ...(runtime === 'cursor' && opts.cursorMode ? { cursorMode: opts.cursorMode } : {}),
+      ...(runtime === 'antigravity' && opts.agyMode ? { agyMode: opts.agyMode } : {}),
+      ...(runtime === 'antigravity' && opts.agySandbox ? { agySandbox: true } : {}),
+      ...(runtime === 'dsh' && opts.dshPreset ? { dshPreset: opts.dshPreset } : {}),
       ...(opts.systemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
     }
     if (deviceId === self.deviceId || !this.peers) {
@@ -799,6 +802,8 @@ export class Federation {
         return res
       },
       setTeamMode: (runtime, id, enabled) => this.registry!.setTeamMode(runtime, id, enabled),
+      setPermissions: (runtime, id, settings) => this.registry!.setPermissions(runtime, id, settings),
+      answerApproval: (id, key, accept) => this.registry!.answerApproval(id, key, accept),
       goalAction: (runtime, id, action) => this.registry!.goalAction(runtime, id, action),
       watch: (runtime, ids) => this.registry!.adapter(runtime).watch(ids),
       syncSpaces: incoming => {
@@ -1200,7 +1205,7 @@ export class Federation {
     return { ...res, deviceId: peer.deviceId, deviceName: peer.deviceName }
   }
 
-  private async aggregatedModels(deviceId?: string, runtime?: RuntimeId): Promise<{ models: NativeModel[] }> {
+  private async aggregatedModels(deviceId?: string, runtime?: RuntimeId): Promise<{ models: NativeModel[]; permissionPresets?: PermissionPreset[] }> {
     if (this.legacyConnector) return this.legacyConnector.models()
     const self = this.localDevice()
     if (!deviceId || deviceId === self.deviceId || !this.peers) {
@@ -1208,7 +1213,7 @@ export class Federation {
     }
     const peer = this.peers.members().find(m => m.deviceId === deviceId)
     if (!peer) throw new Error('目标设备不存在或未配对')
-    return callFederationPeer<{ models: NativeModel[] }>(
+    return callFederationPeer<{ models: NativeModel[]; permissionPresets?: PermissionPreset[] }>(
       this.peers.identity(),
       peer,
       this.endpointsFor(peer),
@@ -1882,7 +1887,7 @@ export class Federation {
           const view = await this.viewSession(sessionId)
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
-          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${view.goal?.phase ?? ''}:${view.goal?.round ?? 0}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify(view.permissions)}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${view.goal?.phase ?? ''}:${view.goal?.round ?? 0}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
           if (sig !== lastSig) {
             lastSig = sig
             emit('view', view)
@@ -1998,6 +2003,28 @@ export class Federation {
           if (cached) this.peerIndexCache.set(target.deviceId, { ...cached, at: 0 })
         }
         return { ok: true, ...(typeof res === 'object' && res ? res : {}) }
+      }
+      case 'codex-approval': {
+        const { id, key, accept } = z.object({ id: sessionRefSchema, key: z.string().uuid(), accept: z.boolean() }).strict().parse(data)
+        const target = this.resolveTarget(id)
+        if (!this.registry || target.runtime !== 'codex') throw new Error('仅可处理当前 Codex 会话的审批')
+        return target.local
+          ? this.registry.answerApproval(target.nativeId, key, accept)
+          : callFederationPeer(this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
+              { kind: 'codex_approval', id: target.nativeId, key, accept },
+              undefined, ep => this.workingEndpoints.set(target.peer!.deviceId, ep))
+      }
+      case 'set-permissions': {
+        const { id, permissions } = z.object({ id: sessionRefSchema, permissions: permissionsSchema }).strict().parse(data)
+        if (!this.registry) throw new Error('当前连接尚不支持切换权限预设')
+        const target = this.resolveTarget(id)
+        if (target.runtime !== permissions.runtime) throw new Error('权限预设与会话所属平台不匹配')
+        const applied = target.local
+          ? await this.registry.setPermissions(target.runtime, target.nativeId, permissions)
+          : await callFederationPeer(this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
+              { kind: 'set_permissions', runtime: target.runtime, id: target.nativeId, permissions },
+              undefined, ep => this.workingEndpoints.set(target.peer!.deviceId, ep))
+        return { ok: true, permissions: applied }
       }
       case 'set-team-mode': {
         const s = z.object({
