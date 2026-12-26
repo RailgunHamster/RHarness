@@ -27,6 +27,7 @@ import {
   callFederationPeer,
   FederationPeerReceiver,
   goalEditSchema,
+  type CodexControlAction,
   type FederationPeerExecutor,
 } from '../app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../app/federation-registry.ts'
@@ -94,6 +95,7 @@ const message = z.object({
   text: z.string().trim().max(100000),
   requestId: z.uuid(),
   mode: z.enum(['steer', 'queue']),
+  codexSharedTurnId: z.uuid().optional(),
   allowNativeSettings: z.literal(true).optional(),
   references: z.array(sessionRefSchema).max(5).optional(),
   attachments: z.array(attachmentSchema).max(12).optional(),
@@ -588,6 +590,17 @@ export class Federation {
     if (receipt?.codexQueued) return {codexQueued: receipt.codexQueued}
   }
 
+  private async controlCodex(ref: string, turnId: string, action: CodexControlAction) {
+    const target = this.resolveTarget(ref)
+    if (target.runtime !== 'codex' || !this.registry) throw new Error('此会话不支持 Codex 共享控制')
+    if (target.local) return this.registry.controlCodex(target.nativeId, turnId, action)
+    // A distinct signed operation keeps older peers from silently treating an
+    // immediate steer as ordinary queued delivery.
+    await callFederationPeer(this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
+      {kind:'codex_control', id:target.nativeId, turnId, action}, undefined,
+      ep => this.workingEndpoints.set(target.peer!.deviceId, ep))
+  }
+
   private async cancelSession(ref: string): Promise<void> {
     if (this.legacyConnector) return this.legacyConnector.cancel(ref)
     const target = this.resolveTarget(ref)
@@ -813,6 +826,7 @@ export class Federation {
       send: (runtime, id, text, requestId, mode, allowNativeSettings) => this.registry!.send(runtime, id, text, requestId, mode, allowNativeSettings),
       withdrawQueued: (id, queuedSubmissionId) => this.registry!.withdrawQueued(id, queuedSubmissionId),
       cancel: (runtime, id) => this.registry!.cancel(runtime, id),
+      codexControl: (id, turnId, action) => this.registry!.controlCodex(id, turnId, action),
       deleteEmpty: async (runtime, id) => {
         await this.registry!.deleteEmpty(runtime, id)
         this.localIndexCache = undefined
@@ -1925,7 +1939,7 @@ export class Federation {
           const view = await this.viewSession(sessionId)
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
-          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify([view.permissions, view.nextPermissions, view.nextModel, view.codexQueue, view.codexExternal])}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify([view.permissions, view.nextPermissions, view.nextModel, view.codexQueue, view.codexExternal, view.codexSharedTurnId])}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
           if (sig !== lastSig) {
             lastSig = sig
             emit('view', view)
@@ -2026,6 +2040,11 @@ export class Federation {
           : { block: '' }
         const attBlock = m.attachments?.length ? formatResourceAttachments(m.attachments) : ''
         const parts = [m.text, attBlock, block].filter(Boolean)
+        if (m.codexSharedTurnId) {
+          if (m.mode !== 'steer' || m.allowNativeSettings) throw new Error('共享插话只能用于当前轮次')
+          await this.controlCodex(m.id, m.codexSharedTurnId, {kind:'steer', text:parts.join('\n\n'), requestId:m.requestId})
+          return {ok:true}
+        }
         const receipt = await this.sendSession(m.id, parts.join('\n\n'), m.requestId, m.mode, m.allowNativeSettings)
         return {ok:true, ...receipt}
       }
@@ -2131,7 +2150,12 @@ export class Federation {
         return this.goalAction(s.id, s.action)
       }
       case 'delete-empty': return this.deleteEmptySession(z.object({ id: sessionRefSchema }).strict().parse(data).id)
-      case 'cancel': await this.cancelSession(z.object({ id: sessionRefSchema }).strict().parse(data).id); break
+      case 'cancel': {
+        const {id, codexSharedTurnId} = z.object({id:sessionRefSchema, codexSharedTurnId:z.uuid().optional()}).strict().parse(data)
+        if (codexSharedTurnId) await this.controlCodex(id, codexSharedTurnId, {kind:'interrupt'})
+        else await this.cancelSession(id)
+        break
+      }
       case 'bind': {
         const cfg = binding.parse(data)
         await this.audit.bind(cfg)

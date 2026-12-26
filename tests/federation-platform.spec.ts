@@ -676,6 +676,7 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
 
   const receiver = new FederationPeerReceiver()
   const sentOnB: string[] = []
+  const codexControl = vi.fn(async () => {})
   const changePermissions = vi.fn(async (_runtime: string, _id: string, value: unknown) => value)
   const withdrawQueued = vi.fn(async () => ({ok: true}))
   const queueItem = '22222222-2222-4222-8222-222222222222'
@@ -693,7 +694,7 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
         sentOnB.push(`${id}:${text}`)
         if (runtime === 'codex' && allowNative) return {codexQueued: {id: queueItem, clientUserMessageId: requestId}}
       },
-      withdrawQueued,
+      withdrawQueued, codexControl,
       setPermissions: changePermissions,
       cancel: async () => {},
       watch: async () => {},
@@ -717,6 +718,13 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
     await callFederationPeer(root, claimB, [endpoint], { kind: 'send', runtime: 'dsh', id: 's1', text: 'hello peer', requestId: '11111111-1111-4111-8111-111111111111', mode: 'queue' })
     expect(sentOnB).toEqual(['s1:hello peer'])
     const client = '11111111-1111-4111-8111-111111111112'
+    const steer = {kind:'steer' as const,text:'live instruction',requestId:client}
+    for (const action of [steer, {kind:'interrupt' as const}]) {
+      await callFederationPeer(root, claimB, [endpoint], {kind:'codex_control',id:'s2',turnId:queueItem,action})
+      expect(codexControl).toHaveBeenLastCalledWith('s2',queueItem,action)
+    }
+    expect(codexControl).toHaveBeenCalledTimes(2)
+    expect(sentOnB).toEqual(['s1:hello peer'])
     await expect(callFederationPeer(root, claimB, [endpoint], {
       kind: 'send', runtime: 'codex', id: 's2', text: 'use native', requestId: client, mode: 'queue', allowNativeSettings: true,
     })).resolves.toEqual({ok: true, codexQueued: {id: queueItem, clientUserMessageId: client}})

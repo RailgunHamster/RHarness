@@ -342,6 +342,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-types.ts` | Cross-device, multi-runtime native session contract, capabilities, Spaces and Agent Identities |
 | `src/app/federation-activity.ts` | Native display summaries, tool names and Codex user attachment projection, kept separate from assistant replies |
 | `src/app/federation-codex-state.ts` | Codex goal status and bounded lifecycle lookup for Desktop-owned rollouts |
+| `src/app/codex-desktop.ts` | Windows desktop launcher for a shared authenticated Codex app server on loopback |
+| `src/app/federation-codex-shared.ts` | Verifies the active desktop turn and sends scoped steer and interrupt requests without taking ownership |
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-search.ts` | Streaming local search over plain and compressed native session records with a bounded text cache |

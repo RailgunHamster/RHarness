@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import { connect } from 'node:net'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { CodexConnector, projectCodexRolloutTail } from '../src/app/federation-codex.ts'
+import { CodexSharedControl } from '../src/app/federation-codex-shared.ts'
+import { desktopTransport } from '../src/app/codex-desktop.ts'
 
 const clients: CodexConnector[] = []
 const dirs: string[] = []
@@ -13,6 +17,37 @@ afterEach(() => {
 })
 
 type Entry = { id: string; clientUserMessageId: string; input: {type: string; text: string}[] }
+it('accepts only a desktop upgrade on the private launch path and keeps native authorization local', async () => {
+  const backend = createServer()
+  const seen: string[] = []
+  backend.on('upgrade', (req, socket) => {
+    seen.push(req.headers.authorization ?? '')
+    socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: mock\r\n\r\n')
+  })
+  await new Promise<void>(resolve => backend.listen(0,'127.0.0.1',resolve))
+  const transport = await desktopTransport((backend.address() as {port:number}).port, 'only-for-test')
+  const url = new URL(transport.url)
+  const upgrade = (path:string, origin = '') => new Promise<string>((resolve,reject) => {
+    let response = ''
+    const socket = connect(Number(url.port), '127.0.0.1', () => {
+      socket.write('GET ' + path + ' HTTP/1.1\r\nHost: ' + url.host + '\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
+        'Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n' + origin + '\r\n')
+    })
+    socket.on('data', buf => { response += buf.toString() })
+    socket.once('close', () => resolve(response))
+    socket.once('error', e => { if ((e as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(e) })
+  })
+  try {
+    expect(await upgrade('/')).toBe('')
+    expect(await upgrade(url.pathname, 'Origin: https://example.com\r\n')).toBe('')
+    expect(seen).toEqual([])
+    const response = await upgrade(url.pathname)
+    expect(response).toContain('101 Switching Protocols')
+    expect(response).not.toContain('only-for-test')
+    expect(seen).toEqual(['Bearer only-for-test'])
+  } finally { transport.close(); backend.close() }
+})
+
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'rh-codex-test-'))
   dirs.push(dir)
@@ -53,6 +88,58 @@ function fixture() {
   }
   return {dir, state, open, client:open(), rpc, pending, methods:() => rpc.mock.calls.map(([method]) => method)}
 }
+
+it('routes a desktop turn exactly once without a writer, and never queues a failed live command', async () => {
+  const {client, state, methods} = fixture()
+  const turnId = randomUUID(), requestId = randomUUID()
+  const control = vi.fn(async () => {})
+  const activeTurn = vi.fn(async (): Promise<string | undefined> => turnId)
+  Object.assign(client,{shared:{activeTurn, control, close: vi.fn()}})
+  // Desktop live state wins even while our own rollout snapshot is idle.
+  expect(await client.view('x')).toMatchObject({running:true,codexSharedTurnId:turnId,capabilities:{steer:true,cancel:true}})
+  const send = () => client.send('x','now',requestId,'steer',undefined,false,turnId)
+  await Promise.all([send(), send()])
+  expect(control).toHaveBeenCalledTimes(1)
+  expect(control).toHaveBeenCalledWith('x',turnId,{text:'now',requestId})
+  await client.cancel('x',turnId)
+  expect(control).toHaveBeenLastCalledWith('x',turnId)
+  control.mockRejectedValue(new Error('connection lost'))
+  await expect(client.send('x','next',randomUUID(),'steer',undefined,false,turnId)).rejects.toThrow('connection lost')
+  await expect(client.cancel('x',turnId)).rejects.toThrow('connection lost')
+  state.running = true
+  activeTurn.mockResolvedValue(undefined)
+  expect(await client.view('x')).toMatchObject({codexExternal:true, capabilities:{steer:false,cancel:false}})
+  expect(methods().filter(m => /resume|queue\/add|turn\//.test(m))).toEqual([])
+})
+
+it('checks loaded, active, exact turn and native confirmation for each shared operation', async () => {
+  const turnId = randomUUID(), requestId = randomUUID()
+  const shared = new CodexSharedControl()
+  const state = {loaded:false, active:false, status:'inProgress', ack:turnId}
+  const rpc = vi.fn(async (method:string, params:object) => {
+    if (method === 'thread/loaded/list') return {data:state.loaded ? ['x'] : []}
+    if (method === 'thread/read') return {thread:{id:'x', status:{type:state.active?'active':'idle'}}}
+    if (method === 'thread/turns/list') return {data:[{id:turnId,status:state.status}]}
+    if (method === 'turn/steer') return {turnId:state.ack}
+    if (method === 'turn/interrupt') { state.status = 'completed'; return {} }
+    throw new Error('Unexpected call ' + method)
+  })
+  Object.assign(shared, {connect:async () => rpc})
+  expect(await shared.activeTurn('x')).toBeUndefined()
+  state.loaded = true
+  expect(await shared.activeTurn('x')).toBeUndefined()
+  state.active = true
+  expect(await shared.activeTurn('x')).toBe(turnId)
+  await expect(shared.control('x',randomUUID())).rejects.toThrow('切换')
+  expect(rpc.mock.calls.some(([m])=>m.startsWith('turn/'))).toBe(false)
+  await shared.control('x',turnId,{text:'test',requestId})
+  expect(rpc).toHaveBeenLastCalledWith('turn/steer',{threadId:'x',expectedTurnId:turnId,clientUserMessageId:requestId,input:[{type:'text',text:'test'}]})
+  state.ack = randomUUID()
+  await expect(shared.control('x',turnId,{text:'test',requestId})).rejects.toThrow('未确认插话')
+  await expect(shared.control('x',turnId)).rejects.toThrow('尚未确认')
+  expect(rpc).toHaveBeenCalledWith('turn/interrupt',{threadId:'x',turnId})
+  expect(await shared.activeTurn('x')).toBeUndefined()
+})
 
 it('queues once on the owning Codex client and remembers the receipt across restart and withdrawal', async () => {
   const {dir, state, client, open, rpc, pending, methods} = fixture()

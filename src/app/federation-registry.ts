@@ -14,6 +14,7 @@ import { encodeSessionRef } from './federation-types.ts'
 import { initialPermissions, permissionsSchema, SessionPermissions } from './federation-permissions.ts'
 import { DshConnector } from './federation-dsh.ts'
 import { CodexConnector } from './federation-codex.ts'
+import type { CodexControlAction } from './federation-peer.ts'
 import { AntigravityConnector } from './federation-antigravity.ts'
 import { CursorConnector } from './federation-cursor.ts'
 import { ClaudeConnector } from './federation-claude.ts'
@@ -323,6 +324,11 @@ export class LocalRuntimeRegistry {
     }
     this.permissions.set(adapter.permissionKey?.(nativeId) ?? nativeId, settings)
     return settings
+  }
+
+  async controlCodex(id: string, turnId: string, action: CodexControlAction) {
+    if (action.kind === 'interrupt') return this.codex.cancel(id, turnId)
+    await this.codex.send(id, action.text, action.requestId, 'steer', undefined, false, turnId)
   }
 
   async cancel(runtime: RuntimeId, nativeId: string) {

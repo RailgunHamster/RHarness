@@ -136,6 +136,34 @@ it('filters projects and searches message content only on submission, with a sni
   expect(host.querySelectorAll('.rf-list .rf-session')).toHaveLength(2)
 })
 
+it('pins desktop steering and stop to the displayed turn, but leaves queue submissions unbound', async () => {
+  const codexSharedTurnId = '22222222-2222-4222-8222-222222222222'
+  const previous = transport.getMockImplementation()!
+  let rejectSteer = true
+  transport.mockImplementation(async (url, req) => {
+    if (url.startsWith(server+'view?')) return Response.json({...view(),runtime:'codex',running:true,codexSharedTurnId,
+      capabilities:{steer:true,cancel:true}})
+    if (url === server+'send' && rejectSteer) return Response.json({error:'当前轮次已结束'}, {status:400})
+    return previous(url,req)
+  })
+  await mount()
+  await selectSession(first.title)
+  expect(host.querySelector('.rf-owner-mode')?.textContent).toContain('桌面已连接')
+  await fill('.rf-compose textarea','revise now')
+  await click('发送')
+  expect(bodies('send')).toMatchObject([{id:first.id,mode:'steer',codexSharedTurnId,text:'revise now'}])
+  expect(reply().value).toBe('revise now')
+  await tick(6000)
+  expect(bodies('send')).toHaveLength(1)
+  await click('停止')
+  expect(bodies('cancel')).toEqual([{id:first.id,codexSharedTurnId}])
+  rejectSteer = false
+  await click('排队')
+  await click('发送')
+  expect(bodies('send')[1].mode).toBe('queue')
+  expect(bodies('send')[1]).not.toHaveProperty('codexSharedTurnId')
+})
+
 it('sends into a busy desktop queue, refreshes the receipt and only offers withdrawal on web entries', async () => {
   const item = {id:'web',preview:'next question',canWithdraw:true}
   let pending = false

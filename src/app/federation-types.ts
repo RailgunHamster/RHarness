@@ -120,6 +120,8 @@ export interface NativeView extends NativeSession {
   approvalRequests?: CodexApproval[]
   codexQueue?: CodexQueuedMessage[]
   codexExternal?: boolean
+  /** Present only when a shared desktop app-server confirms this active turn. */
+  codexSharedTurnId?: string
   permissions?: NativePermissions
   nextPermissions?: NativePermissions
   permissionsUnreported?: boolean

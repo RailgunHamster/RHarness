@@ -8,6 +8,7 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { codexPermissionParams } from './federation-permissions.ts'
 import { CodexNativeQueue } from './federation-codex-queue.ts'
+import { CodexSharedControl } from './federation-codex-shared.ts'
 import { appendProgress, codexUserContent, visibleActivity } from './federation-activity.ts'
 import { boundary, codexSettings, projectCodexGoal, RolloutSettings, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
 import type {
@@ -446,6 +447,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private watched = new Set<string>()
   private sent = new Map<string, NativeSendReceipt | void>()
   private readonly nativeQueue: CodexNativeQueue
+  private readonly shared = new CodexSharedControl()
   private live = new Map<string, CodexLive>()
   private activity = new RolloutStatus()
   private settings = new RolloutSettings()
@@ -854,18 +856,21 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   async view(id: string): Promise<NativeView> {
-    const [base, goalEditSupported, queue] = await Promise.all([
+    const [base, goalEditSupported, queue, sharedTurn] = await Promise.all([
       this.readView(id), this.nativeGoal(id).then(() => true, () => false),
       this.nativeQueue.list(id).catch(() => undefined),
+      this.loaded.has(id) ? undefined : this.shared.activeTurn(id),
     ])
     const live = this.live.get(id)
     const goal = this.goals.get(id)
     const plan = live?.plan ?? base.goal
-    const running = base.running || !!live?.running
-    const external = !this.loaded.has(id) && (running || !!queue?.length)
+    const codexSharedTurnId = this.loaded.has(id) ? undefined : sharedTurn
+    const running = !!codexSharedTurnId || base.running || !!live?.running
+    const external = !codexSharedTurnId && !this.loaded.has(id) && (running || !!queue?.length)
     return this.applyModelOverride(id, {
       ...base, running, delivered: running || queue?.length ? undefined : base.delivered,
       ...(queue ? {codexQueue: queue, pending: queue.map(item => item.id)} : {}),
+      ...(codexSharedTurnId ? {codexSharedTurnId, capabilities: CODEX_CAPABILITIES} : {}),
       ...(external ? {codexExternal: true, capabilities: {...CODEX_CAPABILITIES, steer: false, cancel: false}} : {}),
       lastEnd: running ? undefined : base.lastEnd ?? live?.lastEnd,
       live: running ? live?.live || base.live : '',
@@ -937,12 +942,21 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue',
-    permissions?: NativePermissions, allowNativeSettings = false): Promise<void | NativeSendReceipt> {
+    permissions?: NativePermissions, allowNativeSettings = false, sharedTurnId?: string): Promise<void | NativeSendReceipt> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return this.sent.get(dedup)
     const existing = this.sending.get(dedup)
     if (existing) return existing
-    const request = this.exclusive(id, () => this.sendOnce(id, text, requestId, mode, permissions, allowNativeSettings))
+    const request = this.exclusive<void | NativeSendReceipt>(id, () => {
+      // A request bound to a desktop turn must never resume a thread, start a
+      // new turn or fall back to the queue when that turn disappears.
+      if (sharedTurnId !== undefined) {
+        if (mode !== 'steer' || allowNativeSettings || permissions) throw new Error('桌面插话沿用本轮原生配置')
+        const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
+        return this.shared.control(id, sharedTurnId, {text:payload, requestId})
+      }
+      return this.sendOnce(id, text, requestId, mode, permissions, allowNativeSettings)
+    })
     this.sending.set(dedup, request)
     try {
       const result = await request
@@ -1076,7 +1090,8 @@ export class CodexConnector implements NativeRuntimeAdapter {
     }
   }
 
-  async cancel(id: string): Promise<void> {
+  async cancel(id: string, sharedTurnId?: string): Promise<void> {
+    if (sharedTurnId !== undefined) return this.exclusive(id, () => this.shared.control(id, sharedTurnId))
     await this.rpc('turn/interrupt', { threadId: id, turnId: this.live.get(id)?.turnId })
     const state = this.live.get(id)
     if (state) {
@@ -1101,6 +1116,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     this.clearIdleTimers()
     this.approvals.clear()
     this.nativeQueue.close()
+    this.shared.close()
     if (this.proc && !this.proc.killed) {
       try { this.proc.kill() } catch {}
     }

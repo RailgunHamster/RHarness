@@ -53,6 +53,13 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     allowNativeSettings: z.literal(true).optional(),
   }),
   z.object({ kind: z.literal('cancel'), runtime: runtimeSchema, id: nativeIdSchema }),
+  z.object({
+    kind: z.literal('codex_control'), id: nativeIdSchema, turnId: z.uuid(),
+    action: z.discriminatedUnion('kind', [
+      z.object({kind:z.literal('steer'), text:z.string().trim().min(1).max(100000), requestId:z.uuid()}).strict(),
+      z.object({kind:z.literal('interrupt')}).strict(),
+    ]),
+  }).strict(),
   z.object({ kind: z.literal('delete_empty'), runtime: runtimeSchema, id: nativeIdSchema }),
   z.object({ kind: z.literal('rename'), runtime: runtimeSchema, id: nativeIdSchema, title: z.string().trim().min(1).max(250) }),
   z.object({
@@ -104,6 +111,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
 ])
 
 export type FederationPeerCommand = z.infer<typeof peerCommandSchema>
+export type CodexControlAction = Extract<FederationPeerCommand, {kind:'codex_control'}>['action']
 type WireRequest = { prepare: string } | { command: FederationPeerCommand; nonce?: string }
 type Reply = { value: unknown } | { error: string }
 
@@ -113,6 +121,7 @@ const isWrite = (cmd: FederationPeerCommand) =>
   cmd.kind === 'create' ||
   cmd.kind === 'send' ||
   cmd.kind === 'cancel' ||
+  cmd.kind === 'codex_control' ||
   cmd.kind === 'delete_empty' ||
   cmd.kind === 'rename' ||
   cmd.kind === 'set_model' ||
@@ -138,6 +147,7 @@ export interface FederationPeerExecutor {
   send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue', allowNativeSettings?: boolean): Promise<void | NativeSendReceipt>
   withdrawQueued?(id: string, queuedSubmissionId: string): Promise<unknown>
   cancel(runtime: RuntimeId, id: string): Promise<void>
+  codexControl?(id: string, turnId: string, action: CodexControlAction): Promise<void>
   deleteEmpty?(runtime: RuntimeId, id: string): Promise<void>
   rename?(runtime: RuntimeId, id: string, title: string): Promise<void>
   setModel?(runtime: RuntimeId, id: string, opts: { provider?: string; model: string; effort?: string }): Promise<unknown>
@@ -208,6 +218,11 @@ export class FederationPeerReceiver {
           case 'codex_withdraw':
             if (!executor.withdrawQueued) throw new Error('远程设备不支持撤回 Codex 消息')
             result = {value: await executor.withdrawQueued(command.id, command.queuedSubmissionId)}
+            break
+          case 'codex_control':
+            if (!executor.codexControl) throw new Error('该设备不支持共享 Codex 控制')
+            await executor.codexControl(command.id, command.turnId, command.action)
+            result = {value:{ok:true}}
             break
           case 'cancel': await executor.cancel(command.runtime, command.id); result = { value: { ok: true } }; break
           case 'delete_empty': await executor.deleteEmpty?.(command.runtime, command.id); result = { value: { ok: true } }; break

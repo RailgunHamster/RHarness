@@ -50,6 +50,7 @@ export interface CliIo {
 const HELP_TEXT = `RHarness CLI — Layered Configuration & Backup Management
 
 Commands:
+  codex-desktop                        Launch Codex for Windows with shared live turn control
   config get [path]                    Show effective value for a config path (or full config)
   config trace [path]                  Show full override chain (default -> global -> cluster -> local -> env -> runtime)
   config diff [path]                   Show only fields overridden from built-in defaults
@@ -214,6 +215,12 @@ export async function runRHarnessCli(
 
   const group = pos[0]
   const action = pos[1]
+
+  if (group === 'codex-desktop') {
+    const { launchCodexDesktop } = await import('./app/codex-desktop.ts')
+    await launchCodexDesktop(undefined, io.stdout)
+    return 0
+  }
 
   if (group === 'config') {
     if (!action || action === 'help') {

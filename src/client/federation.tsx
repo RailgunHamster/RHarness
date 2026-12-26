@@ -4484,6 +4484,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       text: draft.trim(),
       mode: sendMode,
       requestId,
+      ...(sendMode === 'steer' && view?.codexSharedTurnId ? {codexSharedTurnId:view.codexSharedTurnId} : {}),
       ...(allowNativeSettings ? {allowNativeSettings: true} : {}),
       ...(chatRefs.length ? { references: chatRefs } : {}),
       ...(chatAttachments.length ? { attachments: chatAttachments.map(({ path, name, kind, deviceId, deviceName }) => ({ path, name, kind, ...(deviceId ? { deviceId } : {}), ...(deviceName ? { deviceName } : {}) })) } : {}),
@@ -5007,6 +5008,9 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 </div>
               )}
               <div className="rf-row">
+                {view?.codexSharedTurnId && <span className="rf-owner-mode" title={zh ? '插话和停止只作用于桌面端正在执行的这一轮，沿用桌面端模型与权限' : 'Steer or stop only the current desktop turn with its native settings'}>
+                  <Icon name="running" size={14} />{zh ? '桌面已连接' : 'Desktop connected'}
+                </span>}
                 {view?.codexExternal
                   ? <span className="rf-owner-mode"><Icon name="clock" size={14} />
                     {view.running ? (zh ? '原客户端 · 本轮结束后发送' : 'Native client · After this turn')
@@ -5042,7 +5046,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 {composerKeys.control}
                 {!!view?.pending.length && !view.codexQueue?.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
-                  {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id })}>{zh ? '停止' : 'Stop'}</Button>}
+                  {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id, ...(view.codexSharedTurnId ? {codexSharedTurnId:view.codexSharedTurnId} : {}) })}>{zh ? '停止' : 'Stop'}</Button>}
                   <Button type="submit" size="sm" variant="primary" disabled={disabled || !!waiting || chatUploading || (!draft.trim() && !chatAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
                 </div>
               </div>
