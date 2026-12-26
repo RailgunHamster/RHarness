@@ -1,7 +1,9 @@
 import { createServer, type RequestListener, type Server } from 'node:http'
 import { once } from 'node:events'
-import { afterEach, expect, it } from 'vitest'
-import { markdownEndpoints, proxyMarkdownAsset } from '../src/server/markdown-assets.ts'
+import { constants } from 'node:os'
+import { PassThrough } from 'node:stream'
+import { afterEach, expect, it, vi } from 'vitest'
+import { markdownEndpoints, markdownSources, proxyMarkdownAsset, videoTransferPriority } from '../src/server/markdown-assets.ts'
 
 const active: Server[] = []
 it('prioritizes the paired overlay and reuses a successful fallback only while still advertised', () => {
@@ -11,6 +13,74 @@ it('prioritizes the paired overlay and reuses a successful fallback only while s
   expect(markdownEndpoints(candidates,['100.64.0.1'],dns)).toEqual([dns,overlay,lan])
   expect(markdownEndpoints([lan,overlay],['100.64.0.1'],dns)).toEqual([overlay,lan])
   expect(candidates).toEqual([lan,dns,overlay])
+})
+
+it('contacts the signed source before discovery and skips stale, duplicate and unpaired shortcuts', () => {
+  const overlay = 'http://100.64.0.1:4318'
+  const lan = 'http://192.0.2.3:4318'
+  const peer = {deviceId:'node-a', deviceName:'Alpha', endpoints:[lan,overlay], tailscaleIps:['100.64.0.1']}
+  const registered = vi.fn(() => [{...peer, name:'Alpha', id:'a', url:lan, tags:[], status:'online' as const, lastSeenAt:''}])
+  const known = new Map([['node-a','http://removed.invalid:4318']])
+  const sources = markdownSources('alpha', registered, known, () => [peer])
+  expect(sources.next().value).toMatchObject({key:'node-a', endpoints:[overlay]})
+  expect(registered).not.toHaveBeenCalled()
+  expect(sources.next().value).toMatchObject({key:'node-a', endpoints:[lan]})
+  expect(registered).toHaveBeenCalledTimes(1)
+  known.set('node-a',lan)
+  expect(markdownSources('node-a',registered,known,()=>[peer]).next().value).toMatchObject({endpoints:[lan]})
+  expect([...markdownSources('unknown',()=>[],known,()=>[peer])]).toEqual([])
+  expect([...markdownSources('node-a',()=>[],known,()=>[])]).toEqual([])
+})
+
+it('restores inherited scheduling only after the last stream and the gap between seeks', () => {
+  vi.useFakeTimers()
+  try {
+    let priority: number = constants.priority.PRIORITY_BELOW_NORMAL
+    const write = vi.fn((value: number) => { priority = value })
+    const start = videoTransferPriority({read:()=>priority,write})
+    const first = new PassThrough()
+    const second = new PassThrough()
+    const seek = new PassThrough()
+    start(first)
+    start(second)
+    first.emit('close')
+    first.emit('close')
+    vi.advanceTimersByTime(8000)
+    expect(priority).toBe(constants.priority.PRIORITY_NORMAL)
+    second.emit('close')
+    vi.advanceTimersByTime(4000)
+    start(seek)
+    vi.advanceTimersByTime(3000)
+    expect(write).toHaveBeenCalledTimes(1)
+    seek.emit('close')
+    vi.advanceTimersByTime(5000)
+    expect(priority).toBe(constants.priority.PRIORITY_BELOW_NORMAL)
+    expect(write).toHaveBeenCalledTimes(2)
+  } finally { vi.useRealTimers() }
+})
+
+it('leaves manual priority changes and other scheduling levels alone and tolerates denied adjustments', () => {
+  vi.useFakeTimers()
+  try {
+    const {PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_BELOW_NORMAL} = constants.priority
+    let level: number = PRIORITY_BELOW_NORMAL
+    const write = vi.fn((value: number) => { level = value })
+    const start = videoTransferPriority({read:()=>level,write})
+    const stream = new PassThrough()
+    start(stream)
+    level = PRIORITY_HIGH
+    stream.emit('close')
+    vi.advanceTimersByTime(5000)
+    expect(level).toBe(PRIORITY_HIGH)
+    for (const value of [PRIORITY_NORMAL, PRIORITY_HIGH, PRIORITY_LOW]) {
+      level = value
+      start(new PassThrough())
+    }
+    expect(write).toHaveBeenCalledExactlyOnceWith(PRIORITY_NORMAL)
+    const denied = videoTransferPriority({read:()=>PRIORITY_BELOW_NORMAL, write:()=>{throw new Error('Access denied')}})
+    expect(() => denied(stream)).not.toThrow()
+    expect(vi.getTimerCount()).toBe(0)
+  } finally { vi.useRealTimers() }
 })
 
 async function listen(handler: RequestListener) {

@@ -10,7 +10,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
-import { markdownEndpoints, proxyMarkdownAsset, serveMarkdownAsset } from './markdown-assets.ts'
+import { markdownSources, proxyMarkdownAsset, serveMarkdownAsset, videoTransferPriority } from './markdown-assets.ts'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
 import { Federation, federationPlugin } from './federation.ts'
@@ -558,6 +558,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
   const repoDir = resolve(options.repoDir ?? process.cwd())
   const liveAgents = options.liveAgents ?? true
+  const startVideo = isMain && liveAgents && process.platform === 'win32' ? videoTransferPriority() : undefined
   let federationFork: { dispose(): void } | undefined
   const getFederation = () => (host.ctx as unknown as { get(key: string): Federation | undefined }).get('federation')
   const pullUrl = options.pullHub?.url ?? (liveAgents ? process.env.RHARNESS_PULL_HUB : undefined)
@@ -7409,6 +7410,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               sendJson(res, 400, { error: `不支持的媒体或附件格式：${ext || '(无扩展名)'}` })
               return
             }
+            if (req.method === 'GET' && ASSET_MIME[ext]!.startsWith('video/')) startVideo?.(res)
           } else {
             if (!READABLE_TEXT_EXTS.has(ext)) {
               sendJson(res, 400, { error: 'Only safe .md or text/code document paths are allowed' })
@@ -7508,10 +7510,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             return false
           }
 
-          const localIdentity = getDeviceIdentity()
-          const hintedRemote =
-            !localOnly &&
-            Boolean(nodeHint) &&
+          const localIdentity = !localOnly && nodeHint ? storageIdentity() : undefined
+          const hintedRemote = localIdentity &&
             !localIdentity.deviceName.toLowerCase().includes(nodeHint) &&
             localIdentity.deviceId.toLowerCase() !== nodeHint
 
@@ -7519,19 +7519,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
           // Query online remote Worker Nodes (prioritizing hinted node)
           if (!localOnly) {
-            const remoteNodes = getRegisteredNodes()
-              .filter(n => n.id !== 'local' && n.status === 'online' && n.url !== 'local' && n.url !== '')
-              .sort((a, b) => {
-                const aHit = nodeHint && (a.name.toLowerCase().includes(nodeHint) || a.id.toLowerCase() === nodeHint || a.deviceId?.toLowerCase() === nodeHint) ? 1 : 0
-                const bHit = nodeHint && (b.name.toLowerCase().includes(nodeHint) || b.id.toLowerCase() === nodeHint || b.deviceId?.toLowerCase() === nodeHint) ? 1 : 0
-                return bHit - aHit
-              })
+            const sources = markdownSources(nodeHint, getRegisteredNodes, markdownRoutes, isAsset && hintedRemote ? pairedGroupMembers : undefined)
             const qs = new URLSearchParams({ path: cleanPath, localOnly: '1' })
             if (cleanBase) qs.set('base', cleanBase)
-            for (const node of remoteNodes) {
-              const routeKey = node.deviceId || node.id
-              const endpoints = markdownEndpoints(buildNodeCandidateEndpoints(node), node.tailscaleIps, markdownRoutes.get(routeKey))
-              for (const ep of endpoints) {
+            for (const node of sources) {
+              const routeKey = node.key
+              for (const ep of node.endpoints) {
                 if (res.destroyed) return
                 try {
                   const baseUrl = ep.replace(/\/+$/, '')
