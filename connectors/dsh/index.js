@@ -5,10 +5,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { project, summary } from './surface.js'
 
-export const inject = {
-  required: ['sessionController', 'modelController', 'workspaceRegistry', 'webApp', 'llm', 'systemPrompt', 'connection'],
-  optional: ['agentTeams', 'goals'],
-}
+export const inject = ['sessionController', 'modelController', 'workspaceRegistry', 'webApp', 'llm', 'systemPrompt', 'connection']
 const idPattern = /^[\w-]{1,128}$/
 const limit = 180
 const promptHint = 'This main session is linked to an independent RHarness reviewer. Only when delivering the completed work requested by the user, append a separate final line [RH:DELIVER] to your final answer. Never mark progress, chat, a question, or an unfinished task. Do not call the reviewer yourself.'
@@ -163,9 +160,11 @@ export async function apply(ctx) {
       return {id:sessionId}
     }
     async function liveExtras(sessionId) {
+      const agentTeams = ctx.get('agentTeams')
+      const goals = ctx.get('goals')
       const out = {
-        teamModeSupported: Boolean(ctx.agentTeams),
-        goalControlSupported: Boolean(ctx.goals),
+        teamModeSupported: Boolean(agentTeams),
+        goalControlSupported: Boolean(goals),
       }
       try {
         const res = await controller.resolveAgent(sessionId)
@@ -177,12 +176,12 @@ export async function apply(ctx) {
           if (sel.model) out.model = sel.model
           out.effort = sel.reasoningEffort ?? undefined
         }
-        if (ctx.agentTeams) {
-          try { out.teamMode = Boolean(ctx.agentTeams.isEnabled(agent)) } catch {}
+        if (agentTeams) {
+          try { out.teamMode = Boolean(agentTeams.isEnabled(agent)) } catch {}
         }
-        if (ctx.goals) {
+        if (goals) {
           try {
-            const g = ctx.goals.get(agent)
+            const g = goals.get(agent)
             if (g) {
               out.goal = {
                 id: g.id,
@@ -233,23 +232,25 @@ export async function apply(ctx) {
       return { ok: true, provider: selection.provider, model: selection.model, ...(effort ? { effort } : {}) }
     }
     if (action === 'set_team_mode') {
-      if (!ctx.agentTeams) throw new Error('当前 DSH 实例未启用智能体团队协作插件')
+      const agentTeams = ctx.get('agentTeams')
+      if (!agentTeams) throw new Error('当前 DSH 实例未启用智能体团队协作插件')
       const enabled = Boolean(b.enabled)
       const result = await controller.resolveAgent(b.id)
       if (result.error) throw result.error
-      await ctx.agentTeams.setEnabled(result.agent, enabled, signal)
+      await agentTeams.setEnabled(result.agent, enabled, signal)
       return { ok: true, teamMode: enabled }
     }
     if (action === 'goal_action') {
-      if (!ctx.goals) throw new Error('当前 DSH 实例未启用任务目标服务')
+      const goals = ctx.get('goals')
+      if (!goals) throw new Error('当前 DSH 实例未启用任务目标服务')
       const op = b.action
       if (!['pause', 'resume', 'complete', 'clear'].includes(op)) throw new Error('无效的目标操作')
       const result = await controller.resolveAgent(b.id)
       if (result.error) throw result.error
-      const current = ctx.goals.get(result.agent)
+      const current = goals.get(result.agent)
       if (!current) throw new Error('当前会话没有可操作的任务目标')
       const ref = { id: current.id, revision: current.revision }
-      const updated = ctx.goals[op](result.agent, ref)
+      const updated = goals[op](result.agent, ref)
       if (op === 'pause') {
         await controller.cancel({ sessionId: b.id }).catch(() => {})
       }
