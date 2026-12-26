@@ -39,6 +39,12 @@ pnpm start
   - **Codex**：通过 `codex app-server` JSON-RPC 发现与双向操作真实 Codex Desktop / CLI 线程（支持历史、流式输出、即时引导与中断）。
   - **Antigravity CLI (`agy`)**：自动发现本地会话与模型，支持读取公开对话与流式发送（原生查看 `agy agentview`）。
   - **Claude Code**：检测到本机 `claude` CLI 时自动发现与连接原生会话。
+  - **Cursor** 支持原生 Agent、Plan、Ask 和显式 Force 模式。新建时默认沿用 CLI 权限，已有对话保留原配置。
+  - **会话权限** 可在创建时选择，已有对话可点输入框下方的盾牌。预设仅用于当前对话，切换设备或平台会清空创建表单中的权限选择。只读会话不提供权限开关。
+    - DSH 直接读写目标设备上原生会话的权限预设。更新会话桥后需在 DSH 中重载插件或重启 DSH。
+    - Codex 可选审批策略、人工审批或自动审查、沙箱。人工审批时，点输入框下方的待审批按钮查看请求，允许一次、仅允许本轮或拒绝。权限预设不改变运行中任务的权限。
+    - Antigravity 的 Auto 与 Turbo 分开。Turbo 对应 `--dangerously-skip-permissions`，会自动批准所有工具调用。沙箱可独立开启。
+    - Codex、Antigravity、Claude Code 与 Cursor 的选择从 RHarness 发起的下一轮生效，不修改厂商全局配置。具体可用性取决于执行端版本和账户策略。
   - **ChatGPT Workspace Agents**：支持配置官方 Workspace Agents API（`POST /v1/workspace_agents/{id}/trigger`），触发后保留官方 `conversation_url` 一键直达，不以普通 API 冒充个人网页版。
 - **跨设备组协同**：通过设备组 ECDSA P-256 签名 RPC（`POST /orchestrator/standalone/federation/peer`），从 `claw`、主力机、服务器或云端任一 4318 面板即可统一查看和操作全组在线设备上的原生会话，并自动同步协作空间与持久智能体身份。
 - **对话与空间**。直接打开任意设备上的原生对话即可工作。用「多选 → 加入或创建空间」或右键「加入或创建协作空间」，取个名字即可分组。一个对话可加入多个空间。分组、移出和解散只改变组织关系，保留原生会话、历史与审计绑定。

@@ -9,6 +9,7 @@ import {
   type PeerOperation,
 } from './device-group.ts'
 import type { NativeCreation, RuntimeId } from './federation-types.ts'
+import { permissionFields, permissionsSchema, type NativePermissions } from './federation-permissions.ts'
 import type { SpacesSyncSnapshot } from './federation-spaces.ts'
 
 const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])
@@ -27,10 +28,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
       provider: z.string().trim().min(1).max(250).optional(),
       model: z.string().trim().min(1).max(250).optional(),
       effort: z.string().trim().min(1).max(250).optional(),
-      approvalPolicy: z.enum(['untrusted', 'on-failure', 'on-request', 'never']).optional(),
-      sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
-      permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']).optional(),
-      cursorMode: z.enum(['agent', 'plan', 'ask']).optional(),
+      ...permissionFields,
       systemPrompt: z.string().trim().min(1).max(8000).optional(),
     }).strict(),
   }),
@@ -54,6 +52,8 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     effort: z.string().trim().max(250).optional(),
   }),
   z.object({ kind: z.literal('set_team_mode'), runtime: runtimeSchema, id: nativeIdSchema, enabled: z.boolean() }),
+  z.object({ kind: z.literal('set_permissions'), runtime: runtimeSchema, id: nativeIdSchema, permissions: permissionsSchema }).strict(),
+  z.object({ kind: z.literal('codex_approval'), id: nativeIdSchema, key: z.string().uuid(), accept: z.boolean() }).strict(),
   z.object({ kind: z.literal('goal_action'), runtime: runtimeSchema, id: nativeIdSchema, action: z.enum(['pause', 'resume', 'complete', 'clear']) }),
   z.object({
     kind: z.literal('watch'),
@@ -102,6 +102,8 @@ const isWrite = (cmd: FederationPeerCommand) =>
   cmd.kind === 'delete_empty' ||
   cmd.kind === 'rename' ||
   cmd.kind === 'set_model' ||
+  cmd.kind === 'set_permissions' ||
+  cmd.kind === 'codex_approval' ||
   cmd.kind === 'set_team_mode' ||
   cmd.kind === 'goal_action' ||
   cmd.kind === 'watch' ||
@@ -122,6 +124,8 @@ export interface FederationPeerExecutor {
   rename?(runtime: RuntimeId, id: string, title: string): Promise<void>
   setModel?(runtime: RuntimeId, id: string, opts: { provider?: string; model: string; effort?: string }): Promise<unknown>
   setTeamMode?(runtime: RuntimeId, id: string, enabled: boolean): Promise<unknown>
+  setPermissions?(runtime: RuntimeId, id: string, settings: NativePermissions): Promise<unknown>
+  answerApproval?(id: string, key: string, accept: boolean): Promise<unknown>
   goalAction?(runtime: RuntimeId, id: string, action: 'pause' | 'resume' | 'complete' | 'clear'): Promise<unknown>
   watch(runtime: RuntimeId, ids: string[]): Promise<void>
   syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
@@ -180,6 +184,15 @@ export class FederationPeerReceiver {
           case 'set_model':
             if (!executor.setModel) throw new Error('远程设备不支持会话内切换模型')
             result = { value: await executor.setModel(command.runtime, command.id, { ...(command.provider ? { provider: command.provider } : {}), model: command.model, ...(command.effort ? { effort: command.effort } : {}) }) }
+            break
+          case 'codex_approval':
+            if (!executor.answerApproval) throw new Error('远程设备不支持手动审批')
+            result = { value: await executor.answerApproval(command.id, command.key, command.accept) }
+            break
+          case 'set_permissions':
+            if (!executor.setPermissions) throw new Error('远程设备尚不支持切换权限预设')
+            if (command.permissions.runtime !== command.runtime) throw new Error('权限预设与平台不匹配')
+            result = { value: await executor.setPermissions(command.runtime, command.id, command.permissions) }
             break
           case 'set_team_mode':
             if (!executor.setTeamMode) throw new Error('远程设备不支持智能体团队协作开关')

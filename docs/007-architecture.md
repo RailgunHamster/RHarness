@@ -340,6 +340,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
 | `src/app/federation-types.ts` | Cross-device, multi-runtime native session contract, capabilities, Spaces and Agent Identities |
+| `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-codex.ts` | Persistent JSON-RPC stdio adapter for native Codex App Server threads |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
@@ -440,6 +441,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/federation.tsx` | Coordination broker UI for direct native chats, audit bindings, group overviews, advanced task tracks, runtimes and MCP |
 | `src/client/federation-groups.tsx` | Shared chat tree with nested auditors, multi-selection, group creation and history sharing settings |
+| `src/client/federation-permissions.tsx` | Shared native permission controls for creation and active conversations |
 | `src/client/select-menu.tsx` | Shared custom themed dropdown (`SelectMenu`) replacing native `<select>` elements across broker modals/filters with reliable re-click toggle, outside/Escape dismissal, viewport-clamped `fixed` positioning, and auto-flip |
 | `src/client/session-picker.tsx` | Dedicated searchable, filterable, timestamp-rich conversation picker modal & form field (single/multi-select with created/updated timestamps, device/runtime/folder/time filters and sorting) |
 | `src/client/federation.css` | Responsive styles for the Coordination Broker (Native Chats, Collaboration Spaces and Runtime Capability Matrix) |

@@ -1,6 +1,8 @@
 import type {
   NativeCreation,
   NativeModel,
+  NativePermissions,
+  PermissionPreset,
   NativeRuntimeAdapter,
   NativeSession,
   NativeView,
@@ -8,6 +10,7 @@ import type {
   RuntimeStatus,
 } from './federation-types.ts'
 import { encodeSessionRef } from './federation-types.ts'
+import { initialPermissions, permissionsSchema, SessionPermissions } from './federation-permissions.ts'
 import { DshConnector } from './federation-dsh.ts'
 import { CodexConnector } from './federation-codex.ts'
 import { AntigravityConnector } from './federation-antigravity.ts'
@@ -29,6 +32,7 @@ export class LocalRuntimeRegistry {
   readonly claude: ClaudeConnector
   readonly chatgpt: ChatGptWorkspaceConnector
   private readonly adapters: Map<RuntimeId, NativeRuntimeAdapter>
+  private readonly permissions: SessionPermissions
   private readonly lastGoodIndex = new Map<RuntimeId, { url: string; sessions: NativeSession[]; at: number }>()
 
   constructor(
@@ -36,6 +40,7 @@ export class LocalRuntimeRegistry {
     private readonly device: () => LocalDeviceIdentity,
     overrides: Partial<Record<RuntimeId, NativeRuntimeAdapter>> = {},
   ) {
+    this.permissions = new SessionPermissions(stateDir)
     this.dsh = (overrides.dsh as DshConnector | undefined) ?? new DshConnector()
     this.codex = (overrides.codex as CodexConnector | undefined) ?? new CodexConnector()
     this.antigravity = (overrides.antigravity as AntigravityConnector | undefined) ?? new AntigravityConnector(undefined, undefined, stateDir)
@@ -162,29 +167,35 @@ export class LocalRuntimeRegistry {
     return { url: dshUrl, runtimes, sessions: deduped }
   }
 
-  async models(runtime?: RuntimeId): Promise<{ models: NativeModel[] }> {
+  async models(runtime?: RuntimeId) {
     const dev = this.device()
     const list = runtime ? [[runtime, this.adapter(runtime)] as const] : [...this.adapters.entries()]
     const models: NativeModel[] = []
+    let permissionPresets: PermissionPreset[] | undefined
     await Promise.all(
       list.map(async ([rt, adapter]) => {
         try {
           const res = await adapter.models()
+          if (rt === 'dsh') permissionPresets = res.permissionPresets
           for (const m of res.models) {
             models.push({ ...m, runtime: rt, deviceId: dev.deviceId })
           }
         } catch {}
       }),
     )
-    return { models }
+    return { models, ...(permissionPresets ? { permissionPresets } : {}) }
   }
 
   async view(runtime: RuntimeId, nativeId: string): Promise<NativeView> {
     const dev = this.device()
-    const raw = await this.adapter(runtime).view(nativeId)
+    const adapter = this.adapter(runtime)
+    const raw = await adapter.view(nativeId)
     const nativeSessionId = raw.nativeSessionId ?? raw.id ?? nativeId
+    const permissions = runtime === 'dsh' ? raw.permissions :
+      this.permissions.get(runtime, adapter.permissionKey?.(nativeId) ?? nativeId) ?? raw.permissions ?? initialPermissions(runtime)
     return {
       ...raw,
+      permissions,
       id: encodeSessionRef(dev.deviceId, runtime, nativeSessionId),
       nativeSessionId,
       runtime,
@@ -197,12 +208,42 @@ export class LocalRuntimeRegistry {
   async create(runtime: RuntimeId, options: NativeCreation): Promise<{ id: string }> {
     const dev = this.device()
     const created = await this.adapter(runtime).create(options)
+    if ((runtime === 'codex' && (options.approvalPolicy || options.approvalsReviewer || options.sandbox)) ||
+        (runtime === 'antigravity' && (options.agyMode || options.agySandbox))) {
+      this.permissions.set(created.id, initialPermissions(runtime, options)!)
+    }
     this.lastGoodIndex.delete(runtime)
     return { id: encodeSessionRef(dev.deviceId, runtime, created.id) }
   }
 
   async send(runtime: RuntimeId, nativeId: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') {
-    await this.adapter(runtime).send(nativeId, text, requestId, mode)
+    const adapter = this.adapter(runtime)
+    const value = this.permissions.get(runtime, adapter.permissionKey?.(nativeId) ?? nativeId)
+    if (value) await adapter.send(nativeId, text, requestId, mode, value)
+    else await adapter.send(nativeId, text, requestId, mode)
+  }
+
+  async answerApproval(id: string, key: string, accept: boolean) {
+    const adapter = this.adapter('codex')
+    if (!adapter.answerApproval) throw new Error('当前 Codex 不支持手动审批')
+    await adapter.answerApproval(id, key, accept)
+    return { ok: true }
+  }
+
+  async setPermissions(runtime: RuntimeId, nativeId: string, input: NativePermissions) {
+    const settings = permissionsSchema.parse(input)
+    if (settings.runtime !== runtime) throw new Error('权限预设与会话所属平台不匹配')
+    const adapter = this.adapter(runtime)
+    if (!adapter.capabilities.send) throw new Error('只读会话无法调整权限')
+    if (settings.runtime === 'dsh') {
+      if (!adapter.setPermissions) throw new Error('当前 DSH 会话桥不支持权限预设')
+      return adapter.setPermissions(nativeId, settings)
+    }
+    if (settings.runtime === 'codex' && (!settings.approvalPolicy || !settings.sandbox)) {
+      throw new Error('请同时指定 Codex 沙箱和审批策略')
+    }
+    this.permissions.set(adapter.permissionKey?.(nativeId) ?? nativeId, settings)
+    return settings
   }
 
   async cancel(runtime: RuntimeId, nativeId: string) {
@@ -236,7 +277,9 @@ export class LocalRuntimeRegistry {
 
   async deleteEmpty(runtime: RuntimeId, nativeId: string): Promise<void> {
     const adapter = this.adapter(runtime)
+    const key = adapter.permissionKey?.(nativeId) ?? nativeId
     await adapter.deleteEmpty?.(nativeId)
+    this.permissions.delete(runtime, key)
     this.lastGoodIndex.delete(runtime)
   }
 
@@ -249,6 +292,7 @@ export class LocalRuntimeRegistry {
   }
 
   async close() {
+    this.permissions.close()
     await Promise.all([...this.adapters.values()].map(a => Promise.resolve(a.close?.())))
   }
 }

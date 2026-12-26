@@ -12,7 +12,8 @@ import { FederationAudit } from '../src/app/federation-audit.ts'
 import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
-import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
+import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
+import { agyPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
 import { parseDshGoalFromJsonl, parseDshMetaFromJsonl } from '../src/app/federation-dsh.ts'
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
@@ -130,6 +131,78 @@ it('supports direct collaboration, opt-in member history and one replaceable on-
   } finally { await fed.close() }
 })
 
+it('applies explicit native permissions to new turns only and isolates session, device and runtime', async () => {
+  const dir = makeDir()
+  const dev = () => ({ deviceId: 'local', deviceName: 'Local' })
+  const codex = new CodexConnector()
+  const rpc = vi.fn(async (_method: string, _args: unknown) => ({ thread: { id: 'one' } }))
+  Object.assign(codex, { rpc })
+  const first = new LocalRuntimeRegistry(dir, dev, { codex })
+  const settings = { runtime: 'codex', approvalPolicy: 'never', sandbox: 'read-only' } as const
+  await first.create('codex', { approvalPolicy: 'never', sandbox: 'read-only' })
+  expect(rpc.mock.calls[0]).toEqual(['thread/start', { approvalPolicy: 'never', sandbox: 'read-only' }, 25000])
+  await first.close()
+  const registry = new LocalRuntimeRegistry(dir, dev, { codex })
+  const remote = new LocalRuntimeRegistry(makeDir(), () => ({ deviceId: 'peer', deviceName: 'Peer' }), { codex })
+  try {
+    await registry.send('codex', 'one', 'go', 'r1')
+    expect(rpc.mock.calls.at(-1)).toMatchObject(['turn/start', { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } }, 25000])
+    await registry.setPermissions('codex', 'one', { ...settings, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', sandbox: 'workspace-write' })
+    await registry.send('codex', 'one', 'steer', 'r2', 'steer')
+    expect(rpc.mock.calls.at(-1)?.[0]).toBe('turn/steer')
+    expect(rpc.mock.calls.at(-1)?.[1]).not.toHaveProperty('sandboxPolicy')
+    await registry.send('codex', 'one', 'next', 'r3')
+    expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({ approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', sandboxPolicy: { type: 'workspaceWrite' } })
+    await registry.send('codex', 'two', 'other', 'r4')
+    expect(rpc.mock.calls.at(-1)?.[1]).not.toHaveProperty('sandboxPolicy')
+    await remote.send('codex', 'one', 'peer', 'r5')
+    expect(rpc.mock.calls.at(-1)?.[1]).not.toHaveProperty('approvalPolicy')
+    await expect(registry.setPermissions('claude', 'one', settings)).rejects.toThrow('不匹配')
+    await expect(registry.setPermissions('codex', 'one', { runtime: 'codex' })).rejects.toThrow('同时指定')
+  } finally { await registry.close(); await remote.close() }
+})
+
+it('answers only live Codex requests for the selected thread once, and grants only the requested turn scope', async () => {
+  const codex = new CodexConnector()
+  const responses: unknown[] = []
+  Object.assign(codex, {
+    proc: { stdin: { writable: true, write: (line: string, done: () => void) => { responses.push(JSON.parse(line)); done() } } },
+    rpc: async (_method: string, { threadId }: { threadId: string }) => ({ thread: { id: threadId, turns: [] } }),
+  })
+  const item = { threadId: 'first', turnId: '123', itemId: 'i' }
+  codex['onServerRequest'](1, 'item/commandExecution/requestApproval', { ...item, command: 'echo OK' })
+  expect((await codex.view('other')).approvalRequests).toBeUndefined()
+  const command = (await codex.view('first')).approvalRequests![0]!
+  expect(command.details).toContain('echo OK')
+  await expect(codex.answerApproval('other', command.key, true)).rejects.toThrow()
+  await codex.answerApproval('first', command.key, false)
+  await expect(codex.answerApproval('first', command.key, true)).rejects.toThrow()
+  const permissions = { network: { enabled: true } }
+  codex['onServerRequest']('second', 'item/permissions/requestApproval', { ...item, permissions })
+  const next = (await codex.view('first')).approvalRequests![0]!
+  await codex.answerApproval('first', next.key, true)
+  expect(responses).toEqual([
+    { id: 1, jsonrpc: '2.0', result: { decision: 'decline' } },
+    { id: 'second', jsonrpc: '2.0', result: { permissions, scope: 'turn' } },
+  ])
+  codex['onServerRequest'](3, 'item/fileChange/requestApproval', item)
+  codex['onNotification']('serverRequest/resolved', { threadId: 'first', requestId: 3 })
+  expect((await codex.view('first')).approvalRequests).toBeUndefined()
+  codex['onServerRequest'](4, 'item/fileChange/requestApproval', item)
+  codex['onNotification']('turn/completed', item)
+  expect((await codex.view('first')).approvalRequests).toBeUndefined()
+})
+
+it('keeps Antigravity auto, Turbo and sandbox independent and rejects unrecognized flags', () => {
+  const base = { runtime: 'antigravity', agySandbox: false } as const
+  expect(agyPermissionArgs({ ...base, agyMode: 'default' })).toEqual([])
+  expect(agyPermissionArgs({ ...base, agyMode: 'auto' })).toEqual(['--mode', 'auto'])
+  expect(agyPermissionArgs({ ...base, agyMode: 'turbo', agySandbox: true })).toEqual(['--dangerously-skip-permissions', '--sandbox'])
+  expect(permissionsSchema.safeParse({ ...base, agyMode: '--extra' }).success).toBe(false)
+  expect(permissionsSchema.safeParse({ ...base, agyMode: 'plan', cursorMode: 'agent' }).success).toBe(false)
+  expect(permissionsSchema.safeParse({ runtime: 'codex', approvalPolicy: 'on-failure' }).success).toBe(false)
+})
+
 it('encodes and decodes cross-device composite session refs cleanly', () => {
   const ref = encodeSessionRef('devA', 'codex', 'thread-123')
   expect(ref).toBe('devA:codex:thread-123')
@@ -220,8 +293,10 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
     delivered: 2,
     lastEnd: 'completed',
   })
+  const setPermissions = vi.fn<NonNullable<NativeRuntimeAdapter['setPermissions']>>(async (_id, settings) => settings)
   const fakeDsh: NativeRuntimeAdapter = {
     runtime: 'dsh',
+    setPermissions,
     label: 'DSH',
     capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
     index: async () => ({
@@ -266,6 +341,13 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
     ctx.inject(['federation'] as never, child => resolve((child as unknown as { get(k: string): Federation }).get('federation')))
   })
   expect(fed).toBeInstanceOf(Federation)
+  const permissions = { runtime: 'dsh', dshPreset: 'custom-team-preset' }
+  const id = 'local:dsh:exec-1'
+  await expect(fed.call('POST', 'set-permissions', { id, permissions })).resolves.toEqual({ ok: true, permissions })
+  expect(setPermissions).toHaveBeenCalledWith('exec-1', permissions)
+  await expect(fed.call('POST', 'set-permissions', { id, permissions: { runtime: 'claude', permissionMode: 'plan' } })).rejects.toThrow('不匹配')
+  await expect(fed.call('POST', 'set-permissions', { id: 'local:cursor:ro', permissions: { runtime: 'cursor', cursorMode: 'agent' } })).rejects.toThrow('只读')
+  expect(sent).toHaveLength(0)
 
   const ix = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
   expect(ix.sessions.map(s => s.id)).toEqual(['local:dsh:exec-1', 'local:dsh:audit-1', 'local:dsh:design-1'])
@@ -336,6 +418,7 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
 
   const receiver = new FederationPeerReceiver()
   const sentOnB: string[] = []
+  const changePermissions = vi.fn(async (_runtime: string, _id: string, value: unknown) => value)
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const c of req) chunks.push(c as Buffer)
@@ -346,6 +429,7 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
       view: async () => { throw new Error('unused') },
       create: async () => ({ id: 'created-remote' }),
       send: async (_rt, id, text) => { sentOnB.push(`${id}:${text}`) },
+      setPermissions: changePermissions,
       cancel: async () => {},
       watch: async () => {},
       syncSpaces: incoming => { spacesB.mergeSnapshot(incoming); return spacesB.exportSnapshot() },
@@ -365,6 +449,11 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
 
     await callFederationPeer(root, claimB, [endpoint], { kind: 'send', runtime: 'dsh', id: 's1', text: 'hello peer', requestId: '11111111-1111-4111-8111-111111111111', mode: 'queue' })
     expect(sentOnB).toEqual(['s1:hello peer'])
+    const permissions = { runtime: 'claude', permissionMode: 'plan' } as const
+    await expect(callFederationPeer(root, claimB, [endpoint], { kind: 'set_permissions', runtime: 'claude', id: 's1', permissions })).resolves.toEqual(permissions)
+    expect(changePermissions).toHaveBeenCalledWith('claude', 's1', permissions)
+    await expect(callFederationPeer(root, claimB, [endpoint], { kind: 'set_permissions', runtime: 'codex', id: 's1', permissions })).rejects.toThrow()
+    expect(changePermissions).toHaveBeenCalledTimes(1)
 
     const synced = await callFederationPeer(root, claimB, [endpoint], { kind: 'spaces_sync', snapshot: spacesA.exportSnapshot() })
     expect((synced as { spaces: Array<{ id: string }> }).spaces.map(x => x.id)).toEqual([s.id])
@@ -1282,6 +1371,15 @@ it('persists Antigravity drafts across restarts, resolves draft and nativeId vie
   const regIdx = await reg.index()
   const agyEntry = regIdx.sessions.find(s => s.nativeSessionId === nativeId)
   expect(agyEntry?.aliases).toEqual([`devX:antigravity:${id}`])
+  const permissions = { runtime: 'antigravity', agyMode: 'plan', agySandbox: true } as const
+  await reg.setPermissions('antigravity', id, permissions)
+  expect((await reg.view('antigravity', nativeId)).permissions).toEqual(permissions)
+  await reg.close()
+  const restarted = new LocalRuntimeRegistry(stateDir, () => ({ deviceId: 'devX', deviceName: 'DevX' }), {
+    antigravity: new AntigravityConnector(fakeHome, () => fakeAgy, stateDir),
+  })
+  expect((await restarted.view('antigravity', id)).permissions).toEqual(permissions)
+  await restarted.close()
 })
 
 it('safely deletes empty drafts and dismisses empty sessions while rejecting non-empty or space-bound sessions', async () => {

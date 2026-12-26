@@ -17,6 +17,7 @@ import { createCursorEventCollector } from './session-events.ts'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativePermissions,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -62,7 +63,7 @@ interface CursorDraft {
   title: string
   cwd?: string
   model?: string
-  cursorMode?: 'agent' | 'plan' | 'ask'
+  cursorMode?: NativeCreation['cursorMode']
   systemPrompt?: string
   systemPromptSent?: boolean
   createdAt: number
@@ -547,6 +548,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       id,
       nativeSessionId: id,
       runtime: 'cursor',
+      permissions: { runtime: 'cursor', cursorMode: draft?.cursorMode ?? 'agent' },
       title,
       ...(cwd ? { cwd } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -588,7 +590,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       title: options.title?.trim() || `Cursor · ${id.slice(0, 8)}`,
       cwd: options.cwd,
       model: options.model,
-      cursorMode: options.cursorMode,
+      cursorMode: options.cursorMode ?? 'normal',
       systemPrompt: options.systemPrompt?.trim() || undefined,
       createdAt: now,
       updatedAt: now,
@@ -610,7 +612,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     return { provider: opts.provider ?? 'cursor', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
   }
 
-  async send(id: string, text: string, requestId: string): Promise<void> {
+  async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
     const bundle = this.findBundle()
@@ -651,11 +653,9 @@ export class CursorConnector implements NativeRuntimeAdapter {
       payload += DELIVERY_HINT
     }
 
-    const modeFlags = draft.cursorMode === 'plan'
-      ? ['--mode', 'plan']
-      : draft.cursorMode === 'ask'
-        ? ['--mode', 'ask']
-        : ['--force', '--trust']
+    const mode = permissions?.runtime === 'cursor' ? permissions.cursorMode : draft.cursorMode
+    const modeFlags = mode === 'ask' || mode === 'plan' ? ['--mode', mode]
+      : mode === 'normal' ? [] : ['--force', '--trust']
 
     const args = [
       bundle.indexJs,

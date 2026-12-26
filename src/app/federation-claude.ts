@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativePermissions,
   NativeGoalInfo,
   NativeGoalStep,
   NativeMessage,
@@ -272,6 +273,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       id,
       nativeSessionId: id,
       runtime: 'claude',
+      permissions: { runtime: 'claude', permissionMode: draft?.permissionMode ?? 'default' },
       title: draft?.title || `Claude · ${id.slice(0, 8)}`,
       cwd: draft?.cwd,
       model: ov?.model ?? draft?.model,
@@ -320,7 +322,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     return { provider: opts.provider ?? 'claude', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
   }
 
-  async send(id: string, text: string, requestId: string): Promise<void> {
+  async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
     const bin = this.findBinary()
@@ -343,7 +345,8 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     if (this.files.has(id) || draft.messages.length > 1) args.push('--resume', id)
     const effectiveModel = this.modelOverrides.get(id)?.model ?? draft.model
     if (effectiveModel) args.push('--model', effectiveModel)
-    if (draft.permissionMode) args.push('--permission-mode', draft.permissionMode)
+    const permissionMode = permissions?.runtime === 'claude' ? permissions.permissionMode : draft.permissionMode
+    if (permissionMode) args.push('--permission-mode', permissionMode)
     if (draft.systemPrompt) args.push('--append-system-prompt', draft.systemPrompt)
 
     const abort = new AbortController()

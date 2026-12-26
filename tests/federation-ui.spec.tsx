@@ -525,11 +525,16 @@ it('shows exact per-Harness creation details (Codex approval/sandbox/instruction
     const opt = [...createDialog.querySelectorAll<HTMLButtonElement>(`[role="listbox"][aria-label="${ariaLabel}"] [role="option"]`)].find(o => o.textContent?.includes(value))!
     await act(async () => { opt.click() })
   }
+  await pickMenu('智能体平台 (Harness)', 'Antigravity')
+  await pickMenu('antigravity-mode', 'Turbo')
+  expect(createDialog.textContent).toContain('--dangerously-skip-permissions')
+  await pickMenu('智能体平台 (Harness)', 'Codex')
   await pickMenu('codex-approval-policy', 'on-request')
   await pickMenu('codex-sandbox', 'workspace-write')
   await fill('textarea[aria-label="session-system-prompt"]', '只修改前端组件')
   await click('创建会话')
 
+  expect(bodies('create').at(-1)).not.toHaveProperty('agyMode')
   expect(bodies('create').at(-1)).toMatchObject({
     runtime: 'codex',
     approvalPolicy: 'on-request',
@@ -1482,6 +1487,31 @@ it('shows 删除空对话 for unopened idle sessions, renders NativeGoalBanner w
   // Space track card shows 🔍 阶段抽检 when executor is running
   await openGroup()
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('🔍 阶段抽检')
+})
+
+it('shows the native permission picker without a model list, requires Apply, and reloads the current chat', async () => {
+  const chat = { ...first, runtime: 'antigravity' as const, id: 'dev:antigravity:one' }
+  index.sessions = [chat]
+  let permissions = { runtime: 'antigravity', agyMode: 'auto', agySandbox: true }
+  transport.mockImplementation(async (url, req) => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?')) return Response.json({ ...view(), ...chat, permissions })
+    if (url === server + 'set-permissions') permissions = JSON.parse(String(req.body)).permissions
+    return Response.json({ ok: true })
+  })
+  await mount()
+  await selectSession(chat.title)
+  const control = () => host.querySelector<HTMLButtonElement>('.rf-compose-controls [aria-label="会话权限"]')!
+  expect(control().textContent).toContain('auto')
+  await act(async () => { control().click() })
+  await act(async () => { document.querySelector<HTMLButtonElement>('[role=combobox][aria-label="antigravity-mode"]')!.click() })
+  await act(async () => { [...document.querySelectorAll<HTMLButtonElement>('[role=option]')].find(b => b.textContent?.includes('Turbo'))!.click() })
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain('下一轮')
+  expect(bodies('set-permissions')).toHaveLength(0)
+  await click('应用权限')
+  expect(bodies('set-permissions')).toEqual([{ id: chat.id, permissions: { runtime: 'antigravity', agyMode: 'turbo', agySandbox: true } }])
+  expect(bodies('send')).toHaveLength(0)
+  expect(control().textContent).toContain('Turbo')
 })
 
 it('renders model/effort SelectMenus, DSH 智能体团队协作 toggle with disable confirmation, and goal pause/resume controls', async () => {

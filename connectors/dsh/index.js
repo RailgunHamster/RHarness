@@ -120,6 +120,14 @@ export async function apply(ctx) {
     return groups.flatMap(group => group.models.map(m => ({id:m.id, name:m.name, provider:group.id,
       efforts:m.reasoning?.efforts?.map(e => e.id) ?? []})))
   }
+  function presetOptions(service) {
+    return service?.catalog().options.map(({value, name, description}) => ({value, name, description}))
+  }
+  function requirePreset(value) {
+    const service = ctx.get('permissionPresets')
+    if (!presetOptions(service)?.some(o => o.value === value)) throw new Error('该 DSH 权限预设不可用')
+    return service
+  }
   async function api(action, b, signal) {
     if (action === 'location') return {url:url()}
     if (action === 'code') return {code:issue()}
@@ -129,7 +137,7 @@ export async function apply(ctx) {
       return {ok:!!expiry && expiry > Date.now()}
     }
     if (action === 'index') return {url:url(), sessions:await sessions(signal,true)}
-    if (action === 'models') return {models:await models()}
+    if (action === 'models') return {models:await models(), permissionPresets:presetOptions(ctx.get('permissionPresets'))}
     if (action === 'watch') {
       if (!idPattern.test(b.owner) || !Array.isArray(b.ids) || b.ids.some(id => !idPattern.test(id))) throw new Error('无效的订阅')
       for (const [k,v] of watches) if (v.until < Date.now()) watches.delete(k)
@@ -138,6 +146,7 @@ export async function apply(ctx) {
       return {ok:true}
     }
     if (action === 'create') {
+      const permissions = b.dshPreset ? requirePreset(b.dshPreset) : undefined
       let selection
       if (b.provider || b.model) {
         const item = (await models()).find(m => m.provider === b.provider && m.id === b.model)
@@ -151,10 +160,11 @@ export async function apply(ctx) {
       const {sessionId} = await controller.create(workspace ? {workspaceId:workspace.id} : {cwd})
       expires = 0
       // selectModel also changes the user's global default. Only change the new agent.
-      if (selection) {
+      if (selection || permissions) {
         const result = await controller.resolveAgent(sessionId)
         if (result.error) throw result.error
-        result.agent.model.select(selection)
+        if (selection) result.agent.model.select(selection)
+        if (permissions) permissions.setPreset({sessionId, preset:b.dshPreset})
       }
       if (b.title) await controller.rename({sessionId,title:b.title})
       return {id:sessionId}
@@ -170,6 +180,11 @@ export async function apply(ctx) {
         const res = await controller.resolveAgent(sessionId)
         const agent = res?.agent
         if (!agent) return out
+        const permissions = ctx.get('permissionPresets')
+        if (permissions) {
+          out.permissionPresets = presetOptions(permissions)
+          out.permissions = {runtime:'dsh', dshPreset:permissions.current(agent.session)}
+        }
         const sel = agent.model?.current?.()
         if (sel) {
           if (sel.provider) out.provider = sel.provider
@@ -206,6 +221,8 @@ export async function apply(ctx) {
       const [base, extra] = await Promise.all([feeds.read(info, signal), liveExtras(b.id)])
       return {
         ...base,
+        permissions: extra.permissions,
+        permissionPresets: extra.permissionPresets,
         ...(extra.provider ? { provider: extra.provider } : {}),
         ...(extra.model ? { model: extra.model } : {}),
         ...(extra.effort !== undefined ? { effort: extra.effort } : {}),
@@ -231,6 +248,13 @@ export async function apply(ctx) {
       result.agent.model.select(selection)
       expires = 0
       return { ok: true, provider: selection.provider, model: selection.model, ...(effort ? { effort } : {}) }
+    }
+    if (action === 'set_permissions') {
+      const service = requirePreset(b.dshPreset)
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      const {currentValue} = service.setPreset({sessionId:b.id, preset:b.dshPreset})
+      return {runtime:'dsh', dshPreset:currentValue}
     }
     if (action === 'set_team_mode') {
       const agentTeams = ctx.get('agentTeams')

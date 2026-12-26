@@ -7,9 +7,11 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { discoverAntigravity, findAntigravity } from './antigravity-driver.ts'
+import { agyPermissionArgs } from './federation-permissions.ts'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativePermissions,
   NativeGoalInfo,
   NativeGoalStep,
   NativeMessage,
@@ -355,6 +357,8 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     savePersistedDrafts(this.stateDir, 'antigravity', this.drafts.values())
   }
 
+  permissionKey(id: string) { return this.findDraft(id)?.id ?? id }
+
   private findDraft(id: string): DraftConversation | undefined {
     const direct = this.drafts.get(id)
     if (direct) return direct
@@ -566,7 +570,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     return { provider: opts.provider ?? 'antigravity', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
   }
 
-  async send(id: string, text: string, requestId: string): Promise<void> {
+  async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
     const found = this.findDraft(id)
     const activeKey = found?.id ?? id
     const dedup = `${activeKey}:${requestId}`
@@ -594,7 +598,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       ? `[会话初始角色/规则要求]\n${draft.systemPrompt}\n\n[消息正文]\n${basePayload}`
       : basePayload
     if (draft.systemPrompt && !draft.systemPromptSent) draft.systemPromptSent = true
-    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', ...agyPermissionArgs(permissions)]
     if (draft.nativeId) args.push('--conversation', draft.nativeId)
     const ov = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
     const effectiveModel = ov?.model ?? draft.model
