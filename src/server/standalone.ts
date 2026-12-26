@@ -7804,7 +7804,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     federationFork = host.ctx.plugin(federationPlugin, {
       stateDir,
       peers: {
-        identity: getDeviceIdentity,
+        // Signing and session references only need the current persisted
+        // identity. Resolve routes separately from the paired claims.
+        identity: storageIdentity,
         members: pairedGroupMembers,
         endpoints: peerEndpoints,
         baseUrl: () => `http://127.0.0.1:${actualPort}`,

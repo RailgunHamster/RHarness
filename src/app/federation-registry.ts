@@ -64,8 +64,7 @@ export class LocalRuntimeRegistry {
     return found
   }
 
-  private tagSession(runtime: RuntimeId, session: NativeSession): NativeSession {
-    const dev = this.device()
+  private tagSession(dev: LocalDeviceIdentity, runtime: RuntimeId, session: NativeSession): NativeSession {
     const nativeSessionId = session.nativeSessionId ?? session.id
     const aliases = session.aliases?.length
       ? [...new Set(session.aliases.filter(Boolean).map(a => encodeSessionRef(dev.deviceId, runtime, a)))]
@@ -83,6 +82,8 @@ export class LocalRuntimeRegistry {
   }
 
   async index(): Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }> {
+    // Resolve once per refresh. Looking up a device can enumerate the OS network
+    // interfaces synchronously, blocking video streams and other adapters' RPCs.
     const dev = this.device()
     const runtimes: RuntimeStatus[] = []
     const sessions: NativeSession[] = []
@@ -99,7 +100,7 @@ export class LocalRuntimeRegistry {
             }),
           ])
           if (runtime === 'dsh' && res.url) dshUrl = res.url
-          const tagged = res.sessions.map(s => this.tagSession(runtime, s))
+          const tagged = res.sessions.map(s => this.tagSession(dev, runtime, s))
           this.lastGoodIndex.set(runtime, { url: res.url ?? '', sessions: tagged, at: Date.now() })
           sessions.push(...tagged)
           const caps = adapter.capabilities

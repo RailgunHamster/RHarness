@@ -53,6 +53,41 @@ function groupFixture() {
   return { start, send }
 }
 
+it('reads device identity and title overrides once per index, including hundreds of native sessions', async () => {
+  const dir = makeDir()
+  const device = vi.fn(() => ({deviceId:'local', deviceName:'Test node'}))
+  const registry = new LocalRuntimeRegistry(dir, device)
+  for (const runtime of ['codex', 'dsh', 'cursor', 'antigravity', 'claude', 'chatgpt'] as const) {
+    const adapter = registry.adapter(runtime)
+    vi.spyOn(adapter, 'index').mockResolvedValue({url:'', sessions:Array.from({length:50}, (_, i) => ({
+      id:String(i), title:'Original', running:false, aliases:['alias-' + i],
+    }))})
+  }
+  const fed = new Federation({stateDir:dir, registry})
+  try {
+    fed.spaces.setSessionTitle('local:codex:4', 'Renamed')
+    fed.spaces.dismissEmptySession('local:cursor:9')
+    const list = vi.spyOn(fed.spaces, 'listSessionTitles')
+    const single = vi.spyOn(fed.spaces, 'getSessionTitle')
+    const index = await fed.call('GET', 'index', {}) as NativeIndex
+    expect(index.sessions).toHaveLength(299)
+    expect(index.sessions.find(s => s.id === 'local:codex:4')).toMatchObject({
+      title:'Renamed', aliases:['local:codex:alias-4'], deviceName:'Test node',
+    })
+    expect(index.sessions.some(s => s.id === 'local:cursor:9')).toBe(false)
+    expect(device).toHaveBeenCalledTimes(1)
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(single).not.toHaveBeenCalled()
+    fed.spaces.setSessionTitle('local:codex:4', '')
+    const refreshed = await fed.call('GET', 'index', {}) as NativeIndex
+    expect(refreshed.sessions.find(s => s.id === 'local:codex:4')?.title).toBe('Original')
+    device.mockReturnValue({deviceId:'local', deviceName:'New name'})
+    const next = await registry.index()
+    expect(device).toHaveBeenCalledTimes(2)
+    expect(next.sessions.every(s => s.deviceName === 'New name')).toBe(true)
+  } finally { await fed.close() }
+})
+
 it('keeps native bindings, pause state and history across grouping, restarts, removal and deletion', async () => {
   const { start, send } = groupFixture()
   let fed = start()

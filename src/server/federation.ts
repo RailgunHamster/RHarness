@@ -446,6 +446,15 @@ export class Federation {
     return override ? { ...session, title: override.title } : session
   }
 
+  private visibleIndexSessions(sessions: NativeSession[]) {
+    const dismissed = this.spaces.listDismissedSessions()
+    const titles = this.spaces.listSessionTitles()
+    return sessions.filter(s => !dismissed.has(s.id)).map(s => {
+      const title = Object.hasOwn(titles, s.id) && titles[s.id]?.title
+      return title ? { ...s, title } : s
+    })
+  }
+
   private async renameSession(ref: string, rawTitle: string): Promise<{ ok: true; id: string; title: string }> {
     const title = rawTitle.trim()
     let canonicalRef = ref
@@ -984,8 +993,7 @@ export class Federation {
   private async aggregatedIndex(): Promise<NativeIndex> {
     if (this.legacyConnector) {
       const legacy = await this.legacyConnector.index()
-      const dismissed = this.spaces.listDismissedSessions()
-      const sessions = legacy.sessions.filter(s => !dismissed.has(s.id)).map(s => this.applyTitleOverride(s))
+      const sessions = this.visibleIndexSessions(legacy.sessions)
       for (const s of sessions) this.lastKnownSessions.set(s.id, s)
       return {
         ...legacy,
@@ -1043,10 +1051,7 @@ export class Federation {
         uniqueSessions.set(s.id, s)
       }
     }
-    const dismissed = this.spaces.listDismissedSessions()
-    const dedupedSessions = [...uniqueSessions.values()]
-      .filter(s => !dismissed.has(s.id))
-      .map(s => this.applyTitleOverride(s))
+    const dedupedSessions = this.visibleIndexSessions([...uniqueSessions.values()])
     for (const s of dedupedSessions) {
       this.lastKnownSessions.set(s.id, s)
       for (const alias of s.aliases ?? []) this.lastKnownSessions.set(alias, s)
