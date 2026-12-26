@@ -542,7 +542,11 @@ export class FederationMcpServer {
         const act = str('action') || 'list'
         const actor = str('from') || 'MCP Agent'
         if (act === 'list') {
-          return { space_id: s.id, iterationConfig: s.iterationConfig, backlog: s.backlog ?? [] }
+          const trackId = str('track_id')
+          const tracks = (s.tracks ?? []).filter(t => !t.native && (!trackId || t.id === trackId))
+          return { space_id: s.id, tracks: tracks.map(t => ({ track_id: t.id, iterationConfig: t.iterationConfig })),
+            iterationConfig: tracks.length === 1 ? tracks[0]?.iterationConfig : undefined,
+            backlog: (s.backlog ?? []).filter(item => !trackId || !item.trackId || item.trackId === trackId) }
         }
         if (act === 'add') {
           const priorityRaw = str('priority')

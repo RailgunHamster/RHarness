@@ -437,6 +437,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private sent = new Set<string>()
   private live = new Map<string, CodexLive>()
   private activity = new RolloutStatus()
+  private sending = new Map<string, Promise<void>>()
   private goals = new Map<string, NativeGoalInfo | null>()
   private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private rolloutCache = new Map<string, { mtimeMs: number; size: number; view: NativeView }>()
@@ -606,6 +607,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
       state.lastEnd = status === 'completed' ? 'completed' : status
       this.live.set(threadId, state)
     } else if (['turn/aborted', 'turn/interrupted', 'thread/closed'].includes(method)) {
+      if (method === 'thread/closed') this.loaded.delete(threadId)
       state.running = false
       state.live = ''
       state.lastEnd = 'aborted'
@@ -813,7 +815,11 @@ export class CodexConnector implements NativeRuntimeAdapter {
     if (options.approvalsReviewer) params.approvalsReviewer = options.approvalsReviewer
     if (options.sandbox) params.sandbox = options.sandbox
     if (options.systemPrompt?.trim()) params.developerInstructions = options.systemPrompt.trim()
-    const res = await this.rpc<{ thread?: { id: string }; threadId?: string }>('thread/start', params, 25_000)
+    const res = options.codexForkFrom
+      ? await this.rpc<{ thread: { id: string }; threadId?: string }>('thread/fork', {
+          threadId: options.codexForkFrom, excludeTurns: true,
+        }, 25_000)
+      : await this.rpc<{ thread?: { id: string }; threadId?: string }>('thread/start', params, 25_000)
     const threadId = res.thread?.id ?? res.threadId
     if (!threadId) throw new Error('Codex 未返回新线程标识')
     this.loaded.add(threadId)
@@ -826,33 +832,60 @@ export class CodexConnector implements NativeRuntimeAdapter {
   async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
+    const existing = this.sending.get(dedup)
+    if (existing) return existing
+    const request = this.sendOnce(id, text, requestId, mode, permissions)
+    this.sending.set(dedup, request)
+    try {
+      await request
+      if (this.sent.size >= 2048) this.sent.delete(this.sent.values().next().value!)
+      this.sent.add(dedup)
+    } finally {
+      this.sending.delete(dedup)
+    }
+  }
+
+  private async sendOnce(id: string, text: string, requestId: string, mode: 'steer' | 'queue', permissions?: NativePermissions) {
     if (!this.loaded.has(id)) {
-      await this.rpc('thread/resume', { threadId: id }).catch(() => {})
-      this.loaded.add(id)
+      try {
+        const resumed = await this.rpc<{thread?: CodexThreadRow}>('thread/resume', {threadId: id, excludeTurns: true}, 15_000)
+        if (resumed?.thread?.id !== id) throw new Error('Codex 未确认恢复目标对话')
+        this.loaded.add(id)
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        if (/already has an active writer/i.test(message)) {
+          throw Object.assign(new Error('Codex 原对话正由其他客户端占用，消息未发送。请让该客户端释放会话，或选择分支续聊。'), {notSent: true})
+        }
+        throw Object.assign(new Error('Codex 恢复对话失败，消息未发送。' + message), {notSent: true})
+      }
     }
     const payload =
       this.watched.has(id) && !text.startsWith('[RH:')
         ? text + DELIVERY_HINT
         : text
     const isRunning = this.live.get(id)?.running === true
-    if (this.sent.size >= 2048) this.sent.delete(this.sent.values().next().value!)
-    this.sent.add(dedup)
+    const input = [{ type: 'text', text: payload }]
+    const clientId = /^[a-f\d-]{36}$/i.test(requestId) ? {clientUserMessageId: requestId} : {}
     try {
       if (isRunning && mode === 'steer') {
-        await this.rpc('turn/steer', { threadId: id, expectedTurnId: this.live.get(id)?.turnId, input: [{ type: 'text', text: payload }] }, 25_000)
+        const expectedTurnId = this.live.get(id)?.turnId
+        if (!expectedTurnId) throw new Error('Codex 尚未确认当前轮次，请稍后重试')
+        await this.rpc('turn/steer', { threadId: id, expectedTurnId, input, ...clientId }, 25_000)
       } else {
-        this.live.set(id, { running: true, live: '' })
+        const state: CodexLive = { running: true, live: '' }
+        this.live.set(id, state)
         const ov = this.modelOverrides.get(id)
-        await this.rpc('turn/start', {
+        const started = await this.rpc<{turn?: CodexTurn}>('turn/start', {
           threadId: id,
           ...codexPermissionParams(permissions),
-          input: [{ type: 'text', text: payload }],
+          input, ...clientId,
           ...(ov?.model ? { model: ov.model } : {}),
           ...(ov?.effort ? { effort: ov.effort } : {}),
         }, 25_000)
+        if (state.running && !state.turnId) state.turnId = started?.turn?.id
       }
     } catch (err) {
-      this.sent.delete(dedup)
+      if (err instanceof Error && /thread not found|thread .*not loaded/i.test(err.message)) this.loaded.delete(id)
       const current = this.live.get(id)
       if (current && !isRunning) {
         current.running = false

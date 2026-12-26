@@ -434,8 +434,9 @@ export function buildBootstrapProtocolMessage(opts: {
   mcpUrl?: string
 }): string {
   const { space, track, role, recipientName, focus, mcpUrl } = opts
-  const previewPort = space.iterationConfig?.previewPort || 4319
-  const requireVisual = space.iterationConfig?.requireVisualQa !== false
+  const config = track?.iterationConfig
+  const previewPort = config?.previewPort || 4319
+  const requireVisual = config?.enabled && config.requireVisualQa !== false
   const globalCriteria = space.criteria.length
     ? space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')
     : '（暂未设定）'
@@ -444,21 +445,21 @@ export function buildBootstrapProtocolMessage(opts: {
     : ''
 
   const lines: string[] = [
-    `[RH:BOOTSTRAP:${space.id}${track ? `:${track.id}` : ''}:${role}]`,
+    `[RH:${config?.enabled ? 'BOOTSTRAP' : 'TRACK'}:${space.id}${track ? `:${track.id}` : ''}:${role}]`,
     `你好 ${recipientName}，你已加入协调中介协作空间「${space.name}」（space_id: ${space.id}）${track ? `，负责任务线「${track.name}」（track_id: ${track.id}）` : ''}，担任角色：**${role}**${focus ? `（专属侧重点：${focus}）` : ''}。`,
     `空间总目标：${space.goal}`,
     ...(track?.goal && track.goal !== space.goal ? [`本任务线子目标：${track.goal}`] : []),
-    ...(track?.cwd || space.cwd ? [`工作目录（请严格在此隔离目录内修改）：${track?.cwd || space.cwd}`] : []),
+    ...(track?.cwd || space.cwd ? [`工作目录${config?.enabled ? '（请严格在此隔离目录内修改）' : ''}：${track?.cwd || space.cwd}`] : []),
     `空间全局约束（红线）：\n${globalCriteria}`,
     ...(trackCriteria ? [`本任务线专属验收标准：\n${trackCriteria}`] : []),
-    ...(space.iterationConfig?.protectedNote?.trim() ? [`安全护栏：${space.iterationConfig.protectedNote.trim()}`] : []),
+    ...(config?.enabled && config.protectedNote?.trim() ? [`安全护栏：${config.protectedNote.trim()}`] : []),
   ]
 
   if (role === 'executor') {
     lines.push([
       '执行者协作协议：',
-      '0. 本消息仅为角色与红线协议卡：请先简短回复「就绪，已确认隔离目录与约束」，在用户明确下达开工指令前不要自行修改代码或持续执行任务。',
-      '1. 仅在指定工作目录（或独立 worktree）内修改代码与跑测试，绝不直接覆盖或重启正在协调本次任务的线上端口（如 4318）。',
+      '0. 收到协议卡后请简短确认，在用户明确下达开工指令前不要自行修改代码或持续执行任务。',
+      config?.enabled ? '1. 仅在指定工作目录（或独立 worktree）内修改代码与跑测试，绝不直接覆盖或重启正在协调本次任务的线上端口（如 4318）。' : '1. 在本任务线指定目录中修改并验证代码。',
       `2. 提交交付前必须完成构建与测试（如 pnpm check）${requireVisual ? `，并调用 MCP 工具 rh_verify_preview（隔离预览端口 ${previewPort}）确保真实浏览器视觉与布局回归全部通过` : ''}。`,
       '3. 确认满足所有标准后，调用 MCP rh_submit_delivery（带 space_id / track_id）或在最终回复末尾单独一行写 [RH:DELIVER] 触发独立验收；对于分批多轮长任务，每完成一个里程碑/批次也可调用 rh_submit_delivery 或写 [RH:DELIVER] 邀请审计员阶段抽检。',
       '4. 遇到重大分歧、危险操作或需要拍板时，立即通过 rh_ask_user 请求人类决策。',

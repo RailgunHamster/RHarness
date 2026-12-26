@@ -88,6 +88,36 @@ export function collectSpaceParticipants(space: CollaborationSpace): SpacePartic
   return [...map.values()]
 }
 
+function iterationConfig(patch: Partial<SpaceIterationConfig>, prev?: SpaceIterationConfig): SpaceIterationConfig {
+  const config = { ...prev, ...patch }
+  return {
+    enabled: Boolean(config.enabled),
+    autoDispatchNext: Boolean(config.autoDispatchNext),
+    maxIterations: Math.max(0, Math.min(100, Math.floor(config.maxIterations ?? 5))),
+    completedIterations: Math.max(0, Math.floor(config.completedIterations ?? 0)),
+    previewPort: Math.max(1024, Math.min(65535, Math.floor(config.previewPort ?? 4319))),
+    requireVisualQa: config.requireVisualQa ?? true,
+    ...(config.protectedNote?.trim() ? { protectedNote: config.protectedNote.trim() } : {}),
+  }
+}
+
+// A legacy space's settings describe its existing worktrees, never a default for later members.
+function readSpace(state: string): CollaborationSpace {
+  const space = JSON.parse(state) as CollaborationSpace
+  if (space.iterationConfig) {
+    const managed = (space.tracks ?? []).filter(t => !t.native)
+    for (const track of managed) track.iterationConfig ??= iterationConfig(space.iterationConfig)
+    delete space.iterationConfig
+    const qa = space.lastVisualQa
+    const matches = qa && managed.filter(track => track.cwd === qa.cwd)
+    if (qa && matches?.length === 1) {
+      matches[0]!.lastVisualQa ??= qa
+      delete space.lastVisualQa
+    }
+  }
+  return space
+}
+
 /** The UI and MCP must send to exactly the same recipients for a given destination. */
 export function spaceRecipients(space: CollaborationSpace, target: string): SpaceParticipant[] {
   const members = collectSpaceParticipants(space)
@@ -218,12 +248,12 @@ export class FederationSpaces {
     return this.db
       .prepare('SELECT state FROM spaces ORDER BY updated_at DESC')
       .all()
-      .map(row => JSON.parse(String(row.state)) as CollaborationSpace)
+      .map(row => readSpace(String(row.state)))
   }
 
   getSpace(id: string): CollaborationSpace | undefined {
     const row = this.db.prepare('SELECT state FROM spaces WHERE id=?').get(id) as { state?: string } | undefined
-    return row?.state ? (JSON.parse(row.state) as CollaborationSpace) : undefined
+    return row?.state ? readSpace(row.state) : undefined
   }
 
   findSpaceBySession(sessionRef: string): CollaborationSpace | undefined {
@@ -234,8 +264,9 @@ export class FederationSpaces {
   }
 
   private recomputeSpaceFromTracks(space: CollaborationSpace): void {
-    const tracks = space.tracks
-    if (!tracks || !tracks.length) return
+    const all = space.tracks ?? []
+    const tracks = all.some(t => !t.native) ? all.filter(t => !t.native) : all
+    if (!tracks.length) return
     space.phase = aggregatePhase(tracks.map(t => t.phase))
     space.round = tracks.reduce((sum, t) => sum + (t.round || 0), 0)
     const asked = tracks.find(t => t.phase === 'asked' && t.question)
@@ -260,6 +291,7 @@ export class FederationSpaces {
     participants: SpaceParticipant[]
     tracks?: Array<{
       native?: boolean
+      iterationConfig?: Partial<SpaceIterationConfig>
       id?: string
       name: string
       goal?: string
@@ -281,17 +313,6 @@ export class FederationSpaces {
       .map(c => c.trim())
       .filter(Boolean)
       .map(text => ({ id: randomUUID().slice(0, 8), text, status: 'pending' as const, source: '用户创建', updatedAt: now }))
-    const iterationConfig: SpaceIterationConfig | undefined = input.iterationConfig
-      ? {
-          enabled: Boolean(input.iterationConfig.enabled),
-          autoDispatchNext: Boolean(input.iterationConfig.autoDispatchNext),
-          maxIterations: Math.max(0, Math.min(100, Math.floor(input.iterationConfig.maxIterations ?? 5))),
-          completedIterations: Math.max(0, Math.floor(input.iterationConfig.completedIterations ?? 0)),
-          previewPort: input.iterationConfig.previewPort ?? 4319,
-          requireVisualQa: input.iterationConfig.requireVisualQa ?? true,
-          ...(input.iterationConfig.protectedNote?.trim() ? { protectedNote: input.iterationConfig.protectedNote.trim() } : {}),
-        }
-      : undefined
     const backlog: SpaceBacklogItem[] | undefined = input.backlog?.length
       ? input.backlog.filter(b => b.title.trim()).map(b => ({
           id: `item-${randomUUID().slice(0, 8)}`,
@@ -309,6 +330,8 @@ export class FederationSpaces {
     if (input.tracks !== undefined) {
       tracks = input.tracks.map(t => ({
         ...(t.native ? { native: true } : {}),
+        ...(!t.native && (t.iterationConfig || input.iterationConfig)
+          ? {iterationConfig: iterationConfig(t.iterationConfig ?? input.iterationConfig!)} : {}),
         id: t.id ?? `track-${randomUUID().slice(0, 8)}`,
         name: t.name.trim(),
         goal: (t.goal?.trim() || input.goal.trim()),
@@ -341,6 +364,7 @@ export class FederationSpaces {
             nativeUrl: a.nativeUrl,
           }))
         tracks = [{
+          ...(input.iterationConfig ? {iterationConfig: iterationConfig(input.iterationConfig)} : {}),
           id: `track-${randomUUID().slice(0, 8)}`,
           name: input.name.trim(),
           goal: input.goal.trim(),
@@ -369,7 +393,6 @@ export class FederationSpaces {
       participants: input.participants,
       ...(tracks ? { tracks } : {}),
       ...(backlog ? { backlog } : {}),
-      ...(iterationConfig ? { iterationConfig } : {}),
       criteria,
       rules: spaceRules,
       phase: 'waiting',
@@ -579,6 +602,7 @@ export class FederationSpaces {
     spaceId: string,
     input: {
       id?: string
+      iterationConfig?: Partial<SpaceIterationConfig>
       name: string
       goal?: string
       cwd?: string
@@ -592,6 +616,7 @@ export class FederationSpaces {
     if (!space) throw new Error('未找到对应的协作空间')
     const now = Date.now()
     const track: SpaceTrack = {
+      ...(input.iterationConfig ? {iterationConfig: iterationConfig(input.iterationConfig)} : {}),
       id: input.id ?? `track-${randomUUID().slice(0, 8)}`,
       name: input.name.trim(),
       goal: input.goal?.trim() || space.goal,
@@ -624,6 +649,7 @@ export class FederationSpaces {
     spaceId: string,
     trackId: string,
     patch: {
+      iterationConfig?: Partial<SpaceIterationConfig>
       name?: string
       goal?: string
       cwd?: string
@@ -644,6 +670,10 @@ export class FederationSpaces {
     if (!space) throw new Error('未找到对应的协作空间')
     const track = (space.tracks ?? []).find(t => t.id === trackId)
     if (!track) throw new Error('未找到对应的任务线')
+    if (patch.iterationConfig) {
+      if (track.native) throw new Error('原生对话不能启用自举')
+      track.iterationConfig = iterationConfig(patch.iterationConfig, track.iterationConfig)
+    }
     if (patch.name !== undefined && patch.name.trim()) track.name = patch.name.trim()
     if (patch.goal !== undefined && patch.goal.trim()) track.goal = patch.goal.trim()
     if (patch.cwd !== undefined) track.cwd = patch.cwd.trim() || undefined
@@ -756,41 +786,22 @@ export class FederationSpaces {
 
   // ---- Self-Bootstrap Backlog, Iteration Config & Visual QA ----
 
-  updateIterationConfig(spaceId: string, patch: Partial<SpaceIterationConfig>): CollaborationSpace {
-    const space = this.getSpace(spaceId)
-    if (!space) throw new Error('未找到对应的协作空间')
-    const prev: SpaceIterationConfig = space.iterationConfig ?? {
-      enabled: false,
-      autoDispatchNext: false,
-      maxIterations: 5,
-      completedIterations: 0,
-      previewPort: 4319,
-      requireVisualQa: true,
-    }
-    const next: SpaceIterationConfig = {
-      ...prev,
-      ...patch,
-      maxIterations: Math.max(0, Math.min(100, Math.floor(patch.maxIterations ?? prev.maxIterations))),
-      completedIterations: Math.max(0, Math.floor(patch.completedIterations ?? prev.completedIterations)),
-      previewPort: Math.max(1024, Math.min(65535, Math.floor(patch.previewPort ?? prev.previewPort ?? 4319))),
-      ...(patch.protectedNote !== undefined ? { protectedNote: patch.protectedNote.trim() || undefined } : {}),
-    }
-    space.iterationConfig = next
-    space.events.push({
-      id: randomUUID().slice(0, 12),
-      at: Date.now(),
-      kind: 'status_changed',
-      actor: '用户',
-      role: 'user',
-      text: `更新自举迭代配置：${next.enabled ? '已启用' : '已关闭'}（预览端口 ${next.previewPort}，视觉回归${next.requireVisualQa ? '必检' : '可选'}，自动推进${next.autoDispatchNext ? `开启/上限 ${next.maxIterations} 轮` : '关闭'}）`,
+  updateIterationConfig(spaceId: string, trackId: string, patch: Partial<SpaceIterationConfig>, cwd?: string): CollaborationSpace {
+    return this.updateTrack(spaceId, trackId, { iterationConfig: patch, cwd }, {
+      kind: 'track_updated', actor: 'RHarness', role: 'system',
+      text: `更新任务线 ${trackId} 的自举配置`,
     })
-    return this.saveSpace(space)
   }
 
-  recordVisualQa(spaceId: string, report: VisualQaReport, actor = '视觉回归门禁'): CollaborationSpace {
+  recordVisualQa(spaceId: string, report: VisualQaReport, actor = '视觉回归门禁', trackId?: string): CollaborationSpace {
     const space = this.getSpace(spaceId)
     if (!space) throw new Error('未找到对应的协作空间')
-    space.lastVisualQa = report
+    if (trackId) {
+      const track = space.tracks?.find(t => t.id === trackId)
+      if (!track || track.native) throw new Error('请选择工程任务线')
+      track.lastVisualQa = report
+      track.updatedAt = Date.now()
+    } else space.lastVisualQa = report
     space.events.push({
       id: randomUUID().slice(0, 12),
       at: report.at,
@@ -903,7 +914,7 @@ export class FederationSpaces {
       if (tracks && tracks.length) {
         if (space.phase === 'paused') continue
         for (const track of tracks) {
-          if (track.phase === 'paused') continue
+          if (track.native || track.phase === 'paused') continue
           const matched = track.auditors
             .map(a => byPair.get(`${track.executor.sessionRef}\0${a.sessionRef}`))
             .filter((x): x is AuditState => Boolean(x))
