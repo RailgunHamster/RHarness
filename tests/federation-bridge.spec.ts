@@ -79,3 +79,14 @@ it('reads a rotated rendezvous, only using loopback, and does not follow redirec
     expect(hit).toHaveBeenCalledTimes(3)
   } finally {server.closeAllConnections();server.close();rmSync(dir,{recursive:true,force:true})}
 })
+
+it('declares Cordis inject as a plain array of required services without optional pseudo-keys',async()=>{
+  const mod = await import(pathToFileURL(join(process.cwd(),'connectors/dsh/index.js')).href)
+  expect(Array.isArray(mod.inject)).toBe(true)
+  for (const key of ['sessionController','modelController','workspaceRegistry','webApp','llm','systemPrompt','connection']) {
+    expect(mod.inject).toContain(key)
+  }
+  for (const key of ['required','optional','agentTeams','goals']) {
+    expect(mod.inject).not.toContain(key)
+  }
+})
