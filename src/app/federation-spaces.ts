@@ -43,6 +43,8 @@ export interface SpacesSyncSnapshot {
 const DEFAULT_RULES: SpaceRules = {
   autoReview: true,
   maxReworks: 2,
+  checkpointEveryRounds: 5,
+  checkpointEveryMinutes: 0,
   syncRequirements: true,
   askOnConflict: true,
 }

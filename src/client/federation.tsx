@@ -136,11 +136,21 @@ interface ReworkLimitsValue {
   unlimitedReworks: boolean
   maxDurationMinutes: number
   maxNoProgressRounds: number
+  checkpointEveryRounds: number
+  checkpointEveryMinutes: number
   stopCondition: string
 }
 
 function formatReworkLimits(
-  cfg: { maxReworks: number; unlimitedReworks?: boolean; maxDurationMinutes?: number; maxNoProgressRounds?: number; stopCondition?: string },
+  cfg: {
+    maxReworks: number
+    unlimitedReworks?: boolean
+    maxDurationMinutes?: number
+    maxNoProgressRounds?: number
+    checkpointEveryRounds?: number
+    checkpointEveryMinutes?: number
+    stopCondition?: string
+  },
   zh: boolean,
 ): string {
   const parts: string[] = [
@@ -153,6 +163,12 @@ function formatReworkLimits(
   }
   if (cfg.maxNoProgressRounds && cfg.maxNoProgressRounds > 0) {
     parts.push(zh ? `同错 ${cfg.maxNoProgressRounds} 轮熔断` : `Fuse after ${cfg.maxNoProgressRounds} repeats`)
+  }
+  if (cfg.checkpointEveryRounds && cfg.checkpointEveryRounds > 0) {
+    parts.push(zh ? `目标每 ${cfg.checkpointEveryRounds} 轮巡检` : `Patrol every ${cfg.checkpointEveryRounds}r`)
+  }
+  if (cfg.checkpointEveryMinutes && cfg.checkpointEveryMinutes > 0) {
+    parts.push(zh ? `每 ${cfg.checkpointEveryMinutes} 分钟巡检` : `Patrol every ${cfg.checkpointEveryMinutes}m`)
   }
   if (cfg.stopCondition?.trim()) {
     parts.push(zh ? '含自定义终止条件' : 'Custom stop rule')
@@ -266,6 +282,55 @@ function ReworkLimitsEditor({
           </div>
         </label>
       </div>
+      <div className="rf-limits-grid">
+        <label>
+          <span>{zh ? '目标每 N 轮巡检（仅运行中目标）' : 'Target patrol every N rounds'}</span>
+          <Input
+            type="number"
+            min={0}
+            max={100}
+            value={value.checkpointEveryRounds}
+            onChange={e => patch({ checkpointEveryRounds: Math.max(0, Math.min(100, Math.floor(Number(e.target.value) || 0))) })}
+          />
+          <div className="rf-preset-row">
+            {[0, 3, 5, 10].map(r => (
+              <button
+                key={r}
+                type="button"
+                className="rf-preset-btn"
+                data-active={value.checkpointEveryRounds === r}
+                onClick={() => patch({ checkpointEveryRounds: r })}
+              >
+                {r === 0 ? (zh ? '关闭' : 'Off') : (zh ? `${r}轮` : `${r}r`)}
+              </button>
+            ))}
+          </div>
+        </label>
+        <label>
+          <span>{zh ? '或每 M 分钟巡检（仅运行中目标）' : 'Or every M minutes (active target)'}</span>
+          <Input
+            type="number"
+            min={0}
+            max={240}
+            value={value.checkpointEveryMinutes}
+            onChange={e => patch({ checkpointEveryMinutes: Math.max(0, Math.min(240, Math.floor(Number(e.target.value) || 0))) })}
+          />
+          <div className="rf-preset-row">
+            {[0, 10, 15, 30].map(m => (
+              <button
+                key={m}
+                type="button"
+                className="rf-preset-btn"
+                data-active={value.checkpointEveryMinutes === m}
+                onClick={() => patch({ checkpointEveryMinutes: m })}
+              >
+                {m === 0 ? (zh ? '关闭' : 'Off') : (zh ? `${m}分` : `${m}m`)}
+              </button>
+            ))}
+          </div>
+        </label>
+      </div>
+      <small>{zh ? '仅当执行者 Harness 存在运行中的自主目标（如 DSH Goal）时自动巡检；单纯一次性任务仍等结束后正式验收。' : 'Only patrols active autonomous goals; plain single tasks wait for completion.'}</small>
       <label>
         <span>{zh ? '自定义终止 / 人工升级条件（可选）' : 'Custom stop / escalation rule (optional)'}</span>
         <input
@@ -1259,6 +1324,8 @@ function TrackEditorModal({
     unlimitedReworks: Boolean(track?.rules.unlimitedReworks ?? space.rules.unlimitedReworks),
     maxDurationMinutes: track?.rules.maxDurationMinutes ?? space.rules.maxDurationMinutes ?? 0,
     maxNoProgressRounds: track?.rules.maxNoProgressRounds ?? space.rules.maxNoProgressRounds ?? 0,
+    checkpointEveryRounds: track?.rules.checkpointEveryRounds ?? space.rules.checkpointEveryRounds ?? 5,
+    checkpointEveryMinutes: track?.rules.checkpointEveryMinutes ?? space.rules.checkpointEveryMinutes ?? 0,
     stopCondition: track?.rules.stopCondition ?? space.rules.stopCondition ?? '',
   })
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
@@ -1382,6 +1449,8 @@ function TrackEditorModal({
         unlimitedReworks: limits.unlimitedReworks,
         maxDurationMinutes: limits.maxDurationMinutes,
         maxNoProgressRounds: limits.maxNoProgressRounds,
+        checkpointEveryRounds: limits.checkpointEveryRounds,
+        checkpointEveryMinutes: limits.checkpointEveryMinutes,
         stopCondition: limits.stopCondition.trim(),
       }
       const execPayload = resolveRefPayload(executor, track?.executor.sessionRef === executor ? track.executor.name : undefined)
@@ -1679,6 +1748,8 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
     unlimitedReworks: false,
     maxDurationMinutes: 0,
     maxNoProgressRounds: 0,
+    checkpointEveryRounds: 5,
+    checkpointEveryMinutes: 0,
     stopCondition: '',
   })
   useEffect(() => {
@@ -1758,6 +1829,8 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           ...(limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
           ...(limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
           ...(limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
+          ...(limits.checkpointEveryRounds > 0 ? { checkpointEveryRounds: limits.checkpointEveryRounds } : {}),
+          ...(limits.checkpointEveryMinutes > 0 ? { checkpointEveryMinutes: limits.checkpointEveryMinutes } : {}),
           ...(limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
           syncRequirements: true,
           askOnConflict: true,
@@ -2413,6 +2486,8 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     unlimitedReworks: false,
     maxDurationMinutes: 0,
     maxNoProgressRounds: 0,
+    checkpointEveryRounds: 5,
+    checkpointEveryMinutes: 0,
     stopCondition: '',
   })
   const [confirmAuditor, setConfirmAuditor] = useState<string | null>(null)
@@ -2455,6 +2530,8 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           ...(auto && limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
           ...(auto && limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
           ...(auto && limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
+          ...(auto && limits.checkpointEveryRounds > 0 ? { checkpointEveryRounds: limits.checkpointEveryRounds } : {}),
+          ...(auto && limits.checkpointEveryMinutes > 0 ? { checkpointEveryMinutes: limits.checkpointEveryMinutes } : {}),
           ...(auto && limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
         }
         if (target && !disabled && await post('bind', payload)) {
@@ -2628,12 +2705,14 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
               unlimitedReworks: Boolean(b.unlimitedReworks),
               maxDurationMinutes: b.maxDurationMinutes ?? 0,
               maxNoProgressRounds: b.maxNoProgressRounds ?? 0,
+              checkpointEveryRounds: b.checkpointEveryRounds ?? 0,
+              checkpointEveryMinutes: b.checkpointEveryMinutes ?? 0,
               stopCondition: b.stopCondition ?? '',
             })
             setEditing(b.auditor)
           }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
           <Button variant="ghost" size="sm" disabled={disabled} icon={<Icon name={b.phase === 'paused' ? 'play' : 'pause'} />} onClick={() => void act(b.phase === 'paused' ? 'resume' : 'pause')}>
-            {b.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}</Button>
+            {b.phase === 'paused' ? (zh ? '恢复审计' : 'Resume review') : (zh ? '暂停审计' : 'Pause review')}</Button>
           <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b.auditor)}>{zh ? '解除绑定' : 'Unbind'}</Button>
         </div>
         <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
@@ -2898,6 +2977,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     unlimitedReworks: false,
     maxDurationMinutes: 0,
     maxNoProgressRounds: 0,
+    checkpointEveryRounds: 5,
+    checkpointEveryMinutes: 0,
     stopCondition: '',
   })
 
@@ -2958,6 +3039,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
       unlimitedReworks: Boolean(space.rules.unlimitedReworks),
       maxDurationMinutes: space.rules.maxDurationMinutes ?? 0,
       maxNoProgressRounds: space.rules.maxNoProgressRounds ?? 0,
+      checkpointEveryRounds: space.rules.checkpointEveryRounds ?? 0,
+      checkpointEveryMinutes: space.rules.checkpointEveryMinutes ?? 0,
       stopCondition: space.rules.stopCondition ?? '',
     })
     setEditingRules(true)
@@ -3150,7 +3233,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                 },
                 {
                   sep: true,
-                  label: space.phase === 'paused' ? (zh ? '恢复空间' : 'Resume space') : (zh ? '暂停空间' : 'Pause space'),
+                  label: space.phase === 'paused' ? (zh ? '恢复自动审计' : 'Resume auto-review') : (zh ? '暂停自动审计' : 'Pause auto-review'),
                   disabled: busy,
                   onClick: () => void runAction({ spaceId: space.id, action: space.phase === 'paused' ? 'resume' : 'pause' }),
                 },
@@ -3492,9 +3575,14 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                       label={zh ? '任务线操作' : 'Track actions'}
                       items={[
                         {
-                          label: tr.phase === 'paused' ? (zh ? '恢复任务线' : 'Resume track') : (zh ? '暂停并停止执行者' : 'Pause & stop executor'),
+                          label: tr.phase === 'paused' ? (zh ? '恢复自动审计' : 'Resume auto-review') : (zh ? '暂停自动审计' : 'Pause auto-review'),
                           disabled: busy,
                           onClick: () => void runAction({ spaceId: space.id, action: tr.phase === 'paused' ? 'resume' : 'pause', trackId: tr.id }),
+                        },
+                        {
+                          label: zh ? '⏹ 停止执行者' : '⏹ Stop executor',
+                          disabled: busy,
+                          onClick: () => void runAction({ spaceId: space.id, action: 'stop_executor', trackId: tr.id }),
                         },
                         {
                           label: zh ? '运行 4319 预览回归' : 'Preview QA (4319)',
@@ -3752,6 +3840,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                         unlimitedReworks: spaceLimits.unlimitedReworks,
                         maxDurationMinutes: spaceLimits.maxDurationMinutes,
                         maxNoProgressRounds: spaceLimits.maxNoProgressRounds,
+                        checkpointEveryRounds: spaceLimits.checkpointEveryRounds,
+                        checkpointEveryMinutes: spaceLimits.checkpointEveryMinutes,
                         stopCondition: spaceLimits.stopCondition.trim(),
                       },
                     })

@@ -110,6 +110,8 @@ const binding = z.object({
   unlimitedReworks: z.boolean().optional(),
   maxDurationMinutes: z.number().int().min(0).max(1440).optional(),
   maxNoProgressRounds: z.number().int().min(0).max(20).optional(),
+  checkpointEveryRounds: z.number().int().min(0).max(100).optional(),
+  checkpointEveryMinutes: z.number().int().min(0).max(240).optional(),
   stopCondition: z.string().trim().max(2000).optional(),
 }).strict()
 const auditAction = z.object({
@@ -142,6 +144,8 @@ const spaceRulesSchema = z.object({
   unlimitedReworks: z.boolean().optional(),
   maxDurationMinutes: z.number().int().min(0).max(1440).optional(),
   maxNoProgressRounds: z.number().int().min(0).max(20).optional(),
+  checkpointEveryRounds: z.number().int().min(0).max(100).optional(),
+  checkpointEveryMinutes: z.number().int().min(0).max(240).optional(),
   stopCondition: z.string().trim().max(2000).optional(),
   syncRequirements: z.boolean().optional(),
   askOnConflict: z.boolean().optional(),
@@ -216,6 +220,7 @@ const spaceActionSchema = z.object({
     'answer',
     'pause',
     'resume',
+    'stop_executor',
     'delete',
   ]),
   trackId: z.string().trim().max(128).optional(),
@@ -358,6 +363,7 @@ export class Federation {
     const auditIo = {
       view: (ref: string) => this.viewSession(ref),
       send: (ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') => this.sendSession(ref, text, requestId, mode),
+      halt: async (ref: string) => { await this.haltExecutor(ref) },
     }
     this.audit = new FederationAudit(opts.stateDir, auditIo)
     this.mcp = new FederationMcpServer(opts.stateDir, {
@@ -1312,6 +1318,31 @@ export class Federation {
     return this.spaces.getSpace(space.id)!
   }
 
+  private async goalAction(ref: string, action: 'pause' | 'resume' | 'complete' | 'clear') {
+    const target = this.resolveTarget(ref)
+    if (target.local) {
+      return this.registry!.goalAction(target.runtime, target.nativeId, action)
+    }
+    return callFederationPeer(
+      this.peers!.identity(),
+      target.peer!,
+      this.endpointsFor(target.peer!),
+      { kind: 'goal_action', runtime: target.runtime, id: target.nativeId, action },
+      undefined,
+      ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+    )
+  }
+
+  private async haltExecutor(ref: string): Promise<'goal_paused' | 'cancelled'> {
+    const view = await this.viewSession(ref).catch(() => undefined)
+    if (view?.goalControlSupported && view.goal?.phase === 'active') {
+      await this.goalAction(ref, 'pause')
+      return 'goal_paused'
+    }
+    await this.cancelSession(ref)
+    return 'cancelled'
+  }
+
   private async syncSpaceAuditBinding(space: CollaborationSpace): Promise<void> {
     const roster = this.spaceRoleRosterLine(space)
     const tracks = space.tracks
@@ -1342,6 +1373,8 @@ export class Federation {
             ...(track.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
             ...(track.rules.maxDurationMinutes ? { maxDurationMinutes: track.rules.maxDurationMinutes } : {}),
             ...(track.rules.maxNoProgressRounds ? { maxNoProgressRounds: track.rules.maxNoProgressRounds } : {}),
+            ...(track.rules.checkpointEveryRounds ? { checkpointEveryRounds: track.rules.checkpointEveryRounds } : {}),
+            ...(track.rules.checkpointEveryMinutes ? { checkpointEveryMinutes: track.rules.checkpointEveryMinutes } : {}),
             ...(track.rules.stopCondition ? { stopCondition: track.rules.stopCondition } : {}),
             paused,
           }).catch(err => {
@@ -1375,6 +1408,8 @@ export class Federation {
         ...(space.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
         ...(space.rules.maxDurationMinutes ? { maxDurationMinutes: space.rules.maxDurationMinutes } : {}),
         ...(space.rules.maxNoProgressRounds ? { maxNoProgressRounds: space.rules.maxNoProgressRounds } : {}),
+        ...(space.rules.checkpointEveryRounds ? { checkpointEveryRounds: space.rules.checkpointEveryRounds } : {}),
+        ...(space.rules.checkpointEveryMinutes ? { checkpointEveryMinutes: space.rules.checkpointEveryMinutes } : {}),
         ...(space.rules.stopCondition ? { stopCondition: space.rules.stopCondition } : {}),
         paused,
       }).catch(err => {
@@ -1911,18 +1946,7 @@ export class Federation {
           id: sessionRefSchema,
           action: z.enum(['pause', 'resume', 'complete', 'clear']),
         }).strict().parse(data)
-        const target = this.resolveTarget(s.id)
-        if (target.local) {
-          return this.registry!.goalAction(target.runtime, target.nativeId, s.action)
-        }
-        return callFederationPeer(
-          this.peers!.identity(),
-          target.peer!,
-          this.endpointsFor(target.peer!),
-          { kind: 'goal_action', runtime: target.runtime, id: target.nativeId, action: s.action },
-          undefined,
-          ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
-        )
+        return this.goalAction(s.id, s.action)
       }
       case 'delete-empty': return this.deleteEmptySession(z.object({ id: sessionRefSchema }).strict().parse(data).id)
       case 'cancel': await this.cancelSession(z.object({ id: sessionRefSchema }).strict().parse(data).id); break
@@ -2426,6 +2450,41 @@ export class Federation {
           this.schedulePeerSync()
           return { ok: true, space: this.spaces.getSpace(a.spaceId) }
         }
+        if (a.action === 'stop_executor') {
+          const targetTracks = a.trackId
+            ? (space.tracks ?? []).filter(t => t.id === a.trackId)
+            : (space.tracks ?? [])
+          if (targetTracks.length) {
+            for (const tr of targetTracks) {
+              const mode = await this.haltExecutor(tr.executor.sessionRef).catch(() => 'cancelled' as const)
+              this.spaces.addEvent(
+                a.spaceId,
+                'status_changed',
+                '用户',
+                mode === 'goal_paused'
+                  ? `已暂停执行者「${tr.executor.name}」的运行中目标（自动审计保持待命，恢复后将自动衔接）`
+                  : `已停止执行者「${tr.executor.name}」当前轮次（自动审计保持待命，恢复后将自动衔接）`,
+                { role: 'user' },
+              )
+            }
+            this.schedulePeerSync()
+            return { ok: true, space: this.spaces.getSpace(a.spaceId) }
+          }
+          const exec = space.participants.find(p => p.role === 'executor')
+          if (!exec) throw new Error('空间内没有执行者会话')
+          const mode = await this.haltExecutor(exec.sessionRef)
+          this.spaces.addEvent(
+            a.spaceId,
+            'status_changed',
+            '用户',
+            mode === 'goal_paused'
+              ? `已暂停执行者「${exec.name}」的运行中目标（自动审计保持待命，恢复后将自动衔接）`
+              : `已停止执行者「${exec.name}」当前轮次（自动审计保持待命，恢复后将自动衔接）`,
+            { role: 'user' },
+          )
+          this.schedulePeerSync()
+          return { ok: true, space: this.spaces.getSpace(a.spaceId) }
+        }
         if (a.action === 'pause' || a.action === 'resume') {
           const targetTracks = a.trackId
             ? (space.tracks ?? []).filter(t => t.id === a.trackId)
@@ -2436,15 +2495,12 @@ export class Federation {
                 if (a.auditor && aud.sessionRef !== a.auditor) continue
                 await this.audit.action(tr.executor.sessionRef, a.action, undefined, aud.sessionRef).catch(() => {})
               }
-              if (a.action === 'pause' && !a.auditor) {
-                await this.cancelSession(tr.executor.sessionRef).catch(() => {})
-              }
               if (!a.auditor) {
                 this.spaces.updateTrack(a.spaceId, tr.id, { phase: a.action === 'pause' ? 'paused' : 'waiting' }, {
                   kind: 'status_changed', actor: '用户', role: 'user',
                   text: a.action === 'pause'
-                    ? `已暂停任务线「${tr.name}」（同时已向执行者发送停止当前轮次指令）`
-                    : `已恢复任务线「${tr.name}」`,
+                    ? `已暂停任务线「${tr.name}」的自动审计（不影响执行者继续运行）`
+                    : `已恢复任务线「${tr.name}」的自动审计`,
                 })
               }
             }
@@ -2456,12 +2512,9 @@ export class Federation {
           if (exec && this.audit.list().some(b => b.executor === exec.sessionRef)) {
             await this.audit.action(exec.sessionRef, a.action, undefined, a.auditor)
           }
-          if (exec && a.action === 'pause' && !a.auditor) {
-            await this.cancelSession(exec.sessionRef).catch(() => {})
-          }
           const updated = this.spaces.updateSpace(a.spaceId, { phase: a.action === 'pause' ? 'paused' : 'waiting' }, {
             kind: 'status_changed', actor: '用户', role: 'user',
-            text: a.action === 'pause' ? '已暂停协作空间（同时已向执行者发送停止当前轮次指令）' : '已恢复协作空间',
+            text: a.action === 'pause' ? '已暂停协作空间自动审计（不影响执行者继续运行）' : '已恢复协作空间自动审计',
           })
           this.schedulePeerSync()
           return { ok: true, space: updated }

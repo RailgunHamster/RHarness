@@ -68,6 +68,8 @@ export interface NativeGoalInfo {
   phase: 'active' | 'completed' | 'paused' | 'cancelled' | 'failed'
   round?: number
   maxRounds?: number
+  /** True only for harness-native autonomous multi-round targets (e.g. DSH Goal), false for simple step checklists. */
+  autonomous?: boolean
   steps?: NativeGoalStep[]
   updatedAt?: number
   source?: string
@@ -100,6 +102,8 @@ export interface AuditConfig {
   unlimitedReworks?: boolean
   maxDurationMinutes?: number
   maxNoProgressRounds?: number
+  checkpointEveryRounds?: number
+  checkpointEveryMinutes?: number
   stopCondition?: string
 }
 
@@ -156,6 +160,8 @@ export interface SpaceRules {
   unlimitedReworks?: boolean
   maxDurationMinutes?: number
   maxNoProgressRounds?: number
+  checkpointEveryRounds?: number
+  checkpointEveryMinutes?: number
   stopCondition?: string
   syncRequirements: boolean
   askOnConflict: boolean

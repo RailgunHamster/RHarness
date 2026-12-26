@@ -169,7 +169,7 @@ it('allows manual resubmission of unmarked rework only once the executor is idle
 })
 
 it('pairs distinct free main sessions, switches to the auditor and back, answers decisions and updates the same pair', async () => {
-  const config = { executor: first.id, auditor: second.id, auto: true, prompt: 'Check tests', maxReworks: 3 }
+  const config = { executor: first.id, auditor: second.id, auto: true, prompt: 'Check tests', maxReworks: 3, checkpointEveryRounds: 5 }
   index.sessions.push({ ...second, id: 'used' })
   index.bindings.push({ ...config, executor: 'used', auditor: 'other', phase: 'paused', round: 0, log: [] })
   await mount(); await selectSession('Implementation')
@@ -198,7 +198,7 @@ it('pairs distinct free main sessions, switches to the auditor and back, answers
   expect(host.querySelector('.rf-audit')?.textContent).toContain('作废')
   await fill('.rf-audit textarea', 'New criteria'); await click('保存设置')
   expect(bodies('bind')[1]).toEqual({ ...config, prompt: 'New criteria' })
-  index.bindings[1]!.phase = 'paused'; await click('暂停'); await click('恢复')
+  index.bindings[1]!.phase = 'paused'; await click('暂停审计'); await click('恢复审计')
   await click('解除绑定'); await click('确认解除')
   expect(bodies('action')).toEqual(['submit', 'answer', 'pause', 'resume', 'unbind'].map(action => ({
     executor: first.id, action, ...(action === 'answer' ? { text: 'main' } : {}),
@@ -757,7 +757,8 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   const trackMenuBtn = host.querySelector<HTMLButtonElement>('button[aria-label="任务线操作"]')!
   await act(async () => { trackMenuBtn.click() })
   const trackItems = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].map(b => b.textContent)
-  expect(trackItems).toContain('暂停并停止执行者')
+  expect(trackItems).toContain('暂停自动审计')
+  expect(trackItems).toContain('⏹ 停止执行者')
   expect(trackItems).toContain('编辑任务线')
   expect(trackItems).toContain('移出任务线')
   // Re-clicking an open ActionMenu button closes it cleanly

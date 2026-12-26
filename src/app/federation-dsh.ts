@@ -88,6 +88,7 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
           phase: mapGoalPhase(g.phase),
           ...(roundVal !== undefined ? { round: roundVal } : {}),
           ...(maxVal !== undefined ? { maxRounds: maxVal } : {}),
+          autonomous: true,
           updatedAt: Number(data.updatedAt ?? at ?? Date.now()),
           source: 'DSH',
         }
@@ -122,6 +123,7 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
             phase: 'active',
             ...(parsedRound !== undefined ? { round: parsedRound } : {}),
             ...(parsedMax !== undefined ? { maxRounds: parsedMax } : {}),
+            autonomous: true,
             ...(at !== undefined ? { updatedAt: at } : {}),
             source: 'DSH',
           }
@@ -162,6 +164,7 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
     resolvedGoal = {
       objective: active.label,
       phase: steps.every(s => s.status === 'done' || s.status === 'skipped') ? 'completed' : 'active',
+      autonomous: false,
       steps,
       source: 'DSH',
     }
