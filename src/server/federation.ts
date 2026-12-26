@@ -478,52 +478,33 @@ export class Federation {
     }
     if (!unique.length) return { block: '', titles: [] }
 
-    const sections: string[] = []
+    const self = this.localDevice()
+    const runtimeLabels: Record<RuntimeId, string> = {
+      dsh: 'DSH',
+      codex: 'Codex',
+      antigravity: 'Antigravity',
+      cursor: 'Cursor',
+      claude: 'Claude Code',
+      chatgpt: 'ChatGPT',
+    }
+    const lines: string[] = []
     const titles: string[] = []
-    for (let i = 0; i < unique.length; i++) {
-      const ref = unique[i]!
-      let view: NativeView | undefined
-      try {
-        view = await this.viewSession(ref)
-      } catch {}
+    for (const ref of unique) {
       const fallbackRaw = this.lastKnownSessions.get(ref)
       const fallback = fallbackRaw ? this.applyTitleOverride(fallbackRaw) : undefined
-      const title = view?.title?.trim() || fallback?.title?.trim() || ref
+      const decoded = decodeSessionRef(ref, self.deviceId, 'dsh')
+      const runtime = fallback?.runtime ?? decoded?.runtime ?? 'dsh'
+      const rtLabel = runtimeLabels[runtime] ?? runtime
+      const nativeId = fallback?.nativeSessionId ?? decoded?.nativeSessionId ?? ref
+      const deviceName = fallback?.deviceName?.trim()
+        ?? (decoded?.deviceId === self.deviceId ? self.deviceName : undefined)
+      const title = (fallback?.title?.trim() || nativeId).replace(/[\[\]\r\n]/g, '')
       titles.push(title)
-      const runtime = view?.runtime ?? fallback?.runtime ?? 'dsh'
-      const deviceName = view?.deviceName ?? fallback?.deviceName ?? '本机'
-      const cwd = view?.cwd ?? fallback?.cwd ?? '未知'
-
-      let excerpt = ''
-      if (view?.messages?.length) {
-        const lines: string[] = []
-        let used = 0
-        for (const m of view.messages.slice(-10)) {
-          const roleLabel = m.role === 'user' ? '用户' : '助手'
-          const body = m.text.length > 900 ? `${m.text.slice(0, 900)}…` : m.text
-          const line = `[${roleLabel}] ${body}`
-          if (used + line.length > 3800) {
-            const remain = 3800 - used
-            if (remain > 40) lines.push(`${line.slice(0, remain)}…`)
-            break
-          }
-          lines.push(line)
-          used += line.length + 1
-        }
-        excerpt = lines.join('\n')
-      }
-      sections.push([
-        `### 参考对话 ${i + 1}：${title}`,
-        `- 平台：${runtime} | 设备：${deviceName} | 工作目录：${cwd} | 引用：\`${ref}\``,
-        '',
-        excerpt || '（暂无可读消息记录）',
-      ].join('\n'))
+      const meta = [rtLabel, deviceName, nativeId].filter(Boolean).join(' · ')
+      lines.push(`[@${title} (${meta})](#federation?session=${encodeURIComponent(ref)})`)
     }
-
-    const header = '---\n[参考对话上下文 — 以下为用户 @ 引用供你参考的其他对话摘录，请结合这些上下文回答，不要自行改动这些会话]\n\n'
-    const combined = `${header}${sections.join('\n\n')}`
     return {
-      block: combined.length > 16000 ? `${combined.slice(0, 16000)}…` : combined,
+      block: lines.join('\n'),
       titles,
     }
   }
@@ -714,9 +695,39 @@ export class Federation {
     this.refreshedAt = Date.now()
   }
 
+  private async reconcileAuditPauseFromSpaces(spaceIds?: string[]): Promise<void> {
+    const spaces = spaceIds?.length
+      ? spaceIds.map(id => this.spaces.getSpace(id)).filter((s): s is CollaborationSpace => Boolean(s))
+      : this.spaces.listSpaces()
+    let changed = false
+    for (const space of spaces) {
+      if (space.tracks?.length) {
+        for (const track of space.tracks) {
+          const paused = space.phase === 'paused' || track.phase === 'paused'
+          for (const auditor of track.auditors) {
+            if (await this.audit.syncPause(track.executor.sessionRef, auditor.sessionRef, paused).catch(() => false)) {
+              changed = true
+            }
+          }
+        }
+      } else {
+        const paused = space.phase === 'paused'
+        const exec = space.participants.find(p => p.role === 'executor')
+        if (!exec) continue
+        for (const aud of space.participants.filter(p => p.role === 'auditor')) {
+          if (await this.audit.syncPause(exec.sessionRef, aud.sessionRef, paused).catch(() => false)) {
+            changed = true
+          }
+        }
+      }
+    }
+    if (changed) await this.updateWatch().catch(() => {})
+  }
+
   private schedule() {
     if (this.pending || this.closing) return
-    this.pending = this.audit.tick()
+    this.pending = this.reconcileAuditPauseFromSpaces()
+      .then(() => this.audit.tick())
       .then(async () => {
         const newlyApproved = this.spaces.syncAuditStates(this.audit.list())
         for (const item of newlyApproved) {
@@ -742,7 +753,10 @@ export class Federation {
             undefined,
             ep => this.workingEndpoints.set(peer.deviceId, ep),
           )
-          if (remote) this.spaces.mergeSnapshot(remote)
+          if (remote) {
+            const updatedSpaceIds = this.spaces.mergeSnapshot(remote)
+            if (updatedSpaceIds.length) void this.reconcileAuditPauseFromSpaces(updatedSpaceIds)
+          }
         } catch {}
       }
     })().finally(() => { this.syncing = undefined })
@@ -774,7 +788,8 @@ export class Federation {
       goalAction: (runtime, id, action) => this.registry!.goalAction(runtime, id, action),
       watch: (runtime, ids) => this.registry!.adapter(runtime).watch(ids),
       syncSpaces: incoming => {
-        this.spaces.mergeSnapshot(incoming)
+        const updatedSpaceIds = this.spaces.mergeSnapshot(incoming)
+        if (updatedSpaceIds.length) void this.reconcileAuditPauseFromSpaces(updatedSpaceIds)
         return this.spaces.exportSnapshot()
       },
       fsList: async (dirPath, showHidden, includeFiles) => {
@@ -1302,6 +1317,7 @@ export class Federation {
     const tracks = space.tracks
     if (tracks && tracks.length) {
       for (const track of tracks) {
+        const paused = space.phase === 'paused' || track.phase === 'paused'
         for (const auditor of track.auditors) {
           const promptLines = [
             `协作空间：${space.name}`,
@@ -1327,9 +1343,11 @@ export class Federation {
             ...(track.rules.maxDurationMinutes ? { maxDurationMinutes: track.rules.maxDurationMinutes } : {}),
             ...(track.rules.maxNoProgressRounds ? { maxNoProgressRounds: track.rules.maxNoProgressRounds } : {}),
             ...(track.rules.stopCondition ? { stopCondition: track.rules.stopCondition } : {}),
+            paused,
           }).catch(err => {
             console.warn(`RHarness syncSpaceAuditBinding (${space.name}/${track.name}):`, err instanceof Error ? err.message : String(err))
           })
+          await this.audit.syncPause(track.executor.sessionRef, auditor.sessionRef, paused).catch(() => {})
         }
       }
       await this.updateWatch().catch(() => {})
@@ -1338,6 +1356,7 @@ export class Federation {
     const executor = space.participants.find(p => p.role === 'executor')
     const auditors = space.participants.filter(p => p.role === 'auditor')
     if (!executor || !auditors.length) return
+    const paused = space.phase === 'paused'
     const promptLines = [
       `协作空间：${space.name}`,
       `原始目标：${space.goal}`,
@@ -1357,9 +1376,11 @@ export class Federation {
         ...(space.rules.maxDurationMinutes ? { maxDurationMinutes: space.rules.maxDurationMinutes } : {}),
         ...(space.rules.maxNoProgressRounds ? { maxNoProgressRounds: space.rules.maxNoProgressRounds } : {}),
         ...(space.rules.stopCondition ? { stopCondition: space.rules.stopCondition } : {}),
+        paused,
       }).catch(err => {
         console.warn(`RHarness syncSpaceAuditBinding (${space.name}):`, err instanceof Error ? err.message : String(err))
       })
+      await this.audit.syncPause(executor.sessionRef, auditor.sessionRef, paused).catch(() => {})
     }
     await this.updateWatch().catch(() => {})
   }

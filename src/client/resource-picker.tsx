@@ -87,9 +87,9 @@ export function formatResourceMarkdown(att: ResourceAttachment): string {
 export function formatSessionRefMarkdown(session: NativeSession): string {
   const rt = RUNTIME_LABELS[session.runtime ?? 'dsh']
   const nativeId = session.nativeSessionId || session.id
-  const shortId = nativeId.length > 14 ? `${nativeId.slice(0, 8)}…${nativeId.slice(-4)}` : nativeId
   const title = (session.title?.trim() || nativeId).replace(/[\[\]\r\n]/g, '')
-  return `[@${title} (${rt} · ${shortId})](#federation?session=${encodeURIComponent(session.id)})`
+  const meta = [rt, session.deviceName?.trim(), nativeId].filter(Boolean).join(' · ')
+  return `[@${title} (${meta})](#federation?session=${encodeURIComponent(session.id)})`
 }
 
 /** Uploads a desktop or mobile/Android file to the target cluster node via raw binary POST. */

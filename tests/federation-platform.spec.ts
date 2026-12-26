@@ -835,7 +835,7 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
     spacesB.mergeSnapshot(fedA.spaces.exportSnapshot())
     expect(spacesB.getSessionTitle('local:dsh:ref-1')?.title).toBe('ECS 架构讨论')
 
-    // Send with @ reference injects bounded context block
+    // Send with @ reference appends a single-line link without dumping excerpts
     await fedA.call('POST', 'send', {
       id: 'local:dsh:exec-1',
       text: '按这份讨论实现',
@@ -845,9 +845,10 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
     })
     expect(sent).toHaveLength(1)
     expect(sent[0]!.text).toContain('按这份讨论实现')
-    expect(sent[0]!.text).toContain('[参考对话上下文')
-    expect(sent[0]!.text).toContain('ECS 架构讨论')
-    expect(sent[0]!.text).toContain('建议将存储和系统调度解耦。')
+    expect(sent[0]!.text).toContain('[@ECS 架构讨论 (DSH ·')
+    expect(sent[0]!.text).toContain('ref-1)](#federation?session=local%3Adsh%3Aref-1)')
+    expect(sent[0]!.text).not.toContain('[参考对话上下文')
+    expect(sent[0]!.text).not.toContain('建议将存储和系统调度解耦。')
 
     // Create space with executor + auditor + shared coordinator and test relay targets
     const created = await fedA.call('POST', 'space-create', {
@@ -874,7 +875,8 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
       references: ['local:dsh:ref-1'],
     })
     expect(sent.map(s => s.id)).toEqual(['exec-1'])
-    expect(sent[0]!.text).toContain('ECS 架构讨论')
+    expect(sent[0]!.text).toContain('[@ECS 架构讨论 (DSH ·')
+    expect(sent[0]!.text).not.toContain('[参考对话上下文')
 
     // Clear title override restores native title and propagates tombstone
     await new Promise(r => setTimeout(r, 5))
@@ -886,6 +888,82 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
   } finally {
     spacesB.close()
     await fedA.close()
+  }
+})
+
+it('preserves paused space tracks against stale bindings and suppresses transient offline spam', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rh-pause-sync-'))
+  const spaces = new FederationSpaces(dir)
+  const spacesB = new FederationSpaces(join(dir, 'b'))
+  const audit = new FederationAudit(dir, {
+    view: async id => ({
+      id,
+      title: id,
+      runtime: 'dsh',
+      deviceId: 'local',
+      messages: [],
+      live: '',
+      running: false,
+      pending: [],
+      hasMore: false,
+      cursor: 0,
+    }),
+    send: async () => {},
+  })
+  try {
+    await audit.bind({
+      executor: 'local:dsh:exec-p',
+      auditor: 'local:dsh:aud-p',
+      prompt: 'goal',
+      auto: true,
+      maxReworks: 3,
+    })
+    expect(await audit.syncPause('local:dsh:exec-p', 'local:dsh:aud-p', true)).toBe(true)
+    expect(audit.list()[0]?.phase).toBe('paused')
+    expect(await audit.syncPause('local:dsh:exec-p', 'local:dsh:aud-p', true)).toBe(false)
+    expect(await audit.syncPause('local:dsh:exec-p', 'local:dsh:aud-p', false)).toBe(true)
+    expect(audit.list()[0]?.phase).toBe('waiting')
+
+    const sp = spaces.createSpace({
+      name: 'Paused Space',
+      goal: 'Stay paused',
+      participants: [],
+      tracks: [{
+        name: 'T1',
+        goal: 'Stay paused',
+        executor: { sessionRef: 'local:dsh:exec-p', nativeSessionId: 'exec-p', runtime: 'dsh', deviceId: 'local', deviceName: 'Local', name: 'Exec', role: 'executor' },
+        auditors: [{ sessionRef: 'local:dsh:aud-p', nativeSessionId: 'aud-p', runtime: 'dsh', deviceId: 'local', deviceName: 'Local', name: 'Audit' }],
+      }],
+    })
+    spaces.updateTrack(sp.id, sp.tracks![0]!.id, { phase: 'paused' }, {
+      kind: 'status_changed', actor: '用户', role: 'user', text: '已暂停任务线「T1」',
+    })
+    const staleBinding = {
+      ...audit.list()[0]!,
+      phase: 'waiting' as const,
+      log: [{ at: Date.now(), text: '暂时无法核对会话，恢复连接后继续' }],
+    }
+    spaces.syncAuditStates([staleBinding])
+    const afterPaused = spaces.getSpace(sp.id)!
+    expect(afterPaused.tracks![0]!.phase).toBe('paused')
+    expect(afterPaused.events.some(e => e.text.includes('暂时无法核对会话'))).toBe(false)
+
+    // Resume track and ensure transient offline log is still never written into space events
+    spaces.updateTrack(sp.id, sp.tracks![0]!.id, { phase: 'reviewing' })
+    spaces.syncAuditStates([staleBinding])
+    const afterResume = spaces.getSpace(sp.id)!
+    expect(afterResume.tracks![0]!.phase).toBe('waiting')
+    expect(afterResume.events.some(e => e.text.includes('暂时无法核对会话'))).toBe(false)
+
+    // mergeSnapshot reports updated space IDs
+    const updatedIds = spacesB.mergeSnapshot(spaces.exportSnapshot())
+    expect(updatedIds).toContain(sp.id)
+    expect(spacesB.mergeSnapshot(spaces.exportSnapshot())).toEqual([])
+  } finally {
+    spaces.close()
+    spacesB.close()
+    audit.close()
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 
