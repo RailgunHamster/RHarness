@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { NativeIndex, NativeView } from '../src/app/federation-types.ts'
 import { GlobalContextMenu } from '../src/client/context-menu.tsx'
 import { FederationView } from '../src/client/federation.tsx'
+import { buildSessionGroups } from '../src/client/federation-groups.tsx'
 import { MarkdownText } from '../src/client/markdown-view.tsx'
 import { formatVideoTime, readVideoPrefs, VIDEO_PREFS_STORAGE_KEY } from '../src/client/video-player.tsx'
 
@@ -18,6 +19,7 @@ const view = (id = first.id): NativeView => ({ ...(id === first.id ? first : sec
 let host: HTMLDivElement, root: Root, index: NativeIndex
 const button = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent === text)!
 const click = (text: string) => act(async () => { button(text).click() })
+const openGroup = () => act(async () => { host.querySelector<HTMLButtonElement>('.rf-folder-title')!.click() })
 const selectSession = (name: string) => act(async () => {
   const row = [...host.querySelectorAll<HTMLButtonElement>('.rf-session')].find(el => el.textContent?.includes(name))!
   row.click()
@@ -53,6 +55,59 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount())
   host.remove(); vi.useRealTimers(); vi.unstubAllGlobals()
+})
+
+it('groups selected chats with a name only, without sending a message or rebuilding bindings', async () => {
+  const prior = transport.getMockImplementation()!
+  transport.mockImplementation(async (url, req) => url === server + 'space-create'
+    ? Response.json({ space: { id: 'group-1' } }) : prior(url, req))
+  await mount()
+  await click('多选')
+  await selectSession('Implementation')
+  await selectSession('Reviewer')
+  await click('加入或创建空间 (2)')
+  await fill('input[aria-label="空间名称"]', 'RHengine')
+  await click('创建空间')
+  expect(bodies('space-create')).toEqual([{ name: 'RHengine', sessionRefs: [first.id, second.id] }])
+  expect(bodies('send')).toHaveLength(0)
+  expect(bodies('bind')).toHaveLength(0)
+  expect(window.location.hash).toBe('#spaces?space=group-1')
+})
+
+it('keeps live aliases, shared chats and offline members in the tree, nesting attached auditors once', async () => {
+  const member = (ref: string) => ({ sessionRef: ref, name: ref, runtime: 'dsh' as const,
+    deviceName: 'local', deviceId: 'local', nativeSessionId: ref })
+  const track = (ref: string) => ({
+    id: ref, name: ref, native: true, goal: '', executor: { ...member(ref), role: 'executor' as const },
+    auditors: [member(second.id)], criteria: [], phase: 'waiting' as const, round: 0, createdAt: 1, updatedAt: 1,
+    rules: { autoReview: true, maxReworks: 2, syncRequirements: false, askOnConflict: true },
+  })
+  const base = { ...track('draft'), participants: [], events: [], leadRef: 'draft' }
+  index.spaces = [{ ...base, id: 'g', name: 'Engine', tracks: [track('draft'), track(first.id), track('offline')] },
+    { ...base, id: 'h', name: 'Other', tracks: [track(first.id)] }]
+  index.sessions = [{ ...first, aliases: ['draft'] }, second, { id: 'free', title: 'Free chat', running: false }]
+  const tree = buildSessionGroups(index.spaces, index.sessions)
+  expect(tree.groups[0]?.rows).toMatchObject([
+    { session: { title: first.title }, lead: true, auditors: [{ id: second.id }] },
+    { session: { id: 'offline' } },
+  ])
+  expect(tree.groups[1]?.rows[0]?.session.id).toBe(first.id)
+  expect(tree.ungrouped.map(s => s.id)).toEqual(['free'])
+  await mount()
+  await openGroup()
+  expect(host.querySelector('.rf-folder-children')?.textContent).toContain('总负责人')
+  const menu = () => act(async () => { host.querySelector<HTMLButtonElement>('.rf-native-card [aria-label="对话操作"]')!.click() })
+  await menu()
+  await click('取消总负责人')
+  await menu()
+  await click('移出空间')
+  expect(bodies('space-action')).toEqual([
+    { spaceId: 'g', action: 'set_lead' }, { spaceId: 'g', action: 'remove_track', trackId: 'draft' },
+  ])
+  expect(bodies('send')).toHaveLength(0)
+  await selectSession(first.title)
+  expect(reply()).toBeTruthy()
+  expect(host.querySelector('.rf-folder-title')).toBeTruthy()
 })
 
 it('opens a dedicated DSH pairing view before there is permission to see any chat',async()=>{
@@ -289,6 +344,7 @@ it('intercepts right-click globally for session ID / deep-link copy and yields t
   expect(ctxEv.defaultPrevented).toBe(true)
   const menuText = document.querySelector('.dt-ctx-menu')?.textContent ?? ''
   expect(menuText).toContain('复制对话 ID')
+  expect(menuText).toContain('加入或创建协作空间')
   expect(menuText).toContain('复制官方深度链接')
   expect(menuText).toContain('复制 RHarness 直达链接')
   expect(menuText).toContain('复制工作目录')
@@ -297,6 +353,14 @@ it('intercepts right-click globally for session ID / deep-link copy and yields t
     .find(b => b.textContent?.includes('复制官方深度链接'))!
   await act(async () => { copyLinkBtn.click() })
   expect(writeText).toHaveBeenCalledWith('codex://threads/thread-abc')
+
+  await act(async () => { row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })) })
+  const add = [...document.querySelectorAll<HTMLButtonElement>('.dt-ctx-item')]
+    .find(b => b.textContent?.includes('加入或创建协作空间'))!
+  await act(async () => add.click())
+  expect(document.querySelector('.rf-group-chip')?.textContent).toContain(codexSession.title)
+  expect(bodies('space-create')).toHaveLength(0)
+  expect(bodies('send')).toHaveLength(0)
 })
 
 it('renders angle-bracketed paths with spaces, inline images, videos, and PDF links cleanly in chat markdown', async () => {
@@ -401,8 +465,7 @@ it('supports flexible rework budgets (>5, unlimited, time limit, stop condition)
     }],
   }
   await mount()
-  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
-  await act(async () => { spacesTab.click() })
+  await openGroup()
   // Right sidebar defaults to collapsed for a clean content-first layout; expand to inspect rules.
   expect(host.querySelector('.rf-grid')?.getAttribute('data-audit-open')).toBe('false')
   await act(async () => { button('侧栏').click() })
@@ -435,9 +498,8 @@ it('shows exact per-Harness creation details (Codex approval/sandbox/instruction
     spaces: [],
   }
   await mount()
-  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
-  await act(async () => { spacesTab.click() })
   await click('新建协作空间')
+  await click('高级创建 · 自举与任务线')
 
   // By default CreateSpaceModal starts with 0 track drafts; user can optionally pre-add a track
   expect(document.querySelectorAll('[role=dialog] .rf-track-draft')).toHaveLength(0)
@@ -618,7 +680,7 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   expect(button('＋ 追加审计员（1 对 N）')).toBeTruthy()
 
   // Switch to Spaces view and verify project-level multi-track command center
-  await click('协作空间 (1)')
+  await openGroup()
   expect(host.querySelectorAll('.rf-track-card')).toHaveLength(1)
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('ECS 核心')
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('1 对 2')
@@ -961,8 +1023,8 @@ it('highlights self-bootstrap spaces in list/header/top of body and enforces iso
 
   // Switch to normal space and verify Add Track keeps optional directory UX
   await act(async () => { normalRow.click() })
-  const addBtnNormal = [...host.querySelectorAll<HTMLButtonElement>('.rf-chat > header button')].find(b => b.textContent?.includes('新增任务线'))!
-  await act(async () => { addBtnNormal.click() })
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-chat > header .rf-menu-trigger')!.click() })
+  await click('高级 · 新增任务线')
   const normalModal = document.querySelector('.rf-dialog')!
   expect(normalModal.textContent).not.toContain('自举模式强制')
   expect(normalModal.textContent).toContain('工作目录（可选')
@@ -1034,8 +1096,7 @@ it('toggles SelectMenu cleanly in CreateSession (target device) and surfaces cro
   await act(async () => { createDlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click() })
 
   // 2. TrackEditorModal sends deviceId on create_worktree and renders error inline inside .rf-bootstrap-guard
-  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
-  await act(async () => { spacesTab.click() })
+  await openGroup()
   const addBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-chat > header button')].find(b => b.textContent?.includes('新增任务线'))!
   await act(async () => { addBtn.click() })
   const trackDlg = document.querySelector('.rf-dialog')!
@@ -1307,8 +1368,7 @@ it('supports cross-node ResourcePickerModal thumbnails/upload, RichGoalEditor to
   expect((sentPayloads[0]!.attachments as Array<{ name: string }>).map(a => a.name)).toEqual(['clip.mp4', 'phone.jpg'])
 
   // 2. Track card renders Markdown images inside sub-goal, and TrackEditorModal provides RichGoalEditor
-  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
-  await act(async () => { spacesTab.click() })
+  await openGroup()
   const trackCard = host.querySelector('.rf-track-card')!
   expect(trackCard.querySelector('.rf-goal-md img')).toBeTruthy()
 
@@ -1420,8 +1480,7 @@ it('shows 删除空对话 for unopened idle sessions, renders NativeGoalBanner w
   expect(banner.querySelectorAll('.rf-goal-step')).toHaveLength(2)
 
   // Space track card shows 🔍 阶段抽检 when executor is running
-  const spacesTab = [...host.querySelectorAll<HTMLButtonElement>('[role=tab]')].find(b => b.textContent?.includes('协作空间'))!
-  await act(async () => { spacesTab.click() })
+  await openGroup()
   expect(host.querySelector('.rf-track-card')?.textContent).toContain('🔍 阶段抽检')
 })
 

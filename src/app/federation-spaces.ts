@@ -81,7 +81,34 @@ export function collectSpaceParticipants(space: CollaborationSpace): SpacePartic
       }
     }
   }
+  if (space.leadRef) {
+    const lead = map.get(space.leadRef)
+    if (lead) map.set(space.leadRef, { ...lead, role: 'coordinator' })
+  }
   return [...map.values()]
+}
+
+/** The UI and MCP must send to exactly the same recipients for a given destination. */
+export function spaceRecipients(space: CollaborationSpace, target: string): SpaceParticipant[] {
+  const members = collectSpaceParticipants(space)
+  if (target === 'all') return members
+  if (target.startsWith('track:')) {
+    const id = target.slice('track:'.length)
+    const tracks = space.tracks ?? []
+    const exact = tracks.find(t => t.id === id)
+    const matches = exact ? [exact] : tracks.filter(t => t.name === id)
+    if (matches.length !== 1) throw new Error('任务线不存在或重名，请指定有效的 track_id')
+    const t = matches[0]!
+    const refs = new Set([t.executor.sessionRef, ...t.auditors.map(a => a.sessionRef)])
+    return members.filter(p => refs.has(p.sessionRef))
+  }
+  const direct = members.find(p => p.sessionRef === target)
+  if (direct) return [direct]
+  const byRole = members.filter(p => p.role === target)
+  if (byRole.length) return byRole
+  const named = members.filter(p => p.name === target)
+  if (named.length > 1) throw new Error('对话重名，请指定 sessionRef')
+  return named
 }
 
 /** Durable store for persistent Agent Identities, multi-role Collaboration Spaces, criteria, events, and formal inter-agent messages. */
@@ -232,6 +259,7 @@ export class FederationSpaces {
     cwd?: string
     participants: SpaceParticipant[]
     tracks?: Array<{
+      native?: boolean
       id?: string
       name: string
       goal?: string
@@ -280,6 +308,7 @@ export class FederationSpaces {
     let tracks: SpaceTrack[] | undefined
     if (input.tracks !== undefined) {
       tracks = input.tracks.map(t => ({
+        ...(t.native ? { native: true } : {}),
         id: t.id ?? `track-${randomUUID().slice(0, 8)}`,
         name: t.name.trim(),
         goal: (t.goal?.trim() || input.goal.trim()),
@@ -360,6 +389,8 @@ export class FederationSpaces {
   }
 
   updateSpace(id: string, patch: {
+    leadRef?: string | null
+    shareHistory?: boolean
     name?: string
     goal?: string
     cwd?: string
@@ -375,7 +406,14 @@ export class FederationSpaces {
     const space = this.getSpace(id)
     if (!space) throw new Error('未找到对应的协作空间')
     if (patch.name !== undefined && patch.name.trim()) space.name = patch.name.trim()
-    if (patch.goal !== undefined && patch.goal.trim()) space.goal = patch.goal.trim()
+    if (patch.goal !== undefined) space.goal = patch.goal.trim()
+    if (patch.shareHistory !== undefined) space.shareHistory = patch.shareHistory
+    if (patch.leadRef === null) delete space.leadRef
+    else if (patch.leadRef !== undefined) {
+      if (!space.tracks?.some(t => t.executor.sessionRef === patch.leadRef)) throw new Error('请从组内对话中指定总负责人')
+      if (space.participants.some(p => p.role === 'coordinator')) throw new Error('请先移除原总负责人')
+      space.leadRef = patch.leadRef
+    }
     if (patch.cwd !== undefined) space.cwd = patch.cwd.trim() || undefined
     if (patch.rules) space.rules = { ...space.rules, ...patch.rules }
     if (patch.participants) space.participants = patch.participants
@@ -515,6 +553,28 @@ export class FederationSpaces {
 
   // ---- Parallel Task Tracks (N x 1:1 or M x 1:N within a Space) ----
 
+  /** Attach in a single snapshot without touching a session, worktree or audit request. */
+  addNativeSessions(spaceId: string, members: SpaceParticipant[]): CollaborationSpace {
+    const space = this.getSpace(spaceId)
+    if (!space) throw new Error('未找到对应的协作空间')
+    const tracks = space.tracks ??= []
+    const now = Date.now()
+    if (tracks.length + members.length > 32) throw new Error('每个空间最多 32 条任务线')
+    for (const executor of members) {
+      tracks.push({
+        id: `track-${randomUUID().slice(0, 8)}`, native: true, name: executor.name,
+        goal: '', executor, auditors: [], criteria: [], rules: { ...space.rules },
+        phase: 'waiting', round: 0, createdAt: now, updatedAt: now,
+      })
+    }
+    if (!members.length) return space
+    space.events.push({
+      id: randomUUID().slice(0, 12), at: now, kind: 'track_added', actor: '用户', role: 'user',
+      text: `加入对话：${members.map(p => p.name).join('、')}`,
+    })
+    return this.saveSpace(space)
+  }
+
   addTrack(
     spaceId: string,
     input: {
@@ -587,7 +647,10 @@ export class FederationSpaces {
     if (patch.name !== undefined && patch.name.trim()) track.name = patch.name.trim()
     if (patch.goal !== undefined && patch.goal.trim()) track.goal = patch.goal.trim()
     if (patch.cwd !== undefined) track.cwd = patch.cwd.trim() || undefined
-    if (patch.executor) track.executor = { ...patch.executor, role: 'executor' }
+    if (patch.executor) {
+      if (space.leadRef === track.executor.sessionRef && patch.executor.sessionRef !== space.leadRef) delete space.leadRef
+      track.executor = { ...patch.executor, role: 'executor' }
+    }
     if (patch.auditors) track.auditors = patch.auditors
     if (patch.rules) track.rules = { ...track.rules, ...patch.rules }
     if (patch.phase !== undefined) track.phase = patch.phase
@@ -613,6 +676,12 @@ export class FederationSpaces {
     const removed = (space.tracks ?? []).find(t => t.id === trackId)
     if (!removed) return { space }
     space.tracks = (space.tracks ?? []).filter(t => t.id !== trackId)
+    if (space.leadRef === removed.executor.sessionRef) delete space.leadRef
+    if (!space.tracks.length) {
+      space.phase = 'waiting'
+      space.round = 0
+      delete space.question
+    }
     this.recomputeSpaceFromTracks(space)
     space.events.push({
       id: randomUUID().slice(0, 12),

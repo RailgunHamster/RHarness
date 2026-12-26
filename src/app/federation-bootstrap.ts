@@ -800,6 +800,11 @@ export async function runVisualQaOnUrl(opts: {
       )
 
       // Open directory browser modal to verify width & non-wrapping breadcrumbs
+      await cdp.evalJson<void>(`
+        const advanced = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || '').includes('高级创建'));
+        advanced?.click();
+      `)
+      await delay(300)
       const openedDir = await cdp.evalJson<boolean>(`
         const btn = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || '').includes('浏览'));
         if (!btn) return false;

@@ -41,11 +41,13 @@ pnpm start
   - **Claude Code**：检测到本机 `claude` CLI 时自动发现与连接原生会话。
   - **ChatGPT Workspace Agents**：支持配置官方 Workspace Agents API（`POST /v1/workspace_agents/{id}/trigger`），触发后保留官方 `conversation_url` 一键直达，不以普通 API 冒充个人网页版。
 - **跨设备组协同**：通过设备组 ECDSA P-256 签名 RPC（`POST /orchestrator/standalone/federation/peer`），从 `claw`、主力机、服务器或云端任一 4318 面板即可统一查看和操作全组在线设备上的原生会话，并自动同步协作空间与持久智能体身份。
-- **三视图工作台**：
-  1. **原生对话**：按设备与平台筛选全部真实会话，支持跨设备新建会话、双向聊天、即时引导/排队、停止与一键跳转官方端；右侧可直接绑定独立审计员（手动送审或 `[RH:DELIVER]` 自动验收与 0～5 次有界返工）。
-  2. **协作空间**：自由组合任意设备与平台的多个原生会话（执行者、审计员、设计师、顾问、协调员、助理），管理原始目标、交互式验收标准清单、追溯时间线、`@角色` 正式指令转发及用户决策卡片。
-  3. **智能体与连接**：如实展示每台设备×运行时的真实能力矩阵（历史/实时/发送/引导/官方打开/并发控制）、持久智能体身份登记、ChatGPT Workspace Agents 配置与 **RHarness MCP Server** 接入信息。
-- **内置 RHarness MCP Server**：在 `/orchestrator/standalone/mcp`（Streamable HTTP + Bearer Token）与 `node lib/cli.js mcp`（Stdio 桥接）提供 13 项标准协作工具（`rh_get_task`、`rh_get_requirements`、`rh_get_participants`、`rh_get_progress`、`rh_send_message`、`rh_read_messages`、`rh_request_help`、`rh_ask_user`、`rh_submit_delivery`、`rh_get_evidence`、`rh_update_criteria`、`rh_request_rework`、`rh_submit_verdict`），支持外部 Agent 双向主动推进任务与更新验收标准。
+- **对话与空间**。直接打开任意设备上的原生对话即可工作。用「多选 → 加入或创建空间」或右键「加入或创建协作空间」，取个名字即可分组。一个对话可加入多个空间。分组、移出和解散只改变组织关系，保留原生会话、历史与审计绑定。
+  - **执行者**负责实施。单击组内对话直接聊天，单击空间名查看全组。执行者可通过 MCP 的 `rh_get_participants` 获取其他成员的 `sessionRef`，用 `rh_send_message` 点对点沟通。
+  - **审计员**跟随原生对话已有的审计绑定。可在对话内设置手动送审、`[RH:DELIVER]` 自动验收和返工限制。
+  - **项目总负责人**可选。在组内对话的「…」中指定、替换或取消。需要统筹时可直接和该对话交流，或在空间菜单中选「请总负责人查看进展」。普通分组和指定角色都不会自动发消息。
+  - 需要隔离工作树、自举或显式任务线时，可选「新建协作空间 → 高级创建」。日常 RHarness 助理保持独立。
+- **智能体与连接**。查看设备与运行时的能力、登记智能体、配置 ChatGPT Workspace Agents 和接入 RHarness MCP。
+- **RHarness MCP Server**。提供 `/orchestrator/standalone/mcp`（Streamable HTTP + Bearer Token）与 `node lib/cli.js mcp`（Stdio 桥接）。可用 `rh_get_progress` 查看进展。普通分组默认关闭对话历史共享。开启「空间设置 → 允许 MCP 按需读取历史」后，持有节点 MCP 令牌的客户端可通过 `rh_read_session` 分页读取显式加入的对话，包括入组前的消息。此权限不限于总负责人，随执行者显示的审计员不会因此共享历史。
 
 外部 AI 可通过 `GET /orchestrator/standalone/conversations` 查找当前节点上的个人助理、工程聊天、执行会话及工作组，并沿返回的链接读取 JSON 或 Markdown 原文。[接口说明与示例](docs/009-standalone-and-plugins.md#外部-ai-读取对话)
 

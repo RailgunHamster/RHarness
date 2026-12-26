@@ -29,7 +29,7 @@ import {
   type FederationPeerExecutor,
 } from '../app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../app/federation-registry.ts'
-import { collectSpaceParticipants, FederationSpaces, type SpacesSyncSnapshot } from '../app/federation-spaces.ts'
+import { aggregatePhase, collectSpaceParticipants, FederationSpaces, spaceRecipients, type SpacesSyncSnapshot } from '../app/federation-spaces.ts'
 import {
   decodeSessionRef,
   encodeSessionRef,
@@ -175,7 +175,8 @@ const backlogPrioritySchema = z.enum(['high', 'normal', 'low'])
 const backlogStatusSchema = z.enum(['queued', 'in_progress', 'done', 'skipped'])
 const spaceCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  goal: z.string().trim().min(1).max(8000),
+  goal: z.string().trim().max(8000).default(''),
+  sessionRefs: z.array(sessionRefSchema).max(32).optional(),
   cwd: z.string().trim().max(4096).optional(),
   participants: z.array(participantInputSchema).max(32).optional(),
   tracks: z.array(trackInputSchema).max(32).optional(),
@@ -191,7 +192,12 @@ const spaceCreateSchema = z.object({
 }).strict()
 const spaceActionSchema = z.object({
   spaceId: z.string().trim().min(1).max(128),
+  sessionRefs: z.array(sessionRefSchema).min(1).max(32).optional(),
+  shareHistory: z.boolean().optional(),
   action: z.enum([
+    'add_sessions',
+    'set_lead',
+    'edit_group',
     'relay',
     'consult_role',
     'add_criterion',
@@ -368,6 +374,7 @@ export class Federation {
     this.audit = new FederationAudit(opts.stateDir, auditIo)
     this.mcp = new FederationMcpServer(opts.stateDir, {
       spaces: this.spaces,
+      project: space => this.projectNativeTracks(space),
       viewSession: ref => this.viewSession(ref),
       sendToSession: (ref, text, requestId, mode) => this.sendSession(ref, text, requestId, mode),
       submitSpaceDelivery: (spaceId, summary, actor, trackId) => this.submitSpaceDelivery(spaceId, summary, actor, trackId),
@@ -709,6 +716,7 @@ export class Federation {
     for (const space of spaces) {
       if (space.tracks?.length) {
         for (const track of space.tracks) {
+          if (track.native) continue
           const paused = space.phase === 'paused' || track.phase === 'paused'
           for (const auditor of track.auditors) {
             if (await this.audit.syncPause(track.executor.sessionRef, auditor.sessionRef, paused).catch(() => false)) {
@@ -958,11 +966,12 @@ export class Federation {
     if (this.legacyConnector) {
       const legacy = await this.legacyConnector.index()
       const dismissed = this.spaces.listDismissedSessions()
+      const sessions = legacy.sessions.filter(s => !dismissed.has(s.id)).map(s => this.applyTitleOverride(s))
+      for (const s of sessions) this.lastKnownSessions.set(s.id, s)
       return {
         ...legacy,
-        sessions: legacy.sessions.filter(s => !dismissed.has(s.id)).map(s => this.applyTitleOverride(s)),
-        bindings: this.audit.list(),
-        spaces: this.spaces.listSpaces(),
+        sessions,
+        ...this.spaceIndex(),
         agents: this.spaces.listAgents(),
       }
     }
@@ -1019,7 +1028,10 @@ export class Federation {
     const dedupedSessions = [...uniqueSessions.values()]
       .filter(s => !dismissed.has(s.id))
       .map(s => this.applyTitleOverride(s))
-    for (const s of dedupedSessions) this.lastKnownSessions.set(s.id, s)
+    for (const s of dedupedSessions) {
+      this.lastKnownSessions.set(s.id, s)
+      for (const alias of s.aliases ?? []) this.lastKnownSessions.set(alias, s)
+    }
     dedupedSessions.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
 
     return {
@@ -1029,8 +1041,7 @@ export class Federation {
       devices: [...uniqueDevices.values()],
       runtimes: [...uniqueRuntimes.values()],
       sessions: dedupedSessions,
-      bindings: this.audit.list(),
-      spaces: this.spaces.listSpaces(),
+      ...this.spaceIndex(),
       agents: this.spaces.listAgents(),
       mcp: this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318'),
       chatgpt: this.registry!.chatgpt.summary(),
@@ -1211,7 +1222,7 @@ export class Federation {
     const self = this.localDevice()
     const decoded = decodeSessionRef(input.sessionRef, self.deviceId, 'dsh')
     if (!decoded) throw new Error('无效的参与者会话标识')
-    const canonicalRef = encodeSessionRef(decoded.deviceId, decoded.runtime, decoded.nativeSessionId)
+    const canonicalRef = this.legacyConnector ? input.sessionRef : encodeSessionRef(decoded.deviceId, decoded.runtime, decoded.nativeSessionId)
     const known = this.lastKnownSessions.get(canonicalRef) ?? this.lastKnownSessions.get(input.sessionRef)
     const peer = this.peers?.members().find(m => m.deviceId === decoded.deviceId)
     const deviceName = known?.deviceName ?? (decoded.deviceId === self.deviceId ? self.deviceName : peer?.deviceName ?? decoded.deviceId.slice(0, 8))
@@ -1245,11 +1256,61 @@ export class Federation {
     }
   }
 
+  private spaceIndex() {
+    const bindings = this.audit.list()
+    return { bindings, spaces: this.spaces.listSpaces().map(s => this.projectNativeTracks(s, bindings)) }
+  }
+
+  private liveRef(ref: string) {
+    return this.lastKnownSessions.get(ref)?.id ?? ref
+  }
+
+  private groupMembers(refs: string[], space?: CollaborationSpace) {
+    const seen = new Set(space ? collectSpaceParticipants(space).map(p => this.liveRef(p.sessionRef)) : [])
+    const members: SpaceParticipant[] = []
+    for (const ref of refs) {
+      const member = this.buildParticipant({ sessionRef: ref, role: 'executor' })
+      const key = this.liveRef(member.sessionRef)
+      if (seen.has(key)) continue
+      seen.add(key)
+      members.push(member)
+    }
+    return members
+  }
+
+  // Never persist this projection: native chat bindings change independently of the group.
+  private projectNativeTracks(space: CollaborationSpace, bindings = this.audit.list()): CollaborationSpace {
+    if (!space.tracks?.some(t => t.native)) return space
+    const tracks = space.tracks.map(t => {
+      if (!t.native) return t
+      const ref = t.executor.sessionRef
+      const session = this.lastKnownSessions.get(ref)
+      const name = session?.title?.trim() || t.name
+      const pairs = bindings.filter(b => this.liveRef(b.executor) === this.liveRef(ref))
+      const asked = pairs.find(b => b.phase === 'asked')
+      return {
+        ...t, name, executor: { ...t.executor, name }, cwd: session?.cwd ?? t.cwd,
+        auditors: pairs.map(b => this.buildTrackAuditor({ sessionRef: b.auditor, focus: b.focus })),
+        phase: pairs.length ? aggregatePhase(pairs.map(b => b.phase)) : t.phase,
+        round: pairs.length ? Math.max(...pairs.map(b => b.round)) : t.round,
+        question: asked?.question ?? t.question, questionAuditor: asked?.auditor ?? t.questionAuditor,
+      }
+    })
+    return {
+      ...space, tracks, phase: aggregatePhase(tracks.map(t => t.phase)),
+      round: tracks.reduce((n, t) => n + t.round, 0),
+      question: tracks.find(t => t.phase === 'asked')?.question,
+    }
+  }
+
   private resolveSpaceTrack(space: CollaborationSpace, trackId?: string): SpaceTrack | undefined {
     const tracks = space.tracks ?? []
-    if (!tracks.length) return undefined
     if (!trackId) return tracks[0]
-    return tracks.find(t => t.id === trackId || t.name === trackId || t.executor.sessionRef === trackId)
+    const exact = tracks.find(t => t.id === trackId || t.executor.sessionRef === trackId)
+    if (exact) return exact
+    const named = tracks.filter(t => t.name === trackId)
+    if (named.length !== 1) throw new Error('任务线不存在或重名，请指定有效的 track_id')
+    return named[0]
   }
 
   private spaceRoleRosterLine(space: CollaborationSpace): string {
@@ -1276,11 +1337,12 @@ export class Federation {
 
   private async consultSpaceRole(space: CollaborationSpace, targetSessionRef: string, customPrompt?: string, trackId?: string): Promise<CollaborationSpace> {
     const allMembers = collectSpaceParticipants(space)
-    const participant = allMembers.find(p => p.sessionRef === targetSessionRef || p.role === targetSessionRef)
+    const participant = allMembers.find(p => p.sessionRef === targetSessionRef) ?? allMembers.find(p => p.role === targetSessionRef)
     if (!participant) throw new Error('空间内未找到目标角色或参与者')
     const focusedTrack = trackId ? this.resolveSpaceTrack(space, trackId) : undefined
-    const evidence = await this.getSpaceEvidence(space.id, focusedTrack?.id)
-    const latestDelivery = String(evidence.latest_delivery ?? '').slice(0, 4000)
+    const overview = participant.role === 'coordinator' && !focusedTrack
+    const evidence = overview ? undefined : await this.getSpaceEvidence(space.id, focusedTrack?.id)
+    const latestDelivery = String(evidence?.latest_delivery ?? '').slice(0, 4000)
     const criteriaText = space.criteria.length
       ? space.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')
       : '（暂未设置空间全局约束）'
@@ -1292,7 +1354,7 @@ export class Federation {
     const roleTaskMap: Record<AgentRole, string> = {
       designer: '请以「设计师」身份评审当前架构、交互或技术方案，指出潜在设计隐患并给出可落地的优化建议。',
       advisor: '请以「顾问」身份给出独立诊断与第二意见，帮助判断当前卡点、权衡利弊并提供决策建议。',
-      coordinator: '请以「协调员」身份汇总当前多任务线/多成员进展、未决验收标准与阻塞项，梳理清晰的下阶段分工建议。',
+      coordinator: '请以项目总负责人身份汇总各对话的进展、依赖、冲突和需要用户决定的事项。本次只查看和提出建议，无需派发任务或持续跟进。',
       assistant: '请以「助理」身份整理当前协作空间的目标、各任务线验收结论与关键动态，输出结构化纪要以便归档。',
       executor: '请以「执行者」身份继续推进当前任务目标并在完成后提交验收。',
       auditor: '请以「审计员」身份独立核对最新交付与验收标准，给出正式结论。',
@@ -1301,7 +1363,10 @@ export class Federation {
       `[RH:CONSULT:${space.id}:${participant.role}]`,
       `协作空间「${space.name}」（space_id: ${space.id}）邀请你（角色：${participant.role}）介入协作${focusedTrack ? `（聚焦任务线：${focusedTrack.name}）` : ''}。`,
       customPrompt?.trim() ? `本次邀请说明：${customPrompt.trim()}` : roleTaskMap[participant.role],
-      `空间总目标：${space.goal}`,
+      ...(overview ? [space.shareHistory
+        ? '如可使用 RHarness MCP，请用 rh_get_participants 获取各对话的 sessionRef，按需用 rh_read_session(space_id, session_ref) 查阅相关上下文。'
+        : '历史共享未开启。请结合空间概况与 RHarness MCP 的 rh_get_progress 汇报，标明无法确认的进展。'] : []),
+      ...(space.goal ? [`空间总目标：${space.goal}`] : []),
       ...(space.cwd ? [`工作目录：${space.cwd}`] : []),
       `空间整体阶段：${space.phase}（累计返工 ${space.round} 次）`,
       `全局约束 / 验收标准：\n${criteriaText}`,
@@ -1310,7 +1375,7 @@ export class Federation {
         ? [`任务线「${focusedTrack.name}」专属验收标准：\n${focusedTrack.criteria.map((c, i) => `${i + 1}. [${c.status}] ${c.text}`).join('\n')}`]
         : []),
       ...(latestDelivery ? [`${focusedTrack ? `任务线「${focusedTrack.name}」` : '执行者'}最新进展摘要：\n${latestDelivery}`] : []),
-      '回复后，如需向空间内其他成员转发意见，可调用 RHarness MCP 工具 rh_send_message / rh_update_criteria。',
+      ...(!overview ? ['回复后，如需向空间内其他成员转发意见，可调用 RHarness MCP 工具 rh_send_message / rh_update_criteria。'] : []),
     ].join('\n\n')
     this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: participant.sessionRef, text: customPrompt?.trim() || roleTaskMap[participant.role] })
     this.spaces.addEvent(space.id, 'help_requested', '用户', `邀请 ${participant.name}（${participant.role}）介入${focusedTrack ? `任务线「${focusedTrack.name}」` : ''}：${customPrompt?.trim() || roleTaskMap[participant.role]}`, { role: 'user' })
@@ -1348,6 +1413,7 @@ export class Federation {
     const tracks = space.tracks
     if (tracks && tracks.length) {
       for (const track of tracks) {
+        if (track.native) continue
         const paused = space.phase === 'paused' || track.phase === 'paused'
         for (const auditor of track.auditors) {
           const promptLines = [
@@ -1424,6 +1490,15 @@ export class Federation {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到协作空间')
     const track = this.resolveSpaceTrack(space, trackId)
+    if (!trackId && space.tracks?.some(t => t.native) && space.tracks.length > 1) throw new Error('请指定交付的对话 track_id')
+    if (track?.native) {
+      const pair = this.audit.list().find(b => this.liveRef(b.executor) === this.liveRef(track.executor.sessionRef))
+      if (pair) {
+        await this.audit.action(pair.executor, 'submit', undefined, undefined, { allowRunning: true })
+        this.spaces.addEvent(spaceId, 'delivery_submitted', actor, summary, { role: 'executor' })
+        return this.projectNativeTracks(this.spaces.getSpace(spaceId)!)
+      }
+    }
     const labelPrefix = track && (space.tracks?.length ?? 0) > 1 ? `[${track.name}] ` : ''
     this.spaces.addEvent(spaceId, 'delivery_submitted', actor, `${labelPrefix}${summary}`, { role: 'executor' })
 
@@ -1495,6 +1570,8 @@ export class Federation {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到协作空间')
     const track = this.resolveSpaceTrack(space, trackId)
+    if (!trackId && space.tracks?.some(t => t.native) && space.tracks.length > 1) throw new Error('请指定对应的对话 track_id')
+    if (track?.native && decision !== 'ask_user') throw new Error('原生对话请通过对应审计请求回复结论')
     const labelPrefix = track && (space.tracks?.length ?? 0) > 1 ? `[${track.name}] ` : ''
     const executorRef = track?.executor.sessionRef ?? space.participants.find(p => p.role === 'executor')?.sessionRef
     const firstAuditor = track?.auditors[0] ?? space.participants.find(p => p.role === 'auditor')
@@ -1600,12 +1677,14 @@ export class Federation {
   }
 
   private async getSpaceEvidence(spaceId: string, trackId?: string): Promise<Record<string, unknown>> {
-    const space = this.spaces.getSpace(spaceId)
-    if (!space) throw new Error('未找到协作空间')
-    const track = this.resolveSpaceTrack(space, trackId)
+    const stored = this.spaces.getSpace(spaceId)
+    if (!stored) throw new Error('未找到协作空间')
+    const space = this.projectNativeTracks(stored)
+    const track = !trackId && space.tracks?.some(t => t.native) && space.tracks.length > 1
+      ? undefined : this.resolveSpaceTrack(space, trackId)
     const executorRef = track?.executor.sessionRef ?? space.participants.find(p => p.role === 'executor')?.sessionRef
     let latestDelivery = ''
-    if (executorRef) {
+    if (executorRef && (!track?.native || space.shareHistory)) {
       try {
         const view = await this.viewSession(executorRef)
         const lastAssistant = view.messages.findLast(m => m.role === 'assistant')
@@ -1817,7 +1896,7 @@ export class Federation {
             idx.sessions.filter(s => s.running).map(s => s.id).join(','),
             (idx.devices ?? []).map(d => `${d.deviceId}:${d.online ? 1 : 0}`).join(','),
             (idx.spaces ?? []).map(s => `${s.id}:${s.updatedAt}:${s.phase}:${s.round}`).join(','),
-            idx.bindings.map(b => `${b.executor}:${b.phase}:${b.round}:${b.log.length}`).join(','),
+            idx.bindings.map(b => `${b.executor}:${b.auditor}:${b.phase}:${b.round}:${b.log.length}`).join(','),
             Object.entries(this.spaces.listSessionTitles()).map(([k, v]) => `${k}:${v.updatedAt}`).join(','),
             this.spaces.listDismissedSessions().size,
           ].join('|')
@@ -1993,7 +2072,20 @@ export class Federation {
       }
       case 'space-create': {
         const input = spaceCreateSchema.parse(data)
+        if (input.sessionRefs) {
+          if (input.tracks?.length || input.participants?.length || input.iterationConfig?.enabled) {
+            throw new Error('请单独创建原生对话分组')
+          }
+          const members = this.groupMembers(input.sessionRefs)
+          const space = this.spaces.createSpace({
+            name: input.name, goal: input.goal, participants: [], rules: { syncRequirements: false },
+            tracks: members.map(executor => ({ native: true, executor, name: executor.name, auditors: [] })),
+          })
+          this.schedulePeerSync()
+          return { ok: true, space: this.projectNativeTracks(space) }
+        }
         const participants = (input.participants ?? []).map(p => this.buildParticipant(p))
+        if (participants.filter(p => p.role === 'coordinator').length > 1) throw new Error('每个空间只能设置一位总负责人')
         const tracks: Array<{
           name: string
           goal?: string
@@ -2037,16 +2129,29 @@ export class Federation {
       }
       case 'space-action': {
         const a = spaceActionSchema.parse(data)
-        const space = this.spaces.getSpace(a.spaceId)
-        if (!space) throw new Error('未找到对应的协作空间')
+        const stored = this.spaces.getSpace(a.spaceId)
+        if (!stored) throw new Error('未找到对应的协作空间')
+        const space = this.projectNativeTracks(stored)
+        if (a.action === 'add_sessions') {
+          if (!a.sessionRefs) throw new Error('请选择对话')
+          if (space.iterationConfig?.enabled) throw new Error('自举空间请用新增任务线配置隔离 Worktree')
+          const updated = this.spaces.addNativeSessions(a.spaceId, this.groupMembers(a.sessionRefs, stored))
+          this.schedulePeerSync()
+          return { ok: true, space: this.projectNativeTracks(updated) }
+        }
+        if (a.action === 'set_lead' || a.action === 'edit_group') {
+          const lead = a.sessionRef && space.tracks?.find(t => this.liveRef(t.executor.sessionRef) === this.liveRef(a.sessionRef!))
+          if (a.action === 'set_lead' && a.sessionRef && !lead) throw new Error('请从组内对话中指定总负责人')
+          const updated = this.spaces.updateSpace(space.id, a.action === 'set_lead'
+            ? { leadRef: lead ? lead.executor.sessionRef : null }
+            : { name: a.name, goal: a.goal, shareHistory: a.shareHistory }, {
+            kind: 'status_changed', actor: '用户', role: 'user',
+            text: a.action === 'edit_group' ? '更新了空间设置' : lead ? `指定总负责人：${lead.name}` : '取消了总负责人',
+          })
+          this.schedulePeerSync()
+          return { ok: true, space: this.projectNativeTracks(updated) }
+        }
         if (a.action === 'delete') {
-          for (const t of space.tracks ?? []) {
-            for (const aud of t.auditors) {
-              await this.audit.action(t.executor.sessionRef, 'unbind', undefined, aud.sessionRef).catch(() => {})
-            }
-          }
-          const exec = space.participants.find(p => p.role === 'executor')
-          if (exec) await this.audit.action(exec.sessionRef, 'unbind').catch(() => {})
           this.spaces.deleteSpace(a.spaceId)
           this.schedulePeerSync()
           return { ok: true }
@@ -2110,6 +2215,7 @@ export class Federation {
           }
         }
         if (a.action === 'update_iteration') {
+          if (a.iterationConfig?.enabled && space.tracks?.some(t => t.native)) throw new Error('自举只适用于配置了隔离 Worktree 的任务线')
           const updated = this.spaces.updateIterationConfig(a.spaceId, a.iterationConfig ?? {})
           this.schedulePeerSync()
           return { ok: true, space: updated }
@@ -2206,6 +2312,7 @@ export class Federation {
           if (!a.trackId) throw new Error('缺少任务线标识')
           const prevTrack = (space.tracks ?? []).find(t => t.id === a.trackId)
           if (!prevTrack) throw new Error('未找到对应的任务线')
+          if (prevTrack.native) throw new Error('请在原生对话中管理审计绑定')
           const nextExec = a.executor
             ? this.buildParticipant({ sessionRef: a.executor.sessionRef, role: 'executor', name: a.executor.name })
             : prevTrack.executor
@@ -2253,13 +2360,7 @@ export class Federation {
         }
         if (a.action === 'remove_track') {
           if (!a.trackId) throw new Error('缺少任务线标识')
-          const { space: updated, removed } = this.spaces.removeTrack(a.spaceId, a.trackId)
-          if (removed) {
-            for (const aud of removed.auditors) {
-              await this.audit.action(removed.executor.sessionRef, 'unbind', undefined, aud.sessionRef).catch(() => {})
-            }
-          }
-          await this.updateWatch().catch(() => {})
+          const { space: updated } = this.spaces.removeTrack(a.spaceId, a.trackId)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
@@ -2293,6 +2394,7 @@ export class Federation {
         }
         if (a.action === 'add_participant') {
           if (!a.sessionRef || !a.role) throw new Error('请选择参与者会话和角色')
+          if (a.role === 'coordinator' && (space.leadRef || space.participants.some(p => p.role === 'coordinator'))) throw new Error('空间已设总负责人')
           const p = this.buildParticipant({ sessionRef: a.sessionRef, role: a.role, name: a.name })
           const updated = this.spaces.addParticipant(a.spaceId, p)
           await this.syncSpaceAuditBinding(updated).catch(() => {})
@@ -2324,30 +2426,10 @@ export class Federation {
           if (!rawText && !attList.length) throw new Error('消息内容或附件不能为空')
           const text = rawText || `发送了 ${attList.length} 个参考资源附件`
           const target = a.target || 'all'
-          const allMembers = collectSpaceParticipants(space)
-          let recipients: SpaceParticipant[]
-          let displayTarget = target
-          if (target === 'all') {
-            recipients = allMembers
-            displayTarget = '所有人'
-          } else if (target.startsWith('track:')) {
-            const tid = target.slice('track:'.length)
-            const tr = (space.tracks ?? []).find(t => t.id === tid)
-            if (!tr) throw new Error('未找到目标任务线')
-            displayTarget = `任务线「${tr.name}」`
-            const seen = new Map<string, SpaceParticipant>()
-            seen.set(tr.executor.sessionRef, tr.executor)
-            for (const aud of tr.auditors) {
-              seen.set(aud.sessionRef, {
-                sessionRef: aud.sessionRef, deviceId: aud.deviceId, deviceName: aud.deviceName,
-                runtime: aud.runtime, nativeSessionId: aud.nativeSessionId, name: aud.name,
-                role: 'auditor', model: aud.model, nativeUrl: aud.nativeUrl,
-              })
-            }
-            recipients = [...seen.values()]
-          } else {
-            recipients = allMembers.filter(p => p.role === target || p.sessionRef === target)
-          }
+          const recipients = spaceRecipients(space, target)
+          const displayTarget = target === 'all' ? '所有人' : target.startsWith('track:')
+            ? `任务线「${this.resolveSpaceTrack(space, target.slice('track:'.length))!.name}」`
+            : recipients.length === 1 ? recipients[0]!.name : target
           if (!recipients.length) throw new Error('空间内没有匹配的目标参与者')
           const { block, titles } = a.references?.length
             ? await this.formatReferencedSessions(a.references)
@@ -2380,6 +2462,7 @@ export class Federation {
               await this.syncSpaceAuditBinding(space).catch(() => {})
             }
             for (const tr of targetTracks) {
+              if (tr.native && !tr.auditors.length) continue
               const hasBinding = this.audit.list().some(b =>
                 b.executor === tr.executor.sessionRef &&
                 (!a.auditor || b.auditor === a.auditor) &&
