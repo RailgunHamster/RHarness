@@ -158,11 +158,11 @@ export class FederationAudit {
     return view
   }
 
-  bind(config: AuditConfig): Promise<void> {
+  bind(config: AuditConfig & { paused?: boolean }): Promise<void> {
     return this.serialize(async () => {
       const {
         executor, auditor, auto, maxReworks, prompt, focus,
-        unlimitedReworks, maxDurationMinutes, maxNoProgressRounds, stopCondition,
+        unlimitedReworks, maxDurationMinutes, maxNoProgressRounds, stopCondition, paused,
       } = config
       if (![executor, auditor].every(id => typeof id === 'string' && id && id === id.trim()) || executor === auditor)
         throw new Error('请选择两个不同的原生会话')
@@ -188,7 +188,8 @@ export class FederationAudit {
         Boolean(previous.unlimitedReworks) === cleanUnlimited &&
         previous.maxDurationMinutes === cleanDuration &&
         previous.maxNoProgressRounds === cleanNoProg &&
-        previous.stopCondition === cleanStop
+        previous.stopCondition === cleanStop &&
+        (paused === undefined || (previous.phase === 'paused') === paused)
       ) return
       // Prevent role inversion/cycles (a session cannot simultaneously be an executor AND an auditor),
       // while allowing 1:1, 1:N (one executor with multiple auditors), M:1 (shared auditor), and M:N.
@@ -201,6 +202,10 @@ export class FederationAudit {
       const user = main.messages.findLast(m => m.role === 'user')
       const sameTask = previous && (previous.owner === user?.seq ||
         (user && previous.request?.kind === 'rework' && echo(user, previous.request)))
+      const shouldPause = paused ?? (previous?.phase === 'paused')
+      const pausedFrom = shouldPause
+        ? (previous?.pausedFrom ?? (previous?.phase && previous.phase !== 'paused' ? previous.phase : 'waiting'))
+        : undefined
       // Editing a binding revokes its outstanding token. Only an explicit submit can re-open
       // the current answer under the new rules; an edit cannot replenish the rework budget.
       this.save({
@@ -211,11 +216,34 @@ export class FederationAudit {
         ...(cleanNoProg ? { maxNoProgressRounds: cleanNoProg } : {}),
         ...(cleanStop ? { stopCondition: cleanStop } : {}),
         ...(sameTask && previous?.startedAt ? { startedAt: previous.startedAt } : {}),
-        phase: previous?.phase === 'paused' ? 'paused' : 'waiting',
+        phase: shouldPause ? 'paused' : 'waiting',
+        ...(pausedFrom ? { pausedFrom } : {}),
         log: previous?.log ?? [], round: sameTask ? previous.round : 0, target: sameTask ? previous.target : undefined,
         owner: user?.seq ?? -1, autoAfter: Math.max(lastSeq(main), previous?.autoAfter ?? -1), submitted: -1,
       }, previous ? '已更新审计设置，旧审计已作废' : auto ? '已绑定，等待新的明确交付' : '已绑定，等待手动送审')
     })
+  }
+
+  async syncPause(executor: string, auditor: string, paused: boolean): Promise<boolean> {
+    let changed = false
+    await this.serialize(async () => {
+      const b = this.bindings().find(item => item.executor === executor && item.auditor === auditor)
+      if (!b) return
+      if (paused && b.phase !== 'paused') {
+        b.pausedFrom = b.phase
+        b.phase = 'paused'
+        this.save(b, '已暂停审计')
+        changed = true
+        return
+      }
+      if (!paused && b.phase === 'paused') {
+        b.phase = b.pausedFrom ?? 'waiting'
+        delete b.pausedFrom
+        this.save(b, '已恢复审计')
+        changed = true
+      }
+    })
+    return changed
   }
 
   action(executor: string, action: Action, text?: string, auditor?: string, opts?: { allowRunning?: boolean }): Promise<void> {

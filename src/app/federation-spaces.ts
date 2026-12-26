@@ -20,6 +20,8 @@ import type {
   VisualQaReport,
 } from './federation-types.ts'
 
+const TRANSIENT_OFFLINE_LOG = '暂时无法核对会话，恢复连接后继续'
+
 export interface SpaceRelayMessage {
   id: string
   spaceId: string
@@ -828,7 +830,9 @@ export class FederationSpaces {
       let dirty = false
       const tracks = space.tracks
       if (tracks && tracks.length) {
+        if (space.phase === 'paused') continue
         for (const track of tracks) {
+          if (track.phase === 'paused') continue
           const matched = track.auditors
             .map(a => byPair.get(`${track.executor.sessionRef}\0${a.sessionRef}`))
             .filter((x): x is AuditState => Boolean(x))
@@ -860,8 +864,13 @@ export class FederationSpaces {
               .map(m => m.log.at(-1))
               .filter((x): x is { at: number; text: string } => Boolean(x))
               .sort((a, b) => b.at - a.at)[0]?.text
-            const labeled = latestLog ? (tracks.length > 1 ? `[${track.name}] ${latestLog}` : latestLog) : undefined
-            if (labeled && space.events.at(-1)?.text !== labeled) {
+            const recent = space.events.slice(-3)
+            const skipTransient = latestLog === TRANSIENT_OFFLINE_LOG
+            const skipRedundantPause = latestLog === '已暂停审计' && recent.some(e => e.text.includes('已暂停任务线') || e.text.includes('已暂停协作空间'))
+            const labeled = latestLog && !skipTransient && !skipRedundantPause
+              ? (tracks.length > 1 ? `[${track.name}] ${latestLog}` : latestLog)
+              : undefined
+            if (labeled && !recent.some(e => e.text === labeled)) {
               const kind: SpaceEventKind =
                 nextPhase === 'approved' ? 'approved' :
                 nextPhase === 'asked' ? 'question_asked' :
@@ -877,6 +886,7 @@ export class FederationSpaces {
           this.saveSpace(space)
         }
       } else {
+        if (space.phase === 'paused') continue
         const exec = space.participants.find(p => p.role === 'executor')
         const auditors = space.participants.filter(p => p.role === 'auditor')
         if (!exec || !auditors.length) continue
@@ -896,7 +906,10 @@ export class FederationSpaces {
             .map(m => m.log.at(-1))
             .filter((x): x is { at: number; text: string } => Boolean(x))
             .sort((a, b) => b.at - a.at)[0]?.text
-          if (latestLog && space.events.at(-1)?.text !== latestLog) {
+          const recent = space.events.slice(-3)
+          const skipTransient = latestLog === TRANSIENT_OFFLINE_LOG
+          const skipRedundantPause = latestLog === '已暂停审计' && recent.some(e => e.text.includes('已暂停协作空间') || e.text.includes('已暂停任务线'))
+          if (latestLog && !skipTransient && !skipRedundantPause && !recent.some(e => e.text === latestLog)) {
             const kind: SpaceEventKind =
               nextPhase === 'approved' ? 'approved' :
               nextPhase === 'asked' ? 'question_asked' :
@@ -1015,7 +1028,8 @@ export class FederationSpaces {
     }
   }
 
-  mergeSnapshot(incoming: SpacesSyncSnapshot): void {
+  mergeSnapshot(incoming: SpacesSyncSnapshot): string[] {
+    const updatedSpaceIds: string[] = []
     const localTombstones = new Map<string, number>()
     for (const row of this.db.prepare('SELECT key, deleted_at FROM tombstones').all() as Array<{ key: string; deleted_at: number }>) {
       localTombstones.set(row.key, row.deleted_at)
@@ -1066,7 +1080,9 @@ export class FederationSpaces {
       if (!existing || space.updatedAt > existing.updatedAt) {
         this.db.prepare('INSERT INTO spaces VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, state=excluded.state')
           .run(space.id, space.updatedAt, JSON.stringify(space))
+        updatedSpaceIds.push(space.id)
       }
     }
+    return updatedSpaceIds
   }
 }
