@@ -181,6 +181,18 @@ public static class SettingsJson
         return settings;
     }
 
+    /// <summary>Parses one Policy block (rules and source parts), enforcing the Policy schema.</summary>
+    public static PolicyConfig ParsePolicyConfig(JsonNode? node) => ReadPolicy(node, "policy");
+
+    /// <summary>Parses one Eval block, enforcing the Eval schema.</summary>
+    public static EvalConfig ParseEvalConfig(JsonNode? node) => ReadEval(node, "eval");
+
+    /// <summary>Parses one Executor block, enforcing the Executor schema.</summary>
+    public static ExecutorConfig ParseExecutorConfig(JsonNode? node) => ReadExecutor(node, "executor");
+
+    /// <summary>Parses one Source Policy part (allowed, admission and source-owned extra fields).</summary>
+    public static SourcePolicy ParseSourcePolicy(JsonNode? node, string path = "source") => ReadSourcePolicy(node, path);
+
     private static JsonObject Object(JsonNode? node, string path)
         => node as JsonObject ?? throw new FormatException($"{path}: expected object");
 

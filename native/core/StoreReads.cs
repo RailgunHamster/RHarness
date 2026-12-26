@@ -55,18 +55,26 @@ public sealed class DecisionPage
 public sealed class StoreReads
 {
     private readonly SqliteConnection _db;
+    private readonly object _gate;
 
-    public StoreReads(SqliteConnection db) => _db = db;
+    public StoreReads(SqliteConnection db, object? gate = null)
+    {
+        _db = db;
+        _gate = gate ?? new object();
+    }
 
     private List<T> Values<T>(string sql, params (string Name, object? Value)[] parameters)
     {
-        using var command = _db.CreateCommand();
-        command.CommandText = sql;
-        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
-        using var reader = command.ExecuteReader();
-        var values = new List<T>();
-        while (reader.Read()) values.Add(StoreJson.Deserialize<T>(reader.GetString(0))!);
-        return values;
+        lock (_gate)
+        {
+            using var command = _db.CreateCommand();
+            command.CommandText = sql;
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            using var reader = command.ExecuteReader();
+            var values = new List<T>();
+            while (reader.Read()) values.Add(StoreJson.Deserialize<T>(reader.GetString(0))!);
+            return values;
+        }
     }
 
     private T? Value<T>(string sql, params (string Name, object? Value)[] parameters) where T : class
@@ -77,10 +85,13 @@ public sealed class StoreReads
 
     private object? Scalar(string sql, params (string Name, object? Value)[] parameters)
     {
-        using var command = _db.CreateCommand();
-        command.CommandText = sql;
-        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
-        return command.ExecuteScalar();
+        lock (_gate)
+        {
+            using var command = _db.CreateCommand();
+            command.CommandText = sql;
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            return command.ExecuteScalar();
+        }
     }
 
     /// <summary>Newest first by arrival (rowid) order rather than trigger timestamp.</summary>
@@ -91,26 +102,29 @@ public sealed class StoreReads
     /// <summary>Per-source trigger counts since since, plus the latest arrival timestamp across all time.</summary>
     public Dictionary<string, TriggerStat> TriggerStats(string since)
     {
-        var result = new Dictionary<string, TriggerStat>();
-        using var command = _db.CreateCommand();
-        command.CommandText = """
-            SELECT json_extract(t.value, '$.source') AS source, MAX(t.at) AS last, SUM(t.at >= @since) AS received,
-                   SUM(t.at >= @since AND json_extract(d.value, '$.filtered') IS NOT NULL) AS filtered
-            FROM trigger t LEFT JOIN disposition d ON d.id = t.id GROUP BY source
-            """;
-        command.Parameters.AddWithValue("@since", since);
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        lock (_gate)
         {
-            var source = reader.IsDBNull(0) ? "" : reader.GetString(0);
-            result[source] = new TriggerStat
+            var result = new Dictionary<string, TriggerStat>();
+            using var command = _db.CreateCommand();
+            command.CommandText = """
+                SELECT json_extract(t.value, '$.source') AS source, MAX(t.at) AS last, SUM(t.at >= @since) AS received,
+                       SUM(t.at >= @since AND json_extract(d.value, '$.filtered') IS NOT NULL) AS filtered
+                FROM trigger t LEFT JOIN disposition d ON d.id = t.id GROUP BY source
+                """;
+            command.Parameters.AddWithValue("@since", since);
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
             {
-                Received = reader.IsDBNull(2) ? 0 : Convert.ToInt32(reader.GetValue(2)),
-                Filtered = reader.IsDBNull(3) ? 0 : Convert.ToInt32(reader.GetValue(3)),
-                LastAt = reader.IsDBNull(1) ? "" : reader.GetString(1),
-            };
+                var source = reader.IsDBNull(0) ? "" : reader.GetString(0);
+                result[source] = new TriggerStat
+                {
+                    Received = reader.IsDBNull(2) ? 0 : Convert.ToInt32(reader.GetValue(2)),
+                    Filtered = reader.IsDBNull(3) ? 0 : Convert.ToInt32(reader.GetValue(3)),
+                    LastAt = reader.IsDBNull(1) ? "" : reader.GetString(1),
+                };
+            }
+            return result;
         }
-        return result;
     }
 
     /// <summary>Counts triggers arriving at or after since that passed source filtering and reached a decision.</summary>
@@ -261,30 +275,33 @@ public sealed class StoreReads
     /// <summary>Messages whose reply effect failed, with consecutive failure count and last error, oldest first.</summary>
     public List<FailingReply> FailingReplies()
     {
-        using var command = _db.CreateCommand();
-        command.CommandText = """
-            SELECT o.value, e.attempts, e.error FROM effect e
-            JOIN outbox o ON o.id = e.key WHERE e.kind = 'reply' AND e.attempts > 0 ORDER BY e.seq
-            """;
-        using var reader = command.ExecuteReader();
-        var results = new List<FailingReply>();
-        while (reader.Read())
+        lock (_gate)
         {
-            var receipt = StoreJson.Deserialize<OutboxReceipt>(reader.GetString(0))!;
-            results.Add(new FailingReply
+            using var command = _db.CreateCommand();
+            command.CommandText = """
+                SELECT o.value, e.attempts, e.error FROM effect e
+                JOIN outbox o ON o.id = e.key WHERE e.kind = 'reply' AND e.attempts > 0 ORDER BY e.seq
+                """;
+            using var reader = command.ExecuteReader();
+            var results = new List<FailingReply>();
+            while (reader.Read())
             {
-                Id = receipt.Id,
-                Channel = receipt.Channel,
-                Text = receipt.Text,
-                Kind = receipt.Kind,
-                TicketId = receipt.TicketId,
-                Status = receipt.Status,
-                Dropped = receipt.Dropped,
-                Attempts = Convert.ToInt32(reader.GetValue(1)),
-                Error = reader.IsDBNull(2) ? "" : reader.GetString(2),
-            });
+                var receipt = StoreJson.Deserialize<OutboxReceipt>(reader.GetString(0))!;
+                results.Add(new FailingReply
+                {
+                    Id = receipt.Id,
+                    Channel = receipt.Channel,
+                    Text = receipt.Text,
+                    Kind = receipt.Kind,
+                    TicketId = receipt.TicketId,
+                    Status = receipt.Status,
+                    Dropped = receipt.Dropped,
+                    Attempts = Convert.ToInt32(reader.GetValue(1)),
+                    Error = reader.IsDBNull(2) ? "" : reader.GetString(2),
+                });
+            }
+            return results;
         }
-        return results;
     }
 
     public List<OutboxReceipt> DroppedReplies(int limit = 20)

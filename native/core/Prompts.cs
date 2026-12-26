@@ -107,11 +107,7 @@ public sealed class PromptSaveResult
 }
 
 /// <summary>Sessions port used by prompt saves to notify the main Session and report delivery state.</summary>
-public interface IPromptSessions
-{
-    void Notify(string name, JsonObject value, string summary);
-    Task<string> Delivery(string prefix);
-}
+public interface IPromptSessions : ISessionsPort { }
 
 /// <summary>A built-in part a team may override: the roles that read it, its text and the placeholders a template's override keeps.</summary>
 public sealed class BuiltInPart
