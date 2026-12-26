@@ -12,6 +12,7 @@ import type {
   PermissionPreset,
   NativeView,
   RuntimeId,
+  SpaceIterationConfig,
   SpaceTrack,
 } from '../app/federation-types.ts'
 import type { CreationPermissions } from '../app/federation-permissions.ts'
@@ -41,6 +42,16 @@ const api = 'federation/'
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 const nameOf = (item: NativeSession) => item.title.trim() || item.id
 const timestamp = (at: number, lang: Lang) => formatSmartTimestamp(new Date(at).toISOString(), lang)
+// crypto.randomUUID is limited to secure origins. Device-group web clients also use LAN HTTP.
+function messageId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6]! & 15) | 64
+  bytes[8] = (bytes[8]! & 63) | 128
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0,8), hex.slice(8,12), hex.slice(12,16), hex.slice(16,20), hex.slice(20)].join('-')
+}
+
 const Markdown = memo(MarkdownText)
 
 const RUNTIME_LABELS: Record<RuntimeId, string> = {
@@ -1247,7 +1258,39 @@ function CreateSession({
   </Modal>
 }
 
+type IterationDraft = Partial<Omit<SpaceIterationConfig, 'completedIterations'>>
+
+function TrackBootstrap({value, change, zh}: {
+  value: IterationDraft; change: (value: IterationDraft) => void; zh: boolean
+}) {
+  const update = (patch: IterationDraft) => change({...value, ...patch})
+  return <div className="rf-form">
+    <div className="rf-row">
+      <strong>{zh ? '本任务线启用自举' : 'Self-bootstrap this track'}</strong>
+      <Switch label="bs-enabled" checked={!!value.enabled} onChange={enabled => update({enabled})} />
+    </div>
+    {value.enabled && <>
+      <small>{zh ? '仅此任务线使用隔离 Git Worktree，不影响空间里的其他对话。' : 'Only this track requires an isolated Git worktree.'}</small>
+      <div className="rf-row"><span>{zh ? '验收通过后自动派发下一待办' : 'Auto-dispatch after approval'}</span>
+        <Switch label="bs-auto-next" checked={!!value.autoDispatchNext} onChange={autoDispatchNext => update({autoDispatchNext})} /></div>
+      <div className="rf-row"><span>{zh ? '交付前要求视觉回归' : 'Require visual QA'}</span>
+        <Switch label="bs-visual" checked={value.requireVisualQa ?? true} onChange={requireVisualQa => update({requireVisualQa})} /></div>
+      <div className="rf-limits-grid">
+        <label>{zh ? '隔离预览端口' : 'Preview port'}
+          <input type="number" min={1024} max={65535} value={value.previewPort ?? 4319}
+            onChange={e => update({previewPort: Number(e.target.value)})} /></label>
+        <label>{zh ? '自动迭代上限（0 不限）' : 'Iteration limit (0 unlimited)'}
+          <input type="number" min={0} max={100} value={value.maxIterations ?? 5}
+            onChange={e => update({maxIterations: Number(e.target.value)})} /></label>
+      </div>
+      <label>{zh ? '自举安全约束' : 'Safety instructions'}
+        <Input value={value.protectedNote ?? ''} onChange={e => update({protectedNote:e.target.value})} /></label>
+    </>}
+  </div>
+}
+
 interface TrackDraft {
+  iterationConfig?: IterationDraft
   name: string
   goal: string
   cwd: string
@@ -1291,6 +1334,7 @@ function TrackEditorModal({
     criteriaText?: string
     autoReview?: boolean
     limits?: ReworkLimitsValue
+    iterationConfig?: IterationDraft
     injectProtocol?: boolean
   }>(draftKey) : undefined).current
   const [name, setName] = useState(track?.name ?? savedTrack?.name ?? `${zh ? '任务线' : 'Track'} ${(space.tracks?.length ?? 0) + 1}`)
@@ -1315,11 +1359,15 @@ function TrackEditorModal({
   })
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
   const [creatingFor, setCreatingFor] = useState<{ kind: 'executor' | 'auditor'; index?: number } | null>(null)
+  const [iterationConfig, setIterationConfig] = useState<IterationDraft>(() => {
+    const {completedIterations: _count, ...initial} = track?.iterationConfig ?? {}
+    return track ? initial : savedTrack?.iterationConfig ?? {}
+  })
   const [injectProtocol, setInjectProtocol] = useState(savedTrack?.injectProtocol ?? false)
   useEffect(() => {
     if (!draftKey) return
-    writePersistedState(draftKey, { name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol })
-  }, [draftKey, name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol])
+    writePersistedState(draftKey, { name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol, iterationConfig })
+  }, [draftKey, name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol, iterationConfig])
   const [worktreeBranch, setWorktreeBranch] = useState('')
   const [busyWorktree, setBusyWorktree] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -1360,7 +1408,7 @@ function TrackEditorModal({
   const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
   const [worktreeDeviceId, setWorktreeDeviceId] = useState(execDeviceId || index.localDeviceId || '')
   const [worktreeError, setWorktreeError] = useState('')
-  const isBootstrap = Boolean(space.iterationConfig?.enabled)
+  const isBootstrap = Boolean(iterationConfig.enabled)
   const hasIsolatedWorktree = Boolean(
     worktreeBranch ||
     /[\\/]\.rharness-worktrees(?:[\\/]|$)/i.test(cwd.trim()),
@@ -1449,6 +1497,7 @@ function TrackEditorModal({
         cwd: cwd.trim(),
         executor: execPayload,
         auditors: cleanAuditors,
+        iterationConfig,
         rules,
       } : {
         spaceId: space.id,
@@ -1461,6 +1510,7 @@ function TrackEditorModal({
         auditors: cleanAuditors,
         criteria: criteriaText.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
         rules,
+        ...(isBootstrap ? {iterationConfig} : {}),
         injectProtocol,
       })
       if (ok) {
@@ -1492,6 +1542,7 @@ function TrackEditorModal({
             defaultCwd={cwd || space.cwd}
           />
         </div>
+        <TrackBootstrap value={iterationConfig} change={setIterationConfig} zh={zh} />
         {isBootstrap ? (
           <div className="rf-bootstrap-guard">
             <div className="rf-row" style={{ flexWrap: 'wrap' }}>
@@ -1706,9 +1757,6 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
     extras?: Array<{ sessionRef: string; role: AgentRole }>
     criteriaText?: string
     autoReview?: boolean
-    bootstrapEnabled?: boolean
-    previewPort?: number
-    maxIterations?: number
     limits?: ReworkLimitsValue
   }>('fed:create-space-draft')).current
   const [name, setName] = useState(savedSpace?.name ?? '')
@@ -1725,9 +1773,6 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   >(null)
   const [criteriaText, setCriteriaText] = useState(savedSpace?.criteriaText ?? '')
   const [autoReview, setAutoReview] = useState(savedSpace?.autoReview ?? true)
-  const [bootstrapEnabled, setBootstrapEnabled] = useState(savedSpace?.bootstrapEnabled ?? false)
-  const [previewPort, setPreviewPort] = useState(savedSpace?.previewPort ?? 4319)
-  const [maxIterations, setMaxIterations] = useState(savedSpace?.maxIterations ?? 5)
   const [limits, setLimits] = useState<ReworkLimitsValue>(savedSpace?.limits ?? {
     maxReworks: 2,
     unlimitedReworks: false,
@@ -1739,9 +1784,9 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   })
   useEffect(() => {
     writePersistedState('fed:create-space-draft', {
-      name, goal, cwd, tracks, extras, criteriaText, autoReview, bootstrapEnabled, previewPort, maxIterations, limits,
+      name, goal, cwd, tracks, extras, criteriaText, autoReview, limits,
     })
-  }, [name, goal, cwd, tracks, extras, criteriaText, autoReview, bootstrapEnabled, previewPort, maxIterations, limits])
+  }, [name, goal, cwd, tracks, extras, criteriaText, autoReview, limits])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -1793,6 +1838,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           ...(t.goal.trim() ? { goal: t.goal.trim() } : {}),
           ...(t.cwd.trim() ? { cwd: t.cwd.trim() } : {}),
           executor: { sessionRef: t.executor },
+          ...(t.iterationConfig?.enabled ? { iterationConfig: t.iterationConfig } : {}),
           auditors: t.auditors
             .filter(a => a.sessionRef && a.sessionRef !== t.executor)
             .filter((a, i, arr) => arr.findIndex(x => x.sessionRef === a.sessionRef) === i)
@@ -1820,17 +1866,6 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           syncRequirements: false,
           askOnConflict: true,
         },
-        ...(bootstrapEnabled ? {
-          iterationConfig: {
-            enabled: true,
-            autoDispatchNext: true,
-            maxIterations,
-            completedIterations: 0,
-            previewPort,
-            requireVisualQa: true,
-            protectedNote: '禁止直接覆盖或重启线上 4318 进程；所有候选修改必须先在独立 Worktree + 4319 隔离预览通过 pnpm check 与真实浏览器视觉回归。',
-          },
-        } : {}),
       }, AbortSignal.timeout(30000))
       writePersistedState('fed:create-space-draft', undefined)
       created(res.space.id)
@@ -1841,30 +1876,6 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
     <Modal open title={zh ? '新建协作空间（项目 / 分组级）' : 'New collaboration space'} closeLabel={zh ? '关闭' : 'Close'}
       onClose={() => { if (!busy) close() }} className="rf-dialog">
       <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
-        <div className="rf-row" style={{ flexWrap: 'wrap' }}>
-          <small>{zh ? '快速模板：' : 'Quick preset:'}</small>
-          <Button
-            type="button"
-            size="sm"
-            variant={bootstrapEnabled ? 'primary' : 'outline'}
-            onClick={() => {
-              if (!name.trim()) setName('RHarness 自举迭代')
-              if (!goal.trim()) setGoal('持续迭代协调中介的交互体验、性能与可靠性；所有改动在隔离 Worktree 与 4319 预览端口通过测试与真实浏览器视觉回归后再合入发布。')
-              if (!criteriaText.trim()) {
-                setCriteriaText([
-                  'pnpm check 全量通过（TypeScript 0 错、全套测试通过）',
-                  '在 4319 隔离预览通过真实浏览器视觉与布局回归（无错位/双边框/控制台报错）',
-                  '绝不直接覆盖或重启正在协调本次任务的线上 4318 进程',
-                ].join('\n'))
-              }
-              setBootstrapEnabled(true)
-              setPreviewPort(4319)
-              setMaxIterations(5)
-            }}
-          >
-            🔄 {zh ? '填入自举迭代模板（隔离 4319 + 视觉回归）' : 'Self-bootstrap template (4319 + Visual QA)'}
-          </Button>
-        </div>
         <label>{zh ? '空间名称（项目或自定义分组）' : 'Space name (project / group)'}<Input required placeholder={zh ? '例如：rhengine / 渲染管线重构' : 'Example: rhengine'} value={name} onChange={e => setName(e.target.value)} /></label>
         <div className="rf-field">
           <span>{zh ? '空间总目标（支持引用对话、图片、视频与文件）' : 'Overall goal (rich Markdown)'}</span>
@@ -1894,17 +1905,14 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
             </Button>
           </div>
           {!tracks.length && <small>{zh ? '默认不预填任务线，创建空间后随时按需添加 N 个 1 对 1 或 M 个 1 对 N 并行任务线。' : 'You can add 1:1 or 1:N tracks right after creating the space.'}</small>}
-          {bootstrapEnabled && tracks.length > 0 && (
-            <small className="rf-bootstrap-guard">
-              🔒 {zh ? '已开启自举模式：创建空间时将为每条预添加任务线强制自动创建隔离 Git Worktree（请先填写上方的 Git 主仓库目录）。' : 'Self-bootstrap enabled: an isolated Git worktree will be auto-created for each track on creation (set the main Git repo directory above first).'}
-            </small>
-          )}
           {tracks.map((tr, ti) => <div key={ti} className="rf-track-draft">
             <div className="rf-row">
               <Input placeholder={zh ? `任务线 ${ti + 1} 名称（如：ECS 核心）` : `Track ${ti + 1} name`} value={tr.name}
                 onChange={e => setTracks(list => list.map((x, i) => i === ti ? { ...x, name: e.target.value } : x))} />
               {tracks.length > 0 && <Button type="button" size="sm" onClick={() => setTracks(list => list.filter((_, i) => i !== ti))}>{zh ? '移除' : 'Remove'}</Button>}
             </div>
+            <TrackBootstrap value={tr.iterationConfig ?? {}} zh={zh}
+              change={iterationConfig => setTracks(list => list.map((x, i) => i === ti ? {...x, iterationConfig} : x))} />
             <Input placeholder={zh ? '子目标（可选，留空沿用空间总目标）' : 'Sub-goal (optional)'} value={tr.goal}
               onChange={e => setTracks(list => list.map((x, i) => i === ti ? { ...x, goal: e.target.value } : x))} />
             <div className="rf-select-with-new">
@@ -2854,7 +2862,7 @@ function MergePublishModal({
                 <dt>{zh ? '工作区状态' : 'Cleanliness'}</dt>
                 <dd>{zh ? `任务线未提交 ${info.trackDirtyCount} 项 · 主仓库未提交 ${info.mainDirtyCount} 项` : `track dirty=${info.trackDirtyCount}, main dirty=${info.mainDirtyCount}`}</dd>
                 <dt>{zh ? '最近 4319 视觉回归' : 'Latest 4319 QA'}</dt>
-                <dd>{space.lastVisualQa ? (space.lastVisualQa.ok ? (zh ? '✅ 已通过' : '✅ Passed') : (zh ? '❌ 未通过（建议先修复）' : '❌ Failed')) : (zh ? '尚未运行（建议先点「🧪 预览」检查）' : 'Not run yet')}</dd>
+                <dd>{track.lastVisualQa ? (track.lastVisualQa.ok ? (zh ? '✅ 已通过' : '✅ Passed') : (zh ? '❌ 未通过（建议先修复）' : '❌ Failed')) : (zh ? '尚未运行（建议先点「🧪 预览」检查）' : 'Not run yet')}</dd>
               </dl>
               {info.commits.length > 0 && (
                 <details open>
@@ -2945,13 +2953,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
   const [busy, setBusy] = useState(false)
   const [runningQa, setRunningQa] = useState(false)
   const [qaNotice, setQaNotice] = useState('')
-  const [editingBootstrap, setEditingBootstrap] = useState(false)
-  const [bsEnabled, setBsEnabled] = useState(false)
-  const [bsAutoNext, setBsAutoNext] = useState(false)
-  const [bsRequireVisual, setBsRequireVisual] = useState(true)
-  const [bsPort, setBsPort] = useState(4319)
-  const [bsMaxIter, setBsMaxIter] = useState(5)
-  const [bsProtectedNote, setBsProtectedNote] = useState('')
+  const [showBacklog, setShowBacklog] = useState(false)
   const [backlogTitle, setBacklogTitle] = useTextDraft(`fed:space-backlog-title:${spaceKey}`)
   const [backlogDetail, setBacklogDetail] = useTextDraft(`fed:space-backlog-detail:${spaceKey}`)
   const [backlogPriority, setBacklogPriority] = usePersistedState<'high' | 'normal' | 'low'>(`fed:space-backlog-prio:${spaceKey}`, 'normal')
@@ -2971,7 +2973,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
 
   useEffect(() => {
     setEditingRules(false)
-    setEditingBootstrap(false)
+    setShowBacklog(false)
     setQaNotice('')
     setSpacePane(space ? 'chat' : 'sessions')
   }, [space?.id])
@@ -2983,18 +2985,6 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
     attachedRefs: relayRefs,
     setAttachedRefs: setRelayRefs,
   })
-
-  const openBootstrapEditor = () => {
-    if (!space) return
-    const cfg = space.iterationConfig
-    setBsEnabled(Boolean(cfg?.enabled))
-    setBsAutoNext(Boolean(cfg?.autoDispatchNext))
-    setBsRequireVisual(cfg?.requireVisualQa ?? true)
-    setBsPort(cfg?.previewPort ?? 4319)
-    setBsMaxIter(cfg?.maxIterations ?? 5)
-    setBsProtectedNote(cfg?.protectedNote ?? '')
-    setEditingBootstrap(true)
-  }
 
   const runPreviewQa = async (trackId?: string) => {
     if (!space || runningQa) return
@@ -3045,7 +3035,8 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
 
   const tracks = space?.tracks ?? []
   const sharedRoles = (space?.participants ?? []).filter(p => p.role !== 'executor' && p.role !== 'auditor')
-  const simple = !!space && !space.iterationConfig?.enabled && !space.participants.length && tracks.every(t => t.native)
+  const managed = tracks.filter(t => !t.native)
+  const simple = !!space && !space.participants.length && tracks.every(t => t.native)
   const lead = tracks.find(t => t.executor.sessionRef === space?.leadRef)?.executor ?? sharedRoles.find(p => p.role === 'coordinator')
   const uniqueMemberRefs = new Set<string>()
   for (const p of space?.participants ?? []) uniqueMemberRefs.add(p.sessionRef)
@@ -3111,8 +3102,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
   const effectiveRelayTarget = relayTargetOptions.some(o => o.value === relayTarget) ? relayTarget : defaultRelayTarget
   const showBootstrapBox = Boolean(
     space && (
-      space.iterationConfig?.enabled ||
-      editingBootstrap ||
+      showBacklog ||
       space.lastVisualQa ||
       (space.backlog?.length ?? 0) > 0 ||
       qaNotice
@@ -3149,16 +3139,6 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
             ].filter(Boolean).join(' · ')}</small>
           </div>
           {!simple && <Tag tone={phases[space.phase][2]}>{phases[space.phase][zh ? 0 : 1]}</Tag>}
-          {space.iterationConfig?.enabled && (
-            <Tag
-              tone="success"
-              title={zh
-                ? `自举迭代已开启 · 隔离预览端口 ${space.iterationConfig.previewPort ?? 4319} · 禁止直接修改主目录，任务线强制创建隔离 Worktree`
-                : `Self-bootstrap enabled · staging port ${space.iterationConfig.previewPort ?? 4319} · mandatory isolated worktree`}
-            >
-              🔄 {zh ? `自举 · ${space.iterationConfig.previewPort ?? 4319}` : `Self · ${space.iterationConfig.previewPort ?? 4319}`}
-            </Tag>
-          )}
           <div className="rf-actions">
             <Button size="sm" variant="primary" icon={<Icon name="plus" />} disabled={busy}
               onClick={() => simple ? group({ refs: [], target: space.id }) : setAddingTrack(true)}>
@@ -3168,10 +3148,8 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
               label={zh ? '空间操作' : 'Space actions'}
               items={[
                 { label: zh ? '空间设置' : 'Space settings', onClick: () => group({ refs: [], edit: space }) },
-                ...(!space.iterationConfig?.enabled ? [
-                  { label: zh ? '新建对话' : 'New chat', onClick: () => newMember(space.id) },
-                  ...(!simple ? [{ label: zh ? '添加已有对话' : 'Add existing chats', onClick: () => group({ refs: [], target: space.id }) }] : []),
-                ] : []),
+                { label: zh ? '新建对话' : 'New chat', onClick: () => newMember(space.id) },
+                ...(!simple ? [{ label: zh ? '添加已有对话' : 'Add existing chats', onClick: () => group({ refs: [], target: space.id }) }] : []),
                 ...(lead ? [{ label: zh ? '请总负责人查看进展' : 'Ask lead to review progress', disabled: busy,
                   onClick: () => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: lead.sessionRef }) }] : []),
                 ...(simple ? [{ label: zh ? '高级 · 新增任务线' : 'Advanced · Add track', onClick: () => setAddingTrack(true) }] : [{
@@ -3179,20 +3157,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
                   disabled: busy || space.phase === 'paused',
                   onClick: () => void runAction({ spaceId: space.id, action: 'submit' }),
                 },
-                {
-                  label: runningQa ? (zh ? '预览巡检中…' : 'Checking preview…') : (zh ? `运行 ${space.iterationConfig?.previewPort ?? 4319} 预览回归` : 'Run preview QA'),
-                  disabled: busy || runningQa,
-                  onClick: () => void runPreviewQa(),
-                },
-                {
-                  label: zh ? '全员发协议卡' : 'Send protocol cards',
-                  disabled: busy,
-                  onClick: () => void runAction({ spaceId: space.id, action: 'inject_protocol' }),
-                },
-                {
-                  label: zh ? '自举迭代设置' : 'Self-bootstrap settings',
-                  onClick: openBootstrapEditor,
-                },
+                { label: zh ? '迭代待办' : 'Iteration backlog', onClick: () => setShowBacklog(true) },
                 ]),
                 ...(!simple ? [{
                   sep: true,
@@ -3251,74 +3216,10 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
             }}>{zh ? '提交决定' : 'Send decision'}</Button>
           </div>}
 
-          {showBootstrapBox && <div className="rf-bootstrap-box" data-enabled={space.iterationConfig?.enabled ? 'true' : 'false'}>
-            <div className="rf-row" style={{ flexWrap: 'wrap' }}>
-              <div className="rf-chips">
-                <strong>🔄 {zh ? '自举迭代与视觉回归门禁' : 'Self-bootstrap & Visual QA'}</strong>
-                <Tag tone={space.iterationConfig?.enabled ? 'success' : 'neutral'}>
-                  {space.iterationConfig?.enabled
-                    ? (zh ? `已开启 · 端口 ${space.iterationConfig.previewPort ?? 4319} · ${space.iterationConfig.completedIterations}/${space.iterationConfig.maxIterations} 轮` : 'Enabled')
-                    : (zh ? '未开启' : 'Off')}
-                </Tag>
-                {space.iterationConfig?.enabled && (
-                  <span className="rf-badge" data-bootstrap="true">🔒 {zh ? '任务线强制隔离 Worktree' : 'Mandatory worktree'}</span>
-                )}
-                {space.lastVisualQa && (
-                  <Tag tone={space.lastVisualQa.ok ? 'success' : 'danger'}>
-                    {space.lastVisualQa.ok ? (zh ? '最近视觉回归通过' : 'Visual QA OK') : (zh ? '最近视觉回归失败' : 'Visual QA Failed')}
-                  </Tag>
-                )}
-              </div>
-              <div className="rf-actions">
-                <Button size="sm" variant="outline" disabled={busy || runningQa} onClick={() => void runPreviewQa()}>
-                  {runningQa ? (zh ? '正在运行隔离预览…' : 'Running QA…') : (zh ? `🧪 跑 ${space.iterationConfig?.previewPort ?? 4319} 视觉回归` : '🧪 Run Visual QA')}
-                </Button>
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({ spaceId: space.id, action: 'inject_protocol' })}>
-                  📋 {zh ? '全员发协议卡' : 'Send protocols'}
-                </Button>
-                {!editingBootstrap && <Button size="sm" variant="outline" onClick={openBootstrapEditor}>{zh ? '配置自举' : 'Configure'}</Button>}
-              </div>
-            </div>
+          {showBootstrapBox && <div className="rf-bootstrap-box">
 
             {qaNotice && <div className="rf-banner" role="status">{qaNotice}<Button size="sm" onClick={() => setQaNotice('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
 
-            {editingBootstrap && <div className="rf-form" style={{ borderTop: '1px solid var(--line)', paddingTop: 10 }}>
-              <div className="rf-row"><strong>{zh ? '启用自举迭代模式' : 'Enable self-bootstrap'}</strong><Switch label="bs-enabled" checked={bsEnabled} onChange={setBsEnabled} /></div>
-              <div className="rf-row"><strong>{zh ? '验收通过后自动派发下一待办' : 'Auto-dispatch next backlog item on approval'}</strong><Switch label="bs-auto-next" checked={bsAutoNext} onChange={setBsAutoNext} /></div>
-              <div className="rf-row"><strong>{zh ? '交付前必检真实浏览器视觉回归' : 'Require visual QA before delivery'}</strong><Switch label="bs-visual" checked={bsRequireVisual} onChange={setBsRequireVisual} /></div>
-              <div className="rf-limits-grid">
-                <label>
-                  <span>{zh ? '隔离预览端口（不碰 4318）' : 'Staging preview port'}</span>
-                  <input type="number" min={1024} max={65535} value={bsPort} onChange={e => setBsPort(Math.max(1024, Math.min(65535, Number(e.target.value) || 4319)))} />
-                </label>
-                <label>
-                  <span>{zh ? '最大自主迭代轮次（硬上限）' : 'Max autonomous iterations'}</span>
-                  <input type="number" min={0} max={100} value={bsMaxIter} onChange={e => setBsMaxIter(Math.max(0, Math.min(100, Number(e.target.value) || 0)))} />
-                </label>
-              </div>
-              <label>
-                <span>{zh ? '自举安全护栏说明（自动注入协议卡）' : 'Safety guardrail note'}</span>
-                <Input value={bsProtectedNote} placeholder={zh ? '例如：禁止直接重启 4318；必须先在 4319 通过视觉验收' : 'Never restart live 4318 directly'} onChange={e => setBsProtectedNote(e.target.value)} />
-              </label>
-              <div className="rf-row">
-                <Button size="sm" variant="primary" disabled={busy} onClick={async () => {
-                  const ok = await runAction({
-                    spaceId: space.id,
-                    action: 'update_iteration',
-                    iterationConfig: {
-                      enabled: bsEnabled,
-                      autoDispatchNext: bsAutoNext,
-                      requireVisualQa: bsRequireVisual,
-                      previewPort: bsPort,
-                      maxIterations: bsMaxIter,
-                      protectedNote: bsProtectedNote.trim(),
-                    },
-                  })
-                  if (ok) setEditingBootstrap(false)
-                }}>{zh ? '保存自举配置' : 'Save'}</Button>
-                <Button size="sm" onClick={() => setEditingBootstrap(false)}>{zh ? '取消' : 'Cancel'}</Button>
-              </div>
-            </div>}
 
             {space.lastVisualQa && (
               <details className="rf-qa-box" data-ok={space.lastVisualQa.ok ? 'true' : 'false'} open={!space.lastVisualQa.ok}>
@@ -3329,7 +3230,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
               </details>
             )}
 
-            <details open={Boolean((space.backlog?.length ?? 0) > 0)}>
+            <details open={showBacklog || Boolean(space.backlog?.length)}>
               <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
                 {zh ? `迭代待办队列 (${(space.backlog ?? []).filter(b => b.status === 'queued' || b.status === 'in_progress').length} 待推进 / ${(space.backlog ?? []).length} 总计)` : `Iteration backlog (${space.backlog?.length ?? 0})`}
               </summary>
@@ -3347,9 +3248,12 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
                       {item.detail && <small>{item.detail}</small>}
                     </div>
                     <div className="rf-actions">
-                      {item.status === 'queued' && tracks.length > 0 && (
-                        <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({
-                          spaceId: space.id, action: 'dispatch_next', backlogId: item.id, ...(item.trackId ? { trackId: item.trackId } : {}),
+                      {item.status === 'queued' && managed.length > 0 && (
+                        !item.trackId && managed.length > 1 ? <SelectMenu ariaLabel={zh ? '派发给任务线' : 'Dispatch to track'} value=""
+                          options={[{value:'',label:zh ? '派发给…' : 'Run on…'}, ...managed.map(t => ({value:t.id,label:t.name}))]}
+                          onChange={trackId => { if (trackId && !busy) void runAction({ spaceId:space.id, action:'dispatch_next', backlogId:item.id, trackId }) }} />
+                        : <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAction({
+                          spaceId: space.id, action: 'dispatch_next', backlogId: item.id, trackId: item.trackId ?? managed[0]?.id,
                         })}>▶ {zh ? '派发' : 'Run'}</Button>
                       )}
                       {item.status !== 'done' && (
@@ -3375,13 +3279,13 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
                     ]}
                     onChange={v => setBacklogPriority(v as 'high' | 'normal' | 'low')}
                   />
-                  {tracks.length > 0 && (
+                  {managed.length > 0 && (
                     <SelectMenu
                       ariaLabel="backlog-track"
                       value={backlogTrackId}
                       options={[
                         { value: '', label: zh ? '任意空闲任务线' : 'Any track' },
-                        ...tracks.map(t => ({ value: t.id, label: t.name })),
+                        ...managed.map(t => ({ value: t.id, label: t.name })),
                       ]}
                       onChange={setBacklogTrackId}
                     />
@@ -3466,9 +3370,15 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
                         tr.rules.autoReview ? formatReworkLimits(tr.rules, zh) : (zh ? '手动验收' : 'Manual'),
                       ].join(' · ')}</small>
                     </div>
+                    {tr.iterationConfig?.enabled && <span className="rf-badge" data-bootstrap="true">
+                      {zh ? '自举' : 'Self'} {tr.iterationConfig.previewPort ?? 4319} · {tr.iterationConfig.completedIterations}/{tr.iterationConfig.maxIterations || '∞'}
+                    </span>}
                     <Tag tone={tPhase[2]}>{tPhase[zh ? 0 : 1]}</Tag>
                   </div>
-
+                  {tr.lastVisualQa && <details className="rf-qa-box" data-ok={tr.lastVisualQa.ok ? 'true' : 'false'}>
+                    <summary>{tr.lastVisualQa.ok ? '✅' : '❌'} {zh ? '本任务线视觉回归' : 'Track visual QA'} · {timestamp(tr.lastVisualQa.at, lang)}</summary>
+                    <Markdown text={tr.lastVisualQa.markdown} idPrefix={'qa-' + tr.lastVisualQa.runId} basePath={tr.lastVisualQa.cwd} />
+                  </details>}
                   {tr.goal && tr.goal !== space.goal && (
                     <div className="rf-goal-md">
                       <Markdown text={tr.goal} idPrefix={`tr-goal-${tr.id}`} basePath={tr.cwd || space.cwd} sourceNode={tr.executor.deviceName} />
@@ -3586,7 +3496,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
                           onClick: () => void runAction({ spaceId: space.id, action: 'stop_executor', trackId: tr.id }),
                         },
                         {
-                          label: zh ? '运行 4319 预览回归' : 'Preview QA (4319)',
+                          label: (zh ? '运行预览回归 · ' : 'Preview QA · ') + (tr.iterationConfig?.previewPort ?? 4319),
                           disabled: busy || runningQa,
                           onClick: () => void runPreviewQa(tr.id),
                         },
@@ -3885,7 +3795,7 @@ function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId
               </div>
             </div>
           })}
-          {!space.iterationConfig?.enabled && <Button size="sm" onClick={() => group({ refs: [], target: space.id })}>{zh ? '添加对话' : 'Add chats'}</Button>}
+          <Button size="sm" onClick={() => group({ refs: [], target: space.id })}>{zh ? '添加对话' : 'Add chats'}</Button>
         </>}
       </div>}
     </aside>
@@ -4412,6 +4322,38 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     setAttachedRefs: setChatRefs,
   })
 
+  // Retry only an explicit pre-send writer conflict, never an ambiguous timeout.
+  const [writerWait, setWriterWait] = useState<{requestId:string; key:string; until:number} | null>(null)
+  const writerBlocked = activeRuntime === 'codex' && failure.includes('Codex 原对话正由其他客户端占用')
+  const draftKey = JSON.stringify([id, draft, chatRefs, chatAttachments, mode])
+  const waiting = writerWait && writerWait.key === draftKey && section === 'chats'
+  useEffect(() => {
+    if (!writerWait) return
+    if (!waiting || paused || Date.now() >= writerWait.until) {
+      setWriterWait(null)
+      return
+    }
+    if (disabled) return
+    const timer = setTimeout(() => void send(writerWait.requestId), 5000)
+    return () => clearTimeout(timer)
+  }, [writerWait, waiting, paused, disabled])
+
+  const forkCodex = async () => {
+    if (busy || !writerBlocked) return
+    setWriterWait(null)
+    setBusy(true)
+    try {
+      const next = await standaloneFetch<{id:string}>(api + 'codex-fork', 'POST', {id}, AbortSignal.timeout(30000))
+      if (!next.id || next.id === id) throw new Error('Codex 未返回新的分支')
+      setDrafts(prev => new Map(prev).set(next.id, draft))
+      setChatRefsById(prev => ({...prev, [next.id]:chatRefs}))
+      setChatAttachmentsById(prev => ({...prev, [next.id]:chatAttachments}))
+      open(next.id)
+      reload()
+    } catch (err) { setFailure(errorText(err)) }
+    finally { setBusy(false) }
+  }
+
   const post: Post = async (endpoint, body) => {
     if (busy || paused) return false
     if (['send', 'cancel', 'bind', 'action'].includes(endpoint) && disabled) return false
@@ -4424,23 +4366,40 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     finally { setBusy(false) }
   }
 
-  async function send() {
-    if (disabled || (!draft.trim() && !chatAttachments.length)) return
+  async function send(retryId?: string) {
+    if (disabled || (waiting && !retryId) || (!draft.trim() && !chatAttachments.length)) return
+    if (retryId && (!waiting || writerWait.requestId !== retryId || writerWait.until <= Date.now())) {
+      setWriterWait(null)
+      return
+    }
     const sendMode: Mode = active?.capabilities?.steer === false ? 'queue' : mode
     const payload = {
       id,
       text: draft.trim(),
       mode: sendMode,
-      requestId: crypto.randomUUID(),
+      requestId: retryId ?? messageId(),
       ...(chatRefs.length ? { references: chatRefs } : {}),
       ...(chatAttachments.length ? { attachments: chatAttachments.map(({ path, name, kind, deviceId, deviceName }) => ({ path, name, kind, ...(deviceId ? { deviceId } : {}), ...(deviceName ? { deviceName } : {}) })) } : {}),
     }
-    if (await post('send', payload)) {
+    setBusy(true)
+    try {
+      await standaloneFetch(api + 'send', 'POST', payload, AbortSignal.timeout(45000))
+      setWriterWait(null)
+      setFailure('')
+      reload()
       setDraft('')
       setChatRefs([])
       setChatAttachments([])
       chatMention.closeAll()
-    }
+    } catch (err) {
+      const message = errorText(err)
+      setFailure(message)
+      if (!message.includes('Codex 原对话正由其他客户端占用')) setWriterWait(null)
+      else if (retryId) setWriterWait(prev => prev && {...prev})
+      else if (sendMode === 'queue') {
+        setWriterWait({requestId:payload.requestId, key:draftKey, until:Date.now()+15*60_000})
+      }
+    } finally { setBusy(false) }
   }
 
   const search = zh ? '搜索标题、目录或设备' : 'Search title, folder or device'
@@ -4569,7 +4528,20 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
             : 'Check RHarness and local DSH (“RHarness 原生会话桥”), Codex, or Antigravity CLI.')}</div></>}</div>
       <Button size="sm" variant="outline" onClick={() => { setPaused(false); reload() }}>{zh ? '重连' : 'Reconnect'}</Button>
     </div>}
-    {failure && <div className="rf-banner" role="alert">{failure}<Button size="sm" onClick={() => setFailure('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
+    {(failure || waiting) && <div className="rf-banner" role="alert">
+      {waiting ? (zh ? '等待 Codex 释放原对话，尚未发送。保留本页最多重试 15 分钟，切换对话或修改草稿会停止等待。' : 'Waiting for the original Codex thread. Keep this page open for up to 15 minutes. Editing or switching chats stops retries.') : failure}
+      {writerBlocked && !waiting && <>
+        <Button size="sm" disabled={disabled} onClick={() => setWriterWait({requestId:messageId(), key:draftKey, until:Date.now()+15*60_000})}>
+          {zh ? '等待原对话可写后发送' : 'Wait and send'}
+        </Button>
+        <Button size="sm" disabled={disabled} onClick={() => void forkCodex()}>
+          {zh ? '分支续聊（复制草稿）' : 'Fork and copy draft'}
+        </Button>
+      </>}
+      <Button size="sm" disabled={!!waiting && busy} onClick={() => { setWriterWait(null); setFailure('') }}>
+        {waiting ? (zh ? '取消等待' : 'Cancel wait') : (zh ? '关闭' : 'Dismiss')}
+      </Button>
+    </div>}
 
     {section === 'spaces' && index && <SpacesWorkspace key={spaceId} sidebar={sidebar} group={setGroupDraft} newMember={newMember} index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} sessionsOpen={sessionsOpen} setSessionsOpen={setSessionsOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
 
@@ -4908,7 +4880,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 {!!view?.pending.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
                   {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id })}>{zh ? '停止' : 'Stop'}</Button>}
-                  <Button type="submit" size="sm" variant="primary" disabled={disabled || chatUploading || (!draft.trim() && !chatAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
+                  <Button type="submit" size="sm" variant="primary" disabled={disabled || !!waiting || chatUploading || (!draft.trim() && !chatAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
                 </div>
               </div>
             </form>

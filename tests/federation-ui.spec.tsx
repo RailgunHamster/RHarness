@@ -122,6 +122,58 @@ it('opens a dedicated DSH pairing view before there is permission to see any cha
   expect(host.querySelectorAll('.rf-session')).toHaveLength(2)
 })
 
+it('keeps the draft when Codex is occupied, retries only after an explicit wait, and supports HTTP clients', async () => {
+  const original = crypto
+  vi.stubGlobal('crypto', {getRandomValues:original.getRandomValues.bind(original)})
+  index.sessions = [{ ...first, runtime:'codex' }]
+  let locked = true
+  transport.mockImplementation(async url => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?')) return Response.json({...view(),runtime:'codex'})
+    if (url === server + 'send' && locked) return Response.json({error:'Codex 原对话正由其他客户端占用，消息未发送。'}, {status:400})
+    return Response.json({ok:true})
+  })
+  await mount()
+  await selectSession('Implementation')
+  await fill('.rf-compose textarea','draft')
+  await click('发送')
+  expect(reply().value).toBe('draft')
+  expect(bodies('send')[0]?.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  expect(bodies('codex-fork')).toHaveLength(0)
+  await click('等待原对话可写后发送')
+  await tick(5100)
+  expect(reply().value).toBe('draft')
+  locked = false
+  await tick(5100)
+  expect(bodies('send')).toHaveLength(3)
+  expect(bodies('send')[1]).toEqual(bodies('send')[2])
+  expect(reply().value).toBe('')
+  vi.stubGlobal('crypto',original)
+})
+
+it('opens a native fork only on request and keeps both drafts without implicitly sending again', async () => {
+  index.sessions = [{ ...first, runtime:'codex' },{...second,runtime:'codex'}]
+  transport.mockImplementation(async url => {
+    if (url === server + 'index') return Response.json(index)
+    if (url.startsWith(server + 'view?')) return Response.json({...view(url.endsWith(second.id) ? second.id : first.id),runtime:'codex'})
+    if (url === server + 'send') return Response.json({error:'Codex 原对话正由其他客户端占用，消息未发送。'}, {status:400})
+    if (url === server + 'codex-fork') return Response.json({id:second.id})
+    return Response.json({ok:true})
+  })
+  await mount()
+  await selectSession(first.title)
+  await fill('.rf-compose textarea','kept')
+  await click('发送')
+  await click('分支续聊（复制草稿）')
+  expect(bodies('codex-fork')).toEqual([{id:first.id}])
+  expect(reply().value).toBe('kept')
+  await fill('.rf-compose textarea','fork-only')
+  await selectSession(first.title)
+  expect(reply().value).toBe('kept')
+  await tick(5500)
+  expect(bodies('send')).toHaveLength(1)
+})
+
 it('only polls the index until selection and replaces live text with the final Markdown reply', async () => {
   await mount(); await tick(6000)
   expect(transport.mock.calls.map(([url]) => url)).toEqual([server + 'index', server + 'index'])
@@ -810,13 +862,13 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   expect(host.querySelector('.rf-bootstrap-box')).toBeNull()
   expect(host.querySelector('.rf-chat > header button[aria-label="返回列表"]')).toBeTruthy()
 
-  // Space overflow menu exposes secondary actions and reveals bootstrap settings on demand
+  // Space overflow menu exposes secondary actions and reveals backlog on demand
   const spaceMenuBtn = host.querySelector<HTMLButtonElement>('button[aria-label="空间操作"]')!
   await act(async () => { spaceMenuBtn.click() })
   const menuItems = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].map(b => b.textContent)
-  expect(menuItems).toContain('自举迭代设置')
+  expect(menuItems).toContain('迭代待办')
   expect(menuItems).toContain('删除空间')
-  const bootstrapItem = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].find(b => b.textContent === '自举迭代设置')!
+  const bootstrapItem = [...host.querySelectorAll<HTMLButtonElement>('.rf-menu-item')].find(b => b.textContent === '迭代待办')!
   await act(async () => { bootstrapItem.click() })
   expect(host.querySelector('.rf-bootstrap-box')).toBeTruthy()
 
@@ -957,7 +1009,7 @@ it('opens dedicated SessionPickerModal with filtering, sorting by created/update
   expect(host.querySelector('.rf-ref-chip')?.textContent).toContain('Zeta New')
 })
 
-it('highlights self-bootstrap spaces in list/header/top of body and enforces isolated worktree copy in Add Track modal', async () => {
+it('scopes bootstrap badges and worktree enforcement to the selected track, keeping chat imports open', async () => {
   window.localStorage.setItem('rharness:federation:nav-v1', JSON.stringify({
     section: 'spaces',
     spaceId: 'sp-bs',
@@ -969,9 +1021,18 @@ it('highlights self-bootstrap spaces in list/header/top of body and enforces iso
       goal: 'Self-bootstrap C# migration',
       cwd: 'D:\\git\\RHarness',
       participants: [],
-      tracks: [],
+    tracks: [{
+      id: 'tr-1',
+      name: 'Track One',
+      goal: 'Ship clean UI',
+      executor: { sessionRef: first.id, deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: first.id, name: 'Exec', role: 'executor' },
+      auditors: [{ sessionRef: second.id, deviceId: 'local', deviceName: 'Local', runtime: 'dsh', nativeSessionId: second.id, name: 'Audit' }],
       criteria: [],
       rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
+      phase: 'waiting',
+      round: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
       iterationConfig: {
         enabled: true,
         autoDispatchNext: true,
@@ -980,6 +1041,9 @@ it('highlights self-bootstrap spaces in list/header/top of body and enforces iso
         previewPort: 4319,
         requireVisualQa: true,
       },
+    }],
+      criteria: [],
+      rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
       phase: 'waiting',
       round: 0,
       createdAt: 1000,
@@ -1004,23 +1068,15 @@ it('highlights self-bootstrap spaces in list/header/top of body and enforces iso
   ]
   await mount('zh')
 
-  // Left space list badge & space header tag
-  const bsRow = host.querySelector<HTMLElement>('.rf-session[data-ctx-space-id="sp-bs"]')!
-  expect(bsRow.textContent).toContain('自举 4319')
   const normalRow = host.querySelector<HTMLElement>('.rf-session[data-ctx-space-id="sp-normal"]')!
-  expect(normalRow.textContent).not.toContain('自举')
-  expect(host.querySelector('.rf-chat > header')?.textContent).toContain('自举 · 4319')
-
-  // Bootstrap box sits above Parallel task tracks heading
-  const bsBox = host.querySelector('.rf-bootstrap-box')!
-  const tracksHead = host.querySelector('.rf-tracks-head')!
-  expect(Boolean(bsBox.compareDocumentPosition(tracksHead) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
-  expect(bsBox.textContent).toContain('任务线强制隔离 Worktree')
-
-  // Open Add Track modal inside self-bootstrap space
+  expect(host.querySelector('.rf-chat > header')?.textContent).not.toContain('自举')
+  expect(host.querySelector('.rf-track-card [data-bootstrap]')?.textContent).toContain('自举')
+  expect(host.querySelector('button[aria-label="添加对话到 RHarness"]')).toBeTruthy()
   const addBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-chat > header button')].find(b => b.textContent?.includes('新增任务线'))!
   await act(async () => { addBtn.click() })
   const bsModal = document.querySelector('.rf-dialog')!
+  expect(bsModal.textContent).not.toContain('自举模式强制')
+  await act(async () => { bsModal.querySelector<HTMLButtonElement>('[aria-label="bs-enabled"]')!.click() })
   expect(bsModal.textContent).toContain('🔒 隔离 Git Worktree（自举模式强制）')
   expect(bsModal.textContent).toContain('🌿 自动建 Worktree 并加入任务线')
   const closeBtn = bsModal.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!
@@ -1056,7 +1112,6 @@ it('toggles SelectMenu cleanly in CreateSession (target device) and surfaces cro
       tracks: [],
       criteria: [],
       rules: { autoReview: true, maxReworks: 2, syncRequirements: true, askOnConflict: true },
-      iterationConfig: { enabled: true, autoDispatchNext: true, maxIterations: 5, completedIterations: 0, previewPort: 4319, requireVisualQa: true },
       phase: 'waiting',
       round: 0,
       createdAt: 1000,
@@ -1102,9 +1157,10 @@ it('toggles SelectMenu cleanly in CreateSession (target device) and surfaces cro
 
   // 2. TrackEditorModal sends deviceId on create_worktree and renders error inline inside .rf-bootstrap-guard
   await openGroup()
-  const addBtn = [...host.querySelectorAll<HTMLButtonElement>('.rf-chat > header button')].find(b => b.textContent?.includes('新增任务线'))!
-  await act(async () => { addBtn.click() })
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-chat > header .rf-menu-trigger')!.click() })
+  await click('高级 · 新增任务线')
   const trackDlg = document.querySelector('.rf-dialog')!
+  await act(async () => { trackDlg.querySelector<HTMLButtonElement>('[aria-label="bs-enabled"]')!.click() })
   const wtDevTrig = trackDlg.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="Worktree 目标设备"]')!
   await act(async () => { wtDevTrig.click() })
   const clawOpt = [...trackDlg.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="Worktree 目标设备"] [role="option"]')].find(o => o.textContent?.includes('claw'))!

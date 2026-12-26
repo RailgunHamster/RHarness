@@ -279,6 +279,8 @@ export interface SpaceTrackAuditor {
 export interface SpaceTrack {
   /** A reference to an existing chat. Its audit bindings belong to the chat, never the space. */
   native?: boolean
+  iterationConfig?: SpaceIterationConfig
+  lastVisualQa?: VisualQaReport
   id: string
   name: string
   goal: string
@@ -320,6 +322,7 @@ export interface CollaborationSpace {
   participants: SpaceParticipant[]
   tracks?: SpaceTrack[]
   backlog?: SpaceBacklogItem[]
+  /** Legacy workspace field, migrated onto the existing managed tracks on read. */
   iterationConfig?: SpaceIterationConfig
   lastVisualQa?: VisualQaReport
   criteria: SpaceCriterion[]
@@ -354,6 +357,7 @@ export interface NativeModel {
 }
 
 export interface NativeCreation extends CreationPermissions {
+  codexForkFrom?: string
   cwd?: string
   title?: string
   provider?: string

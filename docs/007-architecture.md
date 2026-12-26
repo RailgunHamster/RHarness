@@ -344,13 +344,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-codex-state.ts` | Codex goal status and bounded lifecycle lookup for Desktop-owned rollouts |
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
-| `src/app/federation-codex.ts` | Persistent JSON-RPC stdio adapter for native Codex App Server threads |
+| `src/app/federation-codex.ts` | Codex App Server adapter. A conflicting native writer blocks delivery before turn creation. Only a user action can fork the thread. |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
 | `src/app/federation-cursor.ts` | Native Cursor Desktop transcript discovery (`state.vscdb` titles/timestamps) and Cursor Agent CLI (`--resume --output-format stream-json`) streaming adapter |
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |
-| `src/app/federation-spaces.ts` | SQLite storage for agent identities, groups of native chat references, optional project leads, explicit task tracks, criteria, events and sync snapshots. Resolves message recipients for the UI and MCP |
+| `src/app/federation-spaces.ts` | SQLite storage for identities, native chat groups, optional leads, task tracks, criteria, events and sync snapshots. Legacy bootstrap settings migrate to existing managed tracks. New tracks opt in separately. Ordinary chats retain their own audit bindings. |
 | `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for the cross-device Coordination Broker (协调中介) |
 | `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |
 | `src/app/federation-bootstrap.ts` | Self-bootstrapping toolkit: per-track Git worktree isolation, isolated staging preview launcher (port 4319), real headless Chrome/Edge CDP Visual & DOM Geometry QA, and role protocol card generator |

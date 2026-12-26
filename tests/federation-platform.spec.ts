@@ -135,7 +135,8 @@ it('applies explicit native permissions to new turns only and isolates session, 
   const dir = makeDir()
   const dev = () => ({ deviceId: 'local', deviceName: 'Local' })
   const codex = new CodexConnector()
-  const rpc = vi.fn(async (_method: string, _args: unknown) => ({ thread: { id: 'one' } }))
+  const rpc = vi.fn(async (method: string, args: {threadId?:string}) => method === 'turn/start'
+    ? {turn:{id:'t1'}} : { thread: { id: args.threadId ?? 'one' } })
   Object.assign(codex, { rpc })
   const first = new LocalRuntimeRegistry(dir, dev, { codex })
   const settings = { runtime: 'codex', approvalPolicy: 'never', sandbox: 'read-only' } as const
@@ -160,6 +161,30 @@ it('applies explicit native permissions to new turns only and isolates session, 
     await expect(registry.setPermissions('claude', 'one', settings)).rejects.toThrow('不匹配')
     await expect(registry.setPermissions('codex', 'one', { runtime: 'codex' })).rejects.toThrow('同时指定')
   } finally { await registry.close(); await remote.close() }
+})
+
+it('does not submit to a locked Codex thread, retries resume after release and forks only on request', async () => {
+  const codex = new CodexConnector()
+  let locked = true
+  const rpc = vi.fn(async (method:string, params: {threadId?:string}) => {
+    if (method === 'thread/resume' && locked) throw new Error('thread x already has an active writer')
+    if (method === 'thread/fork') return {thread:{id:'fork'}}
+    if (method === 'turn/start') return {turn:{id:'running'}}
+    return {thread:{id:params.threadId}}
+  })
+  Object.assign(codex, {rpc})
+  await expect(codex.send('x','go','r1')).rejects.toThrow('其他客户端占用')
+  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume'])
+  locked = false
+  await Promise.all([codex.send('x','go','r1'), codex.send('x','go','r1')])
+  await codex.send('x','go','r1')
+  expect(rpc.mock.calls.map(c => c[0])).toEqual(['thread/resume','thread/resume','turn/start'])
+  expect(rpc.mock.calls[1]?.[1]).toMatchObject({threadId:'x',excludeTurns:true})
+  await codex.send('x','guide','r2','steer')
+  expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({expectedTurnId:'running'})
+  await expect(codex.create({codexForkFrom:'x'})).resolves.toEqual({id:'fork'})
+  expect(rpc.mock.calls.at(-1)?.[0]).toBe('thread/fork')
+  codex.close()
 })
 
 it('answers only live Codex requests for the selected thread once, and grants only the requested turn scope', async () => {
@@ -859,6 +884,8 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
         { id: 'exec-1', title: 'UI 执行者', running: false, cwd: wt.worktreePath },
         { id: 'audit-1', title: '视觉审计员', running: false },
         { id: 'coord-1', title: '迭代协调员', running: false },
+        { id:'chat',title:'普通对话',running:false },
+        { id:'plain',title:'普通任务线',running:false },
       ],
     }),
     models: async () => ({ models: [] }),
@@ -884,6 +911,13 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
       cwd: repoDir,
       participants: [{ sessionRef: 'local:dsh:coord-1', role: 'coordinator', name: '迭代协调员' }],
       criteria: ['4319 隔离预览视觉回归通过'],
+    }) as { space: { id: string } }
+    const spaceId = created.space.id
+
+    const added = await fed.call('POST', 'space-action', {
+      spaceId,
+      action: 'add_track',
+      name: '前端 UI 优化',
       iterationConfig: {
         enabled: true,
         autoDispatchNext: true,
@@ -892,13 +926,6 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
         requireVisualQa: true,
         protectedNote: '禁止直接修改线上 4318',
       },
-    }) as { space: { id: string } }
-    const spaceId = created.space.id
-
-    const added = await fed.call('POST', 'space-action', {
-      spaceId,
-      action: 'add_track',
-      name: '前端 UI 优化',
       cwd: wt.worktreePath,
       executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
       auditors: [{ sessionRef: 'local:dsh:audit-1', name: '视觉审计员', focus: '视觉与布局回归' }],
@@ -909,10 +936,39 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
     expect(sent.some(s => s.id === 'exec-1' && s.text.includes('[RH:BOOTSTRAP:') && s.text.includes('rh_verify_preview'))).toBe(true)
     expect(sent.some(s => s.id === 'audit-1' && s.text.includes('[RH:BOOTSTRAP:') && s.text.includes('视觉与布局回归'))).toBe(true)
 
+    // A native member and a regular track in the same space neither inherit nor receive bootstrap.
+    const mixed = await fed.call('POST','space-action',{spaceId,action:'add_sessions',sessionRefs:['local:dsh:chat']}) as {space:CollaborationSpace}
+    const chat = mixed.space.tracks!.find(t => t.native)!
+    expect(chat.iterationConfig).toBeUndefined()
+    expect(mixed.space.iterationConfig).toBeUndefined()
+    expect(mixed.space.tracks![0]?.iterationConfig?.enabled).toBe(true)
+    await expect(fed.call('POST','space-action',{spaceId,action:'update_iteration',trackId:chat.id,iterationConfig:{enabled:true}})).rejects.toThrow('工程任务线')
+    const plain = await fed.call('POST','space-action',{spaceId,action:'add_track',name:'plain',cwd:repoDir,
+      executor:{sessionRef:'local:dsh:plain'}}) as {track:{id:string;cwd:string};worktree?:unknown}
+    expect(plain.track.cwd).toBe(repoDir)
+    expect(plain.worktree).toBeUndefined()
+    await fed.call('POST','space-action',{spaceId,action:'inject_protocol'})
+    expect(sent.some(s => s.id === 'chat' || s.id === 'plain')).toBe(false)
+    const snapshot = fed.spaces.exportSnapshot()
+    const old = snapshot.spaces.find(s => s.id === spaceId)!
+    old.iterationConfig = old.tracks![0]!.iterationConfig
+    old.iterationConfig!.completedIterations = 1
+    delete old.tracks![0]!.iterationConfig
+    const imported = new FederationSpaces(makeDir())
+    try {
+      imported.mergeSnapshot(snapshot)
+      const migrated = imported.getSpace(spaceId)!
+      expect(migrated.iterationConfig).toBeUndefined()
+      expect(migrated.tracks![0]?.iterationConfig?.completedIterations).toBe(1)
+      expect(migrated.tracks!.find(t => t.native)?.iterationConfig).toBeUndefined()
+      expect(imported.listSpaces()[0]?.tracks![0]?.iterationConfig?.enabled).toBe(true)
+    } finally { imported.close() }
+
     // Mandatory isolated worktree: omitting cwd or passing main repoDir auto-creates an isolated worktree
     const autoFromMain = await fed.call('POST', 'space-action', {
       spaceId,
       action: 'add_track',
+      iterationConfig: {enabled:true},
       name: '后端迁移',
       cwd: repoDir,
       executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
@@ -925,6 +981,7 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
     const autoOmitted = await fed.call('POST', 'space-action', {
       spaceId,
       action: 'add_track',
+      iterationConfig: {enabled:true},
       name: '默认隔离线',
       executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },
       injectProtocol: false,
@@ -946,6 +1003,7 @@ it('supports self-bootstrap workflow: isolated git worktree, role protocol injec
     await expect(fed.call('POST', 'space-action', {
       spaceId,
       action: 'add_track',
+      iterationConfig: {enabled:true},
       name: '非法目录线',
       cwd: nonGitDir,
       executor: { sessionRef: 'local:dsh:exec-1', name: 'UI 执行者' },

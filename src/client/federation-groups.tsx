@@ -78,12 +78,10 @@ export function SessionTree({ spaces, sessions, matches, filtering, activeSpace,
           <button type="button" className="rf-session rf-folder-title" data-ctx-space-id={space.id}
             aria-current={activeSpace === space.id} title={space.name} onClick={() => openSpace(space.id)}>
             <span>{space.name}</span>
-            {space.iterationConfig?.enabled
-              ? <span className="rf-badge" data-bootstrap="true">{zh ? '自举' : 'Self'} {space.iterationConfig.previewPort}</span>
-              : <small>{visible.length}</small>}
+            <small>{visible.length}</small>
           </button>
-          {!space.iterationConfig?.enabled && <button type="button" aria-label={(zh ? '添加对话到 ' : 'Add chats to ') + space.name}
-            onClick={() => addTo(space)}>＋</button>}
+          <button type="button" aria-label={(zh ? '添加对话到 ' : 'Add chats to ') + space.name}
+            onClick={() => addTo(space)}>＋</button>
         </div>
         {expanded && <div className="rf-folder-children">
           {visible.map(({ session, lead, auditors }) => <div key={session.id}>
@@ -127,7 +125,7 @@ export function GroupDialog({ draft, index, lang, close, done, advanced, createC
   const [picking, setPicking] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const spaces = (index.spaces ?? []).filter(s => !s.iterationConfig?.enabled)
+  const spaces = index.spaces ?? []
   const existing = spaces.find(s => s.id === target)
   const members = new Set([...(existing?.tracks ?? []).map(t => t.executor.sessionRef), ...(existing?.participants ?? []).map(p => p.sessionRef)])
   const available = index.sessions.filter(s => !members.has(s.id) && !s.aliases?.some(a => members.has(a)))

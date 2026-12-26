@@ -150,7 +150,17 @@ const spaceRulesSchema = z.object({
   syncRequirements: z.boolean().optional(),
   askOnConflict: z.boolean().optional(),
 })
+const iterationConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  autoDispatchNext: z.boolean().optional(),
+  maxIterations: z.number().int().min(0).max(100).optional(),
+  completedIterations: z.number().int().min(0).max(1000).optional(),
+  previewPort: z.number().int().min(1024).max(65535).optional(),
+  requireVisualQa: z.boolean().optional(),
+  protectedNote: z.string().trim().max(2000).optional(),
+})
 const trackInputSchema = z.object({
+  iterationConfig: iterationConfigSchema.optional(),
   name: z.string().trim().min(1).max(120),
   goal: z.string().trim().max(8000).optional(),
   cwd: z.string().trim().max(4096).optional(),
@@ -162,15 +172,6 @@ const trackInputSchema = z.object({
   criteria: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
   rules: spaceRulesSchema.optional(),
 }).strict()
-const iterationConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  autoDispatchNext: z.boolean().optional(),
-  maxIterations: z.number().int().min(0).max(100).optional(),
-  completedIterations: z.number().int().min(0).max(1000).optional(),
-  previewPort: z.number().int().min(1024).max(65535).optional(),
-  requireVisualQa: z.boolean().optional(),
-  protectedNote: z.string().trim().max(2000).optional(),
-})
 const backlogPrioritySchema = z.enum(['high', 'normal', 'low'])
 const backlogStatusSchema = z.enum(['queued', 'in_progress', 'done', 'skipped'])
 const spaceCreateSchema = z.object({
@@ -596,6 +597,7 @@ export class Federation {
     const runtime: RuntimeId = opts.runtime ?? 'dsh'
     const deviceId = opts.deviceId || self.deviceId
     const cleanOpts: NativeCreation = {
+      ...(runtime === 'codex' && opts.codexForkFrom ? {codexForkFrom: opts.codexForkFrom} : {}),
       ...(opts.title ? { title: opts.title } : {}),
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.provider ? { provider: opts.provider } : {}),
@@ -1306,10 +1308,12 @@ export class Federation {
         question: asked?.question ?? t.question, questionAuditor: asked?.auditor ?? t.questionAuditor,
       }
     })
+    const managed = tracks.filter(t => !t.native)
+    const summary = managed.length ? managed : tracks
     return {
-      ...space, tracks, phase: aggregatePhase(tracks.map(t => t.phase)),
-      round: tracks.reduce((n, t) => n + t.round, 0),
-      question: tracks.find(t => t.phase === 'asked')?.question,
+      ...space, tracks, phase: aggregatePhase(summary.map(t => t.phase)),
+      round: summary.reduce((n, t) => n + t.round, 0),
+      question: summary.find(t => t.phase === 'asked')?.question,
     }
   }
 
@@ -1692,6 +1696,7 @@ export class Federation {
     const space = this.projectNativeTracks(stored)
     const track = !trackId && space.tracks?.some(t => t.native) && space.tracks.length > 1
       ? undefined : this.resolveSpaceTrack(space, trackId)
+    const qa = track ? track.lastVisualQa : space.lastVisualQa
     const executorRef = track?.executor.sessionRef ?? space.participants.find(p => p.role === 'executor')?.sessionRef
     let latestDelivery = ''
     if (executorRef && (!track?.native || space.shareHistory)) {
@@ -1714,14 +1719,14 @@ export class Federation {
         id: t.id, name: t.name, phase: t.phase, round: t.round,
         executor: t.executor.name, auditors: t.auditors.map(a => a.name),
       })),
-      ...(space.lastVisualQa ? {
+      ...(qa ? {
         last_visual_qa: {
-          ok: space.lastVisualQa.ok,
-          runId: space.lastVisualQa.runId,
-          at: space.lastVisualQa.at,
-          stagingUrl: space.lastVisualQa.stagingUrl,
-          checks: space.lastVisualQa.checks,
-          screenshots: space.lastVisualQa.screenshots,
+          ok: qa.ok,
+          runId: qa.runId,
+          at: qa.at,
+          stagingUrl: qa.stagingUrl,
+          checks: qa.checks,
+          screenshots: qa.screenshots,
         },
       } : {}),
       ...(space.backlog?.length ? { backlog: space.backlog } : {}),
@@ -1737,15 +1742,17 @@ export class Federation {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到对应的协作空间')
     const track = opts.trackId ? this.resolveSpaceTrack(space, opts.trackId) : undefined
-    const targetCwd = opts.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
-    const port = opts.port ?? space.iterationConfig?.previewPort ?? 4319
+    if (track?.native) throw new Error('原生对话没有任务线预览')
+    const targetCwd = track?.iterationConfig?.enabled ? track.cwd : opts.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+    if (!targetCwd) throw new Error('请先为自举任务线配置隔离工作目录')
+    const port = opts.port ?? (track?.iterationConfig?.enabled ? track.iterationConfig.previewPort : undefined) ?? 4319
     const report = await verifyCandidatePreview({
       cwd: targetCwd,
       screenshotRoot: join(this.stateDir, 'visual-qa'),
       port,
       existingUrl: opts.existingUrl,
     })
-    const updated = this.spaces.recordVisualQa(spaceId, report, opts.actor ?? (track ? `视觉回归 [${track.name}]` : '视觉回归门禁'))
+    const updated = this.spaces.recordVisualQa(spaceId, report, opts.actor ?? (track ? `视觉回归 [${track.name}]` : '视觉回归门禁'), track?.id)
     this.schedulePeerSync()
     return { report, space: updated }
   }
@@ -1754,7 +1761,8 @@ export class Federation {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到对应的协作空间')
     const mcpUrl = this.mcp.info(this.peers?.baseUrl() ?? 'http://127.0.0.1:4318').url
-    const targetTracks = trackId ? (space.tracks ?? []).filter(t => t.id === trackId) : (space.tracks ?? [])
+    const targetTracks = (space.tracks ?? []).filter(t => !t.native && (trackId ? t.id === trackId : t.iterationConfig?.enabled))
+    if (!targetTracks.length) throw new Error('请指定工程任务线')
     const notified: string[] = []
 
     const sendBrief = async (sessionRef: string, role: AgentRole, name: string, track?: SpaceTrack, focus?: string) => {
@@ -1767,11 +1775,6 @@ export class Federation {
       await sendBrief(tr.executor.sessionRef, 'executor', tr.executor.name, tr).catch(() => {})
       for (const aud of tr.auditors) {
         await sendBrief(aud.sessionRef, 'auditor', aud.name, tr, aud.focus).catch(() => {})
-      }
-    }
-    if (!trackId) {
-      for (const shared of space.participants.filter(p => p.role !== 'executor' && p.role !== 'auditor')) {
-        await sendBrief(shared.sessionRef, shared.role, shared.name).catch(() => {})
       }
     }
     const updated = this.spaces.addEvent(
@@ -1791,9 +1794,16 @@ export class Federation {
   ): Promise<{ dispatched: boolean; item?: SpaceBacklogItem; reason?: string; space: CollaborationSpace }> {
     const space = this.spaces.getSpace(spaceId)
     if (!space) throw new Error('未找到对应的协作空间')
-    const cfg = space.iterationConfig
-    if (opts.countIteration && cfg && cfg.maxIterations > 0 && cfg.completedIterations >= cfg.maxIterations) {
-      const halted = this.spaces.updateSpace(spaceId, {
+    const selected = opts.backlogId ? space.backlog?.find(b => b.id === opts.backlogId) : undefined
+    if (opts.backlogId && (!selected || selected.status !== 'queued')) throw new Error('请选择待派发的待办')
+    const requested = opts.trackId || selected?.trackId
+    const eligible = (space.tracks ?? []).filter(t => !t.native)
+    const track = requested ? this.resolveSpaceTrack(space, requested) : eligible.length === 1 ? eligible[0] : undefined
+    if (!track || track.native) throw new Error('请选择要派发的工程任务线')
+    if (selected?.trackId && selected.trackId !== track.id) throw new Error('待办属于其他任务线')
+    const cfg = track.iterationConfig
+    if (opts.countIteration && cfg?.enabled && cfg.maxIterations > 0 && cfg.completedIterations >= cfg.maxIterations) {
+      const halted = this.spaces.updateTrack(spaceId, track.id, {
         phase: 'asked',
         question: `自举迭代已达到设定的安全上限（${cfg.completedIterations}/${cfg.maxIterations} 轮）。请复核当前产出，如需继续请调高上限或手动派发下一项。`,
       }, {
@@ -1805,11 +1815,6 @@ export class Federation {
       this.schedulePeerSync()
       return { dispatched: false, reason: 'max_iterations_reached', space: halted }
     }
-
-    const track = opts.trackId
-      ? this.resolveSpaceTrack(space, opts.trackId)
-      : (space.tracks ?? []).find(t => t.phase === 'waiting' || t.phase === 'approved') ?? space.tracks?.[0]
-    if (!track) throw new Error('空间内暂无可派发的任务线，请先新增至少一条任务线')
 
     // Mark any currently in_progress item for this track as done before dispatching the next
     for (const prev of (space.backlog ?? []).filter(b => b.status === 'in_progress' && b.trackId === track.id)) {
@@ -1829,7 +1834,7 @@ export class Federation {
           `[RH:PLAN_NEXT:${space.id}:${track.id}]`,
           `协作空间「${space.name}」的任务线「${track.name}」已完成当前轮验收，目前迭代待办队列为空。`,
           `空间总目标：${space.goal}`,
-          ...(refreshed.lastVisualQa ? [`最近一次视觉回归结果：${refreshed.lastVisualQa.ok ? '通过' : '未通过'}（${refreshed.lastVisualQa.checks.filter(c => !c.passed).map(c => c.label).join('、') || '全通过'}）`] : []),
+          ...(track.lastVisualQa ? [`最近一次视觉回归结果：${track.lastVisualQa.ok ? '通过' : '未通过'}（${track.lastVisualQa.checks.filter(c => !c.passed).map(c => c.label).join('、') || '全通过'}）`] : []),
           '请你基于最新进展与总目标，调用 MCP 工具 rh_manage_backlog（action="add"）规划下一批具体、可验证的小步改进任务；若总目标已全部达成，请调用 rh_ask_user 向人类汇报收尾。',
         ].join('\n\n')
         await this.sendSession(planner.sessionRef, prompt, randomUUID(), 'queue').catch(() => {})
@@ -1841,11 +1846,8 @@ export class Federation {
     }
 
     this.spaces.updateBacklogItem(spaceId, nextItem.id, { status: 'in_progress', trackId: track.id }, opts.actor ?? 'RHarness')
-    if (cfg && opts.countIteration) {
-      this.spaces.updateIterationConfig(spaceId, { completedIterations: cfg.completedIterations + 1 })
-    }
     const previewPort = cfg?.previewPort ?? 4319
-    const requireVisual = cfg?.requireVisualQa !== false
+    const requireVisual = cfg?.enabled && cfg.requireVisualQa !== false
     const prompt = [
       `[RH:ITERATION:${space.id}:${track.id}:${nextItem.id}]`,
       `协作空间「${space.name}」· 任务线「${track.name}」派发下一轮迭代任务：`,
@@ -1854,7 +1856,15 @@ export class Federation {
       ...(track.cwd || space.cwd ? [`工作目录：${track.cwd || space.cwd}`] : []),
       `验证要求：完成后请运行全量检查（pnpm check）${requireVisual ? `并调用 rh_verify_preview（隔离预览端口 ${previewPort}）确保真实浏览器视觉回归通过` : ''}，随后调用 rh_submit_delivery 或末尾单独一行写 [RH:DELIVER] 提交验收。`,
     ].join('\n\n')
-    await this.sendSession(track.executor.sessionRef, prompt, randomUUID(), 'queue')
+    try {
+      await this.sendSession(track.executor.sessionRef, prompt, randomUUID(), 'queue')
+    } catch (err) {
+      this.spaces.updateBacklogItem(spaceId, nextItem.id, {status:'queued', trackId:nextItem.trackId ?? null}, 'RHarness')
+      throw err
+    }
+    if (cfg?.enabled && opts.countIteration) {
+      this.spaces.updateIterationConfig(spaceId, track.id, { completedIterations: cfg.completedIterations + 1 })
+    }
     const updated = this.spaces.updateTrack(spaceId, track.id, { phase: 'waiting', question: null }, {
       kind: 'iteration_dispatched',
       actor: opts.actor ?? 'RHarness',
@@ -1867,7 +1877,8 @@ export class Federation {
 
   private async maybeAdvanceIteration(spaceId: string, trackId: string): Promise<void> {
     const space = this.spaces.getSpace(spaceId)
-    if (!space?.iterationConfig?.enabled || !space.iterationConfig.autoDispatchNext) return
+    const track = space?.tracks?.find(t => t.id === trackId && !t.native)
+    if (!track?.iterationConfig?.enabled || !track.iterationConfig.autoDispatchNext) return
     await this.dispatchNextBacklogItem(spaceId, { trackId, actor: '自举驱动器', countIteration: true })
   }
 
@@ -1964,6 +1975,12 @@ export class Federation {
           name: z.string().trim().min(1).max(255),
         }).strict().parse(data)
         return this.makeDirectory(m.deviceId || undefined, m.parent, m.name)
+      }
+      case 'codex-fork': {
+        const {id} = z.object({id: sessionRefSchema}).strict().parse(data)
+        const target = this.resolveTarget(id)
+        if (target.runtime !== 'codex' || this.legacyConnector) throw new Error('仅支持 Codex 原生对话分支')
+        return this.createSession({ runtime: 'codex', deviceId: target.deviceId, codexForkFrom: target.nativeId })
       }
       case 'send': {
         const m = message.parse(data)
@@ -2127,9 +2144,13 @@ export class Federation {
           return { ok: true, space: this.projectNativeTracks(space) }
         }
         const participants = (input.participants ?? []).map(p => this.buildParticipant(p))
+        if (!input.tracks && input.iterationConfig?.enabled && participants.some(p => p.role === 'executor')) {
+          throw new Error('请在任务线配置中选择执行者并启用自举')
+        }
         if (participants.filter(p => p.role === 'coordinator').length > 1) throw new Error('每个空间只能设置一位总负责人')
         const tracks: Array<{
           name: string
+          iterationConfig?: z.infer<typeof iterationConfigSchema>
           goal?: string
           cwd?: string
           executor: SpaceParticipant
@@ -2140,10 +2161,12 @@ export class Federation {
         if (input.tracks && tracks) {
           for (const t of input.tracks) {
             const exec = this.buildParticipant({ sessionRef: t.executor.sessionRef, role: 'executor', name: t.executor.name })
-            const wtRes = input.iterationConfig?.enabled
+            const iterationConfig = t.iterationConfig ?? input.iterationConfig
+            const wtRes = iterationConfig?.enabled
               ? await this.ensureWorktreeOnDevice(exec.deviceId, input.cwd, t.name, t.cwd)
               : undefined
             tracks.push({
+              iterationConfig,
               name: t.name,
               goal: t.goal,
               cwd: wtRes ? wtRes.cwd : t.cwd,
@@ -2176,7 +2199,6 @@ export class Federation {
         const space = this.projectNativeTracks(stored)
         if (a.action === 'add_sessions') {
           if (!a.sessionRefs) throw new Error('请选择对话')
-          if (space.iterationConfig?.enabled) throw new Error('自举空间请用新增任务线配置隔离 Worktree')
           const updated = this.spaces.addNativeSessions(a.spaceId, this.groupMembers(a.sessionRefs, stored))
           this.schedulePeerSync()
           return { ok: true, space: this.projectNativeTracks(updated) }
@@ -2223,10 +2245,11 @@ export class Federation {
           if (!a.name?.trim() || !a.executor) throw new Error('请填写任务线名称并选择执行者会话')
           const exec = this.buildParticipant({ sessionRef: a.executor.sessionRef, role: 'executor', name: a.executor.name })
           const auditors = (a.auditors ?? []).map(aud => this.buildTrackAuditor(aud))
-          const wtRes = space.iterationConfig?.enabled
+          const wtRes = a.iterationConfig?.enabled
             ? await this.ensureWorktreeOnDevice(a.deviceId || exec.deviceId, space.cwd, a.name.trim(), a.cwd, a.branch)
             : undefined
           const { space: updated, track } = this.spaces.addTrack(a.spaceId, {
+            iterationConfig: a.iterationConfig,
             name: a.name.trim(),
             goal: a.goal,
             cwd: wtRes ? wtRes.cwd : a.cwd,
@@ -2245,7 +2268,7 @@ export class Federation {
             )
           }
           await this.syncSpaceAuditBinding(updated).catch(() => {})
-          if (a.injectProtocol ?? Boolean(updated.iterationConfig?.enabled)) {
+          if (a.injectProtocol ?? Boolean(track.iterationConfig?.enabled)) {
             await this.injectSpaceProtocols(a.spaceId, track.id).catch(() => {})
           }
           this.schedulePeerSync()
@@ -2257,8 +2280,13 @@ export class Federation {
           }
         }
         if (a.action === 'update_iteration') {
-          if (a.iterationConfig?.enabled && space.tracks?.some(t => t.native)) throw new Error('自举只适用于配置了隔离 Worktree 的任务线')
-          const updated = this.spaces.updateIterationConfig(a.spaceId, a.iterationConfig ?? {})
+          const track = a.trackId && this.resolveSpaceTrack(space, a.trackId)
+          if (!track || track.native) throw new Error('请选择工程任务线来设置自举')
+          const enabled = a.iterationConfig?.enabled ?? track.iterationConfig?.enabled
+          const wt = enabled
+            ? await this.ensureWorktreeOnDevice(track.executor.deviceId, space.cwd, track.name, track.cwd, a.branch)
+            : undefined
+          const updated = this.spaces.updateIterationConfig(a.spaceId, track.id, a.iterationConfig ?? {}, wt?.cwd)
           this.schedulePeerSync()
           return { ok: true, space: updated }
         }
@@ -2282,13 +2310,17 @@ export class Federation {
         }
         if (a.action === 'inspect_track_merge') {
           const track = a.trackId ? this.resolveSpaceTrack(space, a.trackId) : undefined
-          const targetCwd = a.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+          if (track?.native) throw new Error('原生对话没有可合入的任务线')
+          const targetCwd = track?.iterationConfig?.enabled ? track.cwd : a.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+          if (!targetCwd) throw new Error('请先配置任务线工作目录')
           const info = inspectTrackWorktree(targetCwd, space.cwd)
           return { ok: true, info }
         }
         if (a.action === 'merge_and_publish') {
           const track = a.trackId ? this.resolveSpaceTrack(space, a.trackId) : undefined
-          const targetCwd = a.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+          if (track?.native) throw new Error('原生对话没有可合入的任务线')
+          const targetCwd = track?.iterationConfig?.enabled ? track.cwd : a.cwd?.trim() || track?.cwd || space.cwd || process.cwd()
+          if (!targetCwd) throw new Error('请先配置任务线工作目录')
           const result = await mergeTrackWorktree({
             trackName: track?.name ?? space.name,
             trackCwd: targetCwd,
@@ -2361,6 +2393,12 @@ export class Federation {
           const nextAuditors = a.auditors
             ? a.auditors.map(aud => this.buildTrackAuditor(aud))
             : prevTrack.auditors
+          const nextTrackName = a.name?.trim() || prevTrack.name
+          const targetCwd = a.cwd !== undefined ? a.cwd : prevTrack.cwd
+          const enabled = a.iterationConfig?.enabled ?? prevTrack.iterationConfig?.enabled
+          const wtRes = enabled
+            ? await this.ensureWorktreeOnDevice(a.deviceId || nextExec.deviceId, space.cwd, nextTrackName, targetCwd, a.branch)
+            : undefined
           // Unbind removed (executor, auditor) pairs cleanly
           const nextKeys = new Set(nextAuditors.map(aud => `${nextExec.sessionRef}\0${aud.sessionRef}`))
           for (const oldAud of prevTrack.auditors) {
@@ -2368,12 +2406,8 @@ export class Federation {
               await this.audit.action(prevTrack.executor.sessionRef, 'unbind', undefined, oldAud.sessionRef).catch(() => {})
             }
           }
-          const nextTrackName = a.name?.trim() || prevTrack.name
-          const targetCwd = a.cwd !== undefined ? a.cwd : prevTrack.cwd
-          const wtRes = space.iterationConfig?.enabled
-            ? await this.ensureWorktreeOnDevice(a.deviceId || nextExec.deviceId, space.cwd, nextTrackName, targetCwd, a.branch)
-            : undefined
           const updated = this.spaces.updateTrack(a.spaceId, a.trackId, {
+            iterationConfig: a.iterationConfig,
             ...(a.name !== undefined ? { name: a.name } : {}),
             ...(a.goal !== undefined ? { goal: a.goal } : {}),
             ...(wtRes ? { cwd: wtRes.cwd } : (a.cwd !== undefined ? { cwd: a.cwd } : {})),

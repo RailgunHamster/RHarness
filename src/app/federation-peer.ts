@@ -32,6 +32,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('create'),
     runtime: runtimeSchema,
     options: z.object({
+      codexForkFrom: nativeIdSchema.optional(),
       title: z.string().trim().min(1).max(250).optional(),
       cwd: z.string().trim().min(1).max(4096).optional(),
       provider: z.string().trim().min(1).max(250).optional(),
