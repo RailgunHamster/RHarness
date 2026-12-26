@@ -14,6 +14,15 @@ import type { SpacesSyncSnapshot } from './federation-spaces.ts'
 
 const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])
 const nativeIdSchema = z.string().min(1).max(200)
+export const goalEditSchema = z.object({
+  objective: z.string().trim().min(1).max(8000),
+  expected: z.object({
+    id: z.string().max(256).optional(),
+    revision: z.number().int().nonnegative().optional(),
+    updatedAt: z.number().nonnegative().optional(),
+    objective: z.string().min(1).max(64000),
+  }).strict().optional(),
+}).strict()
 
 export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('index') }),
@@ -54,6 +63,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('set_team_mode'), runtime: runtimeSchema, id: nativeIdSchema, enabled: z.boolean() }),
   z.object({ kind: z.literal('set_permissions'), runtime: runtimeSchema, id: nativeIdSchema, permissions: permissionsSchema }).strict(),
   z.object({ kind: z.literal('codex_approval'), id: nativeIdSchema, key: z.string().uuid(), accept: z.boolean() }).strict(),
+  z.object({ kind: z.literal('set_goal'), runtime: runtimeSchema, id: nativeIdSchema, edit: goalEditSchema }).strict(),
   z.object({ kind: z.literal('goal_action'), runtime: runtimeSchema, id: nativeIdSchema, action: z.enum(['pause', 'resume', 'complete', 'clear']) }),
   z.object({
     kind: z.literal('watch'),
@@ -105,6 +115,7 @@ const isWrite = (cmd: FederationPeerCommand) =>
   cmd.kind === 'set_permissions' ||
   cmd.kind === 'codex_approval' ||
   cmd.kind === 'set_team_mode' ||
+  cmd.kind === 'set_goal' ||
   cmd.kind === 'goal_action' ||
   cmd.kind === 'watch' ||
   cmd.kind === 'fs_mkdir' ||
@@ -126,6 +137,7 @@ export interface FederationPeerExecutor {
   setTeamMode?(runtime: RuntimeId, id: string, enabled: boolean): Promise<unknown>
   setPermissions?(runtime: RuntimeId, id: string, settings: NativePermissions): Promise<unknown>
   answerApproval?(id: string, key: string, accept: boolean): Promise<unknown>
+  setGoal?(runtime: RuntimeId, id: string, edit: z.infer<typeof goalEditSchema>): Promise<unknown>
   goalAction?(runtime: RuntimeId, id: string, action: 'pause' | 'resume' | 'complete' | 'clear'): Promise<unknown>
   watch(runtime: RuntimeId, ids: string[]): Promise<void>
   syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
@@ -197,6 +209,10 @@ export class FederationPeerReceiver {
           case 'set_team_mode':
             if (!executor.setTeamMode) throw new Error('远程设备不支持智能体团队协作开关')
             result = { value: await executor.setTeamMode(command.runtime, command.id, command.enabled) }
+            break
+          case 'set_goal':
+            if (!executor.setGoal) throw new Error('远程设备不支持编辑原生目标')
+            result = { value: await executor.setGoal(command.runtime, command.id, command.edit) }
             break
           case 'goal_action':
             if (!executor.goalAction) throw new Error('远程设备不支持原生目标控制')

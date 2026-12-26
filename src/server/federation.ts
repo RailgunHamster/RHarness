@@ -26,6 +26,7 @@ import {
 import {
   callFederationPeer,
   FederationPeerReceiver,
+  goalEditSchema,
   type FederationPeerExecutor,
 } from '../app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../app/federation-registry.ts'
@@ -807,6 +808,7 @@ export class Federation {
       setTeamMode: (runtime, id, enabled) => this.registry!.setTeamMode(runtime, id, enabled),
       setPermissions: (runtime, id, settings) => this.registry!.setPermissions(runtime, id, settings),
       answerApproval: (id, key, accept) => this.registry!.answerApproval(id, key, accept),
+      setGoal: (runtime, id, edit) => this.registry!.setGoal(runtime, id, edit),
       goalAction: (runtime, id, action) => this.registry!.goalAction(runtime, id, action),
       watch: (runtime, ids) => this.registry!.adapter(runtime).watch(ids),
       syncSpaces: incoming => {
@@ -1890,7 +1892,7 @@ export class Federation {
           const view = await this.viewSession(sessionId)
           if (signal.aborted || this.closing) return
           const lastMsg = view.messages.at(-1)
-          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify(view.permissions)}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${view.goal?.phase ?? ''}:${view.goal?.round ?? 0}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
+          const sig = `${view.cursor}:${view.title}:${view.model ?? ''}:${view.effort ?? ''}:${view.teamMode ? 1 : 0}:${JSON.stringify(view.permissions)}:${view.approvalRequests?.map(a => a.key).join(',') ?? ''}:${JSON.stringify(view.goal)}:${view.goalEditSupported}:${view.goalControlSupported}:${view.liveProgress ?? ''}:${lastMsg?.progress ?? ''}:${view.running ? 1 : 0}:${view.live.length}:${view.live.slice(-24)}:${view.pending.length}:${view.lastEnd ?? ''}:${view.messages.length}:${lastMsg?.seq ?? 0}:${lastMsg?.text.length ?? 0}`
           if (sig !== lastSig) {
             lastSig = sig
             emit('view', view)
@@ -2049,6 +2051,16 @@ export class Federation {
           )
         }
         return { ok: true, ...(typeof res === 'object' && res ? res : {}) }
+      }
+      case 'set-goal': {
+        const { id, edit } = z.object({ id: sessionRefSchema, edit: goalEditSchema }).strict().parse(data)
+        const target = this.resolveTarget(id)
+        if (target.local) return this.registry!.setGoal(target.runtime, target.nativeId, edit)
+        return callFederationPeer(
+          this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
+          { kind: 'set_goal', runtime: target.runtime, id: target.nativeId, edit },
+          undefined, ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
+        )
       }
       case 'goal-action': {
         const s = z.object({

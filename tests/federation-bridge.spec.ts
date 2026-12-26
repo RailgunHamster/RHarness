@@ -33,11 +33,21 @@ it('requires a DSH-approved browser before listing or reading, and revokes the c
   await expect(pair.admit(accepted,res,'send',{})).rejects.toThrow()
 })
 
+it('selects only native DSH chat disclosure fields, ignoring opaque and hidden content', async () => {
+  const {chatActivity} = await import(pathToFileURL(join(process.cwd(),'connectors/dsh/surface.js')).href)
+  expect(chatActivity({type:'reasoning',text:'shown',signature:'opaque'})).toBe('shown')
+  expect(chatActivity({type:'reasoning-delta',text:'piece'})).toBe('piece')
+  expect(chatActivity({type:'reasoning-chunks',texts:['a','b']})).toBe('ab')
+  expect(chatActivity({type:'reasoning',hidden:true,text:'secret'})).toBe('')
+  expect(chatActivity({type:'reasoning',raw_content:'secret'})).toBe('')
+  expect(chatActivity({type:'tool-call',name:'read',args:'secret'})).toBe('⚙ read')
+})
+
 it('projects only public text, with a separate final/explicit delivery check for each turn',async()=>{
   const {project} = await import(pathToFileURL(join(process.cwd(),'connectors/dsh/surface.js')).href)
   const state = {running:false, pendingInput:[]}
   const event = (type:string,seq:number,data:unknown)=>({event:{type,seq,time:42,data}})
-  const message = {source:{model:'flash'},content:[{type:'reasoning',text:'never-copy'}, {type:'text',text:'ready\n[RH:DELIVER]'}]}
+  const message = {source:{model:'flash'},content:[{type:'reasoning',text:'never-copy'}, {type:'reasoning-summary',text:'public summary'}, {type:'text',text:'ready\n[RH:DELIVER]'}]}
   const render = (kind:string, interrupted=false,tool=false)=>project({records:[
     event('turn/start',1,{turn:1}),event('system/message',2,{text:'never-copy'}),
     event('user/message',3,{source:{kind:'context'},content:[{type:'text',text:'never-copy'}]}),
@@ -50,6 +60,7 @@ it('projects only public text, with a separate final/explicit delivery check for
   expect(v.messages[0]).toMatchObject({turn:1,requestId:'xyz',text:'goal'})
   expect(JSON.stringify(v)).not.toContain('never-copy')
   expect(v.live).toBe('foobar')
+  expect(v.messages[1].progress).toBe('public summary')
   expect(v.delivered).toBe(5)
   expect(v.messages[1].final).toBe(true)
   for(const m of [render('aborted'),render('error'),render('completed',true),render('completed',false,true)]) {

@@ -5,7 +5,10 @@ import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { codexPermissionParams } from './federation-permissions.ts'
+import { appendProgress, codexUserContent, visibleActivity } from './federation-activity.ts'
+import { boundary, projectCodexGoal, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
 import type {
+  GoalEdit,
   CodexApproval,
   NativeCreation,
   NativePermissions,
@@ -72,6 +75,7 @@ interface CodexTurn {
 }
 
 interface CodexItem {
+  summary?: string[]
   type: string
   id?: string
   clientId?: string
@@ -86,6 +90,15 @@ interface PendingRpc {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
+}
+
+interface CodexLive {
+  running: boolean
+  live: string
+  progress?: string
+  lastEnd?: string
+  plan?: NativeGoalInfo
+  turnId?: string
 }
 
 function mapCodexPlanGoal(rawPlan: unknown, fallbackTitle?: string): NativeGoalInfo | undefined {
@@ -109,13 +122,14 @@ function mapCodexPlanGoal(rawPlan: unknown, fallbackTitle?: string): NativeGoalI
     objective: fallbackTitle?.trim() || active.label,
     phase: steps.every(s => s.status === 'done') ? 'completed' : 'active',
     steps,
+    autonomous: false,
     source: 'Codex',
   }
 }
 
 export function projectCodexThread(
   thread: CodexThreadRow,
-  liveState?: { running: boolean; live: string; lastEnd?: string },
+  liveState?: CodexLive,
 ): NativeView {
   const messages: NativeMessage[] = []
   let seq = 1
@@ -123,9 +137,12 @@ export function projectCodexThread(
   let delivered: number | undefined
   let lastEnd = liveState?.lastEnd
   let goal: NativeGoalInfo | undefined
+  let progress = ''
 
   for (const turn of thread.turns ?? []) {
     turnIndex++
+    progress = ''
+    delivered = undefined
     let lastAssistant: NativeMessage | undefined
     let candidateDelivery: number | undefined
     for (const item of turn.items ?? []) {
@@ -135,12 +152,13 @@ export function projectCodexThread(
           .map(part => part.text!)
           .join('\n')
           .trim()
-        if (!text) continue
+        const user = codexUserContent(text, item.content)
+        if (!user.text && !user.images?.length) continue
         const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
         messages.push({
           seq: seq++,
           role: 'user',
-          text,
+          ...user,
           at: item.startedAtMs ?? (thread.updatedAt ?? thread.createdAt ?? Math.floor(Date.now() / 1000)) * 1000,
           turn: turnIndex,
           requestId: rhId ?? item.clientId,
@@ -152,11 +170,13 @@ export function projectCodexThread(
           seq: seq++,
           role: 'assistant',
           text: item.text,
+          ...(progress ? { progress } : {}),
           at: item.completedAtMs ?? item.startedAtMs ?? Date.now(),
           turn: turnIndex,
           final: false,
         }
         messages.push(msg)
+        progress = ''
         lastAssistant = msg
         candidateDelivery = DELIVERY_LINE.test(item.text) ? msg.seq : undefined
       } else if ((item.type === 'plan' || item.type === 'functionCall') && (item as { name?: unknown }).name === 'update_plan') {
@@ -166,10 +186,14 @@ export function projectCodexThread(
         else if (rawArgs && typeof rawArgs === 'object') parsed = rawArgs as Record<string, unknown>
         const nextGoal = mapCodexPlanGoal(parsed?.plan, typeof parsed?.explanation === 'string' ? parsed.explanation : undefined)
         if (nextGoal) goal = nextGoal
+      } else if (item.type === 'plan' && item.text?.trim()) {
+        goal = { objective: item.text.trim(), phase: 'active', source: 'Codex', autonomous: false }
+      } else {
+        progress = appendProgress(progress, visibleActivity(item))
       }
     }
     const turnDone = !turn.status || turn.status === 'completed'
-    if (turn.status && turn.status !== 'inProgress') lastEnd = turn.status === 'completed' ? 'completed' : turn.status
+    if (turn.status) lastEnd = turn.status === 'inProgress' ? undefined : turn.status
     if (lastAssistant && turnDone) {
       lastAssistant.final = true
       delivered = candidateDelivery
@@ -178,7 +202,7 @@ export function projectCodexThread(
     }
   }
 
-  const running = liveState?.running || thread.status?.type === 'active'
+  const running = !!(liveState?.running || thread.status?.type === 'active' || thread.turns?.at(-1)?.status === 'inProgress')
   const title = (thread.name?.trim() || thread.preview?.trim() || `Codex · ${thread.id.slice(0, 8)}`).slice(0, 120)
   return {
     id: thread.id,
@@ -196,6 +220,7 @@ export function projectCodexThread(
     messages,
     cursor: seq,
     live: running ? (liveState?.live ?? '') : '',
+    liveProgress: running ? liveState?.progress || progress : undefined,
     pending: [],
     delivered: running ? undefined : delivered,
     lastEnd,
@@ -224,7 +249,7 @@ function extractRolloutText(item: Record<string, unknown>): string {
 export function projectCodexRolloutTail(
   thread: CodexThreadRow,
   filePath: string,
-  liveState?: { running: boolean; live: string; lastEnd?: string },
+  liveState?: CodexLive,
 ): NativeView {
   const st = statSync(filePath)
   const windows = [8 * 1024 * 1024, 24 * 1024 * 1024]
@@ -233,7 +258,12 @@ export function projectCodexRolloutTail(
   let lastEnd = liveState?.lastEnd
   let delivered: number | undefined
 
+  let openTurn: boolean | undefined
+  let progress = ''
+  let plan: NativeGoalInfo | undefined
   for (const winBytes of windows) {
+    progress = ''
+    openTurn = undefined
     const readSize = Math.min(st.size, winBytes)
     hasMore = st.size > readSize
     const buf = Buffer.alloc(readSize)
@@ -269,14 +299,42 @@ export function projectCodexRolloutTail(
     }
 
     for (const line of lines) {
-      if (!line || (!line.includes('item_completed') && !line.includes('user_message') && !line.includes('agent_message') && !line.includes('task_complete') && !line.includes('turn_aborted'))) {
+      if (!line || !/item_completed|user_message|agent_message|task_start|task_complete|turn_(started|aborted|complete|interrupted|failed)|update_plan|agent_reasoning|summary_text/.test(line)) {
         continue
       }
       let row: Record<string, unknown>
       try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
-      if (row.type !== 'event_msg' || !row.payload || typeof row.payload !== 'object') continue
+      if (!row.payload || typeof row.payload !== 'object') continue
       const payload = row.payload as Record<string, unknown>
       const pType = String(payload.type ?? '')
+      if (row.type === 'response_item') {
+        if (pType === 'function_call' && payload.name === 'update_plan' && typeof payload.arguments === 'string') {
+          try {
+            const args = JSON.parse(payload.arguments)
+            plan = mapCodexPlanGoal(args.plan, args.explanation) ?? plan
+          } catch {}
+        }
+        if (pType === 'reasoning') progress = appendProgress(progress, visibleActivity(payload))
+        continue
+      }
+      if (row.type !== 'event_msg') continue
+      const state = boundary(pType)
+      if (state) {
+        openTurn = state.running
+        localLastEnd = state.end
+        if (state.running) {
+          progress = ''
+          lastItemAssistant = lastLegacyAssistant = undefined
+          itemDelivered = legacyDelivered = undefined
+        } else if (state.end === 'completed') {
+          if (lastItemAssistant) lastItemAssistant.final = true
+          if (lastLegacyAssistant) lastLegacyAssistant.final = true
+        } else {
+          itemDelivered = legacyDelivered = undefined
+        }
+        continue
+      }
+      if (pType === 'agent_reasoning') progress = appendProgress(progress, visibleActivity({...payload, type:'summary_text'}))
       const ts = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
       const at = Number.isFinite(ts) ? ts : (thread.updatedAt ?? thread.createdAt ?? Math.floor(Date.now() / 1000)) * 1000
 
@@ -285,19 +343,24 @@ export function projectCodexRolloutTail(
         const iType = String(item.type ?? '')
         const turn = turnNoOf(typeof payload.turn_id === 'string' ? payload.turn_id : undefined)
         if (iType === 'UserMessage') {
-          const text = extractRolloutText(item)
-          if (!text) continue
-          const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
-          itemMsgs.push({ seq: seqItem++, role: 'user', text, at, turn, requestId: rhId })
+          const user = codexUserContent(extractRolloutText(item), item.content)
+          if (!user.text && !user.images?.length) continue
+          const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(user.text)?.[1]
+          itemMsgs.push({ seq: seqItem++, role: 'user', ...user, at, turn, requestId: rhId })
           lastItemAssistant = undefined
           itemDelivered = undefined
+          localLastEnd = undefined
+          progress = ''
         } else if (iType === 'AgentMessage') {
           const text = extractRolloutText(item)
           if (!text) continue
-          const msg: NativeMessage = { seq: seqItem++, role: 'assistant', text, at, turn, final: false }
+          const msg: NativeMessage = { seq: seqItem++, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
+          progress = ''
           itemMsgs.push(msg)
           lastItemAssistant = msg
           itemDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
+        } else {
+          progress = appendProgress(progress, visibleActivity(item))
         }
       } else if (pType === 'user_message' || pType === 'agent_message') {
         const text = typeof payload.message === 'string' ? payload.message.trim() : ''
@@ -305,21 +368,17 @@ export function projectCodexRolloutTail(
         if (pType === 'user_message') {
           turnCounter++
           const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
-          legacyMsgs.push({ seq: seqLegacy++, role: 'user', text, at, turn: turnCounter, requestId: rhId })
+          legacyMsgs.push({ seq: seqLegacy++, role: 'user', ...codexUserContent(text, payload.local_images), at, turn: turnCounter, requestId: rhId })
+          localLastEnd = undefined
           lastLegacyAssistant = undefined
           legacyDelivered = undefined
         } else {
-          const msg: NativeMessage = { seq: seqLegacy++, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false }
+          const msg: NativeMessage = { seq: seqLegacy++, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false, ...(progress ? { progress } : {}) }
+          progress = ''
           legacyMsgs.push(msg)
           lastLegacyAssistant = msg
           legacyDelivered = DELIVERY_LINE.test(text) ? msg.seq : undefined
         }
-      } else if (pType === 'task_complete') {
-        localLastEnd = 'completed'
-        if (lastItemAssistant) lastItemAssistant.final = true
-        if (lastLegacyAssistant) lastLegacyAssistant.final = true
-      } else if (pType === 'turn_aborted') {
-        localLastEnd = 'aborted'
       }
     }
 
@@ -328,11 +387,11 @@ export function projectCodexRolloutTail(
     if (chosenLast && localLastEnd === 'completed') chosenLast.final = true
     messages = chosen.slice(-160)
     lastEnd = localLastEnd
-    delivered = itemMsgs.length ? itemDelivered : legacyDelivered
+    delivered = lastEnd === 'completed' ? itemMsgs.length ? itemDelivered : legacyDelivered : undefined
     if (messages.length >= 6 || !hasMore) break
   }
 
-  const running = liveState?.running || thread.status?.type === 'active'
+  const running = !!(liveState?.running || thread.status?.type === 'active' || openTurn)
   const title = (thread.name?.trim() || thread.preview?.trim() || `Codex · ${thread.id.slice(0, 8)}`).slice(0, 120)
   const lastSeq = messages.at(-1)?.seq ?? 0
   return {
@@ -350,6 +409,8 @@ export function projectCodexRolloutTail(
     capabilities: CODEX_CAPABILITIES,
     messages,
     cursor: lastSeq + 1,
+    goal: plan,
+    liveProgress: running ? liveState?.progress || progress : undefined,
     live: running ? (liveState?.live ?? '') : '',
     pending: [],
     delivered: running ? undefined : delivered,
@@ -374,7 +435,9 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private loaded = new Set<string>()
   private watched = new Set<string>()
   private sent = new Set<string>()
-  private live = new Map<string, { running: boolean; live: string; lastEnd?: string }>()
+  private live = new Map<string, CodexLive>()
+  private activity = new RolloutStatus()
+  private goals = new Map<string, NativeGoalInfo | null>()
   private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private rolloutCache = new Map<string, { mtimeMs: number; size: number; view: NativeView }>()
   private lastIndexCache?: { at: number; sessions: NativeSession[] }
@@ -432,6 +495,8 @@ export class CodexConnector implements NativeRuntimeAdapter {
           this.proc = undefined
           this.ready = undefined
           this.loaded.clear()
+          this.live.clear()
+          this.goals.clear()
           this.approvals.clear()
         }
         for (const [id, entry] of this.pending) {
@@ -500,8 +565,32 @@ export class CodexConnector implements NativeRuntimeAdapter {
     if (!threadId) return
     if (method === 'serverRequest/resolved') this.clearApprovals(threadId, params.requestId)
     if (['turn/completed', 'turn/aborted', 'turn/interrupted', 'thread/closed'].includes(method)) this.clearApprovals(threadId)
-    const state = this.live.get(threadId) ?? { running: false, live: '' }
-    if (method === 'turn/started') {
+    if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
+      this.goals.set(threadId, method === 'thread/goal/cleared' ? null : projectCodexGoal(params.goal as CodexGoal) ?? null)
+      return
+    }
+    const state: CodexLive = this.live.get(threadId) ?? { running: false, live: '' }
+    if (method === 'thread/status/changed') {
+      const status = (params.status as { type?: string })?.type
+      if (status === 'active') state.running = true
+      if (status === 'idle' || status === 'systemError') state.running = false
+      this.live.set(threadId, state)
+    } else if (method === 'turn/plan/updated') {
+      state.plan = mapCodexPlanGoal(params.plan, typeof params.explanation === 'string' ? params.explanation : undefined)
+      this.live.set(threadId, state)
+    } else if (method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
+      state.progress = appendProgress(state.progress, params.delta, true)
+      this.live.set(threadId, state)
+    } else if (method === 'item/completed') {
+      if ((params.item as CodexItem)?.type === 'agentMessage') {
+        state.live = ''
+        state.progress = ''
+      } else state.progress = appendProgress(state.progress, visibleActivity(params.item))
+      this.live.set(threadId, state)
+    } else if (method === 'turn/started') {
+      state.turnId = (params.turn as CodexTurn)?.id
+      state.progress = ''
+      state.plan = undefined
       state.running = true
       state.live = ''
       state.lastEnd = undefined
@@ -516,7 +605,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
       state.live = ''
       state.lastEnd = status === 'completed' ? 'completed' : status
       this.live.set(threadId, state)
-    } else if (method === 'turn/aborted' || method === 'turn/interrupted') {
+    } else if (['turn/aborted', 'turn/interrupted', 'thread/closed'].includes(method)) {
       state.running = false
       state.live = ''
       state.lastEnd = 'aborted'
@@ -565,7 +654,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     for (const t of res.data ?? []) {
       if (!t.id || t.parentThreadId) continue
       const updatedAt = (t.updatedAt ?? t.createdAt ?? 0) * 1000
-      const running = this.live.get(t.id)?.running || t.status?.type === 'active'
+      const running = this.isRunning(t)
       const prev = byId.get(t.id)
       if (!prev || updatedAt > (prev.updatedAt ?? 0) || (running && !prev.running)) {
         byId.set(t.id, {
@@ -607,23 +696,19 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { models }
   }
 
+  private isRunning(thread: CodexThreadRow) {
+    return !!(this.live.get(thread.id)?.running || thread.status?.type === 'active' ||
+      (this.activity.get(thread.path)?.running ?? (thread.turns?.at(-1)?.status === 'inProgress')))
+  }
+
   private readFromRolloutCached(thread: CodexThreadRow): NativeView | undefined {
     const filePath = thread.path?.trim()
     if (!filePath) return undefined
     const st = statSync(filePath, { throwIfNoEntry: false })
     if (!st?.isFile()) return undefined
-    const liveState = this.live.get(thread.id)
     const cached = this.rolloutCache.get(thread.id)
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-      const running = liveState?.running || thread.status?.type === 'active'
-      return {
-        ...cached.view,
-        running,
-        live: running ? (liveState?.live ?? '') : '',
-        delivered: running ? undefined : cached.view.delivered,
-      }
-    }
-    const view = projectCodexRolloutTail(thread, filePath, liveState)
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.view
+    const view = projectCodexRolloutTail({ ...thread, status: null }, filePath)
     this.rolloutCache.set(thread.id, { mtimeMs: st.mtimeMs, size: st.size, view })
     return view
   }
@@ -636,7 +721,60 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { ...view, model: ov.model, ...(ov.effort ? { effort: ov.effort } : {}) }
   }
 
+  private async nativeGoal(id: string) {
+    const res = await this.rpc<{goal: CodexGoal | null}>('thread/goal/get', {threadId: id}, 5_000)
+    if (!res || !('goal' in res)) throw new Error('当前 Codex 版本不支持目标接口')
+    const goal = projectCodexGoal(res.goal)
+    this.goals.set(id, goal ?? null)
+    return goal
+  }
+
+  private async writeGoal(id: string, change: Record<string, unknown>) {
+    const res = await this.rpc<{goal: CodexGoal}>('thread/goal/set', {threadId: id, origin: 'user', ...change})
+    const goal = projectCodexGoal(res.goal)
+    if (!goal) throw new Error('Codex 未返回保存后的目标')
+    this.goals.set(id, goal)
+    return goal
+  }
+
+  async setGoal(id: string, edit: GoalEdit) {
+    const current = await this.nativeGoal(id)
+    if (current?.id !== edit.expected?.id || current?.objective !== edit.expected?.objective) {
+      throw new Error('目标已更新，请重新打开编辑器')
+    }
+    return this.writeGoal(id, {objective: edit.objective, ...(!current ? {status:'active'} : {})})
+  }
+
+  async goalAction(id: string, action: 'pause' | 'resume' | 'complete' | 'clear') {
+    if (!await this.nativeGoal(id)) throw new Error('当前会话没有可操作的目标')
+    if (action === 'clear') {
+      await this.rpc('thread/goal/clear', { threadId: id })
+      this.goals.set(id, null)
+      return { ok: true as const }
+    }
+    const goal = await this.writeGoal(id, {status: {pause:'paused', resume:'active', complete:'complete'}[action]})
+    return { ok: true as const, goal }
+  }
+
   async view(id: string): Promise<NativeView> {
+    const [base, goalEditSupported] = await Promise.all([
+      this.readView(id), this.nativeGoal(id).then(() => true, () => false),
+    ])
+    const live = this.live.get(id)
+    const goal = this.goals.get(id)
+    const plan = live?.plan ?? base.goal
+    const running = base.running || !!live?.running
+    return this.applyModelOverride(id, {
+      ...base, running, delivered: running ? undefined : base.delivered,
+      lastEnd: running ? undefined : base.lastEnd ?? live?.lastEnd,
+      live: running ? live?.live || base.live : '',
+      liveProgress: running ? live?.progress || base.liveProgress : undefined,
+      goal: goal ? { ...goal, ...(plan?.steps ? {steps: plan.steps} : {}) } : plan,
+      goalEditSupported, goalControlSupported: goalEditSupported && !!goal,
+    })
+  }
+
+  private async readView(id: string): Promise<NativeView> {
     // 1. Fetch lightweight metadata (~1ms) to check rollout size before asking app-server to parse 100MB+ files.
     const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5_000).catch(() => undefined)
     const metaPath = meta?.thread?.path?.trim()
@@ -644,16 +782,18 @@ export class CodexConnector implements NativeRuntimeAdapter {
       const st = statSync(metaPath, { throwIfNoEntry: false })
       if (st?.isFile() && st.size > LARGE_ROLLOUT_BYTES) {
         const fast = this.readFromRolloutCached(meta.thread)
-        if (fast) return this.applyModelOverride(id, fast)
+        if (fast) return { ...fast, running: this.isRunning(meta.thread) || fast.running }
       }
     }
     try {
       const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true }, 8_000)
-      return this.applyModelOverride(id, projectCodexThread(res.thread, this.live.get(id)))
+      const thread = { ...res.thread, path: res.thread.path ?? metaPath }
+      const running = this.isRunning(thread)
+      return { ...projectCodexThread(thread, { running, live: '' }), running }
     } catch (err) {
       if (meta?.thread) {
         const fallback = this.readFromRolloutCached(meta.thread)
-        if (fallback) return this.applyModelOverride(id, fallback)
+        if (fallback) return { ...fallback, running: this.isRunning(meta.thread) || fallback.running }
       }
       throw err
     }
@@ -699,7 +839,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     this.sent.add(dedup)
     try {
       if (isRunning && mode === 'steer') {
-        await this.rpc('turn/steer', { threadId: id, input: [{ type: 'text', text: payload }] }, 25_000)
+        await this.rpc('turn/steer', { threadId: id, expectedTurnId: this.live.get(id)?.turnId, input: [{ type: 'text', text: payload }] }, 25_000)
       } else {
         this.live.set(id, { running: true, live: '' })
         const ov = this.modelOverrides.get(id)
@@ -722,7 +862,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   async cancel(id: string): Promise<void> {
-    await this.rpc('turn/interrupt', { threadId: id }).catch(() => {})
+    await this.rpc('turn/interrupt', { threadId: id, turnId: this.live.get(id)?.turnId })
     const state = this.live.get(id)
     if (state) {
       state.running = false

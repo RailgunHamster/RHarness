@@ -340,6 +340,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
 | `src/app/federation-types.ts` | Cross-device, multi-runtime native session contract, capabilities, Spaces and Agent Identities |
+| `src/app/federation-activity.ts` | Native display summaries, tool names and Codex user attachment projection, kept separate from assistant replies |
+| `src/app/federation-codex-state.ts` | Codex goal status and bounded lifecycle lookup for Desktop-owned rollouts |
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-codex.ts` | Persistent JSON-RPC stdio adapter for native Codex App Server threads |

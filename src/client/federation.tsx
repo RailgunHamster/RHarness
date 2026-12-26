@@ -474,8 +474,67 @@ function matchMentionQuery(text: string, caret: number): { start: number; end: n
   return { start: caret - token.length, end: caret, query: m[2] ?? '' }
 }
 
+function SessionGoalEditor({ goal, native, zh, disabled, busy, failure, apply, compose }: {
+  goal?: NativeGoalInfo
+  native: boolean
+  zh: boolean
+  disabled: boolean
+  busy: boolean
+  failure: string
+  apply: (edit: import('../app/federation-types.ts').GoalEdit) => Promise<boolean>
+  compose: (text: string) => void
+}) {
+  const [edit, setEdit] = useState<{text: string; original?: NativeGoalInfo; native: boolean} | null>(null)
+  const [failed, setFailed] = useState(false)
+  const title = goal?.autonomous ? (zh ? '修改目标' : 'Edit goal') : (zh ? '设置目标' : 'Set goal')
+  const save = async () => {
+    if (!edit || disabled || busy || !edit.text.trim()) return
+    const objective = edit.text.trim()
+    if (!edit.native) {
+      compose((zh ? '请将本会话的任务目标调整为以下内容。' : 'Please update the session goal as follows.') + '\n' + objective)
+    } else {
+      const g = edit.original
+      const expected = g && {id: g.id, revision: g.revision, updatedAt: g.updatedAt, objective: g.objective}
+      if (!await apply({objective, expected})) { setFailed(true); return }
+    }
+    setEdit(null)
+  }
+  return <>
+    <button type="button" className="rf-goal-edit" disabled={disabled || busy} onClick={() => {
+      setFailed(false)
+      setEdit({text: goal?.objective ?? '', original: goal?.autonomous ? goal : undefined, native})
+    }}>{title}</button>
+    {edit && <Modal open title={title} closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog" onClose={() => { if (!busy) setEdit(null) }}>
+      <form className="rf-form" onSubmit={event => { event.preventDefault(); event.stopPropagation(); void save() }}>
+        <label className="rf-field"><span>{zh ? '任务目标' : 'Task goal'}</span>
+          <textarea autoFocus rows={6} maxLength={8000} disabled={busy} value={edit.text}
+            onChange={e => setEdit({...edit, text: e.target.value})} />
+        </label>
+        <small>{edit.native ? (edit.original ? (zh ? '直接更新原生目标，保留当前状态。' : 'Update the native goal and keep its status.')
+          : (zh ? '在原生会话中创建目标。平台可能开始自动执行。' : 'Create a native goal. The agent may start working automatically.'))
+          : (zh ? '此连接未提供目标编辑接口。将指令追加到草稿，等你确认发送。' : 'No goal API available. Add the request to your draft for review.')}</small>
+        {failed && failure && <div role="alert">{failure}</div>}
+        <div className="rf-row"><Button type="submit" disabled={disabled || busy || !edit.text.trim() || edit.text.trim() === edit.original?.objective}>
+          {edit.native ? (zh ? '保存目标' : 'Save goal') : (zh ? '加入草稿' : 'Add to draft')}
+        </Button></div>
+      </form>
+    </Modal>}
+  </>
+}
+
+function SessionActivity({ text, zh, live = false }: {text?: string; zh: boolean; live?: boolean}) {
+  if (!text) return null
+  return <details className="rf-progress" open={live || undefined}>
+    <summary>{text === '…' ? (zh ? '思考中…' : 'Thinking…') : (zh ? '思考摘要与工具进度' : 'Thinking summary and tools')}</summary>
+    {text !== '…' && <div>{text}</div>}
+  </details>
+}
+
 const GOAL_PHASE_LABELS: Record<NativeGoalInfo['phase'], [string, string, 'info' | 'success' | 'warning' | 'neutral' | 'danger']> = {
   active: ['进行中', 'Active', 'info'],
+  blocked: ['受阻', 'Blocked', 'warning'],
+  usageLimited: ['额度受限', 'Usage limited', 'warning'],
+  budgetLimited: ['预算受限', 'Budget limited', 'warning'],
   completed: ['已完成', 'Completed', 'success'],
   paused: ['已暂停', 'Paused', 'warning'],
   cancelled: ['已取消', 'Cancelled', 'neutral'],
@@ -509,7 +568,7 @@ function NativeGoalBanner({
       <div className="rf-goal-banner-bar">
         <button type="button" className="rf-goal-banner-head" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
           <span className="rf-goal-banner-title">
-            <strong>🎯 {goal.source ? `${goal.source} ` : ''}{zh ? '任务目标' : 'Goal'}</strong>
+            <strong>🎯 {goal.source ? `${goal.source} ` : ''}{goal.autonomous === false ? (zh ? '任务计划' : 'Plan') : (zh ? '任务目标' : 'Goal')}</strong>
             <Tag tone={meta[2]}>{meta[zh ? 0 : 1]}</Tag>
             {roundLabel && <span className="rf-badge">{roundLabel}</span>}
             {totalSteps > 0 && <span className="rf-badge">{doneSteps}/{totalSteps}</span>}
@@ -517,7 +576,7 @@ function NativeGoalBanner({
           <span className="rf-goal-banner-summary">{goal.objective}</span>
           <span className="rf-goal-banner-toggle" aria-hidden="true">{expanded ? '▴' : '▾'}</span>
         </button>
-        {canControl && onGoalAction && (goal.phase === 'active' || goal.phase === 'paused' || goal.phase === 'failed') && (
+        {canControl && onGoalAction && !['completed', 'cancelled'].includes(goal.phase) && (
           <div className="rf-goal-banner-actions">
             {goal.phase === 'active' ? (
               <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('pause')}>
@@ -536,6 +595,7 @@ function NativeGoalBanner({
           <div className="rf-goal-md">
             <Markdown text={goal.objective} idPrefix="native-goal" basePath={basePath} />
           </div>
+          {goal.tokensUsed != null && <small>{goal.tokensUsed.toLocaleString()}{goal.tokenBudget != null ? ' / ' + goal.tokenBudget.toLocaleString() : ''} tokens{goal.timeUsedSeconds != null && ' · ' + goal.timeUsedSeconds + ' s'}</small>}
           {totalSteps > 0 && (
             <ul className="rf-goal-steps">
               {goal.steps!.map((st, idx) => (
@@ -546,12 +606,12 @@ function NativeGoalBanner({
               ))}
             </ul>
           )}
-          {canControl && onGoalAction && (goal.phase === 'active' || goal.phase === 'paused' || goal.phase === 'failed') && (
+          {canControl && onGoalAction && (
             <div className="rf-row">
               <div className="rf-chips">
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('complete')}>
+                {goal.phase !== 'completed' && <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('complete')}>
                   {zh ? '✓ 标记完成' : '✓ Mark complete'}
-                </Button>
+                </Button>}
                 <Button size="sm" variant="ghost" disabled={busy} onClick={() => onGoalAction('clear')}>
                   {zh ? '✕ 清除目标' : '✕ Clear goal'}
                 </Button>
@@ -2259,7 +2319,7 @@ function History({
     if (follow && feed.current) {
       pinToBottom()
     }
-  }, [view.cursor, view.live, view.messages.length, lastMsg?.seq, lastMsgLen, follow])
+  }, [view.cursor, view.live, view.liveProgress, view.messages.length, lastMsg?.seq, lastMsgLen, follow])
 
   return <div className="rf-thread">
     {searchOpen && (
@@ -2340,11 +2400,13 @@ function History({
           const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
           return <article key={m.seq} data-seq={m.seq} data-role={m.role} data-match={matchState} data-flash={flashSeq === m.seq ? 'true' : undefined} data-ctx-message-text={m.text}>
             <div className="rf-byline"><strong>{m.role === 'user' ? (m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId) ? 'RHarness' : zh ? '你' : 'You') : runtimeLabel}</strong><time>{timestamp(m.at, lang)}</time></div>
-            <Markdown text={m.text} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
+            <SessionActivity text={m.progress} zh={zh} />
+            <Markdown text={m.text} images={m.images} idPrefix={`rf-${m.seq}`} basePath={view.cwd} sourceNode={view.deviceName} />
           </article>
         })}
         {(view.running || view.live) && <article className="rf-live" data-ctx-message-text={view.live}>
           <div className="rf-byline"><strong>{runtimeLabel}</strong><StateDot state="ongoing" />{view.live ? (zh ? '回复中' : 'Responding') : (zh ? '执行中' : 'Working')}</div>
+          <SessionActivity text={view.liveProgress} zh={zh} live />
           {view.live && <Markdown text={view.live} idPrefix="rf-live" basePath={view.cwd} sourceNode={view.deviceName} />}
         </article>}
       </div>
@@ -4433,7 +4495,13 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           ]}
         />
       </div>}
-      <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query} onChange={e => setQuery(e.target.value)} />
+      <div className="rf-session-search">
+        <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query} onChange={e => setQuery(e.target.value)} />
+        {query && <button type="button" aria-label={zh ? '清空搜索' : 'Clear search'}
+          onClick={e => { setQuery(''); e.currentTarget.parentElement?.querySelector('input')?.focus() }}>
+          <Icon name="close" size={14} />
+        </button>}
+      </div>
       <div className="rf-list">
         {!index && !error && <p>{zh ? '正在发现原生会话…' : 'Discovering native sessions…'}</p>}
         {index && !visible.length && <p>{query || deviceFilter || runtimeFilter ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
@@ -4631,7 +4699,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 goal={view.goal}
                 zh={zh}
                 basePath={view.cwd}
-                canControl={activeRuntime === 'dsh'}
+                canControl={view.goal.autonomous !== false && (view.goalControlSupported ?? activeRuntime === 'dsh')}
                 busy={sessionControlBusy || disabled}
                 onGoalAction={action => void runSessionControl('goal-action', { id, action })}
               />
@@ -4731,7 +4799,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void send() }
                 }}
               />
-              {(view?.permissions || modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
+              {(view || modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
                 <div className="rf-compose-controls">
                   {modelOptions.length > 0 && (
                     <SelectMenu
@@ -4781,6 +4849,11 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                     <SessionPermissionControl key={id} current={view.permissions} presets={view.permissionPresets} zh={zh}
                       disabled={sessionControlBusy || disabled} failure={failure}
                       apply={permissions => runSessionControl('set-permissions', { id, permissions })} />}
+                  {view && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&
+                    <SessionGoalEditor key={'goal:' + id} goal={view.goal} native={!!view.goalEditSupported} zh={zh}
+                      busy={sessionControlBusy} disabled={disabled} failure={failure}
+                      apply={edit => runSessionControl('set-goal', { id, edit })}
+                      compose={text => setDraft([draft, text].filter(Boolean).join('\n\n'))} />}
                   {activeRuntime === 'dsh' && (
                     <button
                       type="button"
