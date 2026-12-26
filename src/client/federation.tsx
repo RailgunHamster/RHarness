@@ -5,23 +5,35 @@ import type {
   AuditState,
   CollaborationSpace,
   NativeCreation,
+  NativeGoalInfo,
   NativeIndex,
   NativeModel,
   NativeSession,
+  PermissionPreset,
   NativeView,
   RuntimeId,
   SpaceTrack,
 } from '../app/federation-types.ts'
+import type { CreationPermissions } from '../app/federation-permissions.ts'
+import { CodexApprovalControl, PermissionFields, permissionLabel, SessionPermissionControl } from './federation-permissions.tsx'
+import { GroupDialog, SessionTree, type GroupDraft } from './federation-groups.tsx'
 import { Button, Icon, Input, Modal, SegmentedControl, StateDot, Switch, Tag } from './controls.tsx'
 import { DirectoryInput } from './directory-picker.tsx'
 import { MarkdownText } from './markdown-view.tsx'
 import { readPersistedState, usePersistedState, useTextDraft, writePersistedState } from './panel-draft.ts'
+import {
+  AttachmentChips,
+  ResourcePickerModal,
+  RichGoalEditor,
+  uploadResourceFile,
+  type ResourceAttachment,
+} from './resource-picker.tsx'
 import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
 import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './standalone-api.ts'
 import styles from './federation.css?raw'
 
-type Models = { models: NativeModel[] }
+type Models = { models: NativeModel[]; permissionPresets?: PermissionPreset[] }
 type Pane = 'sessions' | 'chat' | 'audit'
 type Section = 'chats' | 'spaces' | 'agents'
 type Mode = 'steer' | 'queue'
@@ -66,7 +78,7 @@ const RUNTIME_CREATION_SPECS: Record<RuntimeId, {
   },
   antigravity: {
     protocol: 'Antigravity CLI (agy --input-format stream-json)',
-    zhSummary: '以草稿会话登记，首次发消息时按此处目录、模型与强度启动 agy CLI 并绑定 conversation_id。',
+    zhSummary: '新建时先持久化保存草稿（刷新或重启不丢），发送第一条消息后按此处目录、模型与强度启动 agy CLI 并正式落盘绑定 conversation_id。',
     enSummary: 'Registers a session draft; first message spawns agy CLI with these exact flags and binds its conversation_id.',
     zhDefaults: '未指定模型/强度时使用本机 agy CLI 默认设置；之后可在 agy agentview 查看。',
     enDefaults: 'Unspecified model/effort uses local agy CLI defaults; visible later in agy agentview.',
@@ -103,7 +115,7 @@ const ROLE_LABELS: Record<AgentRole, [string, string]> = {
   auditor: ['审计员', 'Auditor'],
   designer: ['设计师', 'Designer'],
   advisor: ['顾问', 'Advisor'],
-  coordinator: ['协调员', 'Coordinator'],
+  coordinator: ['总负责人', 'Project lead'],
   assistant: ['助理', 'Assistant'],
 }
 
@@ -112,14 +124,14 @@ const ROLE_DESCRIPTIONS: Record<AgentRole, [string, string]> = {
   auditor: ['独立核对验收标准与证据，给出通过、返工或请人拍板结论。', 'Independently verifies evidence and issues approve/rework/ask_user verdicts.'],
   designer: ['架构、交互与方案评审；验收标准变更时自动同步，也可一键邀审方案或由执行者通过 MCP 求助。', 'Architecture & UX reviewer; receives requirement syncs and on-demand design reviews.'],
   advisor: ['领域专家与第二意见（如 ChatGPT/Claude 会话）；返工受阻或有技术分歧时一键诊断参考。', 'Domain advisor for second opinions and diagnosing stuck rework loops.'],
-  coordinator: ['任务拆解与进度同步；验收标准变更时自动收到同步，可一键汇总多成员进展与下阶段分工。', 'Tracks progress across members; auto-synced on requirement updates.'],
+  coordinator: ['按需协调不同对话的架构、依赖与分工。', 'Coordinates architecture and dependencies on demand.'],
   assistant: ['记录、整理与文档归档；可一键将当前空间目标、动态与验收结论整理为纪要。', 'Summarizes space decisions, criteria, and outcomes into clean notes.'],
 }
 
 const ROLE_CONSULT_LABELS: Partial<Record<AgentRole, [string, string]>> = {
   designer: ['审方案', 'Review design'],
   advisor: ['请诊断', 'Consult'],
-  coordinator: ['汇总推进', 'Sync plan'],
+  coordinator: ['请统筹', 'Coordinate'],
   assistant: ['整理纪要', 'Summarize'],
 }
 
@@ -128,11 +140,21 @@ interface ReworkLimitsValue {
   unlimitedReworks: boolean
   maxDurationMinutes: number
   maxNoProgressRounds: number
+  checkpointEveryRounds: number
+  checkpointEveryMinutes: number
   stopCondition: string
 }
 
 function formatReworkLimits(
-  cfg: { maxReworks: number; unlimitedReworks?: boolean; maxDurationMinutes?: number; maxNoProgressRounds?: number; stopCondition?: string },
+  cfg: {
+    maxReworks: number
+    unlimitedReworks?: boolean
+    maxDurationMinutes?: number
+    maxNoProgressRounds?: number
+    checkpointEveryRounds?: number
+    checkpointEveryMinutes?: number
+    stopCondition?: string
+  },
   zh: boolean,
 ): string {
   const parts: string[] = [
@@ -145,6 +167,12 @@ function formatReworkLimits(
   }
   if (cfg.maxNoProgressRounds && cfg.maxNoProgressRounds > 0) {
     parts.push(zh ? `同错 ${cfg.maxNoProgressRounds} 轮熔断` : `Fuse after ${cfg.maxNoProgressRounds} repeats`)
+  }
+  if (cfg.checkpointEveryRounds && cfg.checkpointEveryRounds > 0) {
+    parts.push(zh ? `目标每 ${cfg.checkpointEveryRounds} 轮巡检` : `Patrol every ${cfg.checkpointEveryRounds}r`)
+  }
+  if (cfg.checkpointEveryMinutes && cfg.checkpointEveryMinutes > 0) {
+    parts.push(zh ? `每 ${cfg.checkpointEveryMinutes} 分钟巡检` : `Patrol every ${cfg.checkpointEveryMinutes}m`)
   }
   if (cfg.stopCondition?.trim()) {
     parts.push(zh ? '含自定义终止条件' : 'Custom stop rule')
@@ -258,6 +286,55 @@ function ReworkLimitsEditor({
           </div>
         </label>
       </div>
+      <div className="rf-limits-grid">
+        <label>
+          <span>{zh ? '目标每 N 轮巡检（仅运行中目标）' : 'Target patrol every N rounds'}</span>
+          <Input
+            type="number"
+            min={0}
+            max={100}
+            value={value.checkpointEveryRounds}
+            onChange={e => patch({ checkpointEveryRounds: Math.max(0, Math.min(100, Math.floor(Number(e.target.value) || 0))) })}
+          />
+          <div className="rf-preset-row">
+            {[0, 3, 5, 10].map(r => (
+              <button
+                key={r}
+                type="button"
+                className="rf-preset-btn"
+                data-active={value.checkpointEveryRounds === r}
+                onClick={() => patch({ checkpointEveryRounds: r })}
+              >
+                {r === 0 ? (zh ? '关闭' : 'Off') : (zh ? `${r}轮` : `${r}r`)}
+              </button>
+            ))}
+          </div>
+        </label>
+        <label>
+          <span>{zh ? '或每 M 分钟巡检（仅运行中目标）' : 'Or every M minutes (active target)'}</span>
+          <Input
+            type="number"
+            min={0}
+            max={240}
+            value={value.checkpointEveryMinutes}
+            onChange={e => patch({ checkpointEveryMinutes: Math.max(0, Math.min(240, Math.floor(Number(e.target.value) || 0))) })}
+          />
+          <div className="rf-preset-row">
+            {[0, 10, 15, 30].map(m => (
+              <button
+                key={m}
+                type="button"
+                className="rf-preset-btn"
+                data-active={value.checkpointEveryMinutes === m}
+                onClick={() => patch({ checkpointEveryMinutes: m })}
+              >
+                {m === 0 ? (zh ? '关闭' : 'Off') : (zh ? `${m}分` : `${m}m`)}
+              </button>
+            ))}
+          </div>
+        </label>
+      </div>
+      <small>{zh ? '仅当执行者 Harness 存在运行中的自主目标（如 DSH Goal）时自动巡检；单纯一次性任务仍等结束后正式验收。' : 'Only patrols active autonomous goals; plain single tasks wait for completion.'}</small>
       <label>
         <span>{zh ? '自定义终止 / 人工升级条件（可选）' : 'Custom stop / escalation rule (optional)'}</span>
         <input
@@ -397,6 +474,96 @@ function matchMentionQuery(text: string, caret: number): { start: number; end: n
   return { start: caret - token.length, end: caret, query: m[2] ?? '' }
 }
 
+const GOAL_PHASE_LABELS: Record<NativeGoalInfo['phase'], [string, string, 'info' | 'success' | 'warning' | 'neutral' | 'danger']> = {
+  active: ['进行中', 'Active', 'info'],
+  completed: ['已完成', 'Completed', 'success'],
+  paused: ['已暂停', 'Paused', 'warning'],
+  cancelled: ['已取消', 'Cancelled', 'neutral'],
+  failed: ['失败', 'Failed', 'danger'],
+}
+
+function NativeGoalBanner({
+  goal,
+  zh,
+  basePath,
+  canControl = false,
+  busy = false,
+  onGoalAction,
+}: {
+  goal: NativeGoalInfo
+  zh: boolean
+  basePath?: string
+  canControl?: boolean
+  busy?: boolean
+  onGoalAction?: (action: 'pause' | 'resume' | 'complete' | 'clear') => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const meta = GOAL_PHASE_LABELS[goal.phase] ?? GOAL_PHASE_LABELS.active
+  const roundLabel = goal.round
+    ? (goal.maxRounds ? (zh ? `第 ${goal.round} / ${goal.maxRounds} 轮` : `Round ${goal.round}/${goal.maxRounds}`) : (zh ? `第 ${goal.round} 轮` : `Round ${goal.round}`))
+    : ''
+  const doneSteps = goal.steps?.filter(s => s.status === 'done' || s.status === 'skipped').length ?? 0
+  const totalSteps = goal.steps?.length ?? 0
+  return (
+    <div className="rf-goal-banner" data-phase={goal.phase} role="region" aria-label={zh ? '原生任务目标' : 'Native task goal'}>
+      <div className="rf-goal-banner-bar">
+        <button type="button" className="rf-goal-banner-head" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+          <span className="rf-goal-banner-title">
+            <strong>🎯 {goal.source ? `${goal.source} ` : ''}{zh ? '任务目标' : 'Goal'}</strong>
+            <Tag tone={meta[2]}>{meta[zh ? 0 : 1]}</Tag>
+            {roundLabel && <span className="rf-badge">{roundLabel}</span>}
+            {totalSteps > 0 && <span className="rf-badge">{doneSteps}/{totalSteps}</span>}
+          </span>
+          <span className="rf-goal-banner-summary">{goal.objective}</span>
+          <span className="rf-goal-banner-toggle" aria-hidden="true">{expanded ? '▴' : '▾'}</span>
+        </button>
+        {canControl && onGoalAction && (goal.phase === 'active' || goal.phase === 'paused' || goal.phase === 'failed') && (
+          <div className="rf-goal-banner-actions">
+            {goal.phase === 'active' ? (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('pause')}>
+                {zh ? '⏸ 暂停目标' : '⏸ Pause goal'}
+              </Button>
+            ) : (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('resume')}>
+                {zh ? '▶ 恢复目标' : '▶ Resume goal'}
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+      {expanded && (
+        <div className="rf-goal-banner-body">
+          <div className="rf-goal-md">
+            <Markdown text={goal.objective} idPrefix="native-goal" basePath={basePath} />
+          </div>
+          {totalSteps > 0 && (
+            <ul className="rf-goal-steps">
+              {goal.steps!.map((st, idx) => (
+                <li key={idx} className="rf-goal-step" data-status={st.status}>
+                  <span>{st.status === 'done' ? '✓' : st.status === 'in_progress' ? '●' : st.status === 'failed' ? '✗' : st.status === 'skipped' ? '⊘' : '○'}</span>
+                  <span>{st.label}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {canControl && onGoalAction && (goal.phase === 'active' || goal.phase === 'paused' || goal.phase === 'failed') && (
+            <div className="rf-row">
+              <div className="rf-chips">
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => onGoalAction('complete')}>
+                  {zh ? '✓ 标记完成' : '✓ Mark complete'}
+                </Button>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => onGoalAction('clear')}>
+                  {zh ? '✕ 清除目标' : '✕ Clear goal'}
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ReferenceChips({
   refs,
   sessions,
@@ -446,6 +613,7 @@ function MentionPopover({
   setActiveIdx,
   onPick,
   onOpenPicker,
+  onOpenResourcePicker,
   lang,
   zh,
 }: {
@@ -458,6 +626,7 @@ function MentionPopover({
   setActiveIdx: (i: number) => void
   onPick: (session: NativeSession) => void
   onOpenPicker?: () => void
+  onOpenResourcePicker?: () => void
   lang: Lang
   zh: boolean
 }) {
@@ -514,12 +683,21 @@ function MentionPopover({
           )
         })}
       </div>
-      {onOpenPicker && (
+      {(onOpenPicker || onOpenResourcePicker) && (
         <div className="rf-mention-foot">
           <small>{zh ? `显示前 ${Math.min(30, sessions.length)} 条` : `Top ${Math.min(30, sessions.length)}`}</small>
-          <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenPicker}>
-            {zh ? '🔍 高级筛选与按时间选择…' : '🔍 Browse & filter all…'}
-          </button>
+          <div className="rf-actions">
+            {onOpenResourcePicker && (
+              <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenResourcePicker}>
+                {zh ? '🖼 文件 / 图片 / 视频…' : '🖼 Files / Media…'}
+              </button>
+            )}
+            {onOpenPicker && (
+              <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenPicker}>
+                {zh ? '🔍 筛选对话…' : '🔍 Browse chats…'}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -698,7 +876,9 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
         const data = await standaloneFetch<T>(api + path, 'GET', undefined, signal)
         if (controller.signal.aborted) return
         if ('running' in data) {
-          if (path !== `view?id=${encodeURIComponent(data.id)}`) throw new Error('Session ID mismatch')
+          const matchesId = path === `view?id=${encodeURIComponent(data.id)}`
+          const matchesAlias = Boolean(data.aliases?.some(a => path === `view?id=${encodeURIComponent(a)}`))
+          if (!matchesId && !matchesAlias) throw new Error('Session ID mismatch')
           if (data.running) delay = 850
         }
         consecutiveErrors = 0
@@ -756,7 +936,8 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
             if (evName === 'view') {
               try {
                 const data = JSON.parse(rawData) as T
-                if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}`) continue
+                if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}` &&
+                  !data.aliases?.some(a => path === `view?id=${encodeURIComponent(a)}`)) continue
                 consecutiveErrors = 0
                 setResult({ path, data, epoch: refresh })
               } catch {}
@@ -828,10 +1009,6 @@ function CreateSession({
     cwd?: string
     choice?: string
     effort?: string
-    approvalPolicy?: NonNullable<NativeCreation['approvalPolicy']> | ''
-    sandbox?: NonNullable<NativeCreation['sandbox']> | ''
-    permissionMode?: NonNullable<NativeCreation['permissionMode']> | ''
-    cursorMode?: NonNullable<NativeCreation['cursorMode']> | ''
     systemPrompt?: string
   }>('fed:create-session-draft') : undefined).current
   const devices = index?.devices?.filter(d => d.online) ?? []
@@ -844,17 +1021,15 @@ function CreateSession({
   const [title, setTitle] = useState(initialTitle ?? savedDraft?.title ?? '')
   const [cwd, setCwd] = useState(initialCwd ?? savedDraft?.cwd ?? '')
   const [choice, setChoice] = useState(savedDraft?.choice ?? ''), [effort, setEffort] = useState(savedDraft?.effort ?? '')
-  const [approvalPolicy, setApprovalPolicy] = useState<NonNullable<NativeCreation['approvalPolicy']> | ''>(savedDraft?.approvalPolicy ?? '')
-  const [sandbox, setSandbox] = useState<NonNullable<NativeCreation['sandbox']> | ''>(savedDraft?.sandbox ?? '')
-  const [permissionMode, setPermissionMode] = useState<NonNullable<NativeCreation['permissionMode']> | ''>(savedDraft?.permissionMode ?? '')
-  const [cursorMode, setCursorMode] = useState<NonNullable<NativeCreation['cursorMode']> | ''>(savedDraft?.cursorMode ?? '')
+  // Permission grants belong to one session, never to the next saved creation draft.
+  const [permissions, setPermissions] = useState<CreationPermissions>({})
   const [systemPrompt, setSystemPrompt] = useState(savedDraft?.systemPrompt ?? '')
   useEffect(() => {
     if (!standalone) return
     writePersistedState('fed:create-session-draft', {
-      deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt,
+      deviceId, runtime, title, cwd, choice, effort, systemPrompt,
     })
-  }, [standalone, deviceId, runtime, title, cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt])
+  }, [standalone, deviceId, runtime, title, cwd, choice, effort, systemPrompt])
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const selected = choice ? data?.models[Number(choice)] : undefined
   const defaults = zh ? '跟随默认设置' : 'Use runtime defaults'
@@ -874,16 +1049,13 @@ function CreateSession({
         effort: effort || undefined,
         ...(deviceId ? { deviceId } : {}),
         ...(runtime !== 'dsh' || index?.runtimes?.length ? { runtime } : {}),
-        ...(runtime === 'codex' && approvalPolicy ? { approvalPolicy } : {}),
-        ...(runtime === 'codex' && sandbox ? { sandbox } : {}),
-        ...(runtime === 'claude' && permissionMode ? { permissionMode } : {}),
-        ...(runtime === 'cursor' && cursorMode ? { cursorMode } : {}),
+        ...permissions,
         ...(runtime !== 'dsh' && systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
       }
       const { id } = await standaloneFetch<{ id: string }>(api + 'create', 'POST', payload, AbortSignal.timeout(30000))
       if (standalone) {
         writePersistedState('fed:create-session-draft', {
-          deviceId, runtime, title: '', cwd, choice, effort, approvalPolicy, sandbox, permissionMode, cursorMode, systemPrompt: '',
+          deviceId, runtime, title: '', cwd, choice, effort, systemPrompt: '',
         })
       }
       created(id, {
@@ -908,7 +1080,7 @@ function CreateSession({
             value: d.deviceId,
             label: `${d.deviceName}${d.local ? (zh ? '（本机）' : ' (Local)') : ''}`,
           }))}
-          onChange={v => { setDeviceId(v); setChoice(''); setEffort('') }}
+          onChange={v => { setDeviceId(v); setPermissions({}); setChoice(''); setEffort('') }}
         />
       </div>}
       {!!index?.runtimes?.length && <div className="rf-field"><span>{zh ? '智能体平台 (Harness)' : 'Runtime'}</span>
@@ -919,7 +1091,7 @@ function CreateSession({
             const st = index.runtimes?.find(r => r.runtime === rt && (!deviceId || r.deviceId === deviceId))
             return { value: rt, label: `${RUNTIME_LABELS[rt]}${st ? (st.available ? '' : (zh ? '（未连接）' : ' (offline)')) : ''}` }
           })}
-          onChange={v => { setRuntime(v as RuntimeId); setChoice(''); setEffort('') }}
+          onChange={v => { setRuntime(v as RuntimeId); setPermissions({}); setChoice(''); setEffort('') }}
         />
       </div>}
       <div className="rf-role-hint">
@@ -969,70 +1141,7 @@ function CreateSession({
           />
         </div>}
 
-        {runtime === 'codex' && (
-          <div className="rf-limits-grid">
-            <div className="rf-field"><span>{zh ? 'Codex 审批策略 (approvalPolicy)' : 'Codex approvalPolicy'}</span>
-              <SelectMenu
-                ariaLabel="codex-approval-policy"
-                value={approvalPolicy}
-                options={[
-                  { value: '', label: zh ? '沿用 ~/.codex/config.toml 默认' : 'Inherit ~/.codex/config.toml' },
-                  { value: 'on-request', label: 'on-request（按需确认）' },
-                  { value: 'on-failure', label: 'on-failure（失败时确认）' },
-                  { value: 'untrusted', label: 'untrusted（非信任命令确认）' },
-                  { value: 'never', label: 'never（全自动不询问）' },
-                ]}
-                onChange={v => setApprovalPolicy(v as typeof approvalPolicy)}
-              />
-            </div>
-            <div className="rf-field"><span>{zh ? 'Codex 沙箱权限 (sandbox)' : 'Codex sandbox'}</span>
-              <SelectMenu
-                ariaLabel="codex-sandbox"
-                value={sandbox}
-                options={[
-                  { value: '', label: zh ? '沿用 Codex 默认沙箱' : 'Inherit Codex default' },
-                  { value: 'read-only', label: 'read-only（只读）' },
-                  { value: 'workspace-write', label: 'workspace-write（工作区可写）' },
-                  { value: 'danger-full-access', label: 'danger-full-access（完全访问）' },
-                ]}
-                onChange={v => setSandbox(v as typeof sandbox)}
-              />
-            </div>
-          </div>
-        )}
-
-        {runtime === 'claude' && (
-          <div className="rf-field"><span>{zh ? 'Claude Code 权限模式 (--permission-mode)' : 'Claude permissionMode'}</span>
-            <SelectMenu
-              ariaLabel="claude-permission-mode"
-              value={permissionMode}
-              options={[
-                { value: '', label: zh ? '沿用本机 Claude Code 默认' : 'Inherit local default' },
-                { value: 'default', label: 'default（标准交互）' },
-                { value: 'acceptEdits', label: 'acceptEdits（自动允许文件编辑）' },
-                { value: 'plan', label: 'plan（只读规划模式）' },
-                { value: 'dontAsk', label: 'dontAsk（无询问自动拒绝未授权）' },
-                { value: 'bypassPermissions', label: 'bypassPermissions（跳过权限检查）' },
-              ]}
-              onChange={v => setPermissionMode(v as typeof permissionMode)}
-            />
-          </div>
-        )}
-
-        {runtime === 'cursor' && (
-          <div className="rf-field"><span>{zh ? 'Cursor 执行模式 (--mode)' : 'Cursor mode'}</span>
-            <SelectMenu
-              ariaLabel="cursor-mode"
-              value={cursorMode}
-              options={[
-                { value: '', label: zh ? 'agent（默认执行，--force --trust）' : 'agent (default)' },
-                { value: 'plan', label: 'plan（只读规划模式）' },
-                { value: 'ask', label: 'ask（只读问答模式）' },
-              ]}
-              onChange={v => setCursorMode(v as typeof cursorMode)}
-            />
-          </div>
-        )}
+        <PermissionFields runtime={runtime} zh={zh} presets={data?.permissionPresets} value={permissions} onChange={setPermissions} />
 
         {(runtime === 'codex' || runtime === 'claude' || runtime === 'antigravity' || runtime === 'cursor') && (
           <label>{zh ? '附加角色 / 系统指令（可选，直传底层 Harness）' : 'Additional role / system instructions (optional)'}
@@ -1059,17 +1168,9 @@ function CreateSession({
             <dd>{cwd.trim() || (zh ? '跟随该平台默认目录' : 'Runtime default')}</dd>
             <dt>{zh ? '模型 / 强度' : 'Model'}</dt>
             <dd>{selected ? `${selected.provider}/${selected.id}${effort ? ` · effort=${effort}` : ''}` : (zh ? '跟随该平台默认模型' : 'Runtime default')}</dd>
-            {runtime === 'codex' && <>
-              <dt>{zh ? '审批 / 沙箱' : 'Policy'}</dt>
-              <dd>{`approval=${approvalPolicy || 'config.toml 默认'} · sandbox=${sandbox || 'config.toml 默认'}`}</dd>
-            </>}
-            {runtime === 'claude' && <>
-              <dt>{zh ? '权限模式' : 'Permission'}</dt>
-              <dd>{permissionMode || 'CLI 默认'}</dd>
-            </>}
-            {runtime === 'cursor' && <>
-              <dt>{zh ? 'Cursor 模式' : 'Cursor mode'}</dt>
-              <dd>{cursorMode || 'agent (--force --trust)'}</dd>
+            {runtime !== 'chatgpt' && <>
+              <dt>{zh ? '会话权限' : 'Permissions'}</dt>
+              <dd>{permissionLabel(runtime, permissions, zh, data?.permissionPresets)}</dd>
             </>}
             {runtime !== 'dsh' && systemPrompt.trim() && <>
               <dt>{zh ? '附加指令' : 'Instructions'}</dt>
@@ -1148,11 +1249,13 @@ function TrackEditorModal({
     unlimitedReworks: Boolean(track?.rules.unlimitedReworks ?? space.rules.unlimitedReworks),
     maxDurationMinutes: track?.rules.maxDurationMinutes ?? space.rules.maxDurationMinutes ?? 0,
     maxNoProgressRounds: track?.rules.maxNoProgressRounds ?? space.rules.maxNoProgressRounds ?? 0,
+    checkpointEveryRounds: track?.rules.checkpointEveryRounds ?? space.rules.checkpointEveryRounds ?? 5,
+    checkpointEveryMinutes: track?.rules.checkpointEveryMinutes ?? space.rules.checkpointEveryMinutes ?? 0,
     stopCondition: track?.rules.stopCondition ?? space.rules.stopCondition ?? '',
   })
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
   const [creatingFor, setCreatingFor] = useState<{ kind: 'executor' | 'auditor'; index?: number } | null>(null)
-  const [injectProtocol, setInjectProtocol] = useState(savedTrack?.injectProtocol ?? (!track && Boolean(space.iterationConfig?.enabled)))
+  const [injectProtocol, setInjectProtocol] = useState(savedTrack?.injectProtocol ?? false)
   useEffect(() => {
     if (!draftKey) return
     writePersistedState(draftKey, { name, goal, cwd, executor, auditors, criteriaText, autoReview, limits, injectProtocol })
@@ -1162,10 +1265,36 @@ function TrackEditorModal({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
+  const findSessionByRef = (list: NativeSession[], ref: string) =>
+    list.find(s => s.id === ref || s.aliases?.includes(ref))
+  const isTruncatedPlaceholder = (n?: string) => !n || /^(?:DSH|CODEX|ANTIGRAVITY|CURSOR|CLAUDE|CHATGPT)\s*·\s*(?:session-|agy-)?$/i.test(n.trim())
   const allSessions = (() => {
     const map = new Map<string, NativeSession>()
     for (const s of [...createdLocally, ...index.sessions]) if (!map.has(s.id)) map.set(s.id, s)
-    return [...map.values()]
+    const list = [...map.values()]
+    if (track) {
+      const members = [
+        { sessionRef: track.executor.sessionRef, nativeSessionId: track.executor.nativeSessionId, runtime: track.executor.runtime, deviceId: track.executor.deviceId, deviceName: track.executor.deviceName, name: track.executor.name, model: track.executor.model },
+        ...track.auditors.map(a => ({ sessionRef: a.sessionRef, nativeSessionId: a.nativeSessionId, runtime: a.runtime, deviceId: a.deviceId, deviceName: a.deviceName, name: a.name, model: a.model })),
+      ]
+      for (const m of members) {
+        if (!findSessionByRef(list, m.sessionRef)) {
+          const synthetic: NativeSession = {
+            id: m.sessionRef,
+            nativeSessionId: m.nativeSessionId,
+            runtime: m.runtime,
+            deviceId: m.deviceId,
+            deviceName: m.deviceName,
+            title: m.name,
+            model: m.model,
+            running: false,
+          }
+          map.set(synthetic.id, synthetic)
+          list.push(synthetic)
+        }
+      }
+    }
+    return list
   })()
   const existingExecutors = new Set(index.bindings.map(b => b.executor))
   const execDeviceId = allSessions.find(s => s.id === executor)?.deviceId ?? index.localDeviceId
@@ -1222,18 +1351,34 @@ function TrackEditorModal({
     if (busy || !name.trim() || !executor) return
     setBusy(true); setError('')
     try {
+      const resolveRefPayload = (ref: string, fallbackName?: string) => {
+        const hit = findSessionByRef(allSessions, ref)
+        const canonicalId = hit?.id ?? ref
+        const title = hit?.title?.trim()
+        const resolvedName = title && !isTruncatedPlaceholder(title)
+          ? title
+          : (fallbackName && !isTruncatedPlaceholder(fallbackName) ? fallbackName : undefined)
+        return { sessionRef: canonicalId, ...(resolvedName ? { name: resolvedName } : {}) }
+      }
       const cleanAuditors = auditors
         .filter(a => a.sessionRef && a.sessionRef !== executor)
+        .map(a => {
+          const prevAud = track?.auditors.find(x => x.sessionRef === a.sessionRef)
+          const base = resolveRefPayload(a.sessionRef, prevAud?.name)
+          return { ...base, ...(a.focus.trim() ? { focus: a.focus.trim() } : {}) }
+        })
         .filter((a, i, arr) => arr.findIndex(x => x.sessionRef === a.sessionRef) === i)
-        .map(a => ({ sessionRef: a.sessionRef, ...(a.focus.trim() ? { focus: a.focus.trim() } : {}) }))
       const rules = {
         autoReview,
         maxReworks: limits.maxReworks,
         unlimitedReworks: limits.unlimitedReworks,
         maxDurationMinutes: limits.maxDurationMinutes,
         maxNoProgressRounds: limits.maxNoProgressRounds,
+        checkpointEveryRounds: limits.checkpointEveryRounds,
+        checkpointEveryMinutes: limits.checkpointEveryMinutes,
         stopCondition: limits.stopCondition.trim(),
       }
+      const execPayload = resolveRefPayload(executor, track?.executor.sessionRef === executor ? track.executor.name : undefined)
       const ok = await post('space-action', track ? {
         spaceId: space.id,
         action: 'update_track',
@@ -1242,7 +1387,7 @@ function TrackEditorModal({
         name: name.trim(),
         goal: goal.trim() || space.goal,
         cwd: cwd.trim(),
-        executor: { sessionRef: executor },
+        executor: execPayload,
         auditors: cleanAuditors,
         rules,
       } : {
@@ -1252,7 +1397,7 @@ function TrackEditorModal({
         name: name.trim(),
         ...(goal.trim() ? { goal: goal.trim() } : {}),
         ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        executor: { sessionRef: executor },
+        executor: execPayload,
         auditors: cleanAuditors,
         criteria: criteriaText.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
         rules,
@@ -1271,7 +1416,22 @@ function TrackEditorModal({
       closeLabel={zh ? '关闭' : 'Close'} onClose={() => { if (!busy) close() }} className="rf-dialog">
       <form className="rf-form" onSubmit={e => { e.preventDefault(); void submit() }}>
         <label>{zh ? '任务线名称' : 'Track name'}<Input required placeholder={zh ? '例如：ECS 核心 / 渲染管线 / 编辑器 UI' : 'e.g. ECS Core'} value={name} onChange={e => setName(e.target.value)} /></label>
-        <label>{zh ? '子目标（可选，留空继承空间总目标）' : 'Sub-goal (optional)'}<textarea rows={2} placeholder={space.goal} value={goal} onChange={e => setGoal(e.target.value)} /></label>
+        <div className="rf-field">
+          <span>{zh ? '子目标（可选，支持引用对话、图片、视频与文件，留空继承空间总目标）' : 'Sub-goal (optional, rich Markdown)'}</span>
+          <RichGoalEditor
+            ariaLabel={zh ? '子目标' : 'Sub-goal'}
+            value={goal}
+            onChange={setGoal}
+            rows={3}
+            placeholder={space.goal}
+            zh={zh}
+            lang={zh ? 'zh' : 'en'}
+            sessions={allSessions}
+            devices={index.devices}
+            defaultDeviceId={worktreeDeviceId || execDeviceId}
+            defaultCwd={cwd || space.cwd}
+          />
+        </div>
         {isBootstrap ? (
           <div className="rf-bootstrap-guard">
             <div className="rf-row" style={{ flexWrap: 'wrap' }}>
@@ -1435,7 +1595,7 @@ function TrackEditorModal({
           <textarea rows={2} placeholder={zh ? '例如：单测全绿\n无新增编译警告' : 'All unit tests pass'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
         </label>}
         {!track && <div className="rf-row">
-          <strong>{zh ? '加入后自动向成员发送角色协议卡' : 'Auto-inject role protocol card'}</strong>
+          <strong>{zh ? '加入后发送待命协议卡（仅告知角色与红线，待命不自动开工）' : 'Send stand-by protocol card (no auto-start)'}</strong>
           <Switch label="inject-protocol" checked={injectProtocol} onChange={setInjectProtocol} />
         </div>}
         <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Auto review & rework'}</strong><Switch label="track-auto" checked={autoReview} onChange={setAutoReview} /></div>
@@ -1495,7 +1655,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   const [goal, setGoal] = useState(savedSpace?.goal ?? '')
   const [cwd, setCwd] = useState(savedSpace?.cwd ?? '')
   const [tracks, setTracks] = useState<TrackDraft[]>(savedSpace?.tracks ?? [])
-  const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>(savedSpace?.extras ?? [])
+  const [extras, setExtras] = useState<Array<{ sessionRef: string; role: AgentRole }>>(savedSpace?.extras?.filter(p => p.role === 'coordinator').slice(0, 1) ?? [])
   const [createdLocally, setCreatedLocally] = useState<NativeSession[]>([])
   const [creatingFor, setCreatingFor] = useState<
     | { kind: 'track-exec'; trackIdx: number }
@@ -1513,6 +1673,8 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
     unlimitedReworks: false,
     maxDurationMinutes: 0,
     maxNoProgressRounds: 0,
+    checkpointEveryRounds: 5,
+    checkpointEveryMinutes: 0,
     stopCondition: '',
   })
   useEffect(() => {
@@ -1561,7 +1723,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
   }
 
   async function submit() {
-    if (busy || !name.trim() || !goal.trim()) return
+    if (busy || !name.trim()) return
     setBusy(true); setError('')
     try {
       const validTracks = tracks
@@ -1592,8 +1754,10 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           ...(limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
           ...(limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
           ...(limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
+          ...(limits.checkpointEveryRounds > 0 ? { checkpointEveryRounds: limits.checkpointEveryRounds } : {}),
+          ...(limits.checkpointEveryMinutes > 0 ? { checkpointEveryMinutes: limits.checkpointEveryMinutes } : {}),
           ...(limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
-          syncRequirements: true,
+          syncRequirements: false,
           askOnConflict: true,
         },
         ...(bootstrapEnabled ? {
@@ -1642,7 +1806,22 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           </Button>
         </div>
         <label>{zh ? '空间名称（项目或自定义分组）' : 'Space name (project / group)'}<Input required placeholder={zh ? '例如：rhengine / 渲染管线重构' : 'Example: rhengine'} value={name} onChange={e => setName(e.target.value)} /></label>
-        <label>{zh ? '空间总目标' : 'Overall goal'}<textarea required rows={2} placeholder={zh ? '描述该项目或专题的整体目标，下属任务线自动继承' : 'Describe the shared project goal'} value={goal} onChange={e => setGoal(e.target.value)} /></label>
+        <div className="rf-field">
+          <span>{zh ? '空间总目标（支持引用对话、图片、视频与文件）' : 'Overall goal (rich Markdown)'}</span>
+          <RichGoalEditor
+            ariaLabel={zh ? '空间总目标' : 'Overall goal'}
+            value={goal}
+            onChange={setGoal}
+            rows={3}
+            placeholder={zh ? '描述该项目或专题的整体目标，下属任务线自动继承' : 'Describe the shared project goal'}
+            zh={zh}
+            lang={zh ? 'zh' : 'en'}
+            sessions={allSessions}
+            devices={index.devices}
+            defaultDeviceId={execDeviceId}
+            defaultCwd={cwd}
+          />
+        </div>
         <label>{zh ? '默认工作目录（可选）' : 'Default working directory (optional)'}
           <DirectoryInput value={cwd} onChange={setCwd} placeholder="D:\git\..." zh={zh} deviceId={execDeviceId} devices={index.devices} />
         </label>
@@ -1723,19 +1902,14 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
 
         {extras.map((item, idx) => <div key={idx} className="rf-form" style={{ gap: 4 }}>
           <div className="rf-row">
-            <SelectMenu
-              ariaLabel={zh ? '空间公共角色' : 'Shared role'}
-              value={item.role}
-              options={(['designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => ({ value: r, label: ROLE_LABELS[r][zh ? 0 : 1] }))}
-              onChange={v => setExtras(list => list.map((x, i) => i === idx ? { ...x, role: v as AgentRole } : x))}
-            />
+            <span>{zh ? '总负责人' : 'Project lead'}</span>
             <SessionPickerField
               ariaLabel={`new-space-role-${idx}`}
               sessions={allSessions}
               devices={index.devices}
               value={item.sessionRef}
               onChange={next => setExtras(list => list.map((x, i) => i === idx ? { ...x, sessionRef: next } : x))}
-              placeholder={zh ? '选择空间公共角色会话' : 'Select shared role session'}
+              placeholder={zh ? '选择总负责人对话' : 'Choose project lead'}
               modalTitle={zh ? `选择 ${ROLE_LABELS[item.role][0]} 会话` : `Choose ${ROLE_LABELS[item.role][1]} session`}
               allowEmpty
               zh={zh}
@@ -1749,16 +1923,16 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           </div>
           <small>{ROLE_DESCRIPTIONS[item.role][zh ? 0 : 1]}</small>
         </div>)}
-        <Button type="button" size="sm" variant="outline" onClick={() => setExtras(list => [...list, { sessionRef: '', role: 'designer' }])}>
-          {zh ? '＋ 添加空间公共角色（跨任务线设计师 / 协调员 / 顾问 / 助理）' : '+ Add shared space role'}
-        </Button>
+        {!extras.length && <Button type="button" size="sm" variant="outline" onClick={() => setExtras([{ sessionRef: '', role: 'coordinator' }])}>
+          {zh ? '＋ 添加总负责人（可选）' : '+ Add project lead (optional)'}
+        </Button>}
         <label>{zh ? '空间全局约束 / 共享验收标准（每行一条，所有任务线自动继承）' : 'Global space criteria (inherited by all tracks)'}
           <textarea rows={2} placeholder={zh ? '核对测试全部通过\n不破坏既有公开 ABI / 存档格式' : 'All tests pass\nPreserve existing APIs'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
         </label>
         <div className="rf-row"><strong>{zh ? '默认自动审计与返工控制' : 'Default auto review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
         {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
         {error && <p role="alert">{error}</p>}
-        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !goal.trim()}>
+        <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
           {busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '创建协作空间' : 'Create space')}
         </Button>
       </form>
@@ -1792,7 +1966,7 @@ function nativeSessionIdOf(s: { id: string; nativeSessionId?: string }): string 
 }
 
 function sessionCtxAttrs(
-  s: { id: string; title?: string; nativeSessionId?: string; runtime?: RuntimeId; url?: string; cwd?: string },
+  s: { id: string; title?: string; nativeSessionId?: string; runtime?: RuntimeId; url?: string; cwd?: string; empty?: boolean },
   fallbackUrl?: string,
 ) {
   const nativeId = nativeSessionIdOf(s)
@@ -1805,6 +1979,7 @@ function sessionCtxAttrs(
     ...(s.title ? { 'data-ctx-session-title': s.title } : {}),
     'data-ctx-native-id': nativeId,
     'data-ctx-runtime': RUNTIME_LABELS[rt],
+    ...(s.empty === true ? { 'data-ctx-empty': 'true' } : s.empty === false ? { 'data-ctx-empty': 'false' } : {}),
     ...(deepLink ? { 'data-ctx-deep-link': deepLink } : {}),
     ...(rharnessLink ? { 'data-ctx-rharness-link': rharnessLink } : {}),
     ...(s.cwd ? { 'data-ctx-cwd': s.cwd } : {}),
@@ -2155,7 +2330,11 @@ function History({
       <div className="rf-history-inner" ref={inner}>
         {view.hasMore && <p>{zh ? '仅显示近期消息，完整历史请在官方客户端查看。' : 'Recent messages only. Open the native client for full history.'}</p>}
         {!view.messages.length && !view.running && !view.live && <div className="rf-empty"><Icon name="message" size={24} />
-          {zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.'}</div>}
+          {(view.runtime === 'antigravity' || view.runtime === 'claude' || view.runtime === 'cursor')
+            ? (zh
+                ? `草稿已持久化保存 · 发送第一条消息后将由 ${runtimeLabel} 正式创建原生会话`
+                : `Draft saved · Send the first message to create the native ${runtimeLabel} session`)
+            : (zh ? '发送第一条消息，开始会话。' : 'Send a message to start this session.')}</div>}
         {view.messages.map(m => {
           const isHit = trimmedSearch ? matchedSeqs.includes(m.seq) : false
           const matchState = m.seq === activeMatchSeq ? 'active' : isHit ? 'hit' : undefined
@@ -2196,10 +2375,14 @@ function Decision({ binding, includeAuditor = false, zh, disabled, post }: {
   </div>
 }
 
-function findLinkedSpace(index: NativeIndex, sessionId: string): CollaborationSpace | undefined {
+function matchesSession(s: NativeSession, ref: string) {
+  return s.id === ref || !!s.aliases?.includes(ref)
+}
+
+function findLinkedSpace(index: NativeIndex, refs: Set<string>): CollaborationSpace | undefined {
   return index.spaces?.find(s =>
-    s.participants.some(p => p.sessionRef === sessionId) ||
-    (s.tracks ?? []).some(t => t.executor.sessionRef === sessionId || t.auditors.some(a => a.sessionRef === sessionId)),
+    s.participants.some(p => refs.has(p.sessionRef)) ||
+    (s.tracks ?? []).some(t => refs.has(t.executor.sessionRef) || t.auditors.some(a => refs.has(a.sessionRef))),
   )
 }
 
@@ -2226,6 +2409,8 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     unlimitedReworks: false,
     maxDurationMinutes: 0,
     maxNoProgressRounds: 0,
+    checkpointEveryRounds: 5,
+    checkpointEveryMinutes: 0,
     stopCondition: '',
   })
   const [confirmAuditor, setConfirmAuditor] = useState<string | null>(null)
@@ -2236,10 +2421,12 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     writePersistedState(auditDraftKey, { auditor, prompt, focus, auto, limits })
   }, [auditDraftKey, editing, auditor, prompt, focus, auto, limits])
 
-  const execBindings = index.bindings.filter(b => b.executor === id)
-  const auditBindings = index.bindings.filter(b => b.auditor === id)
-  const linkedSpace = findLinkedSpace(index, id)
-  const currentSession = index.sessions.find(s => s.id === id)
+  const currentSession = index.sessions.find(s => matchesSession(s, id))
+  const refs = new Set([id, currentSession?.id ?? id, ...(currentSession?.aliases ?? [])])
+  const execBindings = index.bindings.filter(b => refs.has(b.executor))
+  const auditBindings = index.bindings.filter(b => refs.has(b.auditor))
+  const executorRef = execBindings[0]?.executor ?? id
+  const linkedSpace = findLinkedSpace(index, refs)
   const editingBinding = editing ? execBindings.find(b => b.auditor === editing) : undefined
 
   const showForm = (!execBindings.length && !auditBindings.length) || Boolean(editingBinding) || addingExtra
@@ -2252,14 +2439,15 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
       for (const s of [...createdAuditors, ...index.sessions]) if (!m.has(s.id)) m.set(s.id, s)
       return [...m.values()]
     })()
-    const options = mergedSessions.filter(s => s.id !== id && !existingExecutors.has(s.id) && !alreadyBoundAuditors.has(s.id))
+    const options = mergedSessions.filter(s => ![s.id, ...(s.aliases ?? [])].some(ref =>
+      refs.has(ref) || existingExecutors.has(ref) || alreadyBoundAuditors.has(ref)))
     const target = editingBinding?.auditor ?? options.find(s => s.id === auditor)?.id
     const autoLabel = zh ? '自动审计与返工' : 'Automatic review & rework'
     return <>
       <form className="rf-form" onSubmit={async e => {
         e.preventDefault()
         const payload: AuditConfig = {
-          executor: id,
+          executor: editingBinding?.executor ?? executorRef,
           auditor: target!,
           prompt: prompt.trim(),
           ...(focus.trim() ? { focus: focus.trim() } : {}),
@@ -2268,6 +2456,8 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           ...(auto && limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
           ...(auto && limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
           ...(auto && limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
+          ...(auto && limits.checkpointEveryRounds > 0 ? { checkpointEveryRounds: limits.checkpointEveryRounds } : {}),
+          ...(auto && limits.checkpointEveryMinutes > 0 ? { checkpointEveryMinutes: limits.checkpointEveryMinutes } : {}),
           ...(auto && limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
         }
         if (target && !disabled && await post('bind', payload)) {
@@ -2365,7 +2555,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
       </div>}
       {auditBindings.length > 1 && <small>{zh ? `当前作为共享审计员，共负责 ${auditBindings.length} 位执行者` : `Auditing ${auditBindings.length} executors`}</small>}
       {auditBindings.map(b => {
-        const peer = index.sessions.find(s => s.id === b.executor)
+        const peer = index.sessions.find(s => matchesSession(s, b.executor))
         const status = phases[b.phase]
         const multiForExec = index.bindings.filter(x => x.executor === b.executor).length > 1
         return <div key={`${b.executor}:${b.auditor}`} className={auditBindings.length > 1 ? 'rf-audit-card' : 'rf-form'}>
@@ -2398,15 +2588,15 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     </div>}
     {isMulti && <div className="rf-row">
       <small>{zh ? `1 对 ${execBindings.length} 独立审计` : `1:${execBindings.length} review`}</small>
-      <Button size="sm" variant="primary" disabled={disabled || !idle} onClick={() => void post('action', { executor: id, action: 'submit' })}>
+      <Button size="sm" variant="primary" disabled={disabled || !idle} onClick={() => void post('action', { executor: executorRef, action: 'submit' })}>
         {zh ? '全部提交验收' : 'Submit all'}
       </Button>
     </div>}
     {execBindings.map(b => {
-      const peer = index.sessions.find(s => s.id === b.auditor)
+      const peer = index.sessions.find(s => matchesSession(s, b.auditor))
       const status = phases[b.phase]
-      const act = (action: 'submit' | 'pause' | 'resume' | 'unbind') =>
-        post('action', { executor: b.executor, ...(isMulti ? { auditor: b.auditor } : {}), action })
+      const act = (action: 'submit' | 'pause' | 'resume' | 'unbind', allowRunning?: boolean) =>
+        post('action', { executor: b.executor, ...(isMulti ? { auditor: b.auditor } : {}), action, ...(allowRunning ? { allowRunning: true } : {}) })
       return <div key={`${b.executor}:${b.auditor}`} className={isMulti ? 'rf-audit-card' : 'rf-form'}>
         <div className="rf-row">
           <Tag tone={status[2]}>{status[zh ? 0 : 1]}</Tag>
@@ -2421,10 +2611,16 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
         {b.phase === 'asked' && b.question && <Decision key={`${b.auditor}:${b.round}:${b.question}`} binding={b} includeAuditor={isMulti} zh={zh} disabled={disabled} post={post} />}
         <p>{b.auto ? (zh ? `自动审计 · ${formatReworkLimits(b, zh)}` : `Automatic review · ${formatReworkLimits(b, zh)}`)
           : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
-        {b.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发审计。' : 'Only a final [RH:DELIVER] line triggers review.'}</p>}
+        {b.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发自动审计；运行中也可点「阶段抽检」即时介入。' : 'Final [RH:DELIVER] triggers auto review; click Checkpoint Review while running.'}</p>}
         {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
-        <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(b.phase)} onClick={() => void act('submit')}>
-          {zh ? '提交验收' : 'Submit for review'}</Button>
+        <div className="rf-chips">
+          <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(b.phase)} onClick={() => void act('submit')}>
+            {zh ? '提交验收' : 'Submit for review'}</Button>
+          {!idle && !['paused', 'reviewing', 'asked'].includes(b.phase) && (
+            <Button variant="outline" disabled={disabled} title={zh ? '执行者运行中：抓取最新阶段汇报交由审计员抽检，发现问题立即 Steer 引导' : 'Checkpoint review while running'} onClick={() => void act('submit', true)}>
+              {zh ? '🔍 阶段抽检' : '🔍 Checkpoint'}</Button>
+          )}
+        </div>
         <div className="rf-audit-subactions">
           <Button variant="ghost" size="sm" disabled={disabled} icon={<Icon name="settings" />} onClick={() => {
             setPrompt(b.prompt)
@@ -2435,12 +2631,14 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
               unlimitedReworks: Boolean(b.unlimitedReworks),
               maxDurationMinutes: b.maxDurationMinutes ?? 0,
               maxNoProgressRounds: b.maxNoProgressRounds ?? 0,
+              checkpointEveryRounds: b.checkpointEveryRounds ?? 0,
+              checkpointEveryMinutes: b.checkpointEveryMinutes ?? 0,
               stopCondition: b.stopCondition ?? '',
             })
             setEditing(b.auditor)
           }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
           <Button variant="ghost" size="sm" disabled={disabled} icon={<Icon name={b.phase === 'paused' ? 'play' : 'pause'} />} onClick={() => void act(b.phase === 'paused' ? 'resume' : 'pause')}>
-            {b.phase === 'paused' ? (zh ? '恢复' : 'Resume') : (zh ? '暂停' : 'Pause')}</Button>
+            {b.phase === 'paused' ? (zh ? '恢复审计' : 'Resume review') : (zh ? '暂停审计' : 'Pause review')}</Button>
           <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b.auditor)}>{zh ? '解除绑定' : 'Unbind'}</Button>
         </div>
         <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
@@ -2460,7 +2658,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
         <Button variant="primary" disabled={disabled} onClick={() => {
           const targetAud = confirmAuditor
           setConfirmAuditor(null)
-          if (targetAud) void post('action', { executor: id, ...(isMulti ? { auditor: targetAud } : {}), action: 'unbind' })
+          if (targetAud) void post('action', { executor: execBindings.find(b => b.auditor === targetAud)?.executor ?? executorRef, ...(isMulti ? { auditor: targetAud } : {}), action: 'unbind' })
         }}>{zh ? '确认解除' : 'Confirm unbind'}</Button></>} />
   </div>
 }
@@ -2648,7 +2846,10 @@ function MergePublishModal({
   )
 }
 
-function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, sessionsOpen, setSessionsOpen, openChat, openAgents, reload, post }: {
+function SpacesWorkspace({ index, lang, sidebar, group, newMember, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, sessionsOpen, setSessionsOpen, openChat, openAgents, reload, post }: {
+  sidebar: (onChoose: () => void) => React.ReactNode
+  group: (draft: GroupDraft) => void
+  newMember: (id: string) => void
   index: NativeIndex
   lang: Lang
   activeSpaceId: string
@@ -2667,19 +2868,18 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   const space = spaces.find(s => s.id === activeSpaceId) ?? spaces[0]
   const spaceKey = space?.id ?? '__none__'
   const [spacePane, setSpacePane] = useState<Pane>(space ? 'chat' : 'sessions')
-  const [creating, setCreating] = useState(false)
-  const [creatingMember, setCreatingMember] = useState(false)
   const [addingTrack, setAddingTrack] = useState(false)
   const [editingTrack, setEditingTrack] = useState<SpaceTrack | null>(null)
   const [mergingTrack, setMergingTrack] = useState<SpaceTrack | null>(null)
   const [relayText, setRelayText] = useTextDraft(`fed:space-relay:${spaceKey}`)
   const [relayRefs, setRelayRefs] = usePersistedState<string[]>(`fed:space-refs:${spaceKey}`, [])
+  const [relayAttachments, setRelayAttachments] = usePersistedState<ResourceAttachment[]>(`fed:space-attachments-v1:${spaceKey}`, [])
+  const [spaceResPickerOpen, setSpaceResPickerOpen] = useState(false)
+  const [spaceUploading, setSpaceUploading] = useState(false)
   const [newCriterion, setNewCriterion] = useTextDraft(`fed:space-criterion:${spaceKey}`)
   const [trackCriteriaInputs, setTrackCriteriaInputs] = usePersistedState<Record<string, string>>(`fed:space-track-crit:${spaceKey}`, {})
   const [trackAnswers, setTrackAnswers] = usePersistedState<Record<string, string>>(`fed:space-track-ans:${spaceKey}`, {})
   const [answerText, setAnswerText] = useTextDraft(`fed:space-ans:${spaceKey}`)
-  const [addRef, setAddRef] = usePersistedState<string>(`fed:space-add-ref:${spaceKey}`, '')
-  const [addRole, setAddRole] = usePersistedState<AgentRole>(`fed:space-add-role:${spaceKey}`, 'designer')
   const [busy, setBusy] = useState(false)
   const [runningQa, setRunningQa] = useState(false)
   const [qaNotice, setQaNotice] = useState('')
@@ -2702,6 +2902,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     unlimitedReworks: false,
     maxDurationMinutes: 0,
     maxNoProgressRounds: 0,
+    checkpointEveryRounds: 5,
+    checkpointEveryMinutes: 0,
     stopCondition: '',
   })
 
@@ -2709,6 +2911,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     setEditingRules(false)
     setEditingBootstrap(false)
     setQaNotice('')
+    setSpacePane(space ? 'chat' : 'sessions')
   }, [space?.id])
 
   const spaceMention = useMentionComposer({
@@ -2762,6 +2965,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
       unlimitedReworks: Boolean(space.rules.unlimitedReworks),
       maxDurationMinutes: space.rules.maxDurationMinutes ?? 0,
       maxNoProgressRounds: space.rules.maxNoProgressRounds ?? 0,
+      checkpointEveryRounds: space.rules.checkpointEveryRounds ?? 0,
+      checkpointEveryMinutes: space.rules.checkpointEveryMinutes ?? 0,
       stopCondition: space.rules.stopCondition ?? '',
     })
     setEditingRules(true)
@@ -2778,14 +2983,17 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
   const tracks = space?.tracks ?? []
   const sharedRoles = (space?.participants ?? []).filter(p => p.role !== 'executor' && p.role !== 'auditor')
+  const simple = !!space && !space.iterationConfig?.enabled && !space.participants.length && tracks.every(t => t.native)
+  const lead = tracks.find(t => t.executor.sessionRef === space?.leadRef)?.executor ?? sharedRoles.find(p => p.role === 'coordinator')
   const uniqueMemberRefs = new Set<string>()
   for (const p of space?.participants ?? []) uniqueMemberRefs.add(p.sessionRef)
   for (const t of tracks) {
     uniqueMemberRefs.add(t.executor.sessionRef)
     for (const a of t.auditors) uniqueMemberRefs.add(a.sessionRef)
   }
-  const hasExecutors = tracks.length > 0 || (space?.participants ?? []).some(p => p.role === 'executor')
-  const defaultRelayTarget =
+  const executorCount = tracks.filter(t => t.executor.sessionRef !== space?.leadRef).length
+  const hasExecutors = executorCount > 0 || (space?.participants ?? []).some(p => p.role === 'executor')
+  const defaultRelayTarget = simple && tracks.length !== 1 ? '' :
     tracks.length === 1
       ? tracks[0]!.executor.sessionRef
       : tracks.length > 1 || hasExecutors
@@ -2795,29 +3003,41 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           : 'all'
   const [relayTarget, setRelayTarget] = usePersistedState<string>(`fed:space-target-v2:${spaceKey}`, defaultRelayTarget)
   const [spaceRefPickerOpen, setSpaceRefPickerOpen] = useState(false)
+  const resolveLiveSession = (ref: string) =>
+    index.sessions.find(s => s.id === ref || s.aliases?.includes(ref))
+  const liveMemberName = (ref: string, fallbackName: string) => {
+    const live = resolveLiveSession(ref)
+    const liveTitle = live?.title?.trim()
+    const isPlaceholder = /^(?:DSH|CODEX|ANTIGRAVITY|CURSOR|CLAUDE|CHATGPT)\s*·\s*(?:session-|agy-)?$/i.test(fallbackName.trim())
+    if (liveTitle && (isPlaceholder || !fallbackName.trim())) return liveTitle
+    return fallbackName || liveTitle || ref
+  }
   const relayTargetOptions: SelectMenuOption[] = space ? [
-    ...(tracks.length > 1 || (hasExecutors && tracks.length === 0) ? [{
+    ...(simple ? [{ value: '', label: zh ? '选择接收对话' : 'Choose recipient' }] : []),
+    ...((simple ? executorCount > 1 : tracks.length > 1 || (hasExecutors && tracks.length === 0)) ? [{
       value: 'executor',
       label: zh ? '@仅全部执行者（不含审计员）' : '@Executors only (no auditors)',
     }] : []),
     ...tracks.map(t => ({
       value: t.executor.sessionRef,
-      label: `@${t.name} · ${zh ? '执行' : 'Exec'} ${t.executor.name}`,
+      label: t.native ? `@${t.name}${space.leadRef === t.executor.sessionRef ? (zh ? ' · 总负责人' : ' · Lead') : ''}` :
+        `@${t.name} · ${zh ? '执行' : 'Exec'} ${liveMemberName(t.executor.sessionRef, t.executor.name)}`,
     })),
     ...sharedRoles.map(p => ({
       value: p.sessionRef,
-      label: `@${ROLE_LABELS[p.role][zh ? 0 : 1]} · ${p.name}`,
+      label: `@${ROLE_LABELS[p.role][zh ? 0 : 1]} · ${liveMemberName(p.sessionRef, p.name)}`,
     })),
     ...tracks.flatMap(t =>
-      t.auditors.map(a => ({ value: a.sessionRef, label: `@${t.name} · ${zh ? '审计' : 'Audit'} ${a.name}` })),
+      t.auditors.map(a => ({ value: a.sessionRef, label: `@${t.name} · ${zh ? '审计' : 'Audit'} ${liveMemberName(a.sessionRef, a.name)}` })),
     ),
-    ...(tracks.length === 1 ? [{
+    ...(!simple && tracks.length === 1 ? [{
       value: 'executor',
       label: zh ? '@仅全部执行者（不含审计员）' : '@Executors only (no auditors)',
     }] : []),
-    ...tracks.map(t => ({
+    ...tracks.filter(t => !t.native || t.auditors.length).map(t => ({
       value: `track:${t.id}`,
-      label: zh ? `@任务线：${t.name}（执行+审计）` : `@Track: ${t.name}`,
+      label: t.native ? (zh ? `@${t.name}（含审计员）` : `@${t.name} with auditors`) :
+        (zh ? `@任务线：${t.name}（执行+审计）` : `@Track: ${t.name}`),
     })),
     {
       value: 'all',
@@ -2844,53 +3064,14 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
   })()
 
   return <div className="rf-grid" data-pane={spacePane} data-sessions-open={sessionsOpen ? 'true' : 'false'} data-audit-open={sidebarOpen ? 'true' : 'false'}>
-    <aside className="rf-sessions">
-      <header className="rf-row">
-        <h2>{zh ? '协作空间' : 'Spaces'}</h2>
-        <Button size="sm" icon={<Icon name="refresh" />} onClick={reload}>{zh ? '刷新' : 'Refresh'}</Button>
-      </header>
-      <Button variant="primary" icon={<Icon name="plus" />} onClick={() => setCreating(true)}>{zh ? '新建协作空间' : 'New space'}</Button>
-      <div className="rf-list">
-        {!spaces.length && <p>{zh ? '还没有协作空间。按项目或专题创建空间，在内部编排 N 个 1 对 1 或 M 个 1 对 N 并行任务线。' : 'No spaces yet. Create a project-level space with parallel task tracks.'}</p>}
-        {spaces.map(s => {
-          const ph = phases[s.phase]
-          const trCount = s.tracks?.length ?? 0
-          const trApproved = (s.tracks ?? []).filter(t => t.phase === 'approved').length
-          const trAsked = (s.tracks ?? []).filter(t => t.phase === 'asked').length
-          const summary = trCount
-            ? [
-                `${trCount} ${zh ? '条任务线' : 'tracks'}`,
-                trAsked ? `${trAsked} ${zh ? '待拍板' : 'need decision'}` : `${trApproved}/${trCount} ${zh ? '通过' : 'done'}`,
-              ].join(' · ')
-            : `${ph[zh ? 0 : 1]} · ${s.participants.length} ${zh ? '位成员' : 'members'}`
-          return <button type="button" key={s.id} aria-current={s.id === space?.id} className="rf-session" data-ctx-space-id={s.id} onClick={() => { setActiveSpaceId(s.id); setSpacePane('chat') }}>
-            <StateDot state={s.phase === 'reviewing' || s.phase === 'reworking' ? 'ongoing' : s.phase === 'approved' ? 'done' : s.phase === 'error' ? 'error' : 'idle'} />
-            <div className="rf-session-title">
-              <span>{s.name}</span>
-              {s.iterationConfig?.enabled && (
-                <span
-                  className="rf-badge"
-                  data-bootstrap="true"
-                  title={zh
-                    ? `自举迭代已开启 · 隔离预览端口 ${s.iterationConfig.previewPort ?? 4319} · 任务线强制隔离 Worktree`
-                    : `Self-bootstrap enabled · port ${s.iterationConfig.previewPort ?? 4319} · mandatory worktree`}
-                >
-                  🔄 {zh ? `自举 ${s.iterationConfig.previewPort ?? 4319}` : `Self ${s.iterationConfig.previewPort ?? 4319}`}
-                </span>
-              )}
-            </div>
-            <small>{summary}</small>
-          </button>
-        })}
-      </div>
-    </aside>
+    {sidebar(() => setSpacePane('chat'))}
 
     <section className="rf-chat">
       {!space ? <div className="rf-empty">
         <Icon name="team" size={32} />
-        <h2>{zh ? '项目 / 分组级协作空间' : 'Project-level Agent Spaces'}</h2>
-        <p>{zh ? '按项目或自定义专题划定协作空间：共享总目标、全局约束与公共架构/协调角色，在空间内并行管理 N 条 1 对 1 或 1 对 N 任务线。' : 'Organize parallel 1:1 or 1:N tracks under one shared project space.'}</p>
-        <Button variant="primary" icon={<Icon name="plus" />} onClick={() => setCreating(true)}>{zh ? '新建协作空间' : 'New space'}</Button>
+        <h2>{zh ? '协作空间' : 'Spaces'}</h2>
+        <p>{zh ? '把相关的原生对话放在一起。随时打开其中一个对话继续工作。' : 'Group related native chats and pick up where you left off.'}</p>
+        <Button variant="primary" icon={<Icon name="plus" />} onClick={() => group({ refs: [] })}>{zh ? '新建协作空间' : 'New space'}</Button>
       </div> : <>
         <header className="rf-row" data-ctx-space-id={space.id}>
           <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={() => setSpacePane('sessions')} />
@@ -2899,14 +3080,13 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             <h2>{space.name}</h2>
             <small>{[
               space.cwd,
-              `${tracks.length} ${zh ? '条任务线' : 'tracks'}`,
-              tracks.length ? `${spaceStats.approved}/${tracks.length} ${zh ? '已通过' : 'approved'}` : undefined,
+              simple ? (zh ? `${tracks.length} 个对话` : `${tracks.length} chats`) : `${tracks.length} ${zh ? '条任务线' : 'tracks'}`,
+              !simple && tracks.length ? `${spaceStats.approved}/${tracks.length} ${zh ? '已通过' : 'approved'}` : undefined,
               spaceStats.asked ? `${spaceStats.asked} ${zh ? '待拍板' : 'need decision'}` : undefined,
               spaceStats.active ? `${spaceStats.active} ${zh ? '审改中' : 'active'}` : undefined,
-              sharedRoles.length ? `${sharedRoles.length} ${zh ? '位公共角色' : 'shared roles'}` : undefined,
             ].filter(Boolean).join(' · ')}</small>
           </div>
-          <Tag tone={phases[space.phase][2]}>{phases[space.phase][zh ? 0 : 1]}</Tag>
+          {!simple && <Tag tone={phases[space.phase][2]}>{phases[space.phase][zh ? 0 : 1]}</Tag>}
           {space.iterationConfig?.enabled && (
             <Tag
               tone="success"
@@ -2918,13 +3098,21 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             </Tag>
           )}
           <div className="rf-actions">
-            <Button size="sm" variant="primary" icon={<Icon name="plus" />} disabled={busy} onClick={() => setAddingTrack(true)}>
-              {zh ? '新增任务线' : 'Add track'}
+            <Button size="sm" variant="primary" icon={<Icon name="plus" />} disabled={busy}
+              onClick={() => simple ? group({ refs: [], target: space.id }) : setAddingTrack(true)}>
+              {simple ? (zh ? '添加对话' : 'Add chats') : (zh ? '新增任务线' : 'Add track')}
             </Button>
             <ActionMenu
               label={zh ? '空间操作' : 'Space actions'}
               items={[
-                {
+                { label: zh ? '空间设置' : 'Space settings', onClick: () => group({ refs: [], edit: space }) },
+                ...(!space.iterationConfig?.enabled ? [
+                  { label: zh ? '新建对话' : 'New chat', onClick: () => newMember(space.id) },
+                  ...(!simple ? [{ label: zh ? '添加已有对话' : 'Add existing chats', onClick: () => group({ refs: [], target: space.id }) }] : []),
+                ] : []),
+                ...(lead ? [{ label: zh ? '请总负责人查看进展' : 'Ask lead to review progress', disabled: busy,
+                  onClick: () => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: lead.sessionRef }) }] : []),
+                ...(simple ? [{ label: zh ? '高级 · 新增任务线' : 'Advanced · Add track', onClick: () => setAddingTrack(true) }] : [{
                   label: tracks.length > 1 ? (zh ? '全部提交验收' : 'Review all tracks') : (zh ? '提交验收' : 'Submit review'),
                   disabled: busy || space.phase === 'paused',
                   onClick: () => void runAction({ spaceId: space.id, action: 'submit' }),
@@ -2943,17 +3131,22 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                   label: zh ? '自举迭代设置' : 'Self-bootstrap settings',
                   onClick: openBootstrapEditor,
                 },
-                {
+                ]),
+                ...(!simple ? [{
                   sep: true,
-                  label: space.phase === 'paused' ? (zh ? '恢复空间' : 'Resume space') : (zh ? '暂停空间' : 'Pause space'),
+                  label: space.phase === 'paused' ? (zh ? '恢复自动审计' : 'Resume auto-review') : (zh ? '暂停自动审计' : 'Pause auto-review'),
                   disabled: busy,
                   onClick: () => void runAction({ spaceId: space.id, action: space.phase === 'paused' ? 'resume' : 'pause' }),
-                },
+                }] : []),
                 {
                   label: zh ? '删除空间' : 'Delete space',
                   danger: true,
                   disabled: busy,
-                  onClick: () => { void runAction({ spaceId: space.id, action: 'delete' }).then(ok => { if (ok) setActiveSpaceId('') }) },
+                  onClick: () => {
+                    if (window.confirm(zh ? '删除空间和空间动态？原生对话及审计关系会保留。' : 'Delete space and activity? Chats and audit bindings will be kept.')) {
+                      void runAction({ spaceId: space.id, action: 'delete' }).then(ok => { if (ok) setActiveSpaceId('') })
+                    }
+                  },
                 },
               ]}
             />
@@ -2967,7 +3160,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           <small style={{ alignSelf: 'center', marginRight: 4 }}>{zh ? '空间公共角色：' : 'Shared roles:'}</small>
           {sharedRoles.map(p => {
             const consultLabel = ROLE_CONSULT_LABELS[p.role]
-            return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+            return <div key={p.sessionRef} className="rf-participant-pill" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl, empty: false })}>
               <Button size="sm" variant="ghost" onClick={() => openChat(p.sessionRef)}>
                 {ROLE_LABELS[p.role][zh ? 0 : 1]} · {p.name} ({RUNTIME_LABELS[p.runtime]})
               </Button>
@@ -3029,7 +3222,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
             {editingBootstrap && <div className="rf-form" style={{ borderTop: '1px solid var(--line)', paddingTop: 10 }}>
               <div className="rf-row"><strong>{zh ? '启用自举迭代模式' : 'Enable self-bootstrap'}</strong><Switch label="bs-enabled" checked={bsEnabled} onChange={setBsEnabled} /></div>
-              <div className="rf-row"><strong>{zh ? '验收通过后自动派发下一待办（或唤醒协调员规划）' : 'Auto-dispatch next backlog item on approval'}</strong><Switch label="bs-auto-next" checked={bsAutoNext} onChange={setBsAutoNext} /></div>
+              <div className="rf-row"><strong>{zh ? '验收通过后自动派发下一待办' : 'Auto-dispatch next backlog item on approval'}</strong><Switch label="bs-auto-next" checked={bsAutoNext} onChange={setBsAutoNext} /></div>
               <div className="rf-row"><strong>{zh ? '交付前必检真实浏览器视觉回归' : 'Require visual QA before delivery'}</strong><Switch label="bs-visual" checked={bsRequireVisual} onChange={setBsRequireVisual} /></div>
               <div className="rf-limits-grid">
                 <label>
@@ -3150,17 +3343,18 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             </details>
           </div>}
 
+          {simple && space.goal && <Markdown text={space.goal} idPrefix={`group-goal-${space.id}`} basePath={space.cwd} />}
           <div className="rf-tracks-head">
-            <h3>{zh ? `并行任务线总览 (${tracks.length})` : `Parallel task tracks (${tracks.length})`}</h3>
-            <small>{zh ? '每条线独立执行 1 对 1 或 1 对 N 自动审计闭环，同时共享空间总目标与全局约束' : 'Each track runs an independent 1:1 or 1:N review loop under shared space constraints'}</small>
+            <h3>{simple ? (zh ? '组内对话' : 'Chats') : (zh ? `并行任务线总览 (${tracks.length})` : `Parallel task tracks (${tracks.length})`)}</h3>
+            {simple && <Button size="sm" variant="ghost" onClick={() => newMember(space.id)}>{zh ? '＋ 新建对话' : '+ New chat'}</Button>}
           </div>
 
           {!tracks.length ? (
             <div className="rf-card rf-form" style={{ textAlign: 'center', padding: 20 }}>
-              <p>{zh ? '当前空间还没有并行任务线。点击「新增任务线」添加第 1 条执行者 ↔ 审计员队伍。' : 'No tracks yet. Click "Add track" to add an executor/auditor squad.'}</p>
+              <p>{simple ? (zh ? '添加已有对话，或在这里新建一个。' : 'Add existing chats or start a new one.') : (zh ? '暂无任务线' : 'No tracks yet')}</p>
               <div>
-                <Button size="sm" variant="primary" icon={<Icon name="plus" />} onClick={() => setAddingTrack(true)}>
-                  {zh ? '新增任务线' : 'Add track'}
+                <Button size="sm" variant="primary" icon={<Icon name="plus" />} onClick={() => simple ? group({ refs: [], target: space.id }) : setAddingTrack(true)}>
+                  {simple ? (zh ? '添加对话' : 'Add chats') : (zh ? '新增任务线' : 'Add track')}
                 </Button>
               </div>
             </div>
@@ -3168,6 +3362,36 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             <div className="rf-tracks-grid">
               {tracks.map(tr => {
                 const tPhase = phases[tr.phase]
+                if (tr.native) {
+                  const ref = tr.executor.sessionRef
+                  const session = resolveLiveSession(ref)
+                  const isLead = space.leadRef === ref
+                  return <div key={tr.id} className="rf-track-card rf-native-card" data-phase={tr.phase}>
+                    <div className="rf-row">
+                      <button type="button" className="rf-session" {...sessionCtxAttrs(session ?? { id: ref, title: tr.name, runtime: tr.executor.runtime })}
+                        onClick={() => openChat(session?.id ?? ref)}>
+                        <StateDot state={session?.running ? 'ongoing' : 'idle'} />
+                        <span>{session?.title || tr.name}</span>
+                        <small>{[isLead ? (zh ? '总负责人' : 'Lead') : '', RUNTIME_LABELS[tr.executor.runtime], tr.executor.deviceName, session?.model].filter(Boolean).join(' · ')}</small>
+                      </button>
+                      <ActionMenu label={zh ? '对话操作' : 'Chat actions'} items={[
+                        { label: isLead ? (zh ? '取消总负责人' : 'Clear lead') : (zh ? '设为总负责人' : 'Make project lead'),
+                          disabled: busy || sharedRoles.some(p => p.role === 'coordinator'),
+                          onClick: () => void runAction({ spaceId: space.id, action: 'set_lead', ...(!isLead ? { sessionRef: ref } : {}) }) },
+                        { label: zh ? '移出空间' : 'Remove from space', disabled: busy,
+                          onClick: () => void runAction({ spaceId: space.id, action: 'remove_track', trackId: tr.id }) },
+                      ]} />
+                    </div>
+                    {!!tr.auditors.length && <div className="rf-chips">
+                      <Tag tone={tPhase[2]}>{tPhase[zh ? 0 : 1]}</Tag>
+                      {tr.auditors.map(a => <Button key={a.sessionRef} size="sm" variant="ghost"
+                        onClick={() => openChat(resolveLiveSession(a.sessionRef)?.id ?? a.sessionRef)}>
+                        <Icon name="shield" size={13} /> {resolveLiveSession(a.sessionRef)?.title || a.name}
+                      </Button>)}
+                    </div>}
+                    {tr.question && <small>{tr.question}</small>}
+                  </div>
+                }
                 const critInput = trackCriteriaInputs[tr.id] ?? ''
                 const ansInput = trackAnswers[tr.id] ?? ''
                 return <div key={tr.id} className="rf-track-card" data-phase={tr.phase}>
@@ -3183,29 +3407,37 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                     <Tag tone={tPhase[2]}>{tPhase[zh ? 0 : 1]}</Tag>
                   </div>
 
-                  {tr.goal && tr.goal !== space.goal && <p style={{ color: 'var(--ink)' }}>{tr.goal}</p>}
+                  {tr.goal && tr.goal !== space.goal && (
+                    <div className="rf-goal-md">
+                      <Markdown text={tr.goal} idPrefix={`tr-goal-${tr.id}`} basePath={tr.cwd || space.cwd} sourceNode={tr.executor.deviceName} />
+                    </div>
+                  )}
                   {tr.cwd && tr.cwd !== space.cwd && <small title={tr.cwd}>{/[\\/]\.rharness-worktrees[\\/]/i.test(tr.cwd) ? '🌿 ' : '📁 '}{tr.cwd}</small>}
 
-                  <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: tr.executor.name, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl })}>
-                    <div className="rf-track-role-info">
-                      <span className="rf-badge">{zh ? '执行' : 'Exec'}</span>
-                      <span className="rf-badge" data-rt={tr.executor.runtime}>{RUNTIME_LABELS[tr.executor.runtime]}</span>
-                      <strong title={tr.executor.name}>{tr.executor.name}</strong>
-                      <small>{tr.executor.deviceName}</small>
+                  {(() => {
+                    const execName = liveMemberName(tr.executor.sessionRef, tr.executor.name)
+                    return <div className="rf-track-role-row" {...sessionCtxAttrs({ id: tr.executor.sessionRef, title: execName, nativeSessionId: tr.executor.nativeSessionId, runtime: tr.executor.runtime, url: tr.executor.nativeUrl, empty: false })}>
+                      <div className="rf-track-role-info">
+                        <span className="rf-badge">{zh ? '执行' : 'Exec'}</span>
+                        <span className="rf-badge" data-rt={tr.executor.runtime}>{RUNTIME_LABELS[tr.executor.runtime]}</span>
+                        <strong title={execName}>{execName}</strong>
+                        <small>{tr.executor.deviceName}</small>
+                      </div>
+                      <Button size="sm" variant="outline" onClick={() => openChat(tr.executor.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
                     </div>
-                    <Button size="sm" variant="outline" onClick={() => openChat(tr.executor.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
-                  </div>
+                  })()}
 
                   <div className="rf-track-auditors">
                     {!tr.auditors.length && <small>{zh ? '未绑定审计员（可在编辑任务线中添加 1 位或多位审计员）' : 'No auditor bound'}</small>}
                     {tr.auditors.map(aud => {
                       const liveB = bindingByPair.get(`${tr.executor.sessionRef}\0${aud.sessionRef}`)
                       const aPhase = liveB ? phases[liveB.phase] : undefined
-                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, title: aud.name, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl })}>
+                      const audName = liveMemberName(aud.sessionRef, aud.name)
+                      return <div key={aud.sessionRef} className="rf-track-role-row" {...sessionCtxAttrs({ id: aud.sessionRef, title: audName, nativeSessionId: aud.nativeSessionId, runtime: aud.runtime, url: aud.nativeUrl, empty: false })}>
                         <div className="rf-track-role-info">
                           <span className="rf-badge">{zh ? '审计' : 'Audit'}</span>
                           <span className="rf-badge" data-rt={aud.runtime}>{RUNTIME_LABELS[aud.runtime]}</span>
-                          <strong title={aud.name}>{aud.name}</strong>
+                          <strong title={audName}>{audName}</strong>
                           {aud.focus && <span className="rf-badge">{aud.focus}</span>}
                           {aPhase && <Tag tone={aPhase[2]}>{aPhase[zh ? 0 : 1]}</Tag>}
                         </div>
@@ -3254,9 +3486,22 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
                   <div className="rf-row" style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
                     <div className="rf-chips">
-                      <Button size="sm" variant={tr.phase === 'approved' ? 'outline' : 'primary'} disabled={busy || tr.phase === 'paused'} onClick={() => void runAction({ spaceId: space.id, action: 'submit', trackId: tr.id })}>
-                        {zh ? '提交验收' : 'Submit'}
-                      </Button>
+                      {(() => {
+                        const execRunning = Boolean(resolveLiveSession(tr.executor.sessionRef)?.running)
+                        return (
+                          <Button
+                            size="sm"
+                            variant={tr.phase === 'approved' ? 'outline' : 'primary'}
+                            disabled={busy || tr.phase === 'paused'}
+                            title={execRunning
+                              ? (zh ? '执行者运行中：抓取最新阶段汇报交由审计员抽检，发现问题立即 Steer 引导' : 'Checkpoint review while running')
+                              : undefined}
+                            onClick={() => void runAction({ spaceId: space.id, action: 'submit', trackId: tr.id })}
+                          >
+                            {execRunning ? (zh ? '🔍 阶段抽检' : '🔍 Checkpoint') : (zh ? '提交验收' : 'Submit')}
+                          </Button>
+                        )
+                      })()}
                       <Button size="sm" variant={tr.phase === 'approved' ? 'primary' : 'outline'} disabled={busy} title={zh ? '预检并把该任务线 Worktree 分支安全合入 main、跑校验并发布到集群 4318' : 'Merge worktree branch to main & publish'}
                         onClick={() => setMergingTrack(tr)}>
                         🚀 {zh ? '合入并发布' : 'Merge & Publish'}
@@ -3265,10 +3510,18 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                     <ActionMenu
                       label={zh ? '任务线操作' : 'Track actions'}
                       items={[
+                        { label: space.leadRef === tr.executor.sessionRef ? (zh ? '取消总负责人' : 'Clear lead') : (zh ? '设为总负责人' : 'Make project lead'),
+                          disabled: busy || sharedRoles.some(p => p.role === 'coordinator'),
+                          onClick: () => void runAction({ spaceId: space.id, action: 'set_lead', ...(space.leadRef !== tr.executor.sessionRef ? { sessionRef: tr.executor.sessionRef } : {}) }) },
                         {
-                          label: tr.phase === 'paused' ? (zh ? '恢复任务线' : 'Resume track') : (zh ? '暂停任务线' : 'Pause track'),
+                          label: tr.phase === 'paused' ? (zh ? '恢复自动审计' : 'Resume auto-review') : (zh ? '暂停自动审计' : 'Pause auto-review'),
                           disabled: busy,
                           onClick: () => void runAction({ spaceId: space.id, action: tr.phase === 'paused' ? 'resume' : 'pause', trackId: tr.id }),
+                        },
+                        {
+                          label: zh ? '⏹ 停止执行者' : '⏹ Stop executor',
+                          disabled: busy,
+                          onClick: () => void runAction({ spaceId: space.id, action: 'stop_executor', trackId: tr.id }),
                         },
                         {
                           label: zh ? '运行 4319 预览回归' : 'Preview QA (4319)',
@@ -3306,7 +3559,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
           )}
 
           <div className="rf-events-box">
-            <strong>{zh ? `空间正式协作动态 (${space.events.length})` : `Collaboration timeline (${space.events.length})`}</strong>
+            <strong>{zh ? `协作动态 (${space.events.length})` : `Collaboration timeline (${space.events.length})`}</strong>
             <ol className="rf-log">
               {[...space.events].reverse().slice(0, 40).map(ev => <li key={ev.id}>
                 <div className="rf-byline">
@@ -3314,8 +3567,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                   {ev.sourceRuntime && <span className="rf-badge" data-rt={ev.sourceRuntime}>{RUNTIME_LABELS[ev.sourceRuntime]}</span>}
                   <time>{timestamp(ev.at, lang)}</time>
                 </div>
-                {ev.kind === 'visual_qa' || ev.actor === '合入发布'
-                  ? <Markdown text={ev.text} idPrefix={`ev-qa-${ev.id}`} basePath={space.cwd} />
+                {ev.kind === 'visual_qa' || ev.actor === '合入发布' || ev.kind === 'message_relayed' || /\[[^\]]+\]\([^)]+\)/.test(ev.text)
+                  ? <div className="rf-goal-md"><Markdown text={ev.text} idPrefix={`ev-qa-${ev.id}`} basePath={space.cwd} /></div>
                   : <div>{ev.text}</div>}
               </li>)}
             </ol>
@@ -3324,17 +3577,19 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
 
         <form ref={spaceMention.wrapRef} className="rf-compose" onSubmit={async e => {
           e.preventDefault()
-          if (!relayText.trim() || busy) return
+          if (!effectiveRelayTarget || (!relayText.trim() && !relayAttachments.length) || busy) return
           const payload = {
             spaceId: space.id,
             action: 'relay',
             target: effectiveRelayTarget,
             text: relayText.trim(),
             ...(relayRefs.length ? { references: relayRefs } : {}),
+            ...(relayAttachments.length ? { attachments: relayAttachments.map(({ path, name, kind, deviceId, deviceName }) => ({ path, name, kind, ...(deviceId ? { deviceId } : {}), ...(deviceName ? { deviceName } : {}) })) } : {}),
           }
           if (await runAction(payload)) {
             setRelayText('')
             setRelayRefs([])
+            setRelayAttachments([])
             spaceMention.closeAll()
           }
         }}>
@@ -3349,6 +3604,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               setActiveIdx={spaceMention.setActiveIdx}
               onPick={spaceMention.pick}
               onOpenPicker={() => { spaceMention.closeAll(); setSpaceRefPickerOpen(true) }}
+              onOpenResourcePicker={() => { spaceMention.closeAll(); setSpaceResPickerOpen(true) }}
               lang={lang}
               zh={zh}
             />
@@ -3359,13 +3615,51 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             onRemove={ref => setRelayRefs(prev => prev.filter(r => r !== ref))}
             zh={zh}
           />
+          <AttachmentChips
+            attachments={relayAttachments}
+            onRemove={path => setRelayAttachments(prev => prev.filter(a => a.path !== path))}
+            zh={zh}
+          />
           <textarea
             ref={spaceMention.textareaRef}
             rows={2}
-            placeholder={zh ? '发送正式协作指令（输入 @ 可引用其他对话，发送前选择下方目标成员）' : 'Send formal collaboration instruction (type @ to reference another conversation)'}
+            placeholder={zh ? '发送协作消息，输入 @ 引用对话' : 'Send a message, type @ to reference a chat'}
             value={relayText}
             onChange={e => { setRelayText(e.target.value); spaceMention.syncInline(e.target.value, e.target.selectionStart) }}
             onClick={e => spaceMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)}
+            onPaste={async e => {
+              const files = Array.from(e.clipboardData?.files ?? [])
+              if (!files.length) return
+              e.preventDefault()
+              setSpaceUploading(true)
+              try {
+                const targetDev = tracks[0]?.executor.deviceId ?? index.localDeviceId
+                const uploaded: ResourceAttachment[] = []
+                for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: targetDev }))
+                setRelayAttachments(prev => [...prev, ...uploaded.filter(u => !prev.some(p => p.path === u.path))].slice(0, 12))
+              } catch (err) {
+                setQaNotice(errorText(err))
+              } finally {
+                setSpaceUploading(false)
+              }
+            }}
+            onDragOver={e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault() }}
+            onDrop={async e => {
+              const files = Array.from(e.dataTransfer?.files ?? [])
+              if (!files.length) return
+              e.preventDefault()
+              setSpaceUploading(true)
+              try {
+                const targetDev = tracks[0]?.executor.deviceId ?? index.localDeviceId
+                const uploaded: ResourceAttachment[] = []
+                for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: targetDev }))
+                setRelayAttachments(prev => [...prev, ...uploaded.filter(u => !prev.some(p => p.path === u.path))].slice(0, 12))
+              } catch (err) {
+                setQaNotice(errorText(err))
+              } finally {
+                setSpaceUploading(false)
+              }
+            }}
             onKeyUp={e => {
               if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
                 spaceMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
@@ -3394,8 +3688,21 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
             >
               {zh ? '@ 引用' : '@ Ref'}
             </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="rf-mention-btn"
+              aria-expanded={spaceResPickerOpen}
+              aria-label={zh ? '添加图片/视频/文件资源' : 'Attach media or files'}
+              title={zh ? '从任意节点浏览缩略图或上传本机/手机图片视频' : 'Browse node files or upload from device'}
+              disabled={spaceUploading}
+              onClick={() => { spaceMention.closeAll(); setSpaceResPickerOpen(v => !v) }}
+            >
+              {spaceUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
+            </Button>
             <div className="rf-actions">
-              <Button type="submit" variant="primary" disabled={busy || !relayText.trim()} icon={<Icon name="send" />}>{zh ? '发送协作指令' : 'Send'}</Button>
+              <Button type="submit" variant="primary" disabled={busy || !effectiveRelayTarget || spaceUploading || (!relayText.trim() && !relayAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送协作消息' : 'Send'}</Button>
             </div>
           </div>
         </form>
@@ -3405,26 +3712,31 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
     <aside className="rf-audit">
       <div className="rf-audit-head">
         <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回对话' : 'Back to chat'} icon={<Icon name="chevron-left" size={16} />} onClick={() => { setSidebarOpen(false); setSpacePane('chat') }} />
-        <h2><Icon name="shield" />{zh ? '全局约束与公共角色' : 'Global Rules & Roles'}</h2>
+        <h2><Icon name="shield" />{zh ? '空间详情' : 'Space details'}</h2>
         <Button size="sm" variant="ghost" className="rf-audit-close" aria-label={zh ? '关闭侧栏' : 'Close panel'} icon={<Icon name="close" size={14} />} onClick={() => { setSidebarOpen(false); setSpacePane('chat') }} />
       </div>
-      {!space ? <p>{zh ? '选择或创建一个协作空间后，可在此管理空间总目标、全局约束与跨任务线公共角色。' : 'Select or create a space to manage shared goals, global criteria, and shared roles.'}</p> : <div className="rf-form">
+      {!space ? <p>{zh ? '请选择空间' : 'Select a space'}</p> : <div className="rf-form">
         <SegmentedControl<'rules' | 'roles'>
           label={zh ? '空间侧栏面板' : 'Space drawer section'}
           value={drawerTab}
           onChange={setDrawerTab}
           options={[
             { value: 'rules', label: zh ? '约束与规则' : 'Rules' },
-            { value: 'roles', label: zh ? `公共角色 (${sharedRoles.length})` : `Roles (${sharedRoles.length})` },
+            { value: 'roles', label: zh ? '成员' : 'Members' },
           ]}
         />
         {drawerTab === 'rules' ? <>
           <div className="rf-card">
-            <small>{zh ? '空间总目标' : 'Space goal'}</small>
-            <p style={{ color: 'var(--ink)', marginTop: 4 }}>{space.goal}</p>
+            <div className="rf-row">
+              <small>{zh ? '空间总目标' : 'Space goal'}</small>
+              <Button size="sm" onClick={() => group({ refs: [], edit: space })}>{zh ? '空间设置' : 'Space settings'}</Button>
+            </div>
+            <div className="rf-goal-md" style={{ marginTop: 4 }}>
+              <Markdown text={space.goal} idPrefix={`sp-goal-${space.id}`} basePath={space.cwd} />
+            </div>
           </div>
           <div>
-            <strong style={{ fontSize: 13 }}>{zh ? '空间全局约束（全部任务线继承）' : 'Global criteria (all tracks inherit)'}</strong>
+            <strong style={{ fontSize: 13 }}>{zh ? '共享验收标准' : 'Shared criteria'}</strong>
             <ul className="rf-criteria" style={{ marginTop: 8 }}>
               {space.criteria.map(c => <li key={c.id} data-status={c.status}>
                 <button type="button" title={zh ? '切换状态' : 'Cycle status'} onClick={() => {
@@ -3445,7 +3757,7 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               }}>{zh ? '添加' : 'Add'}</Button>
             </div>
           </div>
-          <div className="rf-card">
+          {simple ? <small>{zh ? '各对话沿用原有审计规则。打开原生对话即可调整。' : 'Manage audit rules in each native chat.'}</small> : <div className="rf-card">
             <div className="rf-row">
               <small>{zh ? '默认返工与熔断规则' : 'Default rework & stop rules'}</small>
               {!editingRules && <Button size="sm" variant="outline" onClick={openRulesEditor}>{zh ? '编辑规则' : 'Edit'}</Button>}
@@ -3470,6 +3782,8 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                         unlimitedReworks: spaceLimits.unlimitedReworks,
                         maxDurationMinutes: spaceLimits.maxDurationMinutes,
                         maxNoProgressRounds: spaceLimits.maxNoProgressRounds,
+                        checkpointEveryRounds: spaceLimits.checkpointEveryRounds,
+                        checkpointEveryMinutes: spaceLimits.checkpointEveryMinutes,
                         stopCondition: spaceLimits.stopCondition.trim(),
                       },
                     })
@@ -3479,12 +3793,17 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
                 </div>
               </div>
             )}
-          </div>
+          </div>}
         </> : <>
-          {!sharedRoles.length && <p>{zh ? '可添加架构师/设计师、协调员、顾问或助理，横跨空间内全部任务线协助把关。' : 'Add shared roles across all tracks in this space.'}</p>}
+          {tracks.map(t => <div key={t.id} className="rf-row">
+            <Button size="sm" variant="ghost" onClick={() => openChat(t.executor.sessionRef)}>{t.name}</Button>
+            <Button size="sm" disabled={busy || sharedRoles.some(p => p.role === 'coordinator')} onClick={() => void runAction({
+              spaceId: space.id, action: 'set_lead', ...(space.leadRef !== t.executor.sessionRef ? { sessionRef: t.executor.sessionRef } : {}),
+            })}>{space.leadRef === t.executor.sessionRef ? (zh ? '取消总负责人' : 'Clear lead') : (zh ? '设为总负责人' : 'Make lead')}</Button>
+          </div>)}
           {sharedRoles.map(p => {
             const consultLabel = ROLE_CONSULT_LABELS[p.role]
-            return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl })}>
+            return <div key={p.sessionRef} className="rf-participant" {...sessionCtxAttrs({ id: p.sessionRef, title: p.name, nativeSessionId: p.nativeSessionId, runtime: p.runtime, url: p.nativeUrl, empty: false })}>
               <div className="rf-participant-meta">
                 <strong>{p.name}</strong>
                 <div className="rf-chips">
@@ -3504,41 +3823,11 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
               </div>
             </div>
           })}
-          <div className="rf-form">
-            <SelectMenu
-              ariaLabel={zh ? '新增成员角色' : 'Member role'}
-              value={addRole}
-              options={(['designer', 'coordinator', 'advisor', 'assistant'] as AgentRole[]).map(r => ({ value: r, label: ROLE_LABELS[r][zh ? 0 : 1] }))}
-              onChange={v => setAddRole(v as AgentRole)}
-            />
-            <div className="rf-role-hint">{ROLE_DESCRIPTIONS[addRole][zh ? 0 : 1]}</div>
-            <SessionPickerField
-              ariaLabel="space-add-session"
-              sessions={index.sessions.filter(s => !sharedRoles.some(p => p.sessionRef === s.id))}
-              devices={index.devices}
-              value={addRef}
-              onChange={setAddRef}
-              placeholder={zh ? '选择要加入的会话…' : 'Select a session to add…'}
-              modalTitle={zh ? '选择要加入空间的会话' : 'Select session to add'}
-              allowEmpty
-              zh={zh}
-              lang={lang}
-              onCreateNew={() => setCreatingMember(true)}
-            />
-            <div className="rf-row">
-              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setCreatingMember(true)}>
-                {zh ? '＋ 新建并加入' : '+ New'}
-              </Button>
-              <Button size="sm" variant="primary" disabled={busy || !addRef} onClick={async () => {
-                if (await runAction({ spaceId: space.id, action: 'add_participant', sessionRef: addRef, role: addRole })) setAddRef('')
-              }}>{zh ? '加入空间' : 'Add to space'}</Button>
-            </div>
-          </div>
+          {!space.iterationConfig?.enabled && <Button size="sm" onClick={() => group({ refs: [], target: space.id })}>{zh ? '添加对话' : 'Add chats'}</Button>}
         </>}
       </div>}
     </aside>
 
-    {creating && <CreateSpaceModal index={index} zh={zh} close={() => setCreating(false)} created={id => { setCreating(false); setActiveSpaceId(id); reload() }} reload={reload} onOpenAgents={openAgents} />}
     <SessionPickerModal
       mode="multi"
       open={spaceRefPickerOpen}
@@ -3552,25 +3841,21 @@ function SpacesWorkspace({ index, lang, activeSpaceId, setActiveSpaceId, sidebar
       lang={lang}
       onConfirm={setRelayRefs}
     />
+    <ResourcePickerModal
+      open={spaceResPickerOpen}
+      onClose={() => setSpaceResPickerOpen(false)}
+      zh={zh}
+      lang={lang}
+      devices={index.devices}
+      initialDeviceId={tracks[0]?.executor.deviceId ?? index.localDeviceId}
+      initialPath={space?.cwd}
+      selected={relayAttachments}
+      multiple
+      onConfirm={setRelayAttachments}
+    />
     {addingTrack && space && <TrackEditorModal index={index} space={space} zh={zh} close={() => setAddingTrack(false)} saved={() => { setAddingTrack(false); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {editingTrack && space && <TrackEditorModal index={index} space={space} track={editingTrack} zh={zh} close={() => setEditingTrack(null)} saved={() => { setEditingTrack(null); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {mergingTrack && space && <MergePublishModal space={space} track={mergingTrack} zh={zh} close={() => setMergingTrack(null)} done={reload} />}
-    {creatingMember && space && (
-      <CreateSession
-        index={index}
-        zh={zh}
-        initialCwd={space.cwd}
-        initialRole={addRole}
-        initialTitle={`${space.name} · ${ROLE_LABELS[addRole][zh ? 0 : 1]}`}
-        close={() => setCreatingMember(false)}
-        onOpenAgents={openAgents}
-        created={async (newId, meta) => {
-          setCreatingMember(false)
-          await runAction({ spaceId: space.id, action: 'add_participant', sessionRef: newId, role: addRole, ...(meta?.title ? { name: meta.title } : {}) })
-          reload()
-        }}
-      />
-    )}
   </div>
 }
 
@@ -3583,7 +3868,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
 }) {
   const zh = lang === 'zh'
   const [agentName, setAgentName] = useTextDraft('fed:agent-name')
-  const [agentRole, setAgentRole] = usePersistedState<AgentRole>('fed:agent-role', 'auditor')
+  const [agentRole, setAgentRole] = usePersistedState<AgentRole>('fed:agent-role-v2', 'auditor')
   const [agentRef, setAgentRef] = usePersistedState<string>('fed:agent-ref', '')
   const [agentNotes, setAgentNotes] = useTextDraft('fed:agent-notes')
   const [mcpToken, setMcpToken] = useState('')
@@ -3669,9 +3954,9 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
 
     <section className="rf-section">
       <h2><Icon name="user" />{zh ? '持久智能体身份' : 'Persistent Agent Identities'}</h2>
-      <p>{zh ? '把任意设备与平台的真实原生会话登记为带固定名称与角色的持久身份（如「技术总监」「UI 设计师」），可被多个协作空间复用。' : 'Register native sessions as reusable named Agent identities.'}</p>
+      <p>{zh ? '可以为常用对话设置固定名称和默认职责。直接分组无需登记。' : 'Optionally name frequently used chats. No registration is needed to group chats.'}</p>
       <div className="rf-agent-cards">
-        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form" {...sessionCtxAttrs({ id: ag.sessionRef, title: ag.name, nativeSessionId: ag.nativeSessionId, runtime: ag.runtime, url: ag.nativeUrl, cwd: ag.cwd })}>
+        {(index.agents ?? []).map(ag => <div key={ag.id} className="rf-card rf-form" {...sessionCtxAttrs({ id: ag.sessionRef, title: ag.name, nativeSessionId: ag.nativeSessionId, runtime: ag.runtime, url: ag.nativeUrl, cwd: ag.cwd, empty: false })}>
           <div className="rf-row">
             <strong>{ag.name}</strong>
             <span className="rf-badge" data-rt={ag.runtime}>{RUNTIME_LABELS[ag.runtime]}</span>
@@ -3698,7 +3983,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
           <SelectMenu
             ariaLabel={zh ? '智能体角色' : 'Agent role'}
             value={agentRole}
-            options={(['executor', 'auditor', 'designer', 'advisor', 'coordinator', 'assistant'] as AgentRole[]).map(r => ({ value: r, label: ROLE_LABELS[r][zh ? 0 : 1] }))}
+            options={(['executor', 'auditor', 'coordinator'] as AgentRole[]).map(r => ({ value: r, label: ROLE_LABELS[r][zh ? 0 : 1] }))}
             onChange={v => setAgentRole(v as AgentRole)}
           />
           <SessionPickerField
@@ -3723,7 +4008,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
       <div className="rf-row">
         <div>
           <h2><Icon name="settings" />{zh ? 'RHarness MCP Server（Agent 双向主动协作）' : 'RHarness MCP Server'}</h2>
-          <p>{zh ? '让 DSH、Codex、Antigravity、Claude Code、ChatGPT Workspace Agent 主动调用 15 项 rh_* 协作与自举工具（含隔离预览视觉回归与迭代队列管理）。' : 'Expose 15 rh_* tools so native agents can push updates, run staging visual QA, manage backlogs, and submit verdicts directly to RHarness.'}</p>
+          <p>{zh ? '连接后，原生 Agent 可以发现组内成员、定向沟通、查询进展和提交验收。历史读取需在各空间的设置中单独开启。' : 'Discover members, send direct messages, check progress and submit reviews. Chat history requires opt-in per space.'}</p>
         </div>
         <div className="rf-actions">
           <Button size="sm" variant="outline" onClick={() => void revealMcp()}>{zh ? '显示 Token' : 'Reveal token'}</Button>
@@ -3731,7 +4016,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
         </div>
       </div>
       <div className="rf-chips">
-        {['rh_get_task', 'rh_get_requirements', 'rh_get_participants', 'rh_get_progress', 'rh_send_message', 'rh_read_messages', 'rh_request_help', 'rh_ask_user', 'rh_submit_delivery', 'rh_get_evidence', 'rh_update_criteria', 'rh_request_rework', 'rh_submit_verdict', 'rh_verify_preview', 'rh_manage_backlog']
+        {['rh_get_task', 'rh_get_requirements', 'rh_get_participants', 'rh_read_session', 'rh_get_progress', 'rh_send_message', 'rh_read_messages', 'rh_request_help', 'rh_ask_user', 'rh_submit_delivery', 'rh_get_evidence', 'rh_update_criteria', 'rh_request_rework', 'rh_submit_verdict', 'rh_verify_preview', 'rh_manage_backlog']
           .map(tool => <span key={tool} className="rf-badge">{tool}</span>)}
       </div>
       <pre className="rf-code">{mcpSnippet}</pre>
@@ -3808,7 +4093,24 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [jumpSignal, setJumpSignal] = useState<{ seq: number; tick: number; action?: 'top' | 'latest' }>({ seq: 0, tick: 0 })
   const navRef = useRef<HTMLDivElement>(null)
   const [creating, setCreating] = useState(false)
+  const [groupDraft, setGroupDraft] = useState<GroupDraft>()
+  const [advancedSpace, setAdvancedSpace] = useState(false)
+  const [createIn, setCreateIn] = useState('')
+  const [selection, setSelection] = useState<string[] | null>(null)
+  useEffect(() => {
+    const onGroup = (e: Event) => {
+      const { sessionRef } = (e as CustomEvent<{ sessionRef: string }>).detail
+      if (!sessionRef) return
+      setGroupDraft({ refs: selection?.includes(sessionRef) ? selection : [sessionRef] })
+    }
+    window.addEventListener('rharness:group-session', onGroup)
+    return () => window.removeEventListener('rharness:group-session', onGroup)
+  }, [selection])
   const [chatRefPickerOpen, setChatRefPickerOpen] = useState(false)
+  const [chatResPickerOpen, setChatResPickerOpen] = useState(false)
+  const [chatUploading, setChatUploading] = useState(false)
+  const [sessionControlBusy, setSessionControlBusy] = useState(false)
+  const [confirmDisableTeam, setConfirmDisableTeam] = useState(false)
   const [renaming, setRenaming] = useState<{ sessionRef: string; title: string } | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameBusy, setRenameBusy] = useState(false)
@@ -3820,6 +4122,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     return saved && typeof saved === 'object' ? new Map(Object.entries(saved)) : new Map<string, string>()
   })
   const [chatRefsById, setChatRefsById] = usePersistedState<Record<string, string[]>>('fed:chat-refs-v1', {})
+  const [chatAttachmentsById, setChatAttachmentsById] = usePersistedState<Record<string, ResourceAttachment[]>>('fed:chat-attachments-v1', {})
   const [chatModesById, setChatModesById] = usePersistedState<Record<string, Mode>>('fed:chat-modes-v1', {})
   useEffect(() => {
     if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId })
@@ -3856,6 +4159,16 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       window.removeEventListener('keydown', onKey)
     }
   }, [navOpen])
+  const deleteEmptyRef = useRef<(targetRef: string) => Promise<void>>(async () => {})
+  useEffect(() => {
+    const onDeleteEmptyEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ sessionRef?: string }>).detail
+      if (!detail?.sessionRef) return
+      void deleteEmptyRef.current(detail.sessionRef)
+    }
+    window.addEventListener('rharness:delete-empty-session', onDeleteEmptyEvent)
+    return () => window.removeEventListener('rharness:delete-empty-session', onDeleteEmptyEvent)
+  }, [])
   useEffect(() => {
     const onRenameEvent = (e: Event) => {
       const detail = (e as CustomEvent<{ sessionRef?: string; title?: string }>).detail
@@ -3902,12 +4215,66 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       return copy
     })
   }
-  const visible = sessions.filter(s => {
+  const chatAttachments = chatAttachmentsById[id] ?? []
+  const setChatAttachments = (next: ResourceAttachment[]) => {
+    setChatAttachmentsById(prev => {
+      const copy = { ...prev }
+      if (next.length) copy[id] = next
+      else delete copy[id]
+      return copy
+    })
+  }
+  const matches = (s: NativeSession) => {
     if (deviceFilter && s.deviceId !== deviceFilter) return false
     if (runtimeFilter && (s.runtime ?? 'dsh') !== runtimeFilter) return false
     return [s.title, s.cwd, s.id, s.model, s.deviceName, s.runtime].join(' ').toLowerCase().includes(query.trim().toLowerCase())
-  })
+  }
+  const visible = sessions.filter(matches)
   const active = view ?? sessions.find(s => s.id === id)
+  const activeRuntime = (active?.runtime ?? 'dsh') as RuntimeId
+  const activeDeviceId = active?.deviceId ?? index?.localDeviceId ?? ''
+  const hasModelMeta = Boolean(active?.model || view?.provider || active?.capabilities?.create)
+  const modelsQuery = section === 'chats' && id && !index?.pairing && activeRuntime !== 'chatgpt' && hasModelMeta
+    ? `models?${new URLSearchParams({ ...(activeDeviceId ? { deviceId: activeDeviceId } : {}), runtime: activeRuntime }).toString()}`
+    : ''
+  const { data: runtimeModels } = useSnapshot<Models>(modelsQuery, 0, paused)
+  const availableModels = runtimeModels?.models ?? []
+  const currentModelEntry = availableModels.find(m =>
+    m.id === active?.model && (!view?.provider || m.provider === view.provider),
+  ) ?? availableModels.find(m => m.id === active?.model)
+  const currentModelKey = currentModelEntry
+    ? `${currentModelEntry.provider}\0${currentModelEntry.id}`
+    : (active?.model ? `${view?.provider ?? ''}\0${active.model}` : '')
+  const modelOptions: SelectMenuOption[] = (() => {
+    const opts: SelectMenuOption[] = []
+    const multiProvider = new Set(availableModels.map(m => m.provider)).size > 1
+    if (active?.model && !currentModelEntry) {
+      opts.push({ value: currentModelKey, label: active.model })
+    }
+    for (const m of availableModels) {
+      opts.push({
+        value: `${m.provider}\0${m.id}`,
+        label: multiProvider ? `${m.name || m.id} (${m.provider})` : (m.name || m.id),
+      })
+    }
+    return opts
+  })()
+  const effortOptions: SelectMenuOption[] = currentModelEntry?.efforts?.length
+    ? [
+        { value: '', label: zh ? '默认推理' : 'Default effort' },
+        ...currentModelEntry.efforts.map(eff => ({ value: eff, label: eff })),
+      ]
+    : []
+  const runSessionControl = async (endpoint: string, body: object) => {
+    if (!id || sessionControlBusy) return false
+    setSessionControlBusy(true); setFailure('')
+    try {
+      await standaloneFetch(api + endpoint, 'POST', body, AbortSignal.timeout(30000))
+      reload()
+      return true
+    } catch (e) { setFailure(errorText(e)); return false }
+    finally { setSessionControlBusy(false) }
+  }
   const url = active?.url || (active?.runtime === 'dsh' || !active?.runtime ? index?.url : undefined)
   const error = indexError || viewError
   const disabled = busy || paused || !!error || !view || viewStale || indexStale
@@ -3938,6 +4305,42 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     } catch (e) { setFailure(errorText(e)) }
     finally { setRenameBusy(false) }
   }
+  const isActiveEmpty = Boolean(view && view.id === id && !view.running && view.messages.length === 0 && !view.live.trim())
+  const deleteEmptySession = async (targetRef: string) => {
+    if (!targetRef || busy) return
+    setBusy(true); setFailure('')
+    try {
+      await standaloneFetch(api + 'delete-empty', 'POST', { id: targetRef }, AbortSignal.timeout(30000))
+      setDrafts(old => {
+        if (!old.has(targetRef)) return old
+        const next = new Map(old)
+        next.delete(targetRef)
+        return next
+      })
+      setChatRefsById(prev => {
+        if (!(targetRef in prev)) return prev
+        const next = { ...prev }
+        delete next[targetRef]
+        return next
+      })
+      setChatModesById(prev => {
+        if (!(targetRef in prev)) return prev
+        const next = { ...prev }
+        delete next[targetRef]
+        return next
+      })
+      if (targetRef === id) {
+        setId('')
+        setPane('sessions')
+        setSearchOpen(false)
+        setSearchText('')
+        setNavOpen(false)
+      }
+      reload()
+    } catch (e) { setFailure(errorText(e)) }
+    finally { setBusy(false) }
+  }
+  deleteEmptyRef.current = deleteEmptySession
   const chatMention = useMentionComposer({
     sessions,
     excludeId: id,
@@ -3960,7 +4363,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   }
 
   async function send() {
-    if (disabled || !draft.trim()) return
+    if (disabled || (!draft.trim() && !chatAttachments.length)) return
     const sendMode: Mode = active?.capabilities?.steer === false ? 'queue' : mode
     const payload = {
       id,
@@ -3968,10 +4371,12 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       mode: sendMode,
       requestId: crypto.randomUUID(),
       ...(chatRefs.length ? { references: chatRefs } : {}),
+      ...(chatAttachments.length ? { attachments: chatAttachments.map(({ path, name, kind, deviceId, deviceName }) => ({ path, name, kind, ...(deviceId ? { deviceId } : {}), ...(deviceName ? { deviceName } : {}) })) } : {}),
     }
     if (await post('send', payload)) {
       setDraft('')
       setChatRefs([])
+      setChatAttachments([])
       chatMention.closeAll()
     }
   }
@@ -3983,16 +4388,99 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
 
   if (index?.pairing && !indexError) return <section className="rh-federation"><style>{styles}</style><Pair url={index.url} zh={zh} done={reload} /></section>
 
+  const newMember = (target: string) => { setGroupDraft(undefined); setCreateIn(target); setCreating(true) }
+  const grouped = (next: string) => {
+    setGroupDraft(undefined); setSelection(null); setAdvancedSpace(false)
+    setQuery(''); setDeviceFilter(''); setRuntimeFilter('')
+    openSpace(next); reload()
+  }
+  const sidebar = (onChoose?: () => void) => (
+    <aside className="rf-sessions">
+      <header className="rf-row">
+        <h2>{zh ? '对话' : 'Chats'}</h2>
+        <div className="rf-actions">
+          <Button variant="ghost" size="sm" disabled={paused} onClick={() => setSelection(selection ? null : [])}>
+            {selection ? (zh ? '取消' : 'Cancel') : (zh ? '多选' : 'Select')}
+          </Button>
+          <Button variant="ghost" size="sm" aria-label={zh ? '刷新' : 'Refresh'} icon={<Icon name="refresh" />} disabled={paused} onClick={reload} />
+        </div>
+      </header>
+      <div className="rf-group-buttons">
+        {selection ? <Button size="sm" variant="primary" disabled={!selection.length || busy || paused} onClick={() => setGroupDraft({ refs: selection })}>
+          {zh ? `加入或创建空间 (${selection.length})` : `Group (${selection.length})`}
+        </Button> : <>
+          <Button size="sm" variant="primary" disabled={!index || !!indexError || paused || busy} icon={<Icon name="plus" />} onClick={() => newMember('')}>{zh ? '新建会话' : 'New chat'}</Button>
+          <Button size="sm" disabled={!index || paused || busy} onClick={() => setGroupDraft({ refs: [] })}>{zh ? '新建协作空间' : 'New space'}</Button>
+        </>}
+      </div>
+      {(!!index?.devices?.length || !!index?.runtimes?.length) && <div className="rf-filters">
+        <SelectMenu
+          ariaLabel="device"
+          value={deviceFilter}
+          onChange={setDeviceFilter}
+          options={[
+            { value: '', label: zh ? '全部设备' : 'All devices' },
+            ...(index?.devices ?? []).map(d => ({ value: d.deviceId, label: d.deviceName })),
+          ]}
+        />
+        <SelectMenu
+          ariaLabel="runtime"
+          value={runtimeFilter}
+          onChange={setRuntimeFilter}
+          options={[
+            { value: '', label: zh ? '全部平台' : 'All runtimes' },
+            ...(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => ({ value: rt, label: RUNTIME_LABELS[rt] })),
+          ]}
+        />
+      </div>}
+      <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query} onChange={e => setQuery(e.target.value)} />
+      <div className="rf-list">
+        {!index && !error && <p>{zh ? '正在发现原生会话…' : 'Discovering native sessions…'}</p>}
+        {index && !visible.length && <p>{query || deviceFilter || runtimeFilter ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
+        {index && <SessionTree spaces={index.spaces ?? []} sessions={sessions} matches={matches} zh={zh}
+          filtering={Boolean(query.trim() || deviceFilter || runtimeFilter)}
+          activeSpace={section === 'spaces' ? spaceId || index.spaces?.[0]?.id || '' : ''}
+          openSpace={next => { openSpace(next); onChoose?.() }}
+          addTo={s => setGroupDraft({ target: s.id, refs: selection ?? [] })}
+          render={(s, label) => {
+            const running = s.id === view?.id ? view.running : s.running
+            const selected = selection?.includes(s.id)
+            const toggle = () => {
+              if (!selection) { open(s.id); return }
+              setSelection(selected ? selection.filter(k => k !== s.id) : [...selection, s.id])
+            }
+            return <button type="button" key={s.id} aria-current={section === 'chats' && s.id === id}
+              className="rf-session" title={nameOf(s) + ' · ' + (s.cwd || s.id)}
+              aria-pressed={selected} onClick={toggle} disabled={!!selection && !selected && selection.length >= 32}
+              {...sessionCtxAttrs({ ...s, empty: running ? false : (s.id === view?.id ? isActiveEmpty : s.empty) }, index.url)}>
+              {selection ? <span className="rf-pick-mark" aria-hidden>{selected ? '✓' : ''}</span> : <StateDot state={running ? 'ongoing' : 'idle'} />}
+              <span>{nameOf(s)}</span>
+              <small>{[label, RUNTIME_LABELS[s.runtime ?? 'dsh'], s.deviceName, s.model || s.cwd].filter(Boolean).join(' · ')}</small>
+            </button>
+          }} />}
+      </div>
+      <div className="rf-row rf-source">
+        <small><StateDot state={paused ? 'idle' : indexError ? 'error' : index ? 'done' : 'ongoing'} /> {sessions.length} {zh ? '个会话' : 'sessions'}</small>
+        {!paused && index && <div className="rf-actions">
+          <Button size="sm" disabled={busy} onClick={() => setPaused(true)}>{zh ? '断开' : 'Disconnect'}</Button>
+          {index.url && <Button size="sm" disabled={busy} onClick={async () => {
+            try { await standaloneFetch(api + 'unpair', 'POST', {}); setDrafts(new Map()); setChatRefsById({}); setChatModesById({}); setId(''); setPane('sessions'); reload() }
+            catch (e) { setFailure(errorText(e)) }
+          }}>{zh ? '取消配对' : 'Unpair'}</Button>}
+        </div>}
+      </div>
+    </aside>
+  )
+
   return <section className="rh-federation" aria-label={zh ? '智能体协调中介' : 'Agent coordination broker'}>
     <style>{styles}</style>
     <div className="rf-topbar">
-      <SegmentedControl<Section>
+      <SegmentedControl<'chats' | 'agents'>
         label={zh ? '协调中介视图' : 'Broker view'}
-        value={section}
+        value={section === 'agents' ? 'agents' : 'chats'}
         onChange={setSection}
         options={[
-          { value: 'chats', label: zh ? `原生对话 (${sessions.length})` : `Chats (${sessions.length})` },
-          { value: 'spaces', label: zh ? `协作空间 (${index?.spaces?.length ?? 0})` : `Spaces (${index?.spaces?.length ?? 0})` },
+          { value: 'chats', label: zh ? '对话与空间' : 'Chats & spaces' },
           { value: 'agents', label: zh ? `智能体与连接 (${onlineRuntimes})` : `Agents & Runtimes (${onlineRuntimes})` },
         ]}
       />
@@ -4015,63 +4503,15 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     </div>}
     {failure && <div className="rf-banner" role="alert">{failure}<Button size="sm" onClick={() => setFailure('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
 
-    {section === 'spaces' && index && <SpacesWorkspace index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} sessionsOpen={sessionsOpen} setSessionsOpen={setSessionsOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
+    {section === 'spaces' && index && <SpacesWorkspace key={spaceId} sidebar={sidebar} group={setGroupDraft} newMember={newMember} index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} sessionsOpen={sessionsOpen} setSessionsOpen={setSessionsOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
 
     {section === 'agents' && index && <AgentsAndRuntimesView index={index} lang={lang} openChat={open} reload={reload} post={post} />}
 
     {section === 'chats' && <>
       <div className="rf-grid" data-pane={pane} data-sessions-open={sessionsOpen ? 'true' : 'false'} data-audit-open={auditOpen ? 'true' : 'false'}>
-        <aside className="rf-sessions">
-          <header className="rf-row"><h2>{zh ? '原生会话' : 'Native sessions'}</h2>
-            <Button size="sm" icon={<Icon name="refresh" />} disabled={paused} onClick={reload}>{zh ? '刷新' : 'Refresh'}</Button></header>
-          <Button variant="primary" disabled={!index || !!indexError || paused || busy} icon={<Icon name="plus" />} onClick={() => setCreating(true)}>{zh ? '新建会话' : 'New session'}</Button>
-          {(!!index?.devices?.length || !!index?.runtimes?.length) && <div className="rf-filters">
-            <SelectMenu
-              ariaLabel="device"
-              value={deviceFilter}
-              onChange={setDeviceFilter}
-              options={[
-                { value: '', label: zh ? '全部设备' : 'All devices' },
-                ...(index?.devices ?? []).map(d => ({ value: d.deviceId, label: d.deviceName })),
-              ]}
-            />
-            <SelectMenu
-              ariaLabel="runtime"
-              value={runtimeFilter}
-              onChange={setRuntimeFilter}
-              options={[
-                { value: '', label: zh ? '全部平台' : 'All runtimes' },
-                ...(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'] as RuntimeId[]).map(rt => ({ value: rt, label: RUNTIME_LABELS[rt] })),
-              ]}
-            />
-          </div>}
-          <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query} onChange={e => setQuery(e.target.value)} />
-          <div className="rf-list">
-            {!index && !error && <p>{zh ? '正在发现原生会话…' : 'Discovering native sessions…'}</p>}
-            {index && !visible.length && <p>{query || deviceFilter || runtimeFilter ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
-            {visible.map(s => {
-              const running = s.id === view?.id ? view.running : s.running
-              const rt = s.runtime ?? 'dsh'
-              return <button type="button" key={s.id} aria-current={s.id === id} className="rf-session" title={`${nameOf(s)}\n${s.cwd ?? s.id}`} {...sessionCtxAttrs(s, index?.url)} onClick={() => open(s.id)}>
-                <StateDot state={running ? 'ongoing' : 'idle'} />
-                <span>{nameOf(s)}</span>
-                <small>{[RUNTIME_LABELS[rt], s.deviceName, s.model || s.cwd || s.id].filter(Boolean).join(' · ')}</small>
-              </button>
-            })}
-          </div>
-          <div className="rf-row rf-source">
-            <small><StateDot state={paused ? 'idle' : indexError ? 'error' : index ? 'done' : 'ongoing'} /> {sessions.length} {zh ? '个会话' : 'sessions'}</small>
-            {!paused && index && <div className="rf-actions">
-              <Button size="sm" disabled={busy} onClick={() => setPaused(true)}>{zh ? '断开' : 'Disconnect'}</Button>
-              {index.url && <Button size="sm" disabled={busy} onClick={async () => {
-                try { await standaloneFetch(api + 'unpair', 'POST', {}); setDrafts(new Map()); setChatRefsById({}); setChatModesById({}); setId(''); setPane('sessions'); reload() }
-                catch (e) { setFailure(errorText(e)) }
-              }}>{zh ? '取消配对' : 'Unpair'}</Button>}
-            </div>}
-          </div>
-        </aside>
+        {sidebar()}
 
-        <section className="rf-chat" {...(active ? sessionCtxAttrs(active, index?.url) : {})} onKeyDown={e => {
+        <section className="rf-chat" {...(active ? sessionCtxAttrs({ ...active, empty: view && view.id === id ? isActiveEmpty : (active.running ? false : active.empty) }, index?.url) : {})} onKeyDown={e => {
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && id && view) {
             e.preventDefault()
             setSearchOpen(true)
@@ -4102,6 +4542,18 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   icon={<Icon name="edit" size={13} />}
                   onClick={() => openRename(id, active ? nameOf(active) : '')}
                 />
+                {isActiveEmpty && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="rf-rename-btn"
+                    aria-label={zh ? '删除空草稿' : 'Delete empty draft'}
+                    title={zh ? '删除此尚未发过消息的空草稿 / 空会话' : 'Delete this empty draft'}
+                    disabled={busy}
+                    icon={<Icon name="trash" size={13} />}
+                    onClick={() => void deleteEmptySession(id)}
+                  />
+                )}
                 <Button
                   size="sm"
                   variant="ghost"
@@ -4174,6 +4626,16 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 </Button>
               </div>
             </header>
+            {view?.goal && (
+              <NativeGoalBanner
+                goal={view.goal}
+                zh={zh}
+                basePath={view.cwd}
+                canControl={activeRuntime === 'dsh'}
+                busy={sessionControlBusy || disabled}
+                onGoalAction={action => void runSessionControl('goal-action', { id, action })}
+              />
+            )}
             {view ? (
               <History
                 key={id}
@@ -4203,6 +4665,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   setActiveIdx={chatMention.setActiveIdx}
                   onPick={chatMention.pick}
                   onOpenPicker={() => { chatMention.closeAll(); setChatRefPickerOpen(true) }}
+                  onOpenResourcePicker={() => { chatMention.closeAll(); setChatResPickerOpen(true) }}
                   lang={lang}
                   zh={zh}
                 />
@@ -4213,15 +4676,51 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 onRemove={ref => setChatRefs(chatRefs.filter(r => r !== ref))}
                 zh={zh}
               />
+              <AttachmentChips
+                attachments={chatAttachments}
+                onRemove={path => setChatAttachments(chatAttachments.filter(a => a.path !== path))}
+                zh={zh}
+              />
               <textarea
                 ref={chatMention.textareaRef}
                 rows={2}
                 aria-label={zh ? '回复' : 'Reply'}
-                placeholder={zh ? '发送消息（输入 @ 可引用其他对话，Shift + Enter 换行）' : 'Message · type @ to reference a chat · Shift + Enter for newline'}
+                placeholder={zh ? '发送消息（输入 @ 可引用对话，可粘贴或拖入图片/视频/文件）' : 'Message · type @ to reference · paste/drop files'}
                 value={draft}
                 readOnly={busy}
                 onChange={e => { setDraft(e.target.value); chatMention.syncInline(e.target.value, e.target.selectionStart) }}
                 onClick={e => chatMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)}
+                onPaste={async e => {
+                  const files = Array.from(e.clipboardData?.files ?? [])
+                  if (!files.length) return
+                  e.preventDefault()
+                  setChatUploading(true)
+                  try {
+                    const uploaded: ResourceAttachment[] = []
+                    for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: active?.deviceId ?? index?.localDeviceId }))
+                    setChatAttachments([...chatAttachments, ...uploaded.filter(u => !chatAttachments.some(p => p.path === u.path))].slice(0, 12))
+                  } catch (err) {
+                    setFailure(errorText(err))
+                  } finally {
+                    setChatUploading(false)
+                  }
+                }}
+                onDragOver={e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault() }}
+                onDrop={async e => {
+                  const files = Array.from(e.dataTransfer?.files ?? [])
+                  if (!files.length) return
+                  e.preventDefault()
+                  setChatUploading(true)
+                  try {
+                    const uploaded: ResourceAttachment[] = []
+                    for (const f of files) uploaded.push(await uploadResourceFile(f, { deviceId: active?.deviceId ?? index?.localDeviceId }))
+                    setChatAttachments([...chatAttachments, ...uploaded.filter(u => !chatAttachments.some(p => p.path === u.path))].slice(0, 12))
+                  } catch (err) {
+                    setFailure(errorText(err))
+                  } finally {
+                    setChatUploading(false)
+                  }
+                }}
                 onKeyUp={e => {
                   if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
                     chatMention.syncInline(e.currentTarget.value, e.currentTarget.selectionStart)
@@ -4232,6 +4731,78 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void send() }
                 }}
               />
+              {(view?.permissions || modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
+                <div className="rf-compose-controls">
+                  {modelOptions.length > 0 && (
+                    <SelectMenu
+                      ariaLabel={zh ? '切换模型' : 'Switch model'}
+                      className="rf-model-select"
+                      direction="up"
+                      value={currentModelKey}
+                      options={modelOptions}
+                      onChange={nextKey => {
+                        const [provider, model] = nextKey.split('\0')
+                        if (!model) return
+                        const entry = availableModels.find(m => m.id === model && (!provider || m.provider === provider))
+                        const keepEffort = view?.effort && entry?.efforts?.includes(view.effort) ? view.effort : undefined
+                        void runSessionControl('set-model', {
+                          id,
+                          ...(provider ? { provider } : {}),
+                          model,
+                          ...(keepEffort ? { effort: keepEffort } : {}),
+                        })
+                      }}
+                    />
+                  )}
+                  {effortOptions.length > 0 && (
+                    <SelectMenu
+                      ariaLabel={zh ? '推理等级' : 'Reasoning effort'}
+                      className="rf-effort-select"
+                      direction="up"
+                      value={view?.effort ?? ''}
+                      options={effortOptions}
+                      onChange={nextEffort => {
+                        const model = currentModelEntry?.id ?? active?.model
+                        const provider = currentModelEntry?.provider ?? view?.provider
+                        if (!model) return
+                        void runSessionControl('set-model', {
+                          id,
+                          ...(provider ? { provider } : {}),
+                          model,
+                          ...(nextEffort ? { effort: nextEffort } : {}),
+                        })
+                      }}
+                    />
+                  )}
+                  {activeRuntime === 'codex' && view?.id === id && view.approvalRequests?.map(request =>
+                    <CodexApprovalControl key={request.key} request={request} zh={zh} disabled={sessionControlBusy || disabled}
+                      failure={failure} answer={accept => runSessionControl('codex-approval', { id, key: request.key, accept })} />)}
+                  {view?.permissions && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&
+                    <SessionPermissionControl key={id} current={view.permissions} presets={view.permissionPresets} zh={zh}
+                      disabled={sessionControlBusy || disabled} failure={failure}
+                      apply={permissions => runSessionControl('set-permissions', { id, permissions })} />}
+                  {activeRuntime === 'dsh' && (
+                    <button
+                      type="button"
+                      className="rf-team-toggle"
+                      data-active={view?.teamMode ? 'true' : 'false'}
+                      aria-pressed={Boolean(view?.teamMode)}
+                      disabled={sessionControlBusy || disabled}
+                      title={zh
+                        ? '通过共享任务板协调多个智能体的分工与进度，复杂任务表现更佳，token 开销也相应更高。'
+                        : 'Coordinate multiple agents on a shared task board (higher token usage).'}
+                      onClick={() => {
+                        if (view?.teamMode) setConfirmDisableTeam(true)
+                        else void runSessionControl('set-team-mode', { id, enabled: true })
+                      }}
+                    >
+                      <span aria-hidden="true">🤝</span>
+                      <span>{zh ? '智能体团队协作' : 'Agent Teams'}</span>
+                      <span className="rf-team-state">{view?.teamMode ? (zh ? '已开启' : 'On') : (zh ? '关闭' : 'Off')}</span>
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="rf-row">
                 <SegmentedControl<Mode> label={zh ? '发送方式' : 'Delivery'} value={active?.capabilities?.steer === false ? 'queue' : mode} onChange={setMode} options={[
                   { value: 'steer', label: zh ? '即时引导' : 'Steer' }, { value: 'queue', label: zh ? '排队' : 'Queue' },
@@ -4248,10 +4819,23 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 >
                   {zh ? '@ 引用' : '@ Ref'}
                 </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="rf-mention-btn"
+                  aria-expanded={chatResPickerOpen}
+                  aria-label={zh ? '添加图片/视频/文件资源' : 'Attach media or files'}
+                  title={zh ? '从任意节点浏览缩略图或上传本机/手机图片视频' : 'Browse node files or upload from device'}
+                  disabled={chatUploading}
+                  onClick={() => { chatMention.closeAll(); setChatResPickerOpen(v => !v) }}
+                >
+                  {chatUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
+                </Button>
                 {!!view?.pending.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
                   {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id })}>{zh ? '停止' : 'Stop'}</Button>}
-                  <Button type="submit" size="sm" variant="primary" disabled={disabled || !draft.trim()} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
+                  <Button type="submit" size="sm" variant="primary" disabled={disabled || chatUploading || (!draft.trim() && !chatAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
                 </div>
               </div>
             </form>
@@ -4266,12 +4850,23 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           </div>
           {id && index ? <AuditPanel key={id} id={id} index={index} lang={lang} disabled={disabled}
             idle={!!view && !view.running && !view.pending.length} open={open} openSpace={openSpace} openAgents={() => setSection('agents')} reload={reload} post={post} />
-            : <p>{zh ? '选择执行会话后，可绑定另一个会话独立审计，或在顶部切换到「协作空间」组建多角色团队。' : 'Choose an executor to pair it with an independent auditor, or open Spaces for multi-role teams.'}</p>}
+            : <p>{zh ? '选择对话后，可以绑定一个或多个审计员。' : 'Select a chat to attach one or more auditors.'}</p>}
         </aside>
       </div>
     </>}
 
-    {creating && <CreateSession index={index} zh={zh} close={() => setCreating(false)} onOpenAgents={() => setSection('agents')} created={next => { setCreating(false); setQuery(''); open(next); reload() }} />}
+    {index && groupDraft && <GroupDialog draft={groupDraft} index={index} lang={lang} close={() => setGroupDraft(undefined)} done={grouped}
+      advanced={() => { setGroupDraft(undefined); setAdvancedSpace(true) }} createChat={newMember} />}
+    {advancedSpace && index && <CreateSpaceModal index={index} zh={zh} close={() => setAdvancedSpace(false)} created={grouped} reload={reload} onOpenAgents={() => setSection('agents')} />}
+    {creating && <CreateSession index={index} zh={zh} initialCwd={index?.spaces?.find(s => s.id === createIn)?.cwd}
+      close={() => { setCreating(false); setCreateIn('') }} onOpenAgents={() => setSection('agents')}
+      created={async next => {
+        setCreating(false); setQuery(''); setCreateIn(''); open(next)
+        if (createIn && !await post('space-action', { spaceId: createIn, action: 'add_sessions', sessionRefs: [next] })) {
+          setGroupDraft({ refs: [next], target: createIn })
+        }
+        reload()
+      }} />}
     <SessionPickerModal
       mode="multi"
       open={chatRefPickerOpen}
@@ -4286,6 +4881,48 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       lang={lang}
       onConfirm={setChatRefs}
     />
+    <ResourcePickerModal
+      open={chatResPickerOpen}
+      onClose={() => setChatResPickerOpen(false)}
+      zh={zh}
+      lang={lang}
+      devices={index?.devices}
+      initialDeviceId={active?.deviceId ?? index?.localDeviceId}
+      initialPath={active?.cwd}
+      selected={chatAttachments}
+      multiple
+      onConfirm={setChatAttachments}
+    />
+    <Modal
+      open={confirmDisableTeam}
+      title={zh ? '确认关闭智能体团队协作？' : 'Disable Agent Teams?'}
+      closeLabel={zh ? '关闭' : 'Close'}
+      className="rf-dialog"
+      onClose={() => { if (!sessionControlBusy) setConfirmDisableTeam(false) }}
+      footer={
+        <>
+          <Button disabled={sessionControlBusy} onClick={() => setConfirmDisableTeam(false)}>
+            {zh ? '取消' : 'Cancel'}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={sessionControlBusy}
+            onClick={() => {
+              setConfirmDisableTeam(false)
+              void runSessionControl('set-team-mode', { id, enabled: false })
+            }}
+          >
+            {zh ? '确认关闭' : 'Confirm disable'}
+          </Button>
+        </>
+      }
+    >
+      <p style={{ color: 'var(--ink)' }}>
+        {zh
+          ? '对话过程中关闭智能体团队协作，将停止共享任务工具和团队协调指令。关闭后可能影响缓存复用、增加后续 token 用量与开销，并影响当前任务的协作效果。'
+          : 'Disabling Agent Teams mid-conversation stops shared task tools and team coordination guidance, and may reduce prompt cache reuse.'}
+      </p>
+    </Modal>
     {renaming && (
       <Modal
         open

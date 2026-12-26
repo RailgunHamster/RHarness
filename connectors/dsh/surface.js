@@ -5,7 +5,10 @@ const text = blocks => (blocks ?? []).filter(b => b.type === 'text' && typeof b.
 export function summary(row, url) {
   const values = row.projections?.values ?? {}
   const title = values.title ?? values.titleSnapshot?.title
-  const model = values.modelSelection?.next?.model ?? values.modelSelection?.lastUsed?.model
+  const sel = values.modelSelection?.pending ?? values.modelSelection?.next ?? values.modelSelection?.lastUsed
+  const provider = sel?.provider
+  const model = sel?.model
+  const effort = sel?.reasoningEffort
   const createdAt = typeof row.createdAt === 'number' ? row.createdAt : undefined
   const updatedAt = typeof row.updatedAt === 'number'
     ? row.updatedAt
@@ -13,7 +16,10 @@ export function summary(row, url) {
       ? row.lastActivityAt
       : undefined
   return { id: row.sessionId, title: typeof title === 'string' && title ? title : `DSH · ${row.sessionId.slice(0, 8)}`,
-    cwd: row.cwd, running: row.running, model: typeof model === 'string' ? model : undefined,
+    cwd: row.cwd, running: row.running,
+    provider: typeof provider === 'string' ? provider : undefined,
+    model: typeof model === 'string' ? model : undefined,
+    effort: typeof effort === 'string' ? effort : undefined,
     ...(createdAt ? { createdAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),
     url: `${url}/#rh-session=${encodeURIComponent(row.sessionId)}` }

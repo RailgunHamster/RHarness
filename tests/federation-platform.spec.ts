@@ -7,17 +7,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
-import { AntigravityConnector, parseAgyConversationsList, parseAgyTranscript, parsePbtxtTitle } from '../src/app/federation-antigravity.ts'
+import { AntigravityConnector, parseAgyConversationsList, parseAgyGoalFromTranscript, parseAgyTranscript, parsePbtxtTitle } from '../src/app/federation-antigravity.ts'
+import { FederationAudit } from '../src/app/federation-audit.ts'
 import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
-import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
-import { projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
+import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
+import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
+import { agyPermissionArgs, cursorPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
-import { createDeviceDirectory, listDeviceDirectories } from '../src/app/federation-fs.ts'
+import { parseDshGoalFromJsonl, parseDshMetaFromJsonl } from '../src/app/federation-dsh.ts'
+import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
-import { FederationSpaces } from '../src/app/federation-spaces.ts'
-import { decodeSessionRef, encodeSessionRef, type NativeRuntimeAdapter, type NativeView } from '../src/app/federation-types.ts'
+import { FederationSpaces, spaceRecipients } from '../src/app/federation-spaces.ts'
+import { decodeSessionRef, encodeSessionRef, type CollaborationSpace, type NativeIndex, type NativeRuntimeAdapter, type NativeView, type SessionConnector } from '../src/app/federation-types.ts'
 import { FEDERATION_MCP_TOOLS } from '../src/server/federation-mcp.ts'
 import { Federation, federationPlugin } from '../src/server/federation.ts'
 
@@ -29,6 +32,185 @@ const makeDir = () => {
 }
 afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+function groupFixture() {
+  const dir = makeDir()
+  const send = vi.fn<SessionConnector['send']>(async () => {})
+  const connector: SessionConnector = {
+    index: async () => ({ url: '', sessions: ['ecs', 'render', 'aud', 'other'].map(id => ({ id, title: id.toUpperCase(), running: false })) }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, running: false, pending: [], live: '', cursor: 2,
+      messages: [
+        { seq: 1, role: 'user', text: 'question', turn: 1, at: 1 },
+        { seq: 2, role: 'assistant', text: 'reply', turn: 1, at: 2 },
+      ] }),
+    send, create: async () => ({ id: 'new' }), cancel: async () => {}, watch: async () => {},
+  }
+  const start = () => new Federation(dir, connector)
+  return { start, send }
+}
+
+it('keeps native bindings, pause state and history across grouping, restarts, removal and deletion', async () => {
+  const { start, send } = groupFixture()
+  let fed = start()
+  const index = () => fed.call('GET', 'index', {}) as Promise<NativeIndex>
+  try {
+    await index()
+    await fed.call('POST', 'bind', { executor: 'ecs', auditor: 'aud', auto: true, prompt: 'custom', maxReworks: 7 })
+    await fed.call('POST', 'action', { executor: 'ecs', action: 'pause' })
+    const { bindings } = await index()
+    const { space } = await fed.call('POST', 'space-create', { name: 'engine', sessionRefs: ['ecs', 'ecs'] }) as { space: CollaborationSpace }
+    expect(space.goal).toBe('')
+    expect(space.tracks).toHaveLength(1)
+    expect(space.tracks![0]).toMatchObject({ native: true, name: 'ECS', phase: 'paused', auditors: [{ sessionRef: 'aud' }] })
+    const action = (input: object) => fed.call('POST', 'space-action', { spaceId: space.id, ...input })
+    await action({ action: 'add_sessions', sessionRefs: ['ecs', 'render'] })
+    await action({ action: 'set_lead', sessionRef: 'ecs' })
+    await action({ action: 'add_criterion', text: 'compatible' })
+    expect(fed.spaces.getSpace(space.id)?.tracks?.[0]?.auditors).toEqual([])
+    await fed.close()
+    fed = start()
+    const restored = (await index()).spaces![0]!
+    expect(restored.tracks).toHaveLength(2)
+    expect(restored.leadRef).toBe('ecs')
+    const sameTitle = { ...restored, tracks: restored.tracks!.map(t => ({ ...t, executor: { ...t.executor, name: 'render' } })) }
+    expect(spaceRecipients(sameTitle, 'render').map(p => p.sessionRef)).toEqual(['render'])
+    for (const t of sameTitle.tracks) t.executor.name = 'same'
+    expect(() => spaceRecipients(sameTitle, 'same')).toThrow('重名')
+    expect((await index()).bindings).toEqual(bindings)
+    await action({ action: 'remove_track', trackId: restored.tracks![0]!.id })
+    expect(fed.spaces.getSpace(space.id)?.leadRef).toBeUndefined()
+    await action({ action: 'add_sessions', sessionRefs: ['ecs'] })
+    await action({ action: 'delete' })
+    const after = await index()
+    expect(after.spaces).toEqual([])
+    expect(after.bindings).toEqual(bindings)
+    expect(after.sessions).toHaveLength(4)
+    expect(send).not.toHaveBeenCalled()
+  } finally { await fed.close() }
+})
+
+it('supports direct collaboration, opt-in member history and one replaceable on-demand lead', async () => {
+  const { start, send } = groupFixture()
+  const fed = start()
+  try {
+    const { space } = await fed.call('POST', 'space-create', { name: 'engine', sessionRefs: ['ecs', 'render'] }) as { space: CollaborationSpace }
+    const action = (input: object) => fed.call('POST', 'space-action', { spaceId: space.id, ...input })
+    const mcp = (tool: string, args = {}) => fed.mcp.callTool(tool, { space_id: space.id, ...args })
+    await expect(action({ action: 'set_lead', sessionRef: 'other' })).rejects.toThrow('组内')
+    await action({ action: 'set_lead', sessionRef: 'render' })
+    await action({ action: 'set_lead', sessionRef: 'ecs' })
+    expect(await mcp('rh_get_participants')).toMatchObject({
+      lead_ref: 'ecs', participants: [{ role: 'coordinator' }, { role: 'executor' }],
+    })
+    await expect(mcp('rh_read_session', { session_ref: 'render' })).rejects.toThrow('历史共享')
+    await expect(mcp('rh_submit_delivery', { summary: 'missing' })).rejects.toThrow('track_id')
+    await expect(mcp('rh_submit_delivery', { track_id: 'unknown', summary: 'invalid' })).rejects.toThrow('track_id')
+    await fed.call('POST', 'bind', { executor: 'render', auditor: 'aud', auto: false, prompt: 'review', maxReworks: 1 })
+    await action({ action: 'edit_group', shareHistory: true })
+    await expect(mcp('rh_read_session', { session_ref: 'aud' })).rejects.toThrow('组内')
+    await expect(mcp('rh_read_session', { session_ref: 'other' })).rejects.toThrow('组内')
+    expect(await mcp('rh_read_session', { session_ref: 'render', limit: 1 })).toMatchObject({
+      messages: [{ text: 'reply' }], next_before_seq: 2,
+    })
+    expect(await mcp('rh_read_session', { session_ref: 'ecs', before_seq: 2 })).toMatchObject({ messages: [{ text: 'question' }] })
+    expect(send).not.toHaveBeenCalled()
+    await mcp('rh_send_message', { to: 'render', text: 'check interface' })
+    await mcp('rh_request_help', { target_role: 'coordinator', request: 'coordinate' })
+    expect(send.mock.calls.map(([id]) => id)).toEqual(['render', 'ecs'])
+    await action({ action: 'consult_role', sessionRef: 'ecs' })
+    expect(send.mock.calls.at(-1)?.[1]).toContain('rh_read_session')
+    expect(send.mock.calls.at(-1)?.[1]).not.toContain('reply')
+    await action({ action: 'edit_group', shareHistory: false })
+    await expect(mcp('rh_read_session', { session_ref: 'render' })).rejects.toThrow('历史共享')
+    await action({ action: 'set_lead' })
+    expect(await mcp('rh_get_participants')).toMatchObject({ lead_ref: null })
+    await expect(mcp('rh_request_help', { target_role: 'coordinator', request: 'coordinate' })).rejects.toThrow('未指定总负责人')
+    expect(send).toHaveBeenCalledTimes(3)
+  } finally { await fed.close() }
+})
+
+it('applies explicit native permissions to new turns only and isolates session, device and runtime', async () => {
+  const dir = makeDir()
+  const dev = () => ({ deviceId: 'local', deviceName: 'Local' })
+  const codex = new CodexConnector()
+  const rpc = vi.fn(async (_method: string, _args: unknown) => ({ thread: { id: 'one' } }))
+  Object.assign(codex, { rpc })
+  const first = new LocalRuntimeRegistry(dir, dev, { codex })
+  const settings = { runtime: 'codex', approvalPolicy: 'never', sandbox: 'read-only' } as const
+  await first.create('codex', { approvalPolicy: 'never', sandbox: 'read-only' })
+  expect(rpc.mock.calls[0]).toEqual(['thread/start', { approvalPolicy: 'never', sandbox: 'read-only' }, 25000])
+  await first.close()
+  const registry = new LocalRuntimeRegistry(dir, dev, { codex })
+  const remote = new LocalRuntimeRegistry(makeDir(), () => ({ deviceId: 'peer', deviceName: 'Peer' }), { codex })
+  try {
+    await registry.send('codex', 'one', 'go', 'r1')
+    expect(rpc.mock.calls.at(-1)).toMatchObject(['turn/start', { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } }, 25000])
+    await registry.setPermissions('codex', 'one', { ...settings, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', sandbox: 'workspace-write' })
+    await registry.send('codex', 'one', 'steer', 'r2', 'steer')
+    expect(rpc.mock.calls.at(-1)?.[0]).toBe('turn/steer')
+    expect(rpc.mock.calls.at(-1)?.[1]).not.toHaveProperty('sandboxPolicy')
+    await registry.send('codex', 'one', 'next', 'r3')
+    expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({ approvalPolicy: 'on-request', approvalsReviewer: 'auto_review', sandboxPolicy: { type: 'workspaceWrite' } })
+    await registry.send('codex', 'two', 'other', 'r4')
+    expect(rpc.mock.calls.at(-1)?.[1]).not.toHaveProperty('sandboxPolicy')
+    await remote.send('codex', 'one', 'peer', 'r5')
+    expect(rpc.mock.calls.at(-1)?.[1]).not.toHaveProperty('approvalPolicy')
+    await expect(registry.setPermissions('claude', 'one', settings)).rejects.toThrow('不匹配')
+    await expect(registry.setPermissions('codex', 'one', { runtime: 'codex' })).rejects.toThrow('同时指定')
+  } finally { await registry.close(); await remote.close() }
+})
+
+it('answers only live Codex requests for the selected thread once, and grants only the requested turn scope', async () => {
+  const codex = new CodexConnector()
+  const responses: unknown[] = []
+  Object.assign(codex, {
+    proc: { stdin: { writable: true, write: (line: string, done: () => void) => { responses.push(JSON.parse(line)); done() } } },
+    rpc: async (_method: string, { threadId }: { threadId: string }) => ({ thread: { id: threadId, turns: [] } }),
+  })
+  const item = { threadId: 'first', turnId: '123', itemId: 'i' }
+  codex['onServerRequest'](1, 'item/commandExecution/requestApproval', { ...item, command: 'echo OK' })
+  expect((await codex.view('other')).approvalRequests).toBeUndefined()
+  const command = (await codex.view('first')).approvalRequests![0]!
+  expect(command.details).toContain('echo OK')
+  await expect(codex.answerApproval('other', command.key, true)).rejects.toThrow()
+  await codex.answerApproval('first', command.key, false)
+  await expect(codex.answerApproval('first', command.key, true)).rejects.toThrow()
+  const permissions = { network: { enabled: true } }
+  codex['onServerRequest']('second', 'item/permissions/requestApproval', { ...item, permissions })
+  const next = (await codex.view('first')).approvalRequests![0]!
+  await codex.answerApproval('first', next.key, true)
+  expect(responses).toEqual([
+    { id: 1, jsonrpc: '2.0', result: { decision: 'decline' } },
+    { id: 'second', jsonrpc: '2.0', result: { permissions, scope: 'turn' } },
+  ])
+  codex['onServerRequest'](3, 'item/fileChange/requestApproval', item)
+  codex['onNotification']('serverRequest/resolved', { threadId: 'first', requestId: 3 })
+  expect((await codex.view('first')).approvalRequests).toBeUndefined()
+  codex['onServerRequest'](4, 'item/fileChange/requestApproval', item)
+  codex['onNotification']('turn/completed', item)
+  expect((await codex.view('first')).approvalRequests).toBeUndefined()
+})
+
+it('keeps Cursor smart review, force, trust, MCP approval and sandbox grants independent', () => {
+  const runtime = 'cursor'
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'normal' })).toEqual([])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'agent' })).toEqual(['--force', '--trust'])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'agent', cursorTrust: false })).toEqual(['--force'])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'auto-review', cursorSandbox: 'enabled' })).toEqual(['--auto-review', '--sandbox', 'enabled'])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'plan', cursorApproveMcps: true })).toEqual(['--mode', 'plan', '--approve-mcps'])
+  expect(permissionsSchema.safeParse({ runtime, cursorMode: 'normal', cursorSandbox: 'allow-all' }).success).toBe(false)
+})
+
+it('keeps Antigravity auto, Turbo and sandbox independent and rejects unrecognized flags', () => {
+  const base = { runtime: 'antigravity', agySandbox: false } as const
+  expect(agyPermissionArgs({ ...base, agyMode: 'default' })).toEqual([])
+  expect(agyPermissionArgs({ ...base, agyMode: 'auto' })).toEqual(['--mode', 'auto'])
+  expect(agyPermissionArgs({ ...base, agyMode: 'turbo', agySandbox: true })).toEqual(['--dangerously-skip-permissions', '--sandbox'])
+  expect(permissionsSchema.safeParse({ ...base, agyMode: '--extra' }).success).toBe(false)
+  expect(permissionsSchema.safeParse({ ...base, agyMode: 'plan', cursorMode: 'agent' }).success).toBe(false)
+  expect(permissionsSchema.safeParse({ runtime: 'codex', approvalPolicy: 'on-failure' }).success).toBe(false)
 })
 
 it('encodes and decodes cross-device composite session refs cleanly', () => {
@@ -121,8 +303,10 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
     delivered: 2,
     lastEnd: 'completed',
   })
+  const setPermissions = vi.fn<NonNullable<NativeRuntimeAdapter['setPermissions']>>(async (_id, settings) => settings)
   const fakeDsh: NativeRuntimeAdapter = {
     runtime: 'dsh',
+    setPermissions,
     label: 'DSH',
     capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
     index: async () => ({
@@ -167,6 +351,13 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
     ctx.inject(['federation'] as never, child => resolve((child as unknown as { get(k: string): Federation }).get('federation')))
   })
   expect(fed).toBeInstanceOf(Federation)
+  const permissions = { runtime: 'dsh', dshPreset: 'custom-team-preset' }
+  const id = 'local:dsh:exec-1'
+  await expect(fed.call('POST', 'set-permissions', { id, permissions })).resolves.toEqual({ ok: true, permissions })
+  expect(setPermissions).toHaveBeenCalledWith('exec-1', permissions)
+  await expect(fed.call('POST', 'set-permissions', { id, permissions: { runtime: 'claude', permissionMode: 'plan' } })).rejects.toThrow('不匹配')
+  await expect(fed.call('POST', 'set-permissions', { id: 'local:cursor:ro', permissions: { runtime: 'cursor', cursorMode: 'agent' } })).rejects.toThrow('只读')
+  expect(sent).toHaveLength(0)
 
   const ix = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
   expect(ix.sessions.map(s => s.id)).toEqual(['local:dsh:exec-1', 'local:dsh:audit-1', 'local:dsh:design-1'])
@@ -189,7 +380,7 @@ it('mounts Federation as a first-class Cordis plugin and serves all 13 MCP colla
   // Verify MCP tools/list returns all 15 roadmap + self-bootstrap tools
   const listResp = await fed.mcp.handleRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: Array<{ name: string }> } }
   expect(listResp.result.tools.map(t => t.name)).toEqual(FEDERATION_MCP_TOOLS.map(t => t.name))
-  expect(listResp.result.tools).toHaveLength(15)
+  expect(listResp.result.tools.map(t => t.name)).toContain('rh_read_session')
 
   // Call MCP tools end-to-end
   await fed.mcp.callTool('rh_update_criteria', { space_id: spaceId, text: '移动端完整可用', source: 'ChatGPT 审计员' })
@@ -237,6 +428,7 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
 
   const receiver = new FederationPeerReceiver()
   const sentOnB: string[] = []
+  const changePermissions = vi.fn(async (_runtime: string, _id: string, value: unknown) => value)
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const c of req) chunks.push(c as Buffer)
@@ -247,6 +439,7 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
       view: async () => { throw new Error('unused') },
       create: async () => ({ id: 'created-remote' }),
       send: async (_rt, id, text) => { sentOnB.push(`${id}:${text}`) },
+      setPermissions: changePermissions,
       cancel: async () => {},
       watch: async () => {},
       syncSpaces: incoming => { spacesB.mergeSnapshot(incoming); return spacesB.exportSnapshot() },
@@ -266,6 +459,11 @@ it('authenticates cross-device Federation peer RPCs with ECDSA signatures and sy
 
     await callFederationPeer(root, claimB, [endpoint], { kind: 'send', runtime: 'dsh', id: 's1', text: 'hello peer', requestId: '11111111-1111-4111-8111-111111111111', mode: 'queue' })
     expect(sentOnB).toEqual(['s1:hello peer'])
+    const permissions = { runtime: 'claude', permissionMode: 'plan' } as const
+    await expect(callFederationPeer(root, claimB, [endpoint], { kind: 'set_permissions', runtime: 'claude', id: 's1', permissions })).resolves.toEqual(permissions)
+    expect(changePermissions).toHaveBeenCalledWith('claude', 's1', permissions)
+    await expect(callFederationPeer(root, claimB, [endpoint], { kind: 'set_permissions', runtime: 'codex', id: 's1', permissions })).rejects.toThrow()
+    expect(changePermissions).toHaveBeenCalledTimes(1)
 
     const synced = await callFederationPeer(root, claimB, [endpoint], { kind: 'spaces_sync', snapshot: spacesA.exportSnapshot() })
     expect((synced as { spaces: Array<{ id: string }> }).spaces.map(x => x.id)).toEqual([s.id])
@@ -833,7 +1031,7 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
     spacesB.mergeSnapshot(fedA.spaces.exportSnapshot())
     expect(spacesB.getSessionTitle('local:dsh:ref-1')?.title).toBe('ECS 架构讨论')
 
-    // Send with @ reference injects bounded context block
+    // Send with @ reference appends a single-line link without dumping excerpts
     await fedA.call('POST', 'send', {
       id: 'local:dsh:exec-1',
       text: '按这份讨论实现',
@@ -843,9 +1041,10 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
     })
     expect(sent).toHaveLength(1)
     expect(sent[0]!.text).toContain('按这份讨论实现')
-    expect(sent[0]!.text).toContain('[参考对话上下文')
-    expect(sent[0]!.text).toContain('ECS 架构讨论')
-    expect(sent[0]!.text).toContain('建议将存储和系统调度解耦。')
+    expect(sent[0]!.text).toContain('[@ECS 架构讨论 (DSH ·')
+    expect(sent[0]!.text).toContain('ref-1)](#federation?session=local%3Adsh%3Aref-1)')
+    expect(sent[0]!.text).not.toContain('[参考对话上下文')
+    expect(sent[0]!.text).not.toContain('建议将存储和系统调度解耦。')
 
     // Create space with executor + auditor + shared coordinator and test relay targets
     const created = await fedA.call('POST', 'space-create', {
@@ -872,7 +1071,8 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
       references: ['local:dsh:ref-1'],
     })
     expect(sent.map(s => s.id)).toEqual(['exec-1'])
-    expect(sent[0]!.text).toContain('ECS 架构讨论')
+    expect(sent[0]!.text).toContain('[@ECS 架构讨论 (DSH ·')
+    expect(sent[0]!.text).not.toContain('[参考对话上下文')
 
     // Clear title override restores native title and propagates tombstone
     await new Promise(r => setTimeout(r, 5))
@@ -884,6 +1084,143 @@ it('supports persistent session renaming (with peer sync + clear to native) and 
   } finally {
     spacesB.close()
     await fedA.close()
+  }
+})
+
+it('preserves paused space tracks against stale bindings and suppresses transient offline spam', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rh-pause-sync-'))
+  const spaces = new FederationSpaces(dir)
+  const spacesB = new FederationSpaces(join(dir, 'b'))
+  const audit = new FederationAudit(dir, {
+    view: async id => ({
+      id,
+      title: id,
+      runtime: 'dsh',
+      deviceId: 'local',
+      messages: [],
+      live: '',
+      running: false,
+      pending: [],
+      hasMore: false,
+      cursor: 0,
+    }),
+    send: async () => {},
+  })
+  try {
+    await audit.bind({
+      executor: 'local:dsh:exec-p',
+      auditor: 'local:dsh:aud-p',
+      prompt: 'goal',
+      auto: true,
+      maxReworks: 3,
+    })
+    expect(await audit.syncPause('local:dsh:exec-p', 'local:dsh:aud-p', true)).toBe(true)
+    expect(audit.list()[0]?.phase).toBe('paused')
+    expect(await audit.syncPause('local:dsh:exec-p', 'local:dsh:aud-p', true)).toBe(false)
+    expect(await audit.syncPause('local:dsh:exec-p', 'local:dsh:aud-p', false)).toBe(true)
+    expect(audit.list()[0]?.phase).toBe('waiting')
+
+    const sp = spaces.createSpace({
+      name: 'Paused Space',
+      goal: 'Stay paused',
+      participants: [],
+      tracks: [{
+        name: 'T1',
+        goal: 'Stay paused',
+        executor: { sessionRef: 'local:dsh:exec-p', nativeSessionId: 'exec-p', runtime: 'dsh', deviceId: 'local', deviceName: 'Local', name: 'Exec', role: 'executor' },
+        auditors: [{ sessionRef: 'local:dsh:aud-p', nativeSessionId: 'aud-p', runtime: 'dsh', deviceId: 'local', deviceName: 'Local', name: 'Audit' }],
+      }],
+    })
+    spaces.updateTrack(sp.id, sp.tracks![0]!.id, { phase: 'paused' }, {
+      kind: 'status_changed', actor: '用户', role: 'user', text: '已暂停任务线「T1」',
+    })
+    const staleBinding = {
+      ...audit.list()[0]!,
+      phase: 'waiting' as const,
+      log: [{ at: Date.now(), text: '暂时无法核对会话，恢复连接后继续' }],
+    }
+    spaces.syncAuditStates([staleBinding])
+    const afterPaused = spaces.getSpace(sp.id)!
+    expect(afterPaused.tracks![0]!.phase).toBe('paused')
+    expect(afterPaused.events.some(e => e.text.includes('暂时无法核对会话'))).toBe(false)
+
+    // Resume track and ensure transient offline log is still never written into space events
+    spaces.updateTrack(sp.id, sp.tracks![0]!.id, { phase: 'reviewing' })
+    spaces.syncAuditStates([staleBinding])
+    const afterResume = spaces.getSpace(sp.id)!
+    expect(afterResume.tracks![0]!.phase).toBe('waiting')
+    expect(afterResume.events.some(e => e.text.includes('暂时无法核对会话'))).toBe(false)
+
+    // mergeSnapshot reports updated space IDs
+    const updatedIds = spacesB.mergeSnapshot(spaces.exportSnapshot())
+    expect(updatedIds).toContain(sp.id)
+    expect(spacesB.mergeSnapshot(spaces.exportSnapshot())).toEqual([])
+  } finally {
+    spaces.close()
+    spacesB.close()
+    audit.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('decouples space pause (auto-review gate only) from stop_executor (halts executor without pausing track)', async () => {
+  const dir = makeDir()
+  const cancelled: string[] = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [
+        { id: 'exec-d', title: 'Exec', runtime: 'dsh', cwd: 'D:\\repo', running: true },
+        { id: 'aud-d', title: 'Aud', runtime: 'dsh', cwd: 'D:\\repo', running: false },
+      ],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, runtime: 'dsh', running: id === 'exec-d', cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async id => { cancelled.push(id) },
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    const created = await fed.call('POST', 'space-create', {
+      name: 'Decouple Test',
+      goal: 'Keep concerns separate',
+      participants: [],
+      tracks: [{
+        name: 'T1',
+        executor: { sessionRef: 'local:dsh:exec-d', name: 'Exec' },
+        auditors: [{ sessionRef: 'local:dsh:aud-d', name: 'Aud' }],
+      }],
+    }) as { space: { id: string; tracks: Array<{ id: string }> } }
+    const spaceId = created.space.id
+    const trackId = created.space.tracks[0]!.id
+
+    // pause only pauses auto-review, MUST NOT cancel executor
+    const pausedRes = await fed.call('POST', 'space-action', { spaceId, action: 'pause', trackId }) as { space: { tracks: Array<{ phase: string }> } }
+    expect(pausedRes.space.tracks[0]!.phase).toBe('paused')
+    expect(cancelled).toEqual([])
+
+    // resume returns track to waiting
+    const resumedRes = await fed.call('POST', 'space-action', { spaceId, action: 'resume', trackId }) as { space: { tracks: Array<{ phase: string }> } }
+    expect(resumedRes.space.tracks[0]!.phase).toBe('waiting')
+
+    // stop_executor cancels executor WITHOUT pausing track
+    const stoppedRes = await fed.call('POST', 'space-action', { spaceId, action: 'stop_executor', trackId }) as { space: { tracks: Array<{ phase: string }> } }
+    expect(cancelled).toEqual(['exec-d'])
+    expect(stoppedRes.space.tracks[0]!.phase).toBe('waiting')
+  } finally {
+    await fed.close()
   }
 })
 
@@ -961,4 +1298,580 @@ it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd,
   expect(rw.capabilities.create).toBe(true)
   expect((await rw.probe()).available).toBe(true)
   expect((await rw.models()).models).toEqual([{ provider: 'cursor', runtime: 'cursor', id: 'auto', name: 'Auto', efforts: [] }])
+})
+
+it('persists Antigravity drafts across restarts, resolves draft and nativeId views, and surfaces CLI stderr errors', async () => {
+  const fakeHome = makeDir()
+  const stateDir = makeDir()
+  const binDir = makeDir()
+  const fakeAgy = join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy.sh')
+  if (process.platform === 'win32') {
+    writeFileSync(
+      fakeAgy,
+      '@echo off\r\nif "%1"=="conversations" exit /b 0\r\necho auth expired 1>&2\r\nexit /b 1\r\n',
+      'utf8',
+    )
+  } else {
+    writeFileSync(
+      fakeAgy,
+      '#!/bin/sh\nif [ "$1" = "conversations" ]; then exit 0; fi\necho "auth expired" >&2\nexit 1\n',
+      { mode: 0o755 },
+    )
+  }
+  const conn1 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const { id } = await conn1.create({
+    title: 'My Persistent AGY Draft',
+    cwd: stateDir,
+    model: 'gemini-4-neon-high',
+    effort: 'high',
+  })
+  expect(id.startsWith('agy-')).toBe(true)
+  const v1 = await conn1.view(id)
+  expect(v1.title).toBe('My Persistent AGY Draft')
+  expect(v1.nativeHint).toContain('草稿')
+  conn1.close()
+
+  // Simulate full process restart with a brand new connector instance sharing stateDir
+  const conn2 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const idx = await conn2.index()
+  const listed = idx.sessions.find(s => s.id === id)
+  expect(listed).toBeDefined()
+  expect(listed).toMatchObject({
+    title: 'My Persistent AGY Draft',
+    cwd: stateDir,
+    model: 'gemini-4-neon-high',
+  })
+  expect(listed!.nativeHint).toContain('草稿')
+
+  const v2 = await conn2.view(id)
+  expect(v2.title).toBe('My Persistent AGY Draft')
+  expect(v2.cwd).toBe(stateDir)
+  expect(v2.model).toBe('gemini-4-neon-high')
+  expect(v2.createdAt).toBeGreaterThan(0)
+
+  // Verify stderr error is surfaced in conversation messages when CLI exits non-zero (no silent swallow)
+  await conn2.send(id, 'hello world', 'req-err-1')
+  for (let i = 0; i < 40; i++) {
+    const viewAfter = await conn2.view(id)
+    if (!viewAfter.running && viewAfter.messages.some(m => m.role === 'assistant')) break
+    await new Promise(r => setTimeout(r, 50))
+  }
+  const vErr = await conn2.view(id)
+  const errMsg = vErr.messages.find(m => m.role === 'assistant')
+  expect(errMsg?.text).toContain('Antigravity CLI')
+  expect(errMsg?.text).toContain('auth expired')
+
+  // Verify bidirectional lookup via nativeId once linked in persisted drafts
+  const nativeId = '11111111-2222-3333-4444-555555555555'
+  const draftsFile = join(stateDir, 'federation-drafts-antigravity.json')
+  const rawDrafts = JSON.parse((await import('node:fs')).readFileSync(draftsFile, 'utf8')) as Array<Record<string, unknown>>
+  rawDrafts[0]!.nativeId = nativeId
+  writeFileSync(draftsFile, JSON.stringify(rawDrafts, null, 2), 'utf8')
+  const conn3 = new AntigravityConnector(fakeHome, () => fakeAgy, stateDir)
+  const byDraftId = await conn3.view(id)
+  const byNativeId = await conn3.view(nativeId)
+  expect(byDraftId.nativeSessionId).toBe(nativeId)
+  expect(byNativeId.title).toBe('My Persistent AGY Draft')
+  expect(byNativeId.messages.length).toBe(byDraftId.messages.length)
+
+  // Verify LocalRuntimeRegistry.index() exposes encoded draft alias for seamless TrackEditorModal resolution
+  const reg = new LocalRuntimeRegistry(stateDir, () => ({ deviceId: 'devX', deviceName: 'DevX' }), {
+    antigravity: conn3,
+  })
+  const regIdx = await reg.index()
+  const agyEntry = regIdx.sessions.find(s => s.nativeSessionId === nativeId)
+  expect(agyEntry?.aliases).toEqual([`devX:antigravity:${id}`])
+  const permissions = { runtime: 'antigravity', agyMode: 'plan', agySandbox: true } as const
+  await reg.setPermissions('antigravity', id, permissions)
+  expect((await reg.view('antigravity', nativeId)).permissions).toEqual(permissions)
+  await reg.close()
+  const restarted = new LocalRuntimeRegistry(stateDir, () => ({ deviceId: 'devX', deviceName: 'DevX' }), {
+    antigravity: new AntigravityConnector(fakeHome, () => fakeAgy, stateDir),
+  })
+  expect((await restarted.view('antigravity', id)).permissions).toEqual(permissions)
+  await restarted.close()
+})
+
+it('safely deletes empty drafts and dismisses empty sessions while rejecting non-empty or space-bound sessions', async () => {
+  const dir = makeDir()
+  const fakeHome = makeDir()
+  const binDir = makeDir()
+  const fakeAgy = join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy.sh')
+  writeFileSync(fakeAgy, process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  const dshSessions = [
+    { id: 'dsh-empty', title: 'Empty DSH', running: false },
+    { id: 'dsh-nonempty', title: 'Used DSH', running: false },
+    { id: 'dsh-bound', title: 'Bound DSH', running: false },
+  ]
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({ url: 'http://127.0.0.1:3080', sessions: dshSessions }),
+    models: async () => ({ models: [] }),
+    view: async id => ({
+      id,
+      title: id,
+      running: false,
+      cursor: id === 'dsh-nonempty' ? 1 : 0,
+      live: '',
+      pending: [],
+      messages: id === 'dsh-nonempty' ? [{ seq: 1, role: 'user', text: 'hello', at: Date.now(), turn: 1 }] : [],
+    }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const agy = new AntigravityConnector(fakeHome, () => fakeAgy, dir)
+  const offline = (runtime: 'codex' | 'cursor' | 'claude'): NativeRuntimeAdapter => ({
+    ...fakeDsh,
+    runtime,
+    label: runtime,
+    index: async () => ({ url: '', sessions: [] }),
+  })
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    antigravity: agy,
+    codex: offline('codex'),
+    cursor: offline('cursor'),
+    claude: offline('claude'),
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    // 1. Delete empty Antigravity draft physically removes it from disk and index
+    const createdAgy = await fed.call('POST', 'create', { runtime: 'antigravity', title: 'Delete Me Draft' }) as { id: string }
+    const idxBefore = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string; empty?: boolean }> }
+    expect(idxBefore.sessions.find(s => s.id === createdAgy.id)?.empty).toBe(true)
+    await fed.call('POST', 'delete-empty', { id: createdAgy.id })
+    const idxAfterAgy = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
+    expect(idxAfterAgy.sessions.some(s => s.id === createdAgy.id)).toBe(false)
+    const draftsFile = join(dir, 'federation-drafts-antigravity.json')
+    const persisted = JSON.parse((await import('node:fs')).readFileSync(draftsFile, 'utf8')) as Array<{ title: string }>
+    expect(persisted.some(d => d.title === 'Delete Me Draft')).toBe(false)
+
+    // 2. Dismiss empty DSH session hides it from index & records synced tombstone
+    await fed.call('POST', 'delete-empty', { id: 'local:dsh:dsh-empty' })
+    const idxAfterDsh = await fed.call('GET', 'index', {}) as { sessions: Array<{ id: string }> }
+    expect(idxAfterDsh.sessions.some(s => s.id === 'local:dsh:dsh-empty')).toBe(false)
+    expect(fed.spaces.listDismissedSessions().has('local:dsh:dsh-empty')).toBe(true)
+
+    // 3. Reject deleting non-empty session
+    await expect(fed.call('POST', 'delete-empty', { id: 'local:dsh:dsh-nonempty' })).rejects.toThrow('尚未发过任何消息')
+
+    // 4. Reject deleting session bound in a collaboration space
+    await fed.call('POST', 'space-create', {
+      name: 'BoundSpace',
+      goal: 'Protect bound sessions',
+      participants: [{ sessionRef: 'local:dsh:dsh-bound', role: 'advisor', name: 'Bound Advisor' }],
+    })
+    await expect(fed.call('POST', 'delete-empty', { id: 'local:dsh:dsh-bound' })).rejects.toThrow('协作空间')
+  } finally {
+    await fed.close()
+  }
+})
+
+it('lists classified files across directories, saves uploaded resources safely, supports peer fs_upload, and attaches media on send/relay', async () => {
+  const stateDir = makeDir()
+  const workDir = makeDir()
+  const targetDir = makeDir()
+  writeFileSync(join(workDir, 'shot.png'), Buffer.from([137, 80, 78, 71]))
+  writeFileSync(join(workDir, 'demo.mp4'), Buffer.from('mp4bytes'))
+  writeFileSync(join(workDir, 'spec.md'), '# Spec\n')
+  writeFileSync(join(workDir, '.env'), 'SECRET=1')
+  writeFileSync(join(workDir, 'private.key'), 'KEYDATA')
+
+  // 1. includeFiles classifies images/videos/docs and hides sensitive files
+  const listing = listDeviceDirectories(workDir, { includeFiles: true })
+  expect(listing.files?.map(f => `${f.name}:${f.kind}`).sort()).toEqual([
+    'demo.mp4:video',
+    'shot.png:image',
+    'spec.md:doc',
+  ])
+  const dirsOnly = listDeviceDirectories(workDir)
+  expect(dirsOnly.files).toBeUndefined()
+
+  // 2. saveUploadedDeviceFile writes safely, avoids overwriting, and blocks sensitive names
+  const savedDefault = saveUploadedDeviceFile(stateDir, 'mobile photo?.png', Buffer.from('abc'))
+  expect(savedDefault.kind).toBe('image')
+  expect(savedDefault.path).toContain('federation-uploads')
+  expect(savedDefault.name).toContain('mobile photo_.png')
+
+  const savedTarget1 = saveUploadedDeviceFile(stateDir, 'clip.mp4', Buffer.from('111'), targetDir)
+  const savedTarget2 = saveUploadedDeviceFile(stateDir, 'clip.mp4', Buffer.from('222'), targetDir)
+  expect(savedTarget1.name).toBe('clip.mp4')
+  expect(savedTarget2.name).not.toBe('clip.mp4')
+  expect(savedTarget2.kind).toBe('video')
+
+  expect(() => saveUploadedDeviceFile(stateDir, '.env', Buffer.from('BAD=1'))).toThrow('敏感')
+
+  // 3. Signed peer RPC supports fs_list(includeFiles) and fs_upload
+  const idA = ensureDeviceIdentity(undefined, 4318, ['数据中心'])
+  const idB = ensureDeviceIdentity(undefined, 4319, ['worker'])
+  const packet = createDeviceGroup(idA, 'G')
+  const claimA = verifySignedClaim(packet.root)
+  const claimB = verifySignedClaim(signClaim({
+    v: 1, kind: 'member', groupId: claimA.groupId, groupName: claimA.groupName,
+    deviceId: idB.deviceId, deviceName: idB.deviceName, hostname: idB.hostname,
+    publicKeyB64: idB.publicKeyB64, issuerPublicKeyB64: idA.publicKeyB64,
+    endpoints: ['http://127.0.0.1:4319'], tags: ['worker'], canInvite: false,
+    nonce: 'test-nonce-fs', issuedAt: new Date().toISOString(),
+  }, idA.privateKeyPem))
+  const receiver = new FederationPeerReceiver()
+  const peerServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(Buffer.from(c))
+    const env = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+    const reply = await receiver.receive(idB, [claimA], {
+      index: async () => ({ sessions: [] }),
+      models: async () => ({ models: [] }),
+      view: async () => ({}),
+      create: async () => ({ id: 'x' }),
+      send: async () => {},
+      cancel: async () => {},
+      watch: async () => {},
+      syncSpaces: s => s,
+      fsList: async (p, h, inc) => listDeviceDirectories(p, { showHidden: h, includeFiles: inc }),
+      fsUpload: async (name, b64, dir) => saveUploadedDeviceFile(stateDir, name, Buffer.from(b64, 'base64'), dir),
+    }, env)
+    res.writeHead(reply ? 200 : 403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(reply ?? { error: 'denied' }))
+  })
+  await new Promise<void>(resolve => peerServer.listen(0, '127.0.0.1', resolve))
+  const port = (peerServer.address() as { port: number }).port
+  const peerEp = `http://127.0.0.1:${port}`
+  try {
+    const remoteList = await callFederationPeer<{ files?: Array<{ name: string; kind: string }> }>(
+      idA,
+      claimB,
+      [peerEp],
+      { kind: 'fs_list', path: workDir, includeFiles: true },
+    )
+    expect(remoteList.files?.some(f => f.name === 'shot.png' && f.kind === 'image')).toBe(true)
+
+    const remoteSaved = await callFederationPeer<{ path: string; kind: string; name: string }>(
+      idA,
+      claimB,
+      [peerEp],
+      { kind: 'fs_upload', name: 'android.jpg', dataBase64: Buffer.from('jpgdata').toString('base64') },
+    )
+    expect(remoteSaved.kind).toBe('image')
+    expect(remoteSaved.name).toContain('android.jpg')
+  } finally {
+    peerServer.close()
+  }
+
+  // 4. send and space-action relay append Markdown [参考资源附件]
+  const sent: Array<{ id: string; text: string }> = []
+  const fakeAdapter: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({
+      url: 'http://127.0.0.1:3080',
+      sessions: [{ id: 'exec-r', title: 'Exec R', running: false, cwd: workDir }],
+    }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, running: false, cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async (id, text) => { sent.push({ id, text }) },
+    cancel: async () => {},
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(stateDir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeAdapter,
+    codex: { ...fakeAdapter, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeAdapter, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeAdapter, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeAdapter, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir, registry })
+  try {
+    await fed.call('GET', 'index', {})
+    await fed.call('POST', 'send', {
+      id: 'local:dsh:exec-r',
+      text: '',
+      mode: 'queue',
+      requestId: '22222222-2222-4222-8222-222222222222',
+      attachments: [
+        { path: savedDefault.path, name: 'mobile.png', kind: 'image', deviceName: 'Local' },
+        { path: savedTarget1.path, name: 'clip.mp4', kind: 'video', deviceName: 'Local' },
+      ],
+    })
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.text).toContain('[参考资源附件]')
+    expect(sent[0]!.text).toContain(`![mobile.png](<${savedDefault.path}>)`)
+    expect(sent[0]!.text).toContain(`[clip.mp4](<${savedTarget1.path}>)`)
+
+    const sp = await fed.call('POST', 'space-create', {
+      name: 'MediaSpace',
+      goal: 'Share media',
+      tracks: [{ name: 'T1', executor: { sessionRef: 'local:dsh:exec-r', name: 'Exec R' } }],
+    }) as { space: { id: string } }
+    sent.length = 0
+    await fed.call('POST', 'space-action', {
+      spaceId: sp.space.id,
+      action: 'relay',
+      target: 'executor',
+      text: '参考这张截图',
+      attachments: [{ path: savedDefault.path, name: 'mobile.png', kind: 'image', deviceName: 'Local' }],
+    })
+    expect(sent[0]!.text).toContain('参考这张截图')
+    expect(sent[0]!.text).toContain(`![mobile.png](<${savedDefault.path}>)`)
+  } finally {
+    await fed.close()
+  }
+})
+
+it('parses native goals/steps across DSH, Antigravity, and Claude, supports promoted alias audit binding, mid-run checkpoint steer review, stand-by protocol, and pause-cancels executor', async () => {
+  // 1. DSH goal/change + <goal_round> + todo_write extraction
+  const dshJsonl = [
+    JSON.stringify({
+      type: 'goal/change',
+      seq: 10,
+      time: 1000,
+      data: {
+        operation: 'create',
+        roundsStarted: 0,
+        goal: { id: 'g1', objective: '将 TS 迁移为 C#', phase: 'active', maxGoalRounds: 80 },
+      },
+    }),
+    JSON.stringify({
+      type: 'user/message',
+      seq: 20,
+      time: 2000,
+      data: {
+        source: { kind: 'goal', goalId: 'g1', round: 6 },
+        content: [{ type: 'text', text: '<goal_round>\nObjective: "将 TS 迁移为 C#"\nRound: 6/80\n</goal_round>' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'tool/call',
+      seq: 30,
+      time: 3000,
+      data: {
+        name: 'todo_write',
+        arguments: JSON.stringify({
+          todos: [
+            { content: '迁入核心模型', status: 'completed' },
+            { content: '迁入来源接口', status: 'in_progress' },
+          ],
+        }),
+      },
+    }),
+  ].join('\n')
+  const dshGoal = parseDshGoalFromJsonl(dshJsonl)
+  expect(dshGoal).toMatchObject({
+    id: 'g1',
+    objective: '将 TS 迁移为 C#',
+    phase: 'active',
+    round: 6,
+    maxRounds: 80,
+    source: 'DSH',
+  })
+  expect(dshGoal?.steps).toEqual([
+    { label: '迁入核心模型', status: 'done' },
+    { label: '迁入来源接口', status: 'in_progress' },
+  ])
+
+  // 2. Antigravity & Claude plan/step extraction
+  const agyGoal = parseAgyGoalFromTranscript(JSON.stringify({
+    tool_calls: [{ name: 'update_steps', args: { steps: [{ title: '检查接口', status: 'done' }, { title: '写测试', status: 'in_progress' }] } }],
+  }))
+  expect(agyGoal?.source).toBe('Antigravity')
+  expect(agyGoal?.steps?.[1]).toEqual({ label: '写测试', status: 'in_progress' })
+
+  const claudeGoal = parseClaudeGoalFromTranscript(JSON.stringify({
+    message: { content: [{ type: 'tool_use', name: 'TodoWrite', input: { todos: [{ content: 'Fix bug', status: 'completed' }] } }] },
+  }))
+  expect(claudeGoal).toMatchObject({ source: 'Claude Code', phase: 'completed' })
+
+  // 3. Stand-by protocol prevents auto-start
+  const dir = makeDir()
+  const spaces = new FederationSpaces(dir)
+  const sp = spaces.createSpace({ name: 'Proto', goal: 'Test stand-by', participants: [] })
+  const proto = buildBootstrapProtocolMessage({ space: sp, role: 'executor', recipientName: 'Exec' })
+  expect(proto).toContain('在用户明确下达开工指令前不要自行修改代码')
+  spaces.close()
+
+  // 4. Audit accepts promoted alias and supports mid-run checkpoint review with steer rework
+  const sentAudit: Array<{ id: string; text: string; requestId: string; mode?: 'steer' | 'queue' }> = []
+  let audMessages: NativeView['messages'] = []
+  let execRunning = true
+  const execMessages: NativeView['messages'] = [
+    { seq: 1, role: 'user', text: '迁移全部模块', at: 1000, turn: 1 },
+    { seq: 2, role: 'assistant', text: '已完成批次 1 并提交。', at: 2000, turn: 1, final: true },
+  ]
+  const audit = new FederationAudit(makeDir(), {
+    view: async id => {
+      if (id === 'exec-1') {
+        return { id: 'exec-1', title: 'Exec', running: execRunning, cursor: 2, live: '', pending: [], messages: execMessages }
+      }
+      return {
+        id: 'agy-real-uuid',
+        aliases: ['agy-draft-old'],
+        title: 'Auditor',
+        running: false,
+        cursor: audMessages.length,
+        live: '',
+        pending: [],
+        lastEnd: audMessages.length ? 'completed' : undefined,
+        messages: audMessages,
+      }
+    },
+    send: async (id, text, requestId, mode) => {
+      sentAudit.push({ id, text, requestId, mode })
+      if (id === 'agy-draft-old') {
+        audMessages = [
+          { seq: 1, role: 'user', text, at: 3000, turn: 1, requestId },
+          { seq: 2, role: 'assistant', text: JSON.stringify({ id: requestId, decision: 'rework', text: '请先补测边界条件' }), at: 4000, turn: 1, final: true },
+        ]
+      }
+    },
+  })
+  try {
+    await audit.bind({ executor: 'exec-1', auditor: 'agy-draft-old', prompt: '严格审查', auto: true, maxReworks: 3 })
+    await audit.action('exec-1', 'submit', undefined, 'agy-draft-old', { allowRunning: true })
+    expect(sentAudit[0]?.text).toContain('【运行中目标巡检】')
+
+    await audit.tick()
+    expect(sentAudit).toHaveLength(2)
+    expect(sentAudit[1]).toMatchObject({ id: 'exec-1', mode: 'steer' })
+    expect(sentAudit[1]!.text).toContain('请先补测边界条件')
+  } finally {
+    audit.close()
+  }
+
+  // 5. space-action pause stops running executor via cancel()
+  const cancelled: string[] = []
+  const fedDir = makeDir()
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({ url: 'http://127.0.0.1:3080', sessions: [{ id: 'exec-p', title: 'Exec P', running: true }] }),
+    models: async () => ({ models: [] }),
+    view: async id => ({ id, title: id, running: id === 'exec-p', cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async id => { cancelled.push(id) },
+    watch: async () => {},
+  }
+  const registry = new LocalRuntimeRegistry(fedDir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: fedDir, registry })
+  try {
+    await fed.call('GET', 'index', {})
+    const sp = await fed.call('POST', 'space-create', {
+      name: 'PauseSpace',
+      goal: 'Stop running executor on pause',
+      tracks: [{ name: 'T1', executor: { sessionRef: 'local:dsh:exec-p', name: 'Exec P' } }],
+    }) as { space: { id: string; tracks: Array<{ id: string }> } }
+    await fed.call('POST', 'space-action', { spaceId: sp.space.id, action: 'pause', trackId: sp.space.tracks[0]!.id })
+    expect(cancelled).toEqual([])
+    await fed.call('POST', 'space-action', { spaceId: sp.space.id, action: 'stop_executor', trackId: sp.space.tracks[0]!.id })
+    expect(cancelled).toEqual(['exec-p'])
+  } finally {
+    await fed.close()
+  }
+})
+
+it('parses DSH model/selection & team/mode metadata and routes set-model, set-team-mode, and goal-action locally and via peer RPC', async () => {
+  const jsonl = [
+    JSON.stringify({ type: 'model/selection', seq: 1, data: { provider: 'deepseek-account', model: 'deepseek-v4-pro', reasoningEffort: 'high' } }),
+    JSON.stringify({ type: 'team/mode', seq: 2, data: { enabled: true } }),
+    JSON.stringify({ type: 'goal/change', seq: 3, data: { operation: 'create', roundsStarted: 2, goal: { id: 'g2', objective: 'Ship controls', phase: 'active', maxGoalRounds: 10 } } }),
+  ].join('\n')
+  const meta = parseDshMetaFromJsonl(jsonl)
+  expect(meta).toMatchObject({
+    provider: 'deepseek-account',
+    model: 'deepseek-v4-pro',
+    effort: 'high',
+    teamMode: true,
+    goal: { id: 'g2', phase: 'active', round: 2, maxRounds: 10 },
+  })
+
+  const calls: Array<string> = []
+  const fakeDsh: NativeRuntimeAdapter = {
+    runtime: 'dsh',
+    label: 'DSH',
+    capabilities: { list: true, history: true, streaming: true, send: true, steer: true, queue: true, cancel: true, create: true, nativeOpen: true, concurrentControl: true },
+    index: async () => ({ url: 'http://127.0.0.1:3080', sessions: [{ id: 's1', title: 'S1', running: false }] }),
+    models: async () => ({ models: [{ provider: 'deepseek-account', id: 'deepseek-flash', name: 'Flash', efforts: ['low', 'high'] }] }),
+    view: async id => ({ id, title: 'S1', running: false, cursor: 0, live: '', pending: [], messages: [] }),
+    create: async () => ({ id: 'new' }),
+    send: async () => {},
+    cancel: async () => {},
+    setModel: async (id, opts) => { calls.push(`model:${id}:${opts.model}:${opts.effort ?? ''}`); return opts },
+    setTeamMode: async (id, enabled) => { calls.push(`team:${id}:${enabled}`); return { teamMode: enabled } },
+    goalAction: async (id, action) => { calls.push(`goal:${id}:${action}`); return { ok: true, goal: { objective: 'Ship', phase: action === 'pause' ? 'paused' : 'active' } } },
+    watch: async () => {},
+  }
+  const dir = makeDir()
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'Local' }), {
+    dsh: fakeDsh,
+    codex: { ...fakeDsh, runtime: 'codex', label: 'Codex', index: async () => ({ url: '', sessions: [] }) },
+    antigravity: { ...fakeDsh, runtime: 'antigravity', label: 'AG', index: async () => ({ url: '', sessions: [] }) },
+    cursor: { ...fakeDsh, runtime: 'cursor', label: 'Cursor', index: async () => ({ url: '', sessions: [] }) },
+    claude: { ...fakeDsh, runtime: 'claude', label: 'Claude', index: async () => ({ url: '', sessions: [] }) },
+  })
+  const fed = new Federation({ stateDir: dir, registry })
+  try {
+    await fed.call('POST', 'set-model', { id: 'local:dsh:s1', provider: 'deepseek-account', model: 'deepseek-flash', effort: 'high' })
+    await fed.call('POST', 'set-team-mode', { id: 'local:dsh:s1', enabled: true })
+    await fed.call('POST', 'goal-action', { id: 'local:dsh:s1', action: 'pause' })
+    expect(calls).toEqual(['model:s1:deepseek-flash:high', 'team:s1:true', 'goal:s1:pause'])
+  } finally {
+    await fed.close()
+  }
+
+  // Signed peer RPC supports set_model, set_team_mode, and goal_action
+  const idA = ensureDeviceIdentity(undefined, 4318, ['数据中心'])
+  const idB = ensureDeviceIdentity(undefined, 4319, ['worker'])
+  const packet = createDeviceGroup(idA, 'G')
+  const claimA = verifySignedClaim(packet.root)
+  const claimB = verifySignedClaim(signClaim({
+    v: 1, kind: 'member', groupId: claimA.groupId, groupName: claimA.groupName,
+    deviceId: idB.deviceId, deviceName: idB.deviceName, hostname: idB.hostname,
+    publicKeyB64: idB.publicKeyB64, issuerPublicKeyB64: idA.publicKeyB64,
+    endpoints: ['http://127.0.0.1:4319'], tags: ['worker'], canInvite: false,
+    nonce: 'test-nonce-ctl', issuedAt: new Date().toISOString(),
+  }, idA.privateKeyPem))
+  const peerCalls: string[] = []
+  const receiver = new FederationPeerReceiver()
+  const srv = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(Buffer.from(c))
+    const reply = await receiver.receive(idB, [claimA], {
+      index: async () => ({ sessions: [] }),
+      models: async () => ({ models: [] }),
+      view: async () => ({}),
+      create: async () => ({ id: 'x' }),
+      send: async () => {},
+      cancel: async () => {},
+      watch: async () => {},
+      syncSpaces: s => s,
+      setModel: async (_rt, id, opts) => { peerCalls.push(`m:${id}:${opts.model}`); return opts },
+      setTeamMode: async (_rt, id, enabled) => { peerCalls.push(`t:${id}:${enabled}`); return { teamMode: enabled } },
+      goalAction: async (_rt, id, action) => { peerCalls.push(`g:${id}:${action}`); return { ok: true } },
+    }, JSON.parse(Buffer.concat(chunks).toString('utf8')))
+    res.writeHead(reply ? 200 : 403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(reply ?? { error: 'denied' }))
+  })
+  await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+  const ep = `http://127.0.0.1:${(srv.address() as { port: number }).port}`
+  try {
+    await callFederationPeer(idA, claimB, [ep], { kind: 'set_model', runtime: 'dsh', id: 's1', model: 'deepseek-flash', effort: 'low' })
+    await callFederationPeer(idA, claimB, [ep], { kind: 'set_team_mode', runtime: 'dsh', id: 's1', enabled: false })
+    await callFederationPeer(idA, claimB, [ep], { kind: 'goal_action', runtime: 'dsh', id: 's1', action: 'resume' })
+    expect(peerCalls).toEqual(['m:s1:deepseek-flash', 't:s1:false', 'g:s1:resume'])
+  } finally {
+    srv.close()
+  }
 })

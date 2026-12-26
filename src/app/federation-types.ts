@@ -1,4 +1,12 @@
 /** A runtime owns its conversations. RHarness connects only their public, top-level surface. */
+import type { CreationPermissions, NativePermissions } from './federation-permissions.ts'
+export type { NativePermissions }
+
+export interface PermissionPreset {
+  value: string
+  name: string
+  description?: string
+}
 
 export type RuntimeId = 'dsh' | 'codex' | 'antigravity' | 'cursor' | 'claude' | 'chatgpt'
 export type AgentRole = 'executor' | 'auditor' | 'designer' | 'advisor' | 'coordinator' | 'assistant'
@@ -31,6 +39,7 @@ export interface RuntimeStatus {
 export interface NativeSession {
   id: string
   nativeSessionId?: string
+  aliases?: string[]
   runtime?: RuntimeId
   deviceId?: string
   deviceName?: string
@@ -42,6 +51,7 @@ export interface NativeSession {
   nativeHint?: string
   createdAt?: number
   updatedAt?: number
+  empty?: boolean
   capabilities?: RuntimeCapabilities
 }
 
@@ -55,7 +65,34 @@ export interface NativeMessage {
   final?: boolean
 }
 
+export interface NativeGoalStep {
+  label: string
+  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'skipped'
+}
+
+export interface NativeGoalInfo {
+  id?: string
+  objective: string
+  phase: 'active' | 'completed' | 'paused' | 'cancelled' | 'failed'
+  round?: number
+  maxRounds?: number
+  /** True only for harness-native autonomous multi-round targets (e.g. DSH Goal), false for simple step checklists. */
+  autonomous?: boolean
+  steps?: NativeGoalStep[]
+  updatedAt?: number
+  source?: string
+}
+
+export interface CodexApproval {
+  key: string
+  kind: 'command' | 'files' | 'permissions'
+  details: string
+}
+
 export interface NativeView extends NativeSession {
+  approvalRequests?: CodexApproval[]
+  permissions?: NativePermissions
+  permissionPresets?: PermissionPreset[]
   messages: NativeMessage[]
   cursor: number
   live: string
@@ -63,6 +100,13 @@ export interface NativeView extends NativeSession {
   delivered?: number
   lastEnd?: string
   hasMore?: boolean
+  aliases?: string[]
+  goal?: NativeGoalInfo
+  provider?: string
+  effort?: string
+  teamMode?: boolean
+  teamModeSupported?: boolean
+  goalControlSupported?: boolean
 }
 
 export interface AuditConfig {
@@ -75,6 +119,8 @@ export interface AuditConfig {
   unlimitedReworks?: boolean
   maxDurationMinutes?: number
   maxNoProgressRounds?: number
+  checkpointEveryRounds?: number
+  checkpointEveryMinutes?: number
   stopCondition?: string
 }
 
@@ -131,6 +177,8 @@ export interface SpaceRules {
   unlimitedReworks?: boolean
   maxDurationMinutes?: number
   maxNoProgressRounds?: number
+  checkpointEveryRounds?: number
+  checkpointEveryMinutes?: number
   stopCondition?: string
   syncRequirements: boolean
   askOnConflict: boolean
@@ -215,6 +263,8 @@ export interface SpaceTrackAuditor {
 }
 
 export interface SpaceTrack {
+  /** A reference to an existing chat. Its audit bindings belong to the chat, never the space. */
+  native?: boolean
   id: string
   name: string
   goal: string
@@ -246,6 +296,9 @@ export interface SpaceEvent {
 }
 
 export interface CollaborationSpace {
+  /** Optional, on-demand coordination by an existing member. */
+  leadRef?: string
+  shareHistory?: boolean
   id: string
   name: string
   goal: string
@@ -286,7 +339,7 @@ export interface NativeModel {
   deviceId?: string
 }
 
-export interface NativeCreation {
+export interface NativeCreation extends CreationPermissions {
   cwd?: string
   title?: string
   provider?: string
@@ -294,14 +347,6 @@ export interface NativeCreation {
   effort?: string
   runtime?: RuntimeId
   deviceId?: string
-  /** Codex `thread/start.approvalPolicy` (e.g. untrusted, on-failure, on-request, never). */
-  approvalPolicy?: 'untrusted' | 'on-failure' | 'on-request' | 'never'
-  /** Codex `thread/start.sandbox` (read-only, workspace-write, danger-full-access). */
-  sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access'
-  /** Claude Code `--permission-mode`. */
-  permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'dontAsk' | 'bypassPermissions'
-  /** Cursor Agent CLI execution mode (`agent` default, `plan` read-only planning, `ask` read-only Q&A). */
-  cursorMode?: 'agent' | 'plan' | 'ask'
   /** Optional role/system instructions forwarded to Codex (`developerInstructions`), Claude (`--append-system-prompt`), or Antigravity first turn. */
   systemPrompt?: string
 }
@@ -330,21 +375,28 @@ export interface NativeIndex {
 
 export interface SessionConnector {
   index(): Promise<Omit<NativeIndex, 'bindings'>>
-  models(): Promise<{ models: NativeModel[] }>
+  models(): Promise<{ models: NativeModel[]; permissionPresets?: PermissionPreset[] }>
   view(id: string): Promise<NativeView>
   create(options: NativeCreation): Promise<{ id: string }>
-  send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue'): Promise<void>
+  send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void>
   cancel(id: string): Promise<void>
   watch(executors: string[]): Promise<void>
   close?(): Promise<void> | void
 }
 
 export interface NativeRuntimeAdapter extends SessionConnector {
+  permissionKey?(id: string): string
+  setPermissions?(id: string, permissions: NativePermissions): Promise<NativePermissions>
+  answerApproval?(id: string, key: string, accept: boolean): Promise<void>
   readonly runtime: RuntimeId
   readonly label: string
   readonly capabilities: RuntimeCapabilities
   probe?(): Promise<{ available: boolean; detail?: string; url?: string }>
   rename?(id: string, title: string): Promise<void>
+  deleteEmpty?(id: string): Promise<void>
+  setModel?(id: string, opts: { provider?: string; model: string; effort?: string }): Promise<{ provider?: string; model: string; effort?: string }>
+  setTeamMode?(id: string, enabled: boolean): Promise<{ teamMode: boolean }>
+  goalAction?(id: string, action: 'pause' | 'resume' | 'complete' | 'clear'): Promise<{ ok: true; goal?: NativeGoalInfo }>
 }
 
 const VALID_RUNTIMES = new Set<string>(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])

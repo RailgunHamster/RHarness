@@ -120,6 +120,14 @@ export async function apply(ctx) {
     return groups.flatMap(group => group.models.map(m => ({id:m.id, name:m.name, provider:group.id,
       efforts:m.reasoning?.efforts?.map(e => e.id) ?? []})))
   }
+  function presetOptions(service) {
+    return service?.catalog().options.map(({value, name, description}) => ({value, name, description}))
+  }
+  function requirePreset(value) {
+    const service = ctx.get('permissionPresets')
+    if (!presetOptions(service)?.some(o => o.value === value)) throw new Error('该 DSH 权限预设不可用')
+    return service
+  }
   async function api(action, b, signal) {
     if (action === 'location') return {url:url()}
     if (action === 'code') return {code:issue()}
@@ -129,7 +137,7 @@ export async function apply(ctx) {
       return {ok:!!expiry && expiry > Date.now()}
     }
     if (action === 'index') return {url:url(), sessions:await sessions(signal,true)}
-    if (action === 'models') return {models:await models()}
+    if (action === 'models') return {models:await models(), permissionPresets:presetOptions(ctx.get('permissionPresets'))}
     if (action === 'watch') {
       if (!idPattern.test(b.owner) || !Array.isArray(b.ids) || b.ids.some(id => !idPattern.test(id))) throw new Error('无效的订阅')
       for (const [k,v] of watches) if (v.until < Date.now()) watches.delete(k)
@@ -138,6 +146,7 @@ export async function apply(ctx) {
       return {ok:true}
     }
     if (action === 'create') {
+      const permissions = b.dshPreset ? requirePreset(b.dshPreset) : undefined
       let selection
       if (b.provider || b.model) {
         const item = (await models()).find(m => m.provider === b.provider && m.id === b.model)
@@ -151,17 +160,143 @@ export async function apply(ctx) {
       const {sessionId} = await controller.create(workspace ? {workspaceId:workspace.id} : {cwd})
       expires = 0
       // selectModel also changes the user's global default. Only change the new agent.
-      if (selection) {
+      if (selection || permissions) {
         const result = await controller.resolveAgent(sessionId)
         if (result.error) throw result.error
-        result.agent.model.select(selection)
+        if (selection) result.agent.model.select(selection)
+        if (permissions) permissions.setPreset({sessionId, preset:b.dshPreset})
       }
       if (b.title) await controller.rename({sessionId,title:b.title})
       return {id:sessionId}
     }
+    async function liveExtras(sessionId) {
+      const agentTeams = ctx.get('agentTeams')
+      const goals = ctx.get('goals')
+      const out = {
+        teamModeSupported: Boolean(agentTeams),
+        goalControlSupported: Boolean(goals),
+      }
+      try {
+        const res = await controller.resolveAgent(sessionId)
+        const agent = res?.agent
+        if (!agent) return out
+        const permissions = ctx.get('permissionPresets')
+        if (permissions) {
+          out.permissionPresets = presetOptions(permissions)
+          out.permissions = {runtime:'dsh', dshPreset:permissions.current(agent.session)}
+        }
+        const sel = agent.model?.current?.()
+        if (sel) {
+          if (sel.provider) out.provider = sel.provider
+          if (sel.model) out.model = sel.model
+          out.effort = sel.reasoningEffort ?? undefined
+        }
+        if (agentTeams) {
+          try { out.teamMode = Boolean(agentTeams.isEnabled(agent)) } catch {}
+        }
+        if (goals) {
+          try {
+            const g = goals.get(agent)
+            if (g) {
+              out.goal = {
+                id: g.id,
+                revision: g.revision,
+                objective: g.objective,
+                phase: g.phase,
+                round: g.roundsStarted,
+                maxRounds: g.maxGoalRounds,
+                autonomous: true,
+                updatedAt: g.updatedAt,
+                source: 'DSH',
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+      return out
+    }
     const info = (await sessions(signal, action !== 'view')).find(s => s.id === b.id)
     if (!info || ctx.workspaceRegistry.archivedSessionIds.includes(b.id)) throw new Error('仅可连接可见的普通 DSH 主会话')
-    if (action === 'view') return feeds.read(info,signal)
+    if (action === 'view') {
+      const [base, extra] = await Promise.all([feeds.read(info, signal), liveExtras(b.id)])
+      return {
+        ...base,
+        permissions: extra.permissions,
+        permissionPresets: extra.permissionPresets,
+        ...(extra.provider ? { provider: extra.provider } : {}),
+        ...(extra.model ? { model: extra.model } : {}),
+        ...(extra.effort !== undefined ? { effort: extra.effort } : {}),
+        ...(extra.teamMode !== undefined ? { teamMode: extra.teamMode } : {}),
+        teamModeSupported: extra.teamModeSupported,
+        goalControlSupported: extra.goalControlSupported,
+        ...(extra.goal ? { goal: extra.goal } : {}),
+      }
+    }
+    if (action === 'set_model') {
+      const provider = typeof b.provider === 'string' && b.provider.trim() ? b.provider.trim() : undefined
+      const model = typeof b.model === 'string' && b.model.trim() ? b.model.trim() : undefined
+      const effort = typeof b.effort === 'string' && b.effort.trim() ? b.effort.trim() : undefined
+      if (!model) throw new Error('请选择目标模型')
+      const catalog = await models()
+      const hit = catalog.find(m => m.id === model && (!provider || m.provider === provider))
+      if (!hit) throw new Error('所选 DSH 模型不可用')
+      if (effort && !hit.efforts.includes(effort)) throw new Error('所选推理等级不可用')
+      const selection = { provider: hit.provider, model: hit.id, ...(effort ? { reasoningEffort: effort } : {}) }
+      await ctx.llm.resolveCallConfig(selection, signal)
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      result.agent.model.select(selection)
+      expires = 0
+      return { ok: true, provider: selection.provider, model: selection.model, ...(effort ? { effort } : {}) }
+    }
+    if (action === 'set_permissions') {
+      const service = requirePreset(b.dshPreset)
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      const {currentValue} = service.setPreset({sessionId:b.id, preset:b.dshPreset})
+      return {runtime:'dsh', dshPreset:currentValue}
+    }
+    if (action === 'set_team_mode') {
+      const agentTeams = ctx.get('agentTeams')
+      if (!agentTeams) throw new Error('当前 DSH 实例未启用智能体团队协作插件')
+      const enabled = Boolean(b.enabled)
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      await agentTeams.setEnabled(result.agent, enabled, signal)
+      return { ok: true, teamMode: enabled }
+    }
+    if (action === 'goal_action') {
+      const goals = ctx.get('goals')
+      if (!goals) throw new Error('当前 DSH 实例未启用任务目标服务')
+      const op = b.action
+      if (!['pause', 'resume', 'complete', 'clear'].includes(op)) throw new Error('无效的目标操作')
+      const result = await controller.resolveAgent(b.id)
+      if (result.error) throw result.error
+      const current = goals.get(result.agent)
+      if (!current) throw new Error('当前会话没有可操作的任务目标')
+      const ref = { id: current.id, revision: current.revision }
+      const updated = goals[op](result.agent, ref)
+      if (op === 'pause') {
+        await controller.cancel({ sessionId: b.id }).catch(() => {})
+      }
+      if (op === 'clear' || !updated?.objective) {
+        return { ok: true }
+      }
+      return {
+        ok: true,
+        goal: {
+          id: updated.id,
+          revision: updated.revision,
+          objective: updated.objective,
+          phase: updated.phase,
+          round: updated.roundsStarted,
+          maxRounds: updated.maxGoalRounds,
+          autonomous: true,
+          updatedAt: updated.updatedAt,
+          source: 'DSH',
+        },
+      }
+    }
     if (action === 'cancel') return controller.cancel({sessionId:b.id})
     if (action === 'rename') {
       const title = typeof b.title === 'string' ? b.title.trim() : ''
