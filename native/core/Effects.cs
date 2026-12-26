@@ -54,7 +54,6 @@ public sealed class Effects
     private readonly HashSet<string> _broken = new();
     private readonly object _gate = new();
     private long _seq;
-    private bool _scheduled;
     private bool _started;
     private bool _stopped;
 
@@ -66,7 +65,7 @@ public sealed class Effects
         _seq = ScalarLong("SELECT IFNULL(MAX(seq), 0) AS seq FROM effect");
     }
 
-    private SqliteCommand Command(string sql, params (string Name, object? Value)[] parameters)
+    private SqliteCommand RawCommand(string sql, params (string Name, object? Value)[] parameters)
     {
         var command = _store.Db.CreateCommand();
         command.CommandText = sql;
@@ -75,50 +74,53 @@ public sealed class Effects
     }
 
     private int Exec(string sql, params (string Name, object? Value)[] parameters)
-    {
-        using var command = Command(sql, parameters);
-        return command.ExecuteNonQuery();
-    }
+        => _store.WithLock(() =>
+        {
+            using var command = RawCommand(sql, parameters);
+            return command.ExecuteNonQuery();
+        });
 
     private long ScalarLong(string sql, params (string Name, object? Value)[] parameters)
-    {
-        using var command = Command(sql, parameters);
-        var result = command.ExecuteScalar();
-        return result is null or DBNull ? 0 : Convert.ToInt64(result, CultureInfo.InvariantCulture);
-    }
+        => _store.WithLock(() =>
+        {
+            using var command = RawCommand(sql, parameters);
+            var result = command.ExecuteScalar();
+            return result is null or DBNull ? 0 : Convert.ToInt64(result, CultureInfo.InvariantCulture);
+        });
 
     private object? Scalar(string sql, params (string Name, object? Value)[] parameters)
-    {
-        using var command = Command(sql, parameters);
-        return command.ExecuteScalar();
-    }
+        => _store.WithLock(() =>
+        {
+            using var command = RawCommand(sql, parameters);
+            return command.ExecuteScalar();
+        });
 
     private List<Row> QueryRows(string sql, params (string Name, object? Value)[] parameters)
-    {
-        using var command = Command(sql, parameters);
-        using var reader = command.ExecuteReader();
-        var rows = new List<Row>();
-        while (reader.Read())
+        => _store.WithLock(() =>
         {
-            rows.Add(new Row
+            using var command = RawCommand(sql, parameters);
+            using var reader = command.ExecuteReader();
+            var rows = new List<Row>();
+            while (reader.Read())
             {
-                Key = reader.GetString(0),
-                Value = reader.GetString(1),
-                Seq = reader.GetInt64(2),
-                Generation = reader.GetInt64(3),
-                Attempts = reader.GetInt64(4),
-                Due = reader.GetInt64(5),
-            });
-        }
-        return rows;
-    }
+                rows.Add(new Row
+                {
+                    Key = reader.GetString(0),
+                    Value = reader.GetString(1),
+                    Seq = reader.GetInt64(2),
+                    Generation = reader.GetInt64(3),
+                    Attempts = reader.GetInt64(4),
+                    Due = reader.GetInt64(5),
+                });
+            }
+            return rows;
+        });
 
     /// <summary>Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key.</summary>
     public void Enqueue<T>(string kind, string key, T payload)
     {
         var now = _now();
-        long sequence;
-        lock (_gate) sequence = ++_seq;
+        var sequence = Interlocked.Increment(ref _seq);
         Exec("""
             INSERT INTO effect (kind, key, value, seq, due, since) VALUES (@kind, @key, @value, @seq, @due, @since)
             ON CONFLICT(kind, key) DO UPDATE SET value = excluded.value, generation = generation + 1, attempts = 0,
@@ -167,8 +169,7 @@ public sealed class Effects
     /// <summary>Drops a queued row by kind and key; if it is already running, that attempt finishes normally.</summary>
     public void Cancel(string kind, string key)
     {
-        lock (_gate)
-            Exec("DELETE FROM effect WHERE kind = @kind AND key = @key", ("@kind", kind), ("@key", key));
+        Exec("DELETE FROM effect WHERE kind = @kind AND key = @key", ("@kind", kind), ("@key", key));
         _store.AfterCommit(() => Report(kind));
     }
 
@@ -178,19 +179,19 @@ public sealed class Effects
         Kick();
     }
 
+    /// <summary>
+    /// Dispatches due effects now, or after the current Store transaction commits when inside one.
+    /// Dispatch starts attempts asynchronously while its own bookkeeping and SQLite access are serialized.
+    /// </summary>
     public void Kick()
     {
-        lock (_gate)
+        // Inside a transacton the effect row is not committed yet; run after the outermost commit, like the TS microtask.
+        if (_store.Depth > 0)
         {
-            if (_scheduled) return;
-            _scheduled = true;
+            _store.AfterCommit(Kick);
+            return;
         }
-        _ = Task.Run(async () =>
-        {
-            await Task.Yield();
-            lock (_gate) _scheduled = false;
-            Dispatch();
-        });
+        Dispatch();
     }
 
     /// <summary>Resolves once no effect of kind (or of any kind) is running and none can start because none is due or limit has no room.</summary>
@@ -299,7 +300,7 @@ public sealed class Effects
 
         if (failure is null)
         {
-            lock (_gate) Exec($"DELETE FROM effect WHERE {own}", Own());
+            Exec($"DELETE FROM effect WHERE {own}", Own());
         }
         else if (_stopped)
         {
@@ -308,18 +309,16 @@ public sealed class Effects
         }
         else if (failure is Later)
         {
-            lock (_gate)
-                Exec($"UPDATE effect SET due = @due WHERE {own}",
-                    new[] { ("@due", (object?)(_now() + handler.RetryInitialMs)) }.Concat(Own()).ToArray());
+            Exec($"UPDATE effect SET due = @due WHERE {own}",
+                new[] { ("@due", (object?)(_now() + handler.RetryInitialMs)) }.Concat(Own()).ToArray());
         }
         else
         {
             var delay = Math.Min(handler.RetryMaxMs, (long)handler.RetryInitialMs * (long)Math.Pow(2, Math.Min(row.Attempts, 16)));
             var message = failure.ToString();
             if (message.Length > 1000) message = message[..1000];
-            lock (_gate)
-                Exec($"UPDATE effect SET attempts = attempts + 1, error = @error, due = @due WHERE {own}",
-                    new[] { ("@error", (object?)message), ("@due", (object?)(_now() + delay)) }.Concat(Own()).ToArray());
+            Exec($"UPDATE effect SET attempts = attempts + 1, error = @error, due = @due WHERE {own}",
+                new[] { ("@error", (object?)message), ("@due", (object?)(_now() + delay)) }.Concat(Own()).ToArray());
         }
         if (!_stopped) Report(kind);
     }
@@ -347,25 +346,27 @@ public sealed class Effects
             string? since;
             long attempts;
             string? error;
-            using (var command = Command("""
-                SELECT COUNT(*) AS waiting, MIN(since) AS since, MAX(attempts) AS attempts,
-                  (SELECT error FROM effect WHERE kind = @kind AND attempts > 0 ORDER BY seq DESC LIMIT 1) AS error
-                FROM effect WHERE kind = @kind
-                """, ("@kind", kind)))
-            using (var reader = command.ExecuteReader())
+            (waiting, since, attempts, error) = _store.WithLock(() =>
             {
-                waiting = 0;
-                since = null;
-                attempts = 0;
-                error = null;
+                using var command = RawCommand("""
+                    SELECT COUNT(*) AS waiting, MIN(since) AS since, MAX(attempts) AS attempts,
+                      (SELECT error FROM effect WHERE kind = @kind AND attempts > 0 ORDER BY seq DESC LIMIT 1) AS error
+                    FROM effect WHERE kind = @kind
+                    """, ("@kind", kind));
+                using var reader = command.ExecuteReader();
+                long waitingCount = 0;
+                string? sinceValue = null;
+                long attemptsValue = 0;
+                string? errorValue = null;
                 if (reader.Read())
                 {
-                    waiting = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
-                    since = reader.IsDBNull(1) ? null : reader.GetString(1);
-                    attempts = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
-                    error = reader.IsDBNull(3) ? null : reader.GetString(3);
+                    waitingCount = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                    sinceValue = reader.IsDBNull(1) ? null : reader.GetString(1);
+                    attemptsValue = reader.IsDBNull(2) ? 0 : reader.GetInt64(2);
+                    errorValue = reader.IsDBNull(3) ? null : reader.GetString(3);
                 }
-            }
+                return (waitingCount, sinceValue, attemptsValue, errorValue);
+            });
             var failing = attempts >= FailuresBeforeError && !(_handlers.TryGetValue(kind, out var handler) && handler.Quiet);
             var detail = waiting > 0 ? $"{waiting} waiting since {since}" : "Nothing waiting";
             if (!_health.TryGetValue(kind, out var entry)) return;

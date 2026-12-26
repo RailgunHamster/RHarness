@@ -130,6 +130,17 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
     private readonly Versions<SettingsVersion> _settingsVersions;
     private int _depth;
     private readonly List<List<Action>> _committed = new();
+    /// <summary>Serializes access to the single SQLite connection across engine, effects and settings threads.</summary>
+    private readonly object _dbGate = new();
+
+    /// <summary>Current savepoint nesting depth (0 outside any transaction).</summary>
+    public int Depth => _depth;
+
+    /// <summary>Runs work while holding the store's connection lock (reentrant).</summary>
+    public T WithLock<T>(Func<T> work)
+    {
+        lock (_dbGate) return work();
+    }
 
     public Store(string path, Action<Exception>? report = null, Action<Store>? migrateTo11 = null)
     {
@@ -148,7 +159,7 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
         Threads = new ThreadRepository(this);
         Tickets = new TicketRepository(this);
         Decisions = new DecisionRepository(this);
-        Read = new StoreReads(_db);
+        Read = new StoreReads(_db, _dbGate);
         _settingsVersions = new Versions<SettingsVersion>(this, Kv.Settings.Revision, "settings-version:",
             revision => Kv.Settings.Version(revision));
         try
@@ -199,10 +210,13 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
 
     public void Close()
     {
-        if (_closed) return;
-        _closed = true;
-        _db.Close();
-        _db.Dispose();
+        lock (_dbGate)
+        {
+            if (_closed) return;
+            _closed = true;
+            _db.Close();
+            _db.Dispose();
+        }
     }
 
     public void Dispose() => Close();
@@ -246,41 +260,47 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
 
     public T Atomic<T>(Func<T> operation)
     {
-        var level = _depth++;
-        var name = $"orchestrator_atomic_{level}";
-        if (_committed.Count <= level) _committed.Add(new List<Action>());
-        _committed[level] = new List<Action>();
-        Exec($"SAVEPOINT {name}");
         T value;
-        try
+        List<Action>? callbacks = null;
+        lock (_dbGate)
         {
-            value = operation();
-            Exec($"RELEASE {name}");
-        }
-        catch
-        {
+            var level = _depth++;
+            var name = $"orchestrator_atomic_{level}";
+            if (_committed.Count <= level) _committed.Add(new List<Action>());
+            _committed[level] = new List<Action>();
+            Exec($"SAVEPOINT {name}");
             try
             {
-                Exec($"ROLLBACK TO {name}");
+                value = operation();
                 Exec($"RELEASE {name}");
             }
             catch
             {
-                // Rolling back failed too; the original error is more useful.
+                try
+                {
+                    Exec($"ROLLBACK TO {name}");
+                    Exec($"RELEASE {name}");
+                }
+                catch
+                {
+                    // Rolling back failed too; the original error is more useful.
+                }
+                _committed[level] = new List<Action>();
+                throw;
             }
+            finally
+            {
+                _depth--;
+            }
+            var actions = _committed[level];
             _committed[level] = new List<Action>();
-            throw;
+            if (level > 0) _committed[level - 1].AddRange(actions);
+            else callbacks = actions;
         }
-        finally
+        // Post-commit callbacks run outside the connection lock so they may enqueue or dispatch effects safely.
+        if (callbacks is not null)
         {
-            _depth--;
-        }
-        var actions = _committed[level];
-        _committed[level] = new List<Action>();
-        if (level > 0) _committed[level - 1].AddRange(actions);
-        else
-        {
-            foreach (var action in actions)
+            foreach (var action in callbacks)
             {
                 try { action(); }
                 catch (Exception error) { _report(error); }
@@ -312,47 +332,62 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
 
     private void Exec(string sql)
     {
-        using var command = _db.CreateCommand();
-        command.CommandText = sql;
-        command.ExecuteNonQuery();
+        lock (_dbGate)
+        {
+            using var command = _db.CreateCommand();
+            command.CommandText = sql;
+            command.ExecuteNonQuery();
+        }
     }
 
     private int Exec(string sql, params (string Name, object? Value)[] parameters)
     {
-        using var command = Command(sql, parameters);
-        return command.ExecuteNonQuery();
+        lock (_dbGate)
+        {
+            using var command = Command(sql, parameters);
+            return command.ExecuteNonQuery();
+        }
     }
 
     private List<T> Values<T>(string sql, params (string Name, object? Value)[] parameters)
     {
-        using var command = Command(sql, parameters);
-        using var reader = command.ExecuteReader();
-        var values = new List<T>();
-        while (reader.Read())
-            values.Add(StoreJson.Deserialize<T>(reader.GetString(0))!);
-        return values;
+        lock (_dbGate)
+        {
+            using var command = Command(sql, parameters);
+            using var reader = command.ExecuteReader();
+            var values = new List<T>();
+            while (reader.Read())
+                values.Add(StoreJson.Deserialize<T>(reader.GetString(0))!);
+            return values;
+        }
     }
 
     private T? Value<T>(string sql, params (string Name, object? Value)[] parameters) where T : class
     {
-        using var command = Command(sql, parameters);
-        var result = command.ExecuteScalar();
-        return result is null or DBNull ? null : StoreJson.Deserialize<T>((string)result);
+        lock (_dbGate)
+        {
+            using var command = Command(sql, parameters);
+            var result = command.ExecuteScalar();
+            return result is null or DBNull ? null : StoreJson.Deserialize<T>((string)result);
+        }
     }
 
     // KV store
 
     public bool TryGet<T>(string key, out T value)
     {
-        using var command = Command("SELECT value FROM kv WHERE key = @key", ("@key", key));
-        var result = command.ExecuteScalar();
-        if (result is null or DBNull)
+        lock (_dbGate)
         {
-            value = default!;
-            return false;
+            using var command = Command("SELECT value FROM kv WHERE key = @key", ("@key", key));
+            var result = command.ExecuteScalar();
+            if (result is null or DBNull)
+            {
+                value = default!;
+                return false;
+            }
+            value = StoreJson.Deserialize<T>((string)result)!;
+            return true;
         }
-        value = StoreJson.Deserialize<T>((string)result)!;
-        return true;
     }
 
     public void Set<T>(string key, T value)
@@ -363,12 +398,15 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
 
     public IReadOnlyList<string> Keys(string prefix)
     {
-        var escaped = prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
-        using var command = Command("SELECT key FROM kv WHERE key LIKE @pattern ESCAPE '\\'", ("@pattern", escaped + "%"));
-        using var reader = command.ExecuteReader();
-        var keys = new List<string>();
-        while (reader.Read()) keys.Add(reader.GetString(0));
-        return keys;
+        lock (_dbGate)
+        {
+            var escaped = prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+            using var command = Command("SELECT key FROM kv WHERE key LIKE @pattern ESCAPE '\\'", ("@pattern", escaped + "%"));
+            using var reader = command.ExecuteReader();
+            var keys = new List<string>();
+            while (reader.Read()) keys.Add(reader.GetString(0));
+            return keys;
+        }
     }
 
     // Repositories
@@ -551,12 +589,15 @@ public sealed class Store : IRepositories, IKvStore, IDisposable
     /// <summary>True if an earlier message for the same ticket and conversation is still pending with fewer than failures attempts.</summary>
     public bool ReceiptBehind(string id, int failures)
     {
-        using var command = Command("""
-            SELECT 1 FROM outbox earlier
-            JOIN outbox message ON message.id = @id LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
-            WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid AND IFNULL(effect.attempts, 0) < @failures LIMIT 1
-            """, ("@id", id), ("@failures", failures));
-        return command.ExecuteScalar() is not (null or DBNull);
+        lock (_dbGate)
+        {
+            using var command = Command("""
+                SELECT 1 FROM outbox earlier
+                JOIN outbox message ON message.id = @id LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
+                WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid AND IFNULL(effect.attempts, 0) < @failures LIMIT 1
+                """, ("@id", id), ("@failures", failures));
+            return command.ExecuteScalar() is not (null or DBNull);
+        }
     }
 
     /// <summary>Records a new pending message receipt; an already-recorded message ID keeps its original receipt.</summary>
