@@ -57,6 +57,63 @@ afterEach(async () => {
   host.remove(); vi.useRealTimers(); vi.unstubAllGlobals()
 })
 
+it('keeps the list after Back and reload, preserves drafts and respects an explicit chat link', async () => {
+  await mount()
+  await selectSession(first.title)
+  await fill('.rf-compose textarea', 'unfinished')
+  expect(window.location.hash).toBe('#federation?session=' + encodeURIComponent(first.id))
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="返回列表"]')!.click() })
+  expect(window.location.hash).toBe('#federation')
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-pane')).toBe('sessions')
+  expect(JSON.parse(localStorage.getItem('rharness:federation:nav-v2')!)).toMatchObject({id:'', pane:'sessions'})
+  await act(async () => root.unmount())
+  root = createRoot(host)
+  transport.mockClear()
+  await mount()
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-pane')).toBe('sessions')
+  expect(transport.mock.calls.some(([url]) => url.startsWith(server + 'view?'))).toBe(false)
+  await act(async () => {
+    window.history.replaceState(null, '', '#federation?session=' + encodeURIComponent(first.id))
+    window.dispatchEvent(new Event('hashchange'))
+  })
+  expect(reply().value).toBe('unfinished')
+  await act(async () => {
+    window.history.replaceState(null, '', '#federation')
+    window.dispatchEvent(new Event('hashchange'))
+  })
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-pane')).toBe('sessions')
+  expect(reply()).toBeNull()
+})
+
+it('honors a list URL over stale saved chat or space selections, restores filters and lets users clear all', async () => {
+  window.history.replaceState(null, '', '#federation')
+  localStorage.setItem('rharness:federation:nav-v2', JSON.stringify({
+    section:'spaces', id:first.id, pane:'chat', sessionsOpen:false, runtimeFilter:'codex', query:'old',
+  }))
+  await mount()
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-sessions-open')).toBe('true')
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-pane')).toBe('sessions')
+  expect(host.querySelectorAll('.rf-list .rf-session')).toHaveLength(0)
+  await click('清除筛选')
+  expect(host.querySelectorAll('.rf-list .rf-session')).toHaveLength(2)
+})
+
+it('does not present incomplete indexes as zero matches and exposes every @ reference', async () => {
+  index.indexPending = true
+  index.sessions = []
+  await mount()
+  expect(host.textContent).toContain('正在加载会话列表')
+  expect(host.textContent).not.toContain('还没有主会话')
+  index.indexPending = false
+  index.sessions = [first, ...Array.from({length:35}, (_, i) => ({...second, id:'ref-'+i, title:'Reviewer '+i}))]
+  await tick(1200)
+  await selectSession(first.title)
+  await fill('.rf-compose textarea', '@rev')
+  expect(host.querySelectorAll('.rf-mention-item')).toHaveLength(35)
+  await act(async () => { reply().dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowUp', bubbles:true})) })
+  expect(host.querySelector('.rf-mention-item[data-active]')?.textContent).toContain('Reviewer 34')
+})
+
 it('filters projects and searches message content only on submission, with a snippet and an in-chat jump', async () => {
   const prior = transport.getMockImplementation()!
   transport.mockImplementation(async (url, req) => url === server + 'search'
@@ -1102,6 +1159,9 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   // Re-clicking an open ActionMenu button closes it cleanly
   await act(async () => { trackMenuBtn.click() })
   expect(host.querySelector('.rf-menu-popover')).toBeNull()
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="返回列表"]')!.click() })
+  expect(window.location.hash).toBe('#federation')
+  expect(host.querySelector('.rf-grid')?.getAttribute('data-pane')).toBe('sessions')
 })
 
 it('supports renaming sessions via header and context menu, @ conversation references, open-list toggle closing, and refresh persistence', async () => {

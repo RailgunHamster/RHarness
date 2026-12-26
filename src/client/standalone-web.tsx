@@ -2895,6 +2895,9 @@ export function StandaloneRoot() {
   })
   useEffect(() => {
     try { window.localStorage.setItem('rharness:standalone:view-mode-v1', viewMode) } catch {}
+    if (viewMode !== 'federation' && /^#(?:federation|spaces|agents)(?:[/?]|$)/i.test(window.location.hash)) {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    }
   }, [viewMode])
   const { layout, chooseLayout, mobile, moreOpen, setMoreOpen } = useWorkspaceLayout()
   const [hasSnapshot, setHasSnapshot] = useState(false)

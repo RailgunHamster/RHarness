@@ -211,7 +211,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
         } catch {}
       }
     }
-    return found.sort((a, b) => b.mtime - a.mtime).slice(0, 40)
+    return found.sort((a, b) => b.mtime - a.mtime)
   }
 
   async index() {

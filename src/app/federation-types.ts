@@ -34,6 +34,7 @@ export interface RuntimeStatus {
   url?: string
   capabilities: RuntimeCapabilities
   sessionCount: number
+  indexState?: 'loading' | 'cached' | 'error'
 }
 
 export interface NativeSession {
@@ -396,6 +397,7 @@ export interface NativeDeviceInfo {
 
 export interface NativeIndex {
   url: string
+  indexPending?: boolean
   pairing?: boolean
   localDeviceId?: string
   localDeviceName?: string

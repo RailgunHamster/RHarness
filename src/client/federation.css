@@ -37,6 +37,8 @@
 .rh-federation :is(.rf-history, .rf-list, .rf-audit, .rf-agents-page, .rf-turn-list)::-webkit-scrollbar-thumb:active { background: var(--accent); border: 2px solid transparent; background-clip: content-box; }
 .rf-sessions { padding: 14px 12px 8px; gap: 10px; background: var(--rail); border-right: 1px solid var(--line); }
 .rf-sessions > :not(.rf-list) { flex: none; }
+.rf-sessions > header { flex-wrap: wrap; }
+.rf-sessions > header h2 small { color: var(--muted); font-size: 12px; font-weight: 500; }
 .rf-search-row { display: flex; align-items: center; gap: 6px; }
 .rf-session-search { position: relative; min-width: 0; flex: 1; }
 .rf-session .rf-hit-snippet { white-space: normal; overflow-wrap: anywhere; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }

@@ -12,7 +12,7 @@ import { AntigravityConnector, parseAgyConversationsList, parseAgyGoalFromTransc
 import { FederationAudit } from '../src/app/federation-audit.ts'
 import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
-import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
+import { ClaudeConnector, parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
 import { RolloutStatus } from '../src/app/federation-codex-state.ts'
 import { agyPermissionArgs, cursorPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
@@ -52,6 +52,112 @@ function groupFixture() {
   const start = () => new Federation(dir, connector)
   return { start, send }
 }
+
+it('follows native Codex cursors across filtered pages and keeps the full searchable snapshot on a cursor loop', async () => {
+  const codex = new CodexConnector()
+  const path = join(makeDir(), 'older.jsonl')
+  writeFileSync(path, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'older chat' } }) + '\n')
+  let loop = false
+  const rpc = vi.fn(async (_method: string, params: {cursor?: string}) => {
+    if (!params.cursor) return { data: Array.from({length: 60}, (_, i) => ({id: String(i)})), nextCursor: 'children' }
+    if (params.cursor === 'children') return { data: [{id: 'sub', parentThreadId: '0'}], nextCursor: 'last' }
+    return { data: [{id: '1', name: 'newer', updatedAt: 1}, {id: 'old', path}], nextCursor: loop ? 'children' : null }
+  })
+  Object.assign(codex, {rpc})
+  const result = await codex.index()
+  expect(result.sessions).toHaveLength(61)
+  expect(result.sessions.find(s => s.id === '1')?.title).toBe('newer')
+  expect(result.sessions.some(s => s.id === 'sub')).toBe(false)
+  expect(rpc.mock.calls.map(([, p]) => p.cursor)).toEqual([undefined, 'children', 'last'])
+  expect(rpc.mock.calls[0]![1]).toMatchObject({modelProviders: [], useStateDbOnly: true})
+  loop = true
+  expect(await codex.index()).toEqual(result)
+  expect(rpc).toHaveBeenCalledTimes(6)
+  expect(await codex.searchText('old', text => text, AbortSignal.timeout(3000))).toBe('older chat')
+  codex.close()
+})
+
+it('recovers a newly created Codex index with an ordinary listing', async () => {
+  const codex = new CodexConnector()
+  const rpc = vi.fn(async (_method: string, params: {useStateDbOnly: boolean}) =>
+    ({data: params.useStateDbOnly ? [] : [{id:'restored'}]}))
+  Object.assign(codex, {rpc})
+  expect((await codex.index()).sessions.map(s => s.id)).toEqual(['restored'])
+  expect(rpc).toHaveBeenCalledTimes(2)
+  codex.close()
+})
+
+it('indexes desktop histories past the old per-runtime cutoffs', async () => {
+  const home = makeDir()
+  const claude = join(home, '.claude')
+  const projects = join(claude, 'projects', 'project')
+  const cursor = join(home, '.cursor', 'projects', 'project', 'agent-transcripts')
+  mkdirSync(projects, {recursive:true})
+  mkdirSync(cursor, {recursive:true})
+  for (let i = 0; i < 81; i++) {
+    const id = '12345678-1234-4123-8123-' + String(i).padStart(12, '0')
+    const logs = join(home, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs')
+    mkdirSync(logs, {recursive:true})
+    writeFileSync(join(logs, 'transcript.jsonl'), '{}\n')
+    writeFileSync(join(projects, id + '.jsonl'), '{}\n')
+    writeFileSync(join(cursor, id + '.jsonl'), '{}\n')
+  }
+  vi.stubEnv('CLAUDE_CONFIG_DIR', claude)
+  try {
+    expect((await new ClaudeConnector(home, () => 'mock').index()).sessions).toHaveLength(81)
+    expect((await new AntigravityConnector(home, () => undefined).index()).sessions).toHaveLength(81)
+    expect((await new CursorConnector(home, home, () => undefined, () => undefined, async () => undefined).index()).sessions).toHaveLength(81)
+  } finally { vi.unstubAllEnvs() }
+})
+
+it('collects slow runtime indexes on the next poll and retains the last complete list during refresh', async () => {
+  const registry = new LocalRuntimeRegistry(makeDir(), () => ({deviceId:'local', deviceName:'Test'}))
+  for (const rt of ['dsh', 'cursor', 'antigravity', 'claude', 'chatgpt'] as const) {
+    vi.spyOn(registry.adapter(rt), 'index').mockResolvedValue({url:'', sessions:[]})
+  }
+  const result = {url:'', sessions:[{id:'old',title:'Retained',running:false}]}
+  let finish!: (value: typeof result) => void
+  const list = vi.spyOn(registry.adapter('codex'), 'index').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+  vi.useFakeTimers()
+  try {
+    const cold = registry.index()
+    await vi.advanceTimersByTimeAsync(2600)
+    expect((await cold).runtimes.find(r => r.runtime === 'codex')?.indexState).toBe('loading')
+    finish(result)
+    expect((await registry.index()).sessions).toHaveLength(1)
+    expect(list).toHaveBeenCalledTimes(1)
+    const slow = registry.index()
+    await vi.advanceTimersByTimeAsync(2600)
+    expect((await slow).sessions).toHaveLength(1)
+    finish({url:'', sessions:[]})
+    expect((await registry.index()).sessions).toHaveLength(0)
+    expect(list).toHaveBeenCalledTimes(2)
+  } finally { vi.useRealTimers(); await registry.close() }
+})
+
+it('retains peer conversations briefly after a dropped refresh without claiming the device is online', async () => {
+  const dir = makeDir()
+  const identity = () => ({deviceId:'local',deviceName:'Test'})
+  const registry = new LocalRuntimeRegistry(dir, identity)
+  vi.spyOn(registry,'index').mockResolvedValue({url:'',runtimes:[],sessions:[]})
+  const fed = new Federation({stateDir:dir, registry})
+  const peer = {
+    online:false, lastOnlineAt:Date.now()-15_000, at:Date.now(),
+    runtimes:[{deviceId:'remote',runtime:'codex',available:true, sessionCount:1}],
+    sessions:[{id:'remote:codex:chat',running:true}],
+  }
+  Object.assign(fed, {
+    peers:{identity, members:()=>[{deviceId:'remote',deviceName:'Remote'}], baseUrl:()=>''},
+    peerIndexCache:new Map([['remote',peer]]),
+  })
+  try {
+    const index = await fed.call('GET','index',{}) as NativeIndex
+    expect(index.sessions).toMatchObject([{id:'remote:codex:chat',running:false}])
+    expect(index.runtimes).toMatchObject([{available:false,indexState:'cached'}])
+    peer.lastOnlineAt = Date.now()-65_000
+    expect((await fed.call('GET','index',{}) as NativeIndex).sessions).toHaveLength(0)
+  } finally { await fed.close() }
+})
 
 it('reads device identity and title overrides once per index, including hundreds of native sessions', async () => {
   const dir = makeDir()

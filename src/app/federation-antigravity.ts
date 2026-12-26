@@ -1,4 +1,5 @@
 import { appendProgress, visibleActivity } from './federation-activity.ts'
+import { mapSessionFiles } from './federation-index.ts'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -298,7 +299,7 @@ async function readDesktopSessionMeta(
 export async function listDesktopAntigravitySessions(
   home = homedir(),
   capabilities: RuntimeCapabilities = ANTIGRAVITY_DESKTOP_CAPABILITIES,
-  limit = 60,
+  limit?: number,
 ): Promise<NativeSession[]> {
   const roots = findDesktopAntigravityRoots(home)
   if (!roots.length) return []
@@ -321,8 +322,8 @@ export async function listDesktopAntigravitySessions(
   }
   entries.sort((a, b) => b.mtimeMs - a.mtimeMs)
   const top = entries.slice(0, limit)
-  const sessions = await Promise.all(
-    top.map(async entry => {
+  const sessions = await mapSessionFiles(
+    top, async entry => {
       const meta = await readDesktopSessionMeta(entry.id, entry.transcriptPath, home)
       return {
         id: entry.id,
@@ -336,7 +337,7 @@ export async function listDesktopAntigravitySessions(
         updatedAt: Math.round(entry.mtimeMs),
         capabilities,
       } satisfies NativeSession
-    }),
+    }, 4,
   )
   return sessions
 }
@@ -409,16 +410,17 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     if (this.cachedIndex && Date.now() - this.cachedIndex.at < 4000) {
       listed = this.cachedIndex.sessions
     } else if (bin) {
-      const { stdout } = await execFileAsync(bin, ['conversations', 'list', '--sort', 'age', '--limit', '60'], {
+      const { stdout } = await execFileAsync(bin, ['conversations', 'list', '--sort', 'age', '--limit', '0'], {
         windowsHide: true,
         timeout: 15_000,
+        maxBuffer: 16 * 1024 * 1024,
         encoding: 'utf8',
       })
       listed = parseAgyConversationsList(stdout)
       if (!listed.length && desktopRoots.length) {
         listed = await listDesktopAntigravitySessions(this.home, ANTIGRAVITY_CAPABILITIES)
       } else if (listed.length) {
-        listed = await Promise.all(listed.map(async s => {
+        listed = await mapSessionFiles(listed, async s => {
           if (s.createdAt && s.updatedAt) return s
           const tp = findAgyTranscriptPath(s.id, this.home)
           if (!tp) return s
@@ -430,7 +432,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
               ...(s.updatedAt ? {} : { updatedAt: Math.round(st.mtimeMs) }),
             }
           } catch { return s }
-        }))
+        })
       }
       this.cachedIndex = { at: Date.now(), sessions: listed }
     } else {

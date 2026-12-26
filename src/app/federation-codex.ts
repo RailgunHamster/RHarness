@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import { MessageSearch, scanRecords } from './federation-search.ts'
+import { mapSessionFiles } from './federation-index.ts'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -666,10 +667,34 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return this.rawRpc<T>(method, params, timeoutMs)
   }
 
+  private async listThreads() {
+    const threads: CodexThreadRow[] = []
+    const seen = new Set<string>()
+    let cursor: string | undefined
+    // Indexed metadata avoids asking Codex to repair JSONL files on each poll.
+    // Allow a regular listing to populate a new or empty native index.
+    let indexed = true
+    for (;;) {
+      const page: { data: CodexThreadRow[]; nextCursor?: string | null } = await this.rpc('thread/list', {
+        limit: 200, sortKey: 'updated_at', modelProviders: [], useStateDbOnly: indexed, cursor,
+      }, 6_000)
+      if (!Array.isArray(page.data)) throw new Error('Codex 返回的会话列表无效')
+      if (!cursor && indexed && !page.data.length && !page.nextCursor) {
+        indexed = false
+        continue
+      }
+      for (const t of page.data) if (t.id && !t.parentThreadId) threads.push(t)
+      if (!page.nextCursor) return threads
+      if (seen.has(page.nextCursor)) throw new Error('Codex 会话列表分页游标重复')
+      seen.add(page.nextCursor)
+      cursor = page.nextCursor
+    }
+  }
+
   async index() {
-    let res: { data?: CodexThreadRow[] }
+    let threads: CodexThreadRow[]
     try {
-      res = await this.rpc<{ data?: CodexThreadRow[] }>('thread/list', { limit: 60 }, 6_000)
+      threads = await this.listThreads()
     } catch (err) {
       if (this.lastIndexCache && Date.now() - this.lastIndexCache.at < 60_000) {
         return { url: 'codex://', sessions: this.lastIndexCache.sessions }
@@ -677,15 +702,14 @@ export class CodexConnector implements NativeRuntimeAdapter {
       throw err
     }
     const byId = new Map<string, NativeSession>()
-    const threads = (res.data ?? []).filter(t => t.id && !t.parentThreadId)
-    const states = await Promise.all(threads.map(t => this.isRunning(t)))
+    const states = await mapSessionFiles(threads, t => this.isRunning(t))
     this.rolloutPaths.clear()
     for (const [index, t] of threads.entries()) {
-      if (t.path) this.rolloutPaths.set(t.id, t.path)
       const updatedAt = (t.updatedAt ?? t.createdAt ?? 0) * 1000
       const running = states[index]!
       const prev = byId.get(t.id)
       if (!prev || updatedAt > (prev.updatedAt ?? 0) || (running && !prev.running)) {
+        if (t.path) this.rolloutPaths.set(t.id, t.path)
         byId.set(t.id, {
           id: t.id,
           nativeSessionId: t.id,
@@ -702,6 +726,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
         })
       }
     }
+    this.activity.retain(new Set(this.rolloutPaths.values()))
     const sessions = [...byId.values()]
     this.lastIndexCache = { at: Date.now(), sessions }
     return { url: 'codex://', sessions }

@@ -120,6 +120,26 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals() })
 
+it('drops the old conversation URL when switching workspaces so reload stays on the chosen tab', async () => {
+  const baseFetch = globalThis.fetch
+  vi.stubGlobal('fetch', (path: string, req: RequestInit) => {
+    if (path.includes('/federation/index')) return Response.json({url:'', sessions:[], bindings:[]})
+    if (path.includes('/federation/view?')) return Response.json({id:'test', title:'Chat', live:'', messages:[], pending:[], running:false, cursor:0})
+    return baseFetch(path, req)
+  })
+  const initial = window.location.href
+  try {
+    window.history.replaceState(null, '', '?keep=yes#federation?session=test')
+    await act(async () => root.render(<StandaloneRoot />))
+    expect(container.querySelector('.dt-standalone-root')?.getAttribute('data-view-mode')).toBe('federation')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!.click())
+    expect(window.location.hash).toBe('')
+    expect(window.location.search).toBe('?keep=yes')
+    await act(async () => root.render(<StandaloneRoot key="reload" />))
+    expect(container.querySelector('.dt-standalone-root')?.getAttribute('data-view-mode')).toBe('assistant')
+  } finally { window.history.replaceState(null, '', initial) }
+})
+
 it('surfaces new approvals in the toolbar and fullscreen chat, previews the exact note and clears the badge after approval', async () => {
   const url = 'siyuan://blocks/20260101000000-abcdefg'
   const baseFetch = globalThis.fetch

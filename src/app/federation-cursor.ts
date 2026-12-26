@@ -1,4 +1,5 @@
 import { appendProgress, visibleActivity } from './federation-activity.ts'
+import { mapSessionFiles } from './federation-index.ts'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
@@ -277,7 +278,7 @@ export function readCursorComposerMeta(ids: string[], appDataDir?: string): Map<
   return out
 }
 
-async function scanCursorTranscripts(home: string, limit = 80): Promise<ScannedCursorTranscript[]> {
+async function scanCursorTranscripts(home: string, limit?: number): Promise<ScannedCursorTranscript[]> {
   const root = join(home, '.cursor', 'projects')
   let projects
   try { projects = await readdir(root, { withFileTypes: true }) } catch { return [] }
@@ -457,7 +458,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     } else {
       const knownPaths = await this.getKnownPaths()
       const metaMap = this.getMeta(transcripts.map(t => t.id))
-      sessions = await Promise.all(transcripts.map(async t => {
+      sessions = await mapSessionFiles(transcripts, async t => {
         const meta = metaMap.get(t.id)
         const title = meta?.name || await readFirstUserQueryPreview(t.filePath) || `Cursor · ${t.id.slice(0, 8)}`
         const cwd = decodeCursorProjectCwd(t.projSlug, knownPaths)
@@ -474,7 +475,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
           updatedAt: Math.max(meta?.lastUpdatedAt ?? 0, t.updatedAt) || t.updatedAt,
           capabilities: caps,
         } satisfies NativeSession
-      }))
+      })
       this.cachedIndex = { at: Date.now(), sessions }
     }
 

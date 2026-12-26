@@ -356,7 +356,7 @@ export class Federation {
   private lastKnownSessions = new Map<string, NativeSession>()
   private localIndexCache?: { data: { url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }; at: number }
   private localIndexInFlight?: Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }>
-  private peerIndexCache = new Map<string, { online: boolean; runtimes: RuntimeStatus[]; sessions: NativeSession[]; at: number }>()
+  private peerIndexCache = new Map<string, { online: boolean; runtimes: RuntimeStatus[]; sessions: NativeSession[]; at: number; lastOnlineAt?: number }>()
   private peerIndexInFlight = new Map<string, Promise<void>>()
 
   constructor(dirOrOptions: string | FederationOptions, legacyConnector?: SessionConnector) {
@@ -857,7 +857,8 @@ export class Federation {
   private fetchLocalIndex(force = false): Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }> {
     const now = Date.now()
     if (!force && this.localIndexCache) {
-      if (now - this.localIndexCache.at < 5000) {
+      const loading = this.localIndexCache.data.runtimes.some(r => r.indexState === 'loading')
+      if (now - this.localIndexCache.at < (loading ? 800 : 5000)) {
         return Promise.resolve(this.localIndexCache.data)
       }
       // Stale-while-revalidate: return warm snapshot immediately and refresh in background.
@@ -914,11 +915,13 @@ export class Federation {
             deviceName: peer.deviceName,
           }
         })
-        this.peerIndexCache.set(peer.deviceId, { online: true, runtimes, sessions, at: Date.now() })
+        const at = Date.now()
+        this.peerIndexCache.set(peer.deviceId, { online: true, runtimes, sessions, at, lastOnlineAt: at })
       } catch {
         const prev = this.peerIndexCache.get(peer.deviceId)
         this.peerIndexCache.set(peer.deviceId, {
           online: false,
+          lastOnlineAt: prev?.lastOnlineAt,
           runtimes: prev?.runtimes ?? [],
           sessions: prev?.sessions ?? [],
           at: Date.now(),
@@ -1004,6 +1007,7 @@ export class Federation {
     }
     const self = this.localDevice()
     const localRes = await this.fetchLocalIndex()
+    let waitingForPeer = false
     const devices: NativeDeviceInfo[] = [{ deviceId: self.deviceId, deviceName: self.deviceName, online: true, local: true }]
     const runtimes: RuntimeStatus[] = [...localRes.runtimes]
     const sessions: NativeSession[] = [...localRes.sessions]
@@ -1016,7 +1020,7 @@ export class Federation {
         const cached = this.peerIndexCache.get(peer.deviceId)
         if (!cached) {
           coldWaiters.push(this.refreshPeerIndex(peer))
-        } else if (now - cached.at > 8000) {
+        } else if (now - cached.at > (cached.runtimes.some(r => r.indexState === 'loading') ? 1000 : 8000)) {
           void this.refreshPeerIndex(peer)
         }
       }
@@ -1033,8 +1037,13 @@ export class Federation {
           if (cached.online) {
             runtimes.push(...cached.runtimes)
             sessions.push(...cached.sessions)
+          } else if (cached.lastOnlineAt && Date.now() - cached.lastOnlineAt < 60_000) {
+            // One dropped refresh must not remove every chat on this device.
+            runtimes.push(...cached.runtimes.map(r => ({ ...r, available: false, indexState: 'cached' as const, detail: '设备暂时离线，显示上次会话列表' })))
+            sessions.push(...cached.sessions.map(s => ({ ...s, running: false })))
           }
         } else {
+          waitingForPeer = true
           devices.push({ deviceId: peer.deviceId, deviceName: peer.deviceName, online: false, local: false })
         }
       }
@@ -1060,6 +1069,7 @@ export class Federation {
 
     return {
       url: localRes.url,
+      indexPending: waitingForPeer || runtimes.some(r => r.indexState === 'loading'),
       localDeviceId: self.deviceId,
       localDeviceName: self.deviceName,
       devices: [...uniqueDevices.values()],

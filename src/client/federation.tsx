@@ -705,6 +705,10 @@ function MentionPopover({
   zh: boolean
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    listRef.current?.children[activeIdx]?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeIdx])
   useEffect(() => {
     if (showSearch) inputRef.current?.focus()
   }, [showSearch])
@@ -730,10 +734,10 @@ function MentionPopover({
           }}
         />
       )}
-      <div className="rf-mention-list">
+      <div className="rf-mention-list" ref={listRef}>
         {!sessions.length ? (
           <div className="rf-mention-empty">{zh ? '没有匹配的对话' : 'No matching conversations'}</div>
-        ) : sessions.slice(0, 30).map((s, idx) => {
+        ) : sessions.map((s, idx) => {
           const rt = s.runtime ?? 'dsh'
           const already = attachedSet.has(s.id)
           const when = s.updatedAt ?? s.createdAt
@@ -759,7 +763,7 @@ function MentionPopover({
       </div>
       {(onOpenPicker || onOpenResourcePicker) && (
         <div className="rf-mention-foot">
-          <small>{zh ? `显示前 ${Math.min(30, sessions.length)} 条` : `Top ${Math.min(30, sessions.length)}`}</small>
+          <small>{zh ? `共 ${sessions.length} 条` : `${sessions.length} chats`}</small>
           <div className="rf-actions">
             {onOpenResourcePicker && (
               <button type="button" onMouseDown={e => e.preventDefault()} onClick={onOpenResourcePicker}>
@@ -875,10 +879,10 @@ function useMentionComposer({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
     if (!open) return false
     if (e.key === 'ArrowDown' && candidates.length) {
-      e.preventDefault(); setActiveIdx(i => (i + 1) % Math.min(30, candidates.length)); return true
+      e.preventDefault(); setActiveIdx(i => (i + 1) % candidates.length); return true
     }
     if (e.key === 'ArrowUp' && candidates.length) {
-      e.preventDefault(); setActiveIdx(i => (i - 1 + Math.min(30, candidates.length)) % Math.min(30, candidates.length)); return true
+      e.preventDefault(); setActiveIdx(i => (i - 1 + candidates.length) % candidates.length); return true
     }
     if ((e.key === 'Enter' || e.key === 'Tab') && candidates[activeIdx]) {
       e.preventDefault(); pick(candidates[activeIdx]!); return true
@@ -949,6 +953,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)])
         const data = await standaloneFetch<T>(api + path, 'GET', undefined, signal)
         if (controller.signal.aborted) return
+        if (path === 'index' && 'indexPending' in data && data.indexPending) delay = 1200
         if ('running' in data) {
           const matchesId = path === `view?id=${encodeURIComponent(data.id)}`
           const matchesAlias = Boolean(data.aliases?.some(a => path === `view?id=${encodeURIComponent(a)}`))
@@ -2057,18 +2062,18 @@ function sessionCtxAttrs(
   }
 }
 
-function parseSessionFromHash(): string {
-  if (typeof window === 'undefined') return ''
-  const match = /^#federation\?(.*)$/i.exec(window.location.hash)
-  if (!match) return ''
-  return new URLSearchParams(match[1]).get('session')?.trim() ?? ''
-}
-
-function parseSpaceFromHash(): string {
-  if (typeof window === 'undefined') return ''
-  const match = /^#spaces\?(.*)$/i.exec(window.location.hash)
-  if (!match) return ''
-  return new URLSearchParams(match[1]).get('space')?.trim() ?? ''
+function federationRoute(): PersistedFederationNav {
+  const match = /^#(federation|spaces|agents)\/?(?:\?(.*))?$/i.exec(window.location.hash)
+  if (!match) return {}
+  const params = new URLSearchParams(match[2])
+  switch (match[1]!.toLowerCase()) {
+    case 'agents': return {section:'agents'}
+    case 'spaces': return {section:'spaces', spaceId:params.get('space')?.trim()}
+    default: {
+      const id = params.get('session')?.trim() ?? ''
+      return {section:'chats', id, pane:!id ? 'sessions' : params.get('pane') === 'audit' ? 'audit' : 'chat'}
+    }
+  }
 }
 
 const FED_SCROLL_STORAGE_KEY = 'rharness:federation:scroll-v1'
@@ -2934,7 +2939,8 @@ function MergePublishModal({
   )
 }
 
-function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, sessionsOpen, setSessionsOpen, openChat, openAgents, reload, post }: {
+function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember, activeSpaceId, setActiveSpaceId, sidebarOpen, setSidebarOpen, sessionsOpen, setSessionsOpen, openChat, openAgents, backToList, reload, post }: {
+  backToList: () => void
   composerKeys: ReturnType<typeof useComposerKeys>
   sidebar: (onChoose: () => void) => React.ReactNode
   group: (draft: GroupDraft) => void
@@ -3145,7 +3151,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
         <Button variant="primary" icon={<Icon name="plus" />} onClick={() => group({ refs: [] })}>{zh ? '新建协作空间' : 'New space'}</Button>
       </div> : <>
         <header className="rf-row" data-ctx-space-id={space.id}>
-          <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={() => setSpacePane('sessions')} />
+          <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={backToList} />
           <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="queue" size={15} />} onClick={() => setSessionsOpen(!sessionsOpen)} />
           <div className="rf-heading">
             <h2>{space.name}</h2>
@@ -3930,7 +3936,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
               <td>{rt.deviceName}</td>
               <td><span className="rf-badge" data-rt={rt.runtime}>{rt.label}</span></td>
               <td><Tag tone={rt.available ? 'success' : 'neutral'}>{rt.available ? (zh ? '已连接' : 'Online') : (zh ? '未连接' : 'Offline')}</Tag></td>
-              <td>{rt.sessionCount}</td>
+              <td>{rt.indexState && !rt.sessionCount ? '—' : rt.sessionCount}</td>
               <td>{rt.capabilities.history ? '✓' : '—'}</td>
               <td>{rt.capabilities.streaming ? '✓' : '—'}</td>
               <td>{rt.capabilities.send ? '✓' : '—'}</td>
@@ -4055,20 +4061,12 @@ export type FederationMemory = { id?: string; paused?: boolean; drafts?: Map<str
 export function FederationView({ lang, memory }: { lang: Lang; memory?: FederationMemory }) {
   const zh = lang === 'zh'
   const persisted = useRef<PersistedFederationNav>(readPersistedNav()).current
-  const hashSession = parseSessionFromHash()
-  const hashSpace = parseSpaceFromHash()
-  const initialSection: Section = hashSession
-    ? 'chats'
-    : hashSpace
-      ? 'spaces'
-      : (/^#agents/i.test(window.location.hash)
-        ? 'agents'
-        : /^#spaces/i.test(window.location.hash)
-          ? 'spaces'
-          : (memory?.section ?? persisted.section ?? 'chats'))
-  const [section, setSection] = useState<Section>(initialSection)
-  const [id, setId] = useState(hashSession || memory?.id || persisted.id || '')
-  const [spaceId, setSpaceId] = useState(hashSpace || memory?.spaceId || persisted.spaceId || '')
+  const [route] = useState(federationRoute)
+  const [section, setSection] = useState<Section>(route.section ?? memory?.section ?? persisted.section ?? 'chats')
+  // A bare #federation is an explicit list route. Its empty id must win over
+  // another tab's saved selection and over the previously opened chat.
+  const [id, setId] = useState(route.id ?? memory?.id ?? (persisted.pane === 'sessions' ? '' : persisted.id ?? ''))
+  const [spaceId, setSpaceId] = useState(route.spaceId || memory?.spaceId || persisted.spaceId || '')
   const composerKeys = useComposerKeys(zh)
   const [searchScope, setSearchScope] = useState<'metadata' | 'project' | 'content'>(persisted.searchScope ?? 'metadata')
   const [contentHits, setContentHits] = useState<Map<string, string>>()
@@ -4078,10 +4076,10 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const [query, setQuery] = useState(persisted.query ?? '')
   const [deviceFilter, setDeviceFilter] = useState(persisted.deviceFilter ?? '')
   const [runtimeFilter, setRuntimeFilter] = useState(persisted.runtimeFilter ?? '')
-  const [auditOpen, setAuditOpen] = useState(persisted.auditOpen ?? false)
+  const [auditOpen, setAuditOpen] = useState(route.pane === 'audit' || (persisted.auditOpen ?? false))
   const [spaceSidebarOpen, setSpaceSidebarOpen] = useState(persisted.spaceSidebarOpen ?? false)
-  const [sessionsOpen, setSessionsOpen] = useState(persisted.sessionsOpen ?? true)
-  const [pane, setPane] = useState<Pane>(hashSession || memory?.id || persisted.id ? 'chat' : (persisted.pane ?? 'sessions'))
+  const [sessionsOpen, setSessionsOpen] = useState(!id || (persisted.sessionsOpen ?? true))
+  const [pane, setPane] = useState<Pane>(!id ? 'sessions' : (route.pane ?? persisted.pane) === 'audit' ? 'audit' : 'chat')
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchText, setSearchText] = useState('')
   const [matchCursor, setMatchCursor] = useState(0)
@@ -4136,9 +4134,9 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
         ? '#agents'
         : section === 'spaces'
           ? (spaceId ? `#spaces?space=${encodeURIComponent(spaceId)}` : '#spaces')
-          : (id ? `#federation?session=${encodeURIComponent(id)}` : '#federation')
+          : (id && pane !== 'sessions' ? `#federation?session=${encodeURIComponent(id)}${pane === 'audit' ? '&pane=audit' : ''}` : '#federation')
       if (window.location.hash !== nextHash) {
-        try { window.history.replaceState(null, '', nextHash) } catch {}
+        try { window.history.replaceState(window.history.state, '', nextHash) } catch {}
       }
     }
   }, [memory, id, paused, drafts, section, spaceId, pane, query, searchScope, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen])
@@ -4177,14 +4175,21 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     window.addEventListener('rharness:rename-session', onRenameEvent)
     return () => window.removeEventListener('rharness:rename-session', onRenameEvent)
   }, [])
+  const backToList = () => {
+    setSection('chats'); setId(''); setPane('sessions'); setSessionsOpen(true)
+    setAuditOpen(false); setSearchOpen(false); setNavOpen(false); setFailure('')
+  }
   useEffect(() => {
     const onHash = () => {
-      const target = parseSessionFromHash()
-      const targetSpace = parseSpaceFromHash()
-      if (target) { setId(target); setSection('chats'); setPane('chat'); setFailure('') }
-      else if (targetSpace) { setSpaceId(targetSpace); setSection('spaces'); setFailure('') }
-      else if (/^#agents/i.test(window.location.hash)) setSection('agents')
-      else if (/^#spaces/i.test(window.location.hash)) setSection('spaces')
+      const next = federationRoute()
+      if (!next.section) return
+      if (next.pane === 'sessions') return backToList()
+      setSection(next.section); setFailure('')
+      if (next.spaceId) setSpaceId(next.spaceId)
+      if (next.id) {
+        setId(next.id); setPane(next.pane ?? 'chat')
+        if (next.pane === 'audit') setAuditOpen(true)
+      }
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
@@ -4275,6 +4280,9 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
     if (!request.signal.aborted) setSearchBusy(false)
   }
   const visible = sessions.filter(matches)
+  const filtering = Boolean(term || deviceFilter || runtimeFilter)
+  const incomplete = index?.runtimes?.filter(r => r.indexState && r.indexState !== 'loading' &&
+    (!deviceFilter || r.deviceId === deviceFilter) && (!runtimeFilter || r.runtime === runtimeFilter)) ?? []
   const active = view ?? sessions.find(s => s.id === id)
   const activeRuntime = (active?.runtime ?? 'dsh') as RuntimeId
   const activeDeviceId = active?.deviceId ?? index?.localDeviceId ?? ''
@@ -4527,8 +4535,11 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
   const sidebar = (onChoose?: () => void) => (
     <aside className="rf-sessions">
       <header className="rf-row">
-        <h2>{zh ? '对话' : 'Chats'}</h2>
+        <h2>{zh ? '对话' : 'Chats'} {index && <small>{filtering ? `${visible.length}/${sessions.length}` : sessions.length}</small>}</h2>
         <div className="rf-actions">
+          {filtering && <Button variant="ghost" size="sm" onClick={() => { setQuery(''); setDeviceFilter(''); setRuntimeFilter('') }}>
+            {zh ? '清除筛选' : 'Reset filters'}
+          </Button>}
           <Button variant="ghost" size="sm" disabled={paused} onClick={() => setSelection(selection ? null : [])}>
             {selection ? (zh ? '取消' : 'Cancel') : (zh ? '多选' : 'Select')}
           </Button>
@@ -4583,10 +4594,11 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       </div>
       {skipped > 0 && <small role="status">{zh ? `有 ${skipped} 个会话未能完整搜索` : `${skipped} chats could not be fully searched`}</small>}
       <div className="rf-list">
-        {!index && !error && <p>{zh ? '正在发现原生会话…' : 'Discovering native sessions…'}</p>}
-        {index && !visible.length && !searchBusy && (searchScope !== 'content' || contentHits) && <p>{query || deviceFilter || runtimeFilter ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
+        {(!index || index.indexPending) && !error && <p role="status">{zh ? '正在加载会话列表…' : 'Loading chats…'}</p>}
+        {!!incomplete.length && <small role="status">{zh ? '部分列表未更新，正在重试' : 'Some lists are out of date. Retrying'} · {incomplete.map(r => r.deviceName + ' ' + r.label).join('、')}</small>}
+        {index && !index.indexPending && !incomplete.length && !visible.length && !searchBusy && (searchScope !== 'content' || contentHits) && <p>{filtering ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
         {index && <SessionTree spaces={index.spaces ?? []} sessions={sessions} matches={matches} zh={zh}
-          filtering={Boolean(query.trim() || deviceFilter || runtimeFilter)}
+          filtering={filtering}
           activeSpace={section === 'spaces' ? spaceId || index.spaces?.[0]?.id || '' : ''}
           openSpace={next => { openSpace(next); onChoose?.() }}
           addTo={s => setGroupDraft({ target: s.id, refs: selection ?? [] })}
@@ -4677,7 +4689,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
       </Button>
     </div>}
 
-    {section === 'spaces' && index && <SpacesWorkspace key={spaceId} composerKeys={composerKeys} sidebar={sidebar} group={setGroupDraft} newMember={newMember} index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} sessionsOpen={sessionsOpen} setSessionsOpen={setSessionsOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
+    {section === 'spaces' && index && <SpacesWorkspace key={spaceId} backToList={backToList} composerKeys={composerKeys} sidebar={sidebar} group={setGroupDraft} newMember={newMember} index={index} lang={lang} activeSpaceId={spaceId} setActiveSpaceId={setSpaceId} sidebarOpen={spaceSidebarOpen} setSidebarOpen={setSpaceSidebarOpen} sessionsOpen={sessionsOpen} setSessionsOpen={setSessionsOpen} openChat={open} openAgents={() => setSection('agents')} reload={reload} post={post} />}
 
     {section === 'agents' && index && <AgentsAndRuntimesView index={index} lang={lang} openChat={open} reload={reload} post={post} />}
 
@@ -4694,7 +4706,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           {!id ? <div className="rf-empty"><Icon name="session" size={32} /><h2>{zh ? '跨平台原生会话' : 'Native AI Sessions'}</h2>
             <p>{zh ? '选择任意设备上的 DSH、Codex、Antigravity、Cursor、Claude 或 ChatGPT 会话，在这里双向聊天，或将其编入协作空间。' : 'Select any native session across your devices to chat or form a collaboration space.'}</p></div> : <>
             <header className="rf-row">
-              <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={() => setPane('sessions')} />
+              <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={backToList} />
               <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="queue" size={15} />} onClick={() => setSessionsOpen(v => !v)} />
               <div className="rf-heading">
                 <h2 title={active ? nameOf(active) : id} onDoubleClick={() => openRename(id, active ? nameOf(active) : '')}>

@@ -345,13 +345,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-search.ts` | Streaming local search over plain and compressed native session records with a bounded text cache |
-| `src/app/federation-codex.ts` | Codex App Server adapter. It uses the native queue for threads held by another client and supports explicit user-requested forks. |
+| `src/app/federation-codex.ts` | Pages through the native Codex thread index. Steering and interruption require the app server running the turn. Other clients can add and withdraw their own queued messages. |
 | `src/app/federation-codex-queue.ts` | Native Codex submission receipts, pending message previews, ownership checks and withdrawal |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
 | `src/app/federation-cursor.ts` | Native Cursor Desktop transcript discovery (`state.vscdb` titles/timestamps) and Cursor Agent CLI (`--resume --output-format stream-json`) streaming adapter |
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
-| `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |
+| `src/app/federation-index.ts` | Limits concurrent session file reads while indexing the full conversation history |
+| `src/app/federation-registry.ts` | Aggregates runtime capabilities and session lists per device and retains late scans for subsequent refreshes |
 | `src/app/federation-spaces.ts` | SQLite storage for identities, native chat groups, optional leads, task tracks, criteria, events and sync snapshots. Legacy bootstrap settings migrate to existing managed tracks. New tracks opt in separately. Ordinary chats retain their own audit bindings. |
 | `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for the cross-device Coordination Broker (协调中介) |
 | `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |

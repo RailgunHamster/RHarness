@@ -19,6 +19,8 @@ import { CursorConnector } from './federation-cursor.ts'
 import { ClaudeConnector } from './federation-claude.ts'
 import { ChatGptWorkspaceConnector } from './federation-chatgpt.ts'
 
+const indexPending = Symbol('index pending')
+
 export interface LocalDeviceIdentity {
   deviceId: string
   deviceName: string
@@ -35,6 +37,7 @@ export class LocalRuntimeRegistry {
   private readonly adapters: Map<RuntimeId, NativeRuntimeAdapter>
   private readonly permissions: SessionPermissions
   private readonly lastGoodIndex = new Map<RuntimeId, { url: string; sessions: NativeSession[]; at: number }>()
+  private readonly scans = new Map<RuntimeId, ReturnType<NativeRuntimeAdapter['index']>>()
 
   constructor(
     stateDir: string,
@@ -81,6 +84,27 @@ export class LocalRuntimeRegistry {
     }
   }
 
+  // A peer waits 4s for the whole index. Give slow scans a shorter foreground
+  // budget and collect the same promise next time, even if it finished late.
+  private async scan(runtime: RuntimeId, adapter: NativeRuntimeAdapter) {
+    const scan = this.scans.get(runtime) ?? adapter.index()
+    this.scans.set(runtime, scan)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let pending = false
+    try {
+      return await Promise.race([
+        scan,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { pending = true; reject(indexPending) }, 2500)
+          timer.unref()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+      if (!pending && this.scans.get(runtime) === scan) this.scans.delete(runtime)
+    }
+  }
+
   async index(): Promise<{ url: string; runtimes: RuntimeStatus[]; sessions: NativeSession[] }> {
     // Resolve once per refresh. Looking up a device can enumerate the OS network
     // interfaces synchronously, blocking video streams and other adapters' RPCs.
@@ -92,13 +116,7 @@ export class LocalRuntimeRegistry {
     await Promise.all(
       [...this.adapters.entries()].map(async ([runtime, adapter]) => {
         try {
-          const res = await Promise.race([
-            adapter.index(),
-            new Promise<never>((_, reject) => {
-              const t = setTimeout(() => reject(new Error(`${adapter.label} 列表响应超时`)), 5_000)
-              t.unref()
-            }),
-          ])
+          const res = await this.scan(runtime, adapter)
           if (runtime === 'dsh' && res.url) dshUrl = res.url
           const tagged = res.sessions.map(s => this.tagSession(dev, runtime, s))
           this.lastGoodIndex.set(runtime, { url: res.url ?? '', sessions: tagged, at: Date.now() })
@@ -123,7 +141,8 @@ export class LocalRuntimeRegistry {
           })
         } catch (err) {
           const cached = this.lastGoodIndex.get(runtime)
-          if (cached && Date.now() - cached.at < 60_000) {
+          const loading = err === indexPending
+          if (cached && (loading || Date.now() - cached.at < 60_000)) {
             if (runtime === 'dsh' && cached.url) dshUrl = cached.url
             sessions.push(...cached.sessions)
             runtimes.push({
@@ -132,6 +151,7 @@ export class LocalRuntimeRegistry {
               deviceId: dev.deviceId,
               deviceName: dev.deviceName,
               available: true,
+              indexState: loading ? 'loading' : 'cached',
               url: cached.url || undefined,
               detail: `在线（缓存）· ${cached.sessions.length} 个主会话`,
               capabilities: adapter.capabilities,
@@ -139,7 +159,7 @@ export class LocalRuntimeRegistry {
             })
             return
           }
-          const probe = await adapter.probe?.().catch(() => undefined)
+          const probe = loading ? undefined : await adapter.probe?.().catch(() => undefined)
           runtimes.push({
             runtime,
             label: adapter.label,
@@ -147,7 +167,8 @@ export class LocalRuntimeRegistry {
             deviceName: dev.deviceName,
             available: probe?.available ?? false,
             url: probe?.url,
-            detail: probe?.detail ?? (err instanceof Error ? err.message : String(err)),
+            indexState: loading ? 'loading' : probe?.available ? 'error' : undefined,
+            detail: loading ? '正在加载会话列表' : (!probe?.available && probe?.detail) || (err instanceof Error ? err.message : String(err)),
             capabilities: adapter.capabilities,
             sessionCount: 0,
           })
@@ -259,6 +280,7 @@ export class LocalRuntimeRegistry {
         (runtime === 'antigravity' && (options.agyMode || options.agySandbox))) {
       this.permissions.set(created.id, initialPermissions(runtime, options)!)
     }
+    this.scans.delete(runtime)
     this.lastGoodIndex.delete(runtime)
     return { id: encodeSessionRef(dev.deviceId, runtime, created.id) }
   }
@@ -316,6 +338,7 @@ export class LocalRuntimeRegistry {
     const adapter = this.adapter(runtime)
     if (!adapter.setModel) throw new Error(`当前平台 ${adapter.label} 暂不支持会话内切换模型`)
     const res = await adapter.setModel(nativeId, opts)
+    this.scans.delete(runtime)
     this.lastGoodIndex.delete(runtime)
     return res
   }
@@ -343,6 +366,7 @@ export class LocalRuntimeRegistry {
     const key = adapter.permissionKey?.(nativeId) ?? nativeId
     await adapter.deleteEmpty?.(nativeId)
     this.permissions.delete(runtime, key)
+    this.scans.delete(runtime)
     this.lastGoodIndex.delete(runtime)
   }
 

@@ -41,6 +41,9 @@ type ActivityEntry = {
  * Scan backwards asynchronously until a real boundary, not a fixed window. */
 export class RolloutStatus {
   private cache = new Map<string, ActivityEntry>()
+  retain(paths: Set<string>) {
+    for (const path of this.cache.keys()) if (!paths.has(path)) this.cache.delete(path)
+  }
   async get(path?: string | null): Promise<Status | undefined> {
     if (!path) return
     try {
@@ -97,7 +100,6 @@ export class RolloutStatus {
         }
         status ??= appended?.status
       } finally { await fd.close() }
-      if (this.cache.size > 256) this.cache.clear()
       if (this.cache.get(path) === prev) this.cache.set(path, {
         size: info.size, mtime: info.mtimeMs, ino: info.ino, birth: info.birthtimeMs,
         resumeAt: resumeAt ?? floor, status,
