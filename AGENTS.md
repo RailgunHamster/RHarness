@@ -10,4 +10,5 @@
 - 多执行端抽象：工程角色（`eval.model` 与 `executor.model`）分别从本机模型目录选择已配置的 DSH 提供方、Ollama、Antigravity CLI、Cursor CLI 或人工 Session Console。
 - 本仓库使用 Git 保存源码修改。开始修改前检查 `git status`，保留已有未提交工作。每批改动通过 `pnpm check` 后，执行 `git commit` 并 `git push` 到已确认的远端分支，提交说明写清改动和验证结果。不要用 reset、amend、强制推送或清理未跟踪文件覆盖历史或他人的工作。
 - 本地部署与报告查询使用未跟踪的 .rharness-local/operations.md 中的设备组说明。仅在已获授权的环境发布，不在仓库记录节点身份或地址。
+- 在指定的签名 Hub 构建并发布，核对所有节点的 buildId，保留空闲切换和现有信任配置。
 - Git 只保存源码、测试和文档，不提交 `.rharness*`、`.artifacts`、依赖、构建产物（`lib/`）、密钥、环境配置或运行日志。
