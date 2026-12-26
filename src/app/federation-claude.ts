@@ -5,8 +5,12 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativePermissions,
+  NativeGoalInfo,
+  NativeGoalStep,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -49,6 +53,47 @@ function extractText(content: unknown): string {
     .join('\n')
 }
 
+export function parseClaudeGoalFromTranscript(raw: string): NativeGoalInfo | undefined {
+  let steps: NativeGoalStep[] | undefined
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.includes('TodoWrite')) continue
+    let row: Record<string, unknown>
+    try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+    const msg = row.message && typeof row.message === 'object' ? row.message as Record<string, unknown> : undefined
+    const content = Array.isArray(msg?.content) ? msg.content : []
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue
+      const p = part as Record<string, unknown>
+      if (p.type !== 'tool_use' || p.name !== 'TodoWrite') continue
+      const input = p.input && typeof p.input === 'object' ? p.input as Record<string, unknown> : undefined
+      const todos = input?.todos
+      if (!Array.isArray(todos) || !todos.length) continue
+      const mapped: NativeGoalStep[] = []
+      for (const item of todos) {
+        if (!item || typeof item !== 'object') continue
+        const t = item as Record<string, unknown>
+        const label = String(t.content ?? t.activeForm ?? '').trim()
+        if (!label) continue
+        const stRaw = String(t.status ?? '').toLowerCase()
+        const status: NativeGoalStep['status'] =
+          stRaw === 'completed' || stRaw === 'done' ? 'done'
+            : stRaw === 'in_progress' ? 'in_progress'
+              : 'pending'
+        mapped.push({ label, status })
+      }
+      if (mapped.length) steps = mapped
+    }
+  }
+  if (!steps) return undefined
+  const active = steps.find(s => s.status === 'in_progress') ?? steps[0]!
+  return {
+    objective: active.label,
+    phase: steps.every(s => s.status === 'done') ? 'completed' : 'active',
+    steps,
+    source: 'Claude Code',
+  }
+}
+
 export function parseClaudeTranscript(raw: string): NativeMessage[] {
   const messages: NativeMessage[] = []
   let seq = 1
@@ -89,13 +134,44 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     permissionMode?: NativeCreation['permissionMode']
     systemPrompt?: string
     createdAt: number
+    updatedAt?: number
     messages: NativeMessage[]
   }>()
   private files = new Map<string, string>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private watched = new Set<string>()
   private sent = new Set<string>()
 
-  constructor(private readonly home = homedir(), private readonly findBinary: () => string | undefined = findClaudeBinary) {}
+  constructor(
+    private readonly home = homedir(),
+    private readonly findBinary: () => string | undefined = findClaudeBinary,
+    private readonly stateDir?: string,
+  ) {
+    for (const d of loadPersistedDrafts<{
+      id: string
+      title: string
+      cwd?: string
+      model?: string
+      permissionMode?: NativeCreation['permissionMode']
+      systemPrompt?: string
+      createdAt: number
+      updatedAt?: number
+      messages: NativeMessage[]
+    }>(this.stateDir, 'claude')) {
+      if (d?.id) {
+        this.drafts.set(d.id, {
+          ...d,
+          messages: Array.isArray(d.messages) ? d.messages : [],
+          createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+          updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : (typeof d.createdAt === 'number' ? d.createdAt : Date.now()),
+        })
+      }
+    }
+  }
+
+  private persistDrafts(): void {
+    savePersistedDrafts(this.stateDir, 'claude', this.drafts.values())
+  }
 
   async probe() {
     const bin = this.findBinary()
@@ -132,18 +208,22 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     if (!bin) throw Object.assign(new Error('本机未安装 Claude Code CLI'), { notSent: true })
     const scanned = await this.scanFiles()
     const sessions: NativeSession[] = [
-      ...[...this.drafts.values()].map(d => ({
-        id: d.id,
-        nativeSessionId: d.id,
-        runtime: 'claude' as const,
-        title: d.title,
-        cwd: d.cwd,
-        model: d.model,
-        running: this.active.has(d.id),
-        createdAt: d.createdAt,
-        updatedAt: d.messages.at(-1)?.at ?? d.createdAt,
-        capabilities: CLAUDE_CAPABILITIES,
-      })),
+      ...[...this.drafts.values()].map(d => {
+        const isPendingDraft = d.messages.length === 0 && !this.files.has(d.id)
+        return {
+          id: d.id,
+          nativeSessionId: d.id,
+          runtime: 'claude' as const,
+          title: d.title,
+          cwd: d.cwd,
+          model: d.model,
+          running: this.active.has(d.id),
+          createdAt: d.createdAt,
+          updatedAt: d.updatedAt ?? d.messages.at(-1)?.at ?? d.createdAt,
+          ...(isPendingDraft ? { empty: true } : {}),
+          capabilities: CLAUDE_CAPABILITIES,
+        }
+      }),
       ...scanned
         .filter(item => !this.drafts.has(item.id))
         .map(item => ({
@@ -173,11 +253,14 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
   async view(id: string): Promise<NativeView> {
     const draft = this.drafts.get(id)
     let messages: NativeMessage[] = draft ? [...draft.messages] : []
+    let goal: NativeGoalInfo | undefined
     const file = this.files.get(id)
     if (file) {
       try {
-        const parsed = parseClaudeTranscript(await readFile(file, 'utf8'))
+        const raw = await readFile(file, 'utf8')
+        const parsed = parseClaudeTranscript(raw)
         if (parsed.length >= messages.length) messages = parsed
+        goal = parseClaudeGoalFromTranscript(raw)
       } catch {}
     }
     const turn = this.active.get(id)
@@ -185,13 +268,16 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     const delivered = !turn && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
+    const ov = this.modelOverrides.get(id)
     return {
       id,
       nativeSessionId: id,
       runtime: 'claude',
+      permissions: { runtime: 'claude', permissionMode: draft?.permissionMode ?? 'default' },
       title: draft?.title || `Claude · ${id.slice(0, 8)}`,
       cwd: draft?.cwd,
-      model: draft?.model,
+      model: ov?.model ?? draft?.model,
+      ...(ov?.effort ? { effort: ov.effort } : {}),
       running: !!turn,
       createdAt: draft?.createdAt,
       updatedAt: last?.at ?? draft?.createdAt,
@@ -202,12 +288,14 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       pending: [],
       delivered,
       lastEnd: turn ? undefined : last ? 'completed' : undefined,
+      ...(goal ? { goal } : {}),
     }
   }
 
   async create(options: NativeCreation): Promise<{ id: string }> {
     if (!this.findBinary()) throw Object.assign(new Error('本机未安装 Claude Code CLI'), { notSent: true })
     const id = randomUUID()
+    const now = Date.now()
     this.drafts.set(id, {
       id,
       title: options.title?.trim() || `Claude · ${id.slice(0, 8)}`,
@@ -215,13 +303,26 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       model: options.model,
       permissionMode: options.permissionMode,
       systemPrompt: options.systemPrompt?.trim() || undefined,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
       messages: [],
     })
+    this.persistDrafts()
     return { id }
   }
 
-  async send(id: string, text: string, requestId: string): Promise<void> {
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    const draft = this.drafts.get(id)
+    if (draft) {
+      draft.model = opts.model
+      draft.updatedAt = Date.now()
+      this.persistDrafts()
+    }
+    return { provider: opts.provider ?? 'claude', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
+  }
+
+  async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
     const bin = this.findBinary()
@@ -230,16 +331,22 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
 
     let draft = this.drafts.get(id)
     if (!draft) {
-      draft = { id, title: `Claude · ${id.slice(0, 8)}`, createdAt: Date.now(), messages: [] }
+      const now = Date.now()
+      draft = { id, title: `Claude · ${id.slice(0, 8)}`, createdAt: now, updatedAt: now, messages: [] }
       this.drafts.set(id, draft)
     }
     const turnNo = (draft.messages.at(-1)?.turn ?? 0) + 1
-    draft.messages.push({ seq: (draft.messages.at(-1)?.seq ?? 0) + 1, role: 'user', text, at: Date.now(), turn: turnNo, requestId })
+    const now = Date.now()
+    draft.messages.push({ seq: (draft.messages.at(-1)?.seq ?? 0) + 1, role: 'user', text, at: now, turn: turnNo, requestId })
+    draft.updatedAt = now
+    this.persistDrafts()
     const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
     const args = ['-p', payload, '--output-format', 'stream-json', '--verbose']
     if (this.files.has(id) || draft.messages.length > 1) args.push('--resume', id)
-    if (draft.model) args.push('--model', draft.model)
-    if (draft.permissionMode) args.push('--permission-mode', draft.permissionMode)
+    const effectiveModel = this.modelOverrides.get(id)?.model ?? draft.model
+    if (effectiveModel) args.push('--model', effectiveModel)
+    const permissionMode = permissions?.runtime === 'claude' ? permissions.permissionMode : draft.permissionMode
+    if (permissionMode) args.push('--permission-mode', permissionMode)
     if (draft.systemPrompt) args.push('--append-system-prompt', draft.systemPrompt)
 
     const abort = new AbortController()
@@ -247,6 +354,10 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     this.active.set(id, activeTurn)
     this.sent.add(dedup)
     const child = spawn(bin, args, { cwd: draft.cwd || process.cwd(), signal: abort.signal, windowsHide: true })
+    let stderrBuf = ''
+    child.stderr?.setEncoding('utf8').on('data', chunk => {
+      stderrBuf = (stderrBuf + String(chunk)).slice(-2000)
+    })
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
     let finalText = ''
     rl.on('line', line => {
@@ -260,7 +371,10 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
         }
       } catch {}
     })
+    let settled = false
     child.on('close', code => {
+      if (settled) return
+      settled = true
       this.active.delete(id)
       const body = (finalText || activeTurn.live).trim()
       if (body) {
@@ -272,9 +386,38 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
           turn: turnNo,
           final: code === 0 && !abort.signal.aborted,
         })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
+      } else if (!abort.signal.aborted && code !== 0) {
+        draft!.messages.push({
+          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
+          role: 'assistant',
+          text: `⚠️ Claude Code CLI 执行失败：${stderrBuf.trim() || `exit ${code}`}`,
+          at: Date.now(),
+          turn: turnNo,
+          final: true,
+        })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
       }
     })
-    child.on('error', () => { this.active.delete(id) })
+    child.on('error', err => {
+      if (settled) return
+      settled = true
+      this.active.delete(id)
+      if (!abort.signal.aborted) {
+        draft!.messages.push({
+          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
+          role: 'assistant',
+          text: `⚠️ 无法启动 Claude Code CLI：${err.message}`,
+          at: Date.now(),
+          turn: turnNo,
+          final: true,
+        })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
+      }
+    })
   }
 
   async cancel(id: string): Promise<void> {
@@ -283,6 +426,17 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       turn.abort.abort()
       this.active.delete(id)
     }
+  }
+
+  async deleteEmpty(id: string): Promise<void> {
+    if (this.active.has(id)) throw new Error('该会话正在运行中，无法删除')
+    const draft = this.drafts.get(id)
+    if (!draft) return
+    if (draft.messages.length > 0 || this.files.has(id)) {
+      throw new Error('仅允许删除尚未发过任何消息的空草稿')
+    }
+    this.drafts.delete(id)
+    this.persistDrafts()
   }
 
   async watch(executors: string[]): Promise<void> {

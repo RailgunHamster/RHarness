@@ -211,7 +211,7 @@ Stop-ScheduledTask -TaskName "RHarnessGateway"; Start-ScheduledTask -TaskName "R
 2. 在主控机点击顶栏 **「节点」** → **「创建设备组 / 生成一次性邀请码」**，复制 `rharness-group-invite:v1:...` 邀请串。
 3. 在另一台机器点击顶栏 **「节点」** → 粘贴邀请码并点击 **「验证签名并加入设备组」**。
 4. 配对完成后，主控机可根据工单标签或上下文自动将 `Worker` 会话派发到目标机器执行，并在完成后通过 Git Bundle 自动同步合入代码。
-5. **全端自动更新（`pnpm release` / 节点弹窗一键发布）**：将常开中枢节点设为 **「数据中心」** 标签后，在任意开发机执行 `pnpm release`（或点击「节点」弹窗中的「🚀 打包本机并发布全网」），系统自动打包 `git bundle + lib/` 上传至数据中心留存并广播给所有在线节点；各节点静默下载校验后，空闲时立即以退出码 `75` 由单实例守护进程（或 `systemd`）1 秒原地拉起，正在对话或跑工单时自动挂起至 `idle` 再切换；离线节点下次开机自动追平；手机/电脑已打开的网页检测到后端 `buildId` 变更后在未输入/未流式输出时自动无感刷新。
+5. **全端自动更新**。将常开中枢节点标为「数据中心」。在接收节点信任的发布机上构建并执行 `node lib/standalone.js --publish-update`，也可使用该机的节点弹窗发布。此设备组固定由 Hub（`claw`）签名发布。数据中心留存包含 `git bundle + lib/` 的签名包并通知在线节点。各节点校验后在空闲时切换，离线节点上线后追平。发布后通过 `GET /orchestrator/standalone/cluster-update/status` 对照最新发布版本与包括 Hub 在内的各节点运行版本。
 6. **数据中心全量备份、动态分层配置与导入导出（`.rhbak.gz`）**：支持 6 层配置覆盖链（`default < global (~/.rharness/config.json) < cluster (数据中心 KV) < local (<stateDir>/config.json) < env < runtime`），备份目录、调度周期/每日固定时间（`dailyAt`）、无变化去重（`skipIfUnchanged`）、按模块裁剪内容、按数量/天数/容量/磁盘剩余/分类保护/GFS 分级淘汰，以及记忆/聊天/表情包回收站与磁盘健康快照的保留策略全部可动态热修改；可通过「节点」弹窗的可视化配置与覆盖链面板，或通过 `rharness config trace/set/unset` 与 `rharness backup status/now/prune --dry-run` CLI 管理；导入恢复支持「智能合并」与「全量覆盖恢复」并在导入前自动留存 `pre-import` 保护快照。
 
 ---

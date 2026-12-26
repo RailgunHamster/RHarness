@@ -15,7 +15,7 @@ export interface OpenMarkdownEventDetail {
 }
 
 const IMAGE_EXT = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif|ico)(?:[?#].*)?$/i
-const VIDEO_EXT = /\.(?:mp4|webm|mov|m4v|ogv)(?:[?#].*)?$/i
+const VIDEO_EXT = /\.(?:mp4|webm|mov|m4v|ogv|mkv|3gp)(?:[?#].*)?$/i
 const AUDIO_EXT = /\.(?:mp3|wav|ogg|m4a|flac)(?:[?#].*)?$/i
 const PDF_EXT = /\.pdf(?:[?#].*)?$/i
 const READABLE_DOC_EXT = /\.(?:md|markdown|txt|json|ya?ml|toml|csv|tsv|log|tsx?|jsx?|mjs|cjs|py|rs|cs|go|cpp|cc|c|hpp|h|java|kt|css|scss|html?|xml|sql|sh|ps1|bat|ini|cfg|conf)(?::\d+(?:-\d+)?)?(?:#[\w-]+)?$/i
@@ -226,6 +226,29 @@ export function Inlines({
     }
     if (part.kind === 'link') {
       const target = part.url
+      if (/^#(?:federation|spaces)(?:\?|$)/i.test(target.trim())) {
+        let sessionRefAttr: string | undefined
+        try {
+          const q = target.split('?')[1]
+          if (q) sessionRefAttr = new URLSearchParams(q).get('session') ?? undefined
+        } catch {}
+        return (
+          <button
+            key={index}
+            type="button"
+            className="dt-textlink"
+            {...(sessionRefAttr ? { 'data-ctx-session-ref': sessionRefAttr } : {})}
+            title={`点击跳转到协调中介：${part.text}`}
+            onClick={e => {
+              e.preventDefault()
+              e.stopPropagation()
+              if (typeof window !== 'undefined') window.location.hash = target.trim()
+            }}
+          >
+            💬 {part.text}
+          </button>
+        )
+      }
       const cleaned = cleanTargetPath(target)
       if (VIDEO_EXT.test(cleaned) || AUDIO_EXT.test(cleaned)) {
         return <MediaFigure key={index} src={target} alt={part.text} basePath={basePath} sourceNode={sourceNode} onZoom={onZoom} />

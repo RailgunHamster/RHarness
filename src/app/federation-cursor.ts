@@ -14,8 +14,11 @@ import {
   type CatalogGroup,
 } from './local-drivers.ts'
 import { createCursorEventCollector } from './session-events.ts'
+import { cursorPermissionArgs } from './federation-permissions.ts'
+import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativePermissions,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -61,7 +64,7 @@ interface CursorDraft {
   title: string
   cwd?: string
   model?: string
-  cursorMode?: 'agent' | 'plan' | 'ask'
+  cursorMode?: NativeCreation['cursorMode']
   systemPrompt?: string
   systemPromptSent?: boolean
   createdAt: number
@@ -361,6 +364,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
   private watched = new Set<string>()
   private sent = new Set<string>()
   private fileMap = new Map<string, ScannedCursorTranscript>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private knownPathsCache?: { at: number; paths: string[] }
   private metaCache?: { at: number; map: Map<string, ComposerMeta> }
   private cachedIndex?: { at: number; sessions: NativeSession[] }
@@ -372,7 +376,23 @@ export class CursorConnector implements NativeRuntimeAdapter {
     private readonly findBundle: () => { nodeExe: string; indexJs: string; version: string } | undefined = findCursorAgentBundle,
     private readonly resolveToken: () => string | undefined = resolveCursorAuthToken,
     private readonly discoverCatalog: () => Promise<CatalogGroup | undefined> = discoverCursorCatalog,
-  ) {}
+    private readonly stateDir?: string,
+  ) {
+    for (const d of loadPersistedDrafts<CursorDraft>(this.stateDir, 'cursor')) {
+      if (d?.id) {
+        this.drafts.set(d.id, {
+          ...d,
+          messages: Array.isArray(d.messages) ? d.messages : [],
+          createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+          updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : (typeof d.createdAt === 'number' ? d.createdAt : Date.now()),
+        })
+      }
+    }
+  }
+
+  private persistDrafts(): void {
+    savePersistedDrafts(this.stateDir, 'cursor', this.drafts.values())
+  }
 
   get capabilities(): RuntimeCapabilities {
     return this.findBundle() && this.resolveToken() ? CURSOR_CAPABILITIES : CURSOR_DESKTOP_CAPABILITIES
@@ -451,6 +471,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
 
     const merged = new Map<string, NativeSession>()
     for (const d of this.drafts.values()) {
+      const isPendingDraft = d.messages.length === 0 && !this.fileMap.has(d.id)
       merged.set(d.id, {
         id: d.id,
         nativeSessionId: d.id,
@@ -459,9 +480,10 @@ export class CursorConnector implements NativeRuntimeAdapter {
         ...(d.cwd ? { cwd: d.cwd } : {}),
         ...(d.model ? { model: d.model } : {}),
         running: this.active.has(d.id),
-        nativeHint: 'Cursor Agent CLI',
+        nativeHint: isPendingDraft ? '草稿 · 发送首条消息后正式落盘' : 'Cursor Agent CLI',
         createdAt: d.createdAt,
         updatedAt: d.updatedAt,
+        ...(isPendingDraft ? { empty: true } : {}),
         capabilities: caps,
       })
     }
@@ -521,13 +543,17 @@ export class CursorConnector implements NativeRuntimeAdapter {
       ? last.seq
       : undefined
     const caps = this.capabilities
+    const ov = this.modelOverrides.get(id)
+    const effectiveModel = ov?.model ?? draft?.model ?? meta?.model
     return {
       id,
       nativeSessionId: id,
       runtime: 'cursor',
+      permissions: { runtime: 'cursor', cursorMode: draft?.cursorMode ?? 'agent', cursorTrust: (draft?.cursorMode ?? 'agent') === 'agent' },
       title,
       ...(cwd ? { cwd } : {}),
-      ...(draft?.model || meta?.model ? { model: draft?.model ?? meta?.model } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(ov?.effort ? { effort: ov.effort } : {}),
       running: !!turn,
       nativeHint: caps.send ? 'Cursor Agent CLI' : 'Cursor Desktop（只读）',
       createdAt: draft?.createdAt ?? meta?.createdAt ?? scanned?.createdAt,
@@ -565,17 +591,29 @@ export class CursorConnector implements NativeRuntimeAdapter {
       title: options.title?.trim() || `Cursor · ${id.slice(0, 8)}`,
       cwd: options.cwd,
       model: options.model,
-      cursorMode: options.cursorMode,
+      cursorMode: options.cursorMode ?? 'normal',
       systemPrompt: options.systemPrompt?.trim() || undefined,
       createdAt: now,
       updatedAt: now,
       messages: [],
     })
+    this.persistDrafts()
     this.cachedIndex = undefined
     return { id }
   }
 
-  async send(id: string, text: string, requestId: string): Promise<void> {
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    const draft = this.drafts.get(id)
+    if (draft) {
+      draft.model = opts.model
+      draft.updatedAt = Date.now()
+      this.persistDrafts()
+    }
+    return { provider: opts.provider ?? 'cursor', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
+  }
+
+  async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
     const bundle = this.findBundle()
@@ -605,6 +643,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     const now = Date.now()
     draft.messages.push({ seq: (draft.messages.at(-1)?.seq ?? 0) + 1, role: 'user', text, at: now, turn: turnNo, requestId })
     draft.updatedAt = now
+    this.persistDrafts()
 
     let payload = text
     if (draft.systemPrompt && !draft.systemPromptSent) {
@@ -615,11 +654,8 @@ export class CursorConnector implements NativeRuntimeAdapter {
       payload += DELIVERY_HINT
     }
 
-    const modeFlags = draft.cursorMode === 'plan'
-      ? ['--mode', 'plan']
-      : draft.cursorMode === 'ask'
-        ? ['--mode', 'ask']
-        : ['--force', '--trust']
+    const modeFlags = cursorPermissionArgs(permissions?.runtime === 'cursor' ? permissions
+      : { runtime: 'cursor', cursorMode: draft.cursorMode ?? 'agent' })
 
     const args = [
       bundle.indexJs,
@@ -629,7 +665,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       '--resume', id,
       ...modeFlags,
       ...(draft.cwd ? ['--workspace', draft.cwd] : []),
-      ...(draft.model ? ['--model', draft.model] : []),
+      ...((this.modelOverrides.get(id)?.model ?? draft.model) ? ['--model', (this.modelOverrides.get(id)?.model ?? draft.model)!] : []),
       payload,
     ]
 
@@ -646,6 +682,10 @@ export class CursorConnector implements NativeRuntimeAdapter {
       signal: abort.signal,
       env: { ...process.env, CURSOR_AUTH_TOKEN: token },
     })
+    let stderrBuf = ''
+    child.stderr?.setEncoding('utf8').on('data', chunk => {
+      stderrBuf = (stderrBuf + String(chunk)).slice(-2000)
+    })
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
     const collector = createCursorEventCollector((type, data) => {
       if (type === 'assistant_text' && data && typeof data === 'object' && 'text' in data) {
@@ -656,7 +696,10 @@ export class CursorConnector implements NativeRuntimeAdapter {
       if (!line.trim()) return
       try { collector.event(JSON.parse(line)) } catch {}
     })
-    child.on('close', () => {
+    let settled = false
+    child.on('close', code => {
+      if (settled) return
+      settled = true
       collector.flush()
       collector.close()
       this.active.delete(id)
@@ -671,18 +714,57 @@ export class CursorConnector implements NativeRuntimeAdapter {
           final: true,
         })
         draft!.updatedAt = Date.now()
+        this.persistDrafts()
+      } else if (!abort.signal.aborted && code !== 0) {
+        draft!.messages.push({
+          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
+          role: 'assistant',
+          text: `⚠️ Cursor Agent CLI 执行失败：${stderrBuf.trim() || `exit ${code}`}`,
+          at: Date.now(),
+          turn: turnNo,
+          final: true,
+        })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
       }
       this.cachedIndex = undefined
     })
-    child.on('error', () => {
+    child.on('error', err => {
+      if (settled) return
+      settled = true
       collector.close()
       this.active.delete(id)
+      if (!abort.signal.aborted) {
+        draft!.messages.push({
+          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
+          role: 'assistant',
+          text: `⚠️ 无法启动 Cursor Agent CLI：${err.message}`,
+          at: Date.now(),
+          turn: turnNo,
+          final: true,
+        })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
+      }
+      this.cachedIndex = undefined
     })
   }
 
   async cancel(id: string): Promise<void> {
     this.active.get(id)?.abort.abort()
     this.active.delete(id)
+  }
+
+  async deleteEmpty(id: string): Promise<void> {
+    if (this.active.has(id)) throw new Error('该会话正在运行中，无法删除')
+    const draft = this.drafts.get(id)
+    if (!draft) return
+    if (draft.messages.length > 0 || this.fileMap.has(id)) {
+      throw new Error('仅允许删除尚未发过任何消息的空草稿')
+    }
+    this.drafts.delete(id)
+    this.persistDrafts()
+    this.cachedIndex = undefined
   }
 
   async watch(ids: string[]): Promise<void> {

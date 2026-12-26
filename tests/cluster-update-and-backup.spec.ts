@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,7 +22,7 @@ import {
   writeDataCenterRollingSnapshot,
 } from '../src/app/cluster-update-and-backup.ts'
 import { DATA_CENTER_TAG, ensureDeviceIdentity } from '../src/app/device-group.ts'
-import { recoverStaleStateLock, startStandaloneServer } from '../src/server/standalone.ts'
+import { closeStandaloneListener, recoverStaleStateLock, startStandaloneServer } from '../src/server/standalone.ts'
 
 const PNG_BYTES = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from('backup-sticker-png')])
 
@@ -130,6 +131,64 @@ describe('cluster auto-update, supervisor lock safety, and data-center backup/im
       for (const d of [pubRepo, cleanPeerRepo, dirtyDevRepo, stateDir]) {
         try { rmSync(d, { recursive: true, force: true }) } catch {}
       }
+    }
+  })
+
+  it('closes a long-lived event stream after a shutdown grace period so updates can finish', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write('data: connected\n\n')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    const abort = new AbortController()
+    try {
+      const res = await fetch('http://127.0.0.1:' + port, { signal: abort.signal })
+      const reader = res.body!.getReader()
+      expect((await reader.read()).done).toBe(false)
+      await closeStandaloneListener(server, 40)
+      expect(server.listening).toBe(false)
+      await expect(reader.read()).rejects.toThrow()
+    } finally {
+      abort.abort()
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it('stages a local Hub publication after responding and avoids restarting an up-to-date Hub', async () => {
+    const repoDir = join(stickerDir, 'hub-repo')
+    initTempGitRepo(repoDir, 'before')
+    let restarts = 0
+    const hub = await startStandaloneServer({
+      port: 0, host: '127.0.0.1', stateDir: join(stickerDir, 'hub-state'), repoDir, liveAgents: false,
+      onUpdateRestart: () => { restarts++ },
+    })
+    const request = async (path: string, body?: object) => {
+      const response = await fetch(hub.url + '/orchestrator/standalone/' + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { origin: hub.url, 'x-orchestrator-request': '1', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    try {
+      await request('device-group/retag', { addTags: [DATA_CENTER_TAG] })
+      writeFileSync(join(repoDir, 'lib', 'standalone.js'), 'export const VERSION = "after"')
+      const { buildId } = inspectLocalBuild(repoDir)
+      expect(await request('cluster-update/publish', {})).toMatchObject({
+        storedOn: 'local-datacenter', manifest: { buildId }, selfOutcome: { waiting: true },
+      })
+      expect(restarts).toBe(0)
+      expect(await request('cluster-update/latest')).toMatchObject({ manifest: { buildId } })
+      for (let i = 0; i < 60 && !restarts; i++) await new Promise(r => setTimeout(r, 100))
+      expect(restarts).toBe(1)
+      expect(await request('cluster-update/node-status')).toMatchObject({ buildId, stagedBuildId: null })
+      expect(await request('cluster-update/publish', {})).toMatchObject({ selfOutcome: { upToDate: true } })
+      expect(restarts).toBe(1)
+    } finally {
+      await hub.stop()
     }
   })
 

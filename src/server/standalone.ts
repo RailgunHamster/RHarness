@@ -541,6 +541,18 @@ export function recoverStaleStateLock(stateDir: string): boolean {
   return false
 }
 
+/** A connected stream can outlive the last task and hold a staged update open indefinitely. */
+export function closeStandaloneListener(server: ReturnType<typeof createServer> | HttpsServer, graceMs = 5000) {
+  return new Promise<void>(done => {
+    const deadline = setTimeout(() => server.closeAllConnections(), graceMs)
+    deadline.unref()
+    server.close(() => {
+      clearTimeout(deadline)
+      done()
+    })
+  })
+}
+
 export async function startStandaloneServer(options: StandaloneServerOptions = {}) {
   const port = options.port ?? (Number(process.env.DSH_SUPERAGENT_PORT ?? process.env.PORT ?? 4318) || 4318)
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
@@ -2657,6 +2669,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   } | undefined
   let updateDownloadInFlight = false
   let updateDrainTimer: ReturnType<typeof setInterval> | undefined
+  let hubUpdateTimer: ReturnType<typeof setTimeout> | undefined
 
   const isNodeBusyForUpdate = (): { busy: boolean; reasons: string[] } => {
     const reasons: string[] = []
@@ -2760,6 +2773,26 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }),
     )
     return notified
+  }
+
+  // A Hub publishing its own build must also switch the running service after notifying its peers.
+  const distributeHubRelease = async (packageGz: Buffer) => {
+    const manifest = storeVerifiedRelease(packageGz)
+    clearTimeout(hubUpdateTimer)
+    const notifiedPeers = await notifyOnlinePeersOfRelease(manifest)
+    const result = { manifest, notifiedPeers }
+    if (readCheckpoint()?.signature !== manifest.signature) return { ...result, selfOutcome: { superseded: true } }
+    if (manifest.buildId === currentBuild.buildId) return { ...result, selfOutcome: { upToDate: true } }
+    if (!options.onUpdateRestart) return { ...result, selfOutcome: await stageVerifiedReleaseBuffer(packageGz) }
+    // Let the response and peer downloads get under way before the normal idle check.
+    hubUpdateTimer = setTimeout(() => {
+      hubUpdateTimer = undefined
+      void stageVerifiedReleaseBuffer(packageGz).catch(error => {
+        lastUpdateError = error instanceof Error ? error.message : 'Update failed'
+      })
+    }, 1800)
+    hubUpdateTimer.unref()
+    return { ...result, selfOutcome: { waiting: true } }
   }
 
   const pullAndStageReleaseFromNode = async (node: { endpoints?: string[]; url: string }): Promise<boolean> => {
@@ -3214,7 +3247,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         const fed = getFederation()
         if (!fed) { sendJson(res, 503, { error: '协调中介服务未运行' }); return }
         try {
-          const envelope = await readJsonBody(req, 16 * 1024 * 1024)
+          const envelope = await readJsonBody(req, 48 * 1024 * 1024)
           const reply = await fed.receivePeer(envelope)
           sendJson(res, reply ? 200 : 403, reply ?? { error: '需要已配对设备组的签名凭证' })
         } catch (e) {
@@ -3228,8 +3261,33 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         const fed = getFederation()
         if (!fed) { sendJson(res, 503, { error: '协调中介服务未运行' }); return }
         try {
-          const data = req.method === 'POST' ? await readJsonBody(req, 512 * 1024) : Object.fromEntries(url.searchParams)
           const op = sub.slice('federation/'.length)
+          if (req.method === 'POST' && op === 'fs/upload') {
+            const maxBytes = 32 * 1024 * 1024
+            const chunks: Buffer[] = []
+            let total = 0
+            for await (const chunk of req) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+              total += buf.length
+              if (total > maxBytes) {
+                sendJson(res, 413, { error: '上传文件超过 32 MB 限制' })
+                return
+              }
+              chunks.push(buf)
+            }
+            const fileName = String(url.searchParams.get('name') ?? '').trim() || 'upload.bin'
+            const deviceId = String(url.searchParams.get('deviceId') ?? '').trim()
+            const targetDir = String(url.searchParams.get('targetDir') ?? '').trim()
+            const uploaded = await fed.uploadDeviceFile(
+              deviceId || undefined,
+              fileName,
+              Buffer.concat(chunks, total),
+              targetDir || undefined,
+            )
+            sendJson(res, 200, uploaded)
+            return
+          }
+          const data = req.method === 'POST' ? await readJsonBody(req, 512 * 1024) : Object.fromEntries(url.searchParams)
           if (req.method === 'GET' && op === 'stream') {
             const sessionId = String(url.searchParams.get('id') ?? '').trim()
             res.writeHead(200, {
@@ -6119,19 +6177,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               return
             }
             const pkgBuf = Buffer.from(pkgB64, 'base64')
-            const manifest = storeVerifiedRelease(pkgBuf)
-            const notified = await notifyOnlinePeersOfRelease(manifest)
-            // Delay Data Center's own restart slightly (~1.8s) so peers finish pulling `latest.pkg.gz` first
-            let selfOutcome: { upToDate?: boolean; applied?: boolean; waiting?: boolean } = {}
-            if (manifest.buildId === currentBuild.buildId) {
-              selfOutcome = { upToDate: true }
-            } else if (options.onUpdateRestart) {
-              setTimeout(() => { void stageVerifiedReleaseBuffer(pkgBuf, false).catch(() => {}) }, 1800)
-              selfOutcome = { waiting: true }
-            } else {
-              selfOutcome = await stageVerifiedReleaseBuffer(pkgBuf, false)
-            }
-            sendJson(res, 200, { ok: true, manifest, notifiedPeers: notified, selfOutcome })
+            sendJson(res, 200, { ok: true, ...await distributeHubRelease(pkgBuf) })
             return
           }
 
@@ -6161,16 +6207,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               generation: Math.max(now.getTime(), (readCheckpoint()?.generation ?? 0) + 1),
               ...(typeof body.rollbackOf === 'string' ? { rollbackOf: body.rollbackOf } : {}),
             })
-            const pkgB64 = built.packageGz.toString('base64')
             if (isLocalDataCenter()) {
-              const manifest = storeVerifiedRelease(built.packageGz)
-              const notifiedPeers = await notifyOnlinePeersOfRelease(manifest)
               sendJson(res, 200, {
                 ok: true,
                 storedOn: 'local-datacenter',
-                manifest,
                 packageBytes: built.packageGz.length,
-                notifiedPeers,
+                ...await distributeHubRelease(built.packageGz),
               })
               return
             }
@@ -6190,6 +6232,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               return
             }
             const eps = [...new Set([...(dc.endpoints ?? []), dc.url])].filter(Boolean)
+            const pkgB64 = built.packageGz.toString('base64')
             let uploadOut: Record<string, unknown> | undefined
             let lastErr = '无法连接数据中心节点上传更新包'
             for (const ep of eps) {
@@ -7331,12 +7374,21 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             '.mov': 'video/quicktime',
             '.m4v': 'video/mp4',
             '.ogv': 'video/ogg',
+            '.mkv': 'video/x-matroska',
+            '.3gp': 'video/3gpp',
             '.mp3': 'audio/mpeg',
             '.wav': 'audio/wav',
             '.ogg': 'audio/ogg',
             '.m4a': 'audio/mp4',
             '.flac': 'audio/flac',
             '.pdf': 'application/pdf',
+            '.zip': 'application/zip',
+            '.doc': 'application/msword',
+            '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            '.xls': 'application/vnd.ms-excel',
+            '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            '.ppt': 'application/vnd.ms-powerpoint',
+            '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
             '.md': 'text/markdown; charset=utf-8',
             '.markdown': 'text/markdown; charset=utf-8',
             '.txt': 'text/plain; charset=utf-8',
@@ -7421,77 +7473,89 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             }
           }
 
-          for (const candidate of [...new Set(localCandidates)]) {
-            try {
-              if (!existsSync(candidate)) continue
-              const st = statSync(candidate)
-              if (!st.isFile()) continue
-              if (isAsset) {
-                const mime = ASSET_MIME[ext]!
-                const headers: Record<string, string | number> = {
-                  'content-type': mime,
-                  'accept-ranges': 'bytes',
-                  'cache-control': 'private, max-age=30',
-                  'x-content-type-options': 'nosniff',
-                }
-                if (ext === '.svg' || ext === '.html') {
-                  headers['content-security-policy'] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
-                }
-                const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined
-                const rangeMatch = rangeHeader ? /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim()) : null
-                if (rangeMatch && st.size > 0) {
-                  let start = rangeMatch[1] ? Number(rangeMatch[1]) : 0
-                  let end = rangeMatch[2] ? Number(rangeMatch[2]) : st.size - 1
-                  if (!rangeMatch[1] && rangeMatch[2]) {
-                    const suffix = Number(rangeMatch[2])
-                    start = Math.max(0, st.size - suffix)
-                    end = st.size - 1
+          const tryLocal = (): boolean => {
+            for (const candidate of [...new Set(localCandidates)]) {
+              try {
+                if (!existsSync(candidate)) continue
+                const st = statSync(candidate)
+                if (!st.isFile()) continue
+                if (isAsset) {
+                  const mime = ASSET_MIME[ext]!
+                  const headers: Record<string, string | number> = {
+                    'content-type': mime,
+                    'accept-ranges': 'bytes',
+                    'cache-control': 'private, max-age=30',
+                    'x-content-type-options': 'nosniff',
                   }
-                  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size) {
-                    res.writeHead(416, { 'content-range': `bytes */${st.size}` })
-                    res.end()
-                    return
+                  if (ext === '.svg' || ext === '.html') {
+                    headers['content-security-policy'] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox"
                   }
-                  end = Math.min(end, st.size - 1)
-                  headers['content-range'] = `bytes ${start}-${end}/${st.size}`
-                  headers['content-length'] = end - start + 1
-                  res.writeHead(206, headers)
-                  createReadStream(candidate, { start, end }).pipe(res)
-                } else {
-                  headers['content-length'] = st.size
-                  res.writeHead(200, headers)
-                  createReadStream(candidate).pipe(res)
+                  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined
+                  const rangeMatch = rangeHeader ? /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim()) : null
+                  if (rangeMatch && st.size > 0) {
+                    let start = rangeMatch[1] ? Number(rangeMatch[1]) : 0
+                    let end = rangeMatch[2] ? Number(rangeMatch[2]) : st.size - 1
+                    if (!rangeMatch[1] && rangeMatch[2]) {
+                      const suffix = Number(rangeMatch[2])
+                      start = Math.max(0, st.size - suffix)
+                      end = st.size - 1
+                    }
+                    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size) {
+                      res.writeHead(416, { 'content-range': `bytes */${st.size}` })
+                      res.end()
+                      return true
+                    }
+                    end = Math.min(end, st.size - 1)
+                    headers['content-range'] = `bytes ${start}-${end}/${st.size}`
+                    headers['content-length'] = end - start + 1
+                    res.writeHead(206, headers)
+                    createReadStream(candidate, { start, end }).pipe(res)
+                  } else {
+                    headers['content-length'] = st.size
+                    res.writeHead(200, headers)
+                    createReadStream(candidate).pipe(res)
+                  }
+                  return true
                 }
-                return
-              }
-              if (st.size > 4 * 1024 * 1024) {
-                sendJson(res, 413, { error: '文档超过 4 MB 阅读上限，请使用资产链接下载查看' })
-                return
-              }
-              const content = readFileSync(candidate, 'utf8')
-              const rel = relative(repoRoot, candidate).replaceAll('\\', '/')
-              sendJson(res, 200, {
-                path: rel.startsWith('..') ? normalized : rel,
-                resolvedPath: candidate.replaceAll('\\', '/'),
-                title: (ext === '.md' || ext === '.markdown' ? (/^#\s+(.+)$/m.exec(content.slice(0, 1500))?.[1]?.trim()) : undefined) || baseName,
-                content,
-                ext,
-                size: st.size,
-                updatedAt: st.mtime.toISOString(),
-                sourceNode: getDeviceIdentity().deviceName,
-                ...(focusLine !== undefined ? { focusLine } : {}),
-              })
-              return
-            } catch {}
+                if (st.size > 4 * 1024 * 1024) {
+                  sendJson(res, 413, { error: '文档超过 4 MB 阅读上限，请使用资产链接下载查看' })
+                  return true
+                }
+                const content = readFileSync(candidate, 'utf8')
+                const rel = relative(repoRoot, candidate).replaceAll('\\', '/')
+                sendJson(res, 200, {
+                  path: rel.startsWith('..') ? normalized : rel,
+                  resolvedPath: candidate.replaceAll('\\', '/'),
+                  title: (ext === '.md' || ext === '.markdown' ? (/^#\s+(.+)$/m.exec(content.slice(0, 1500))?.[1]?.trim()) : undefined) || baseName,
+                  content,
+                  ext,
+                  size: st.size,
+                  updatedAt: st.mtime.toISOString(),
+                  sourceNode: getDeviceIdentity().deviceName,
+                  ...(focusLine !== undefined ? { focusLine } : {}),
+                })
+                return true
+              } catch {}
+            }
+            return false
           }
 
-          // Not found locally: query online remote Worker Nodes (prioritizing hinted node)
+          const localIdentity = getDeviceIdentity()
+          const hintedRemote =
+            !localOnly &&
+            Boolean(nodeHint) &&
+            !localIdentity.deviceName.toLowerCase().includes(nodeHint) &&
+            localIdentity.deviceId.toLowerCase() !== nodeHint
+
+          if (!hintedRemote && tryLocal()) return
+
+          // Query online remote Worker Nodes (prioritizing hinted node)
           if (!localOnly) {
             const remoteNodes = getRegisteredNodes()
               .filter(n => n.id !== 'local' && n.status === 'online' && n.url !== 'local' && n.url !== '')
               .sort((a, b) => {
-                const aHit = nodeHint && (a.name.toLowerCase().includes(nodeHint) || a.id.toLowerCase() === nodeHint) ? 1 : 0
-                const bHit = nodeHint && (b.name.toLowerCase().includes(nodeHint) || b.id.toLowerCase() === nodeHint) ? 1 : 0
+                const aHit = nodeHint && (a.name.toLowerCase().includes(nodeHint) || a.id.toLowerCase() === nodeHint || a.deviceId?.toLowerCase() === nodeHint) ? 1 : 0
+                const bHit = nodeHint && (b.name.toLowerCase().includes(nodeHint) || b.id.toLowerCase() === nodeHint || b.deviceId?.toLowerCase() === nodeHint) ? 1 : 0
                 return bHit - aHit
               })
             const qs = new URLSearchParams({ path: cleanPath, localOnly: '1' })
@@ -7552,6 +7616,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               }
             }
           }
+          if (hintedRemote && tryLocal()) return
 
           sendJson(res, 404, { error: `未找到文件：${cleanPath}` })
           return
@@ -7832,6 +7897,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       await storage.close()
       connectivity.close()
       pollStop.abort()
+      clearTimeout(hubUpdateTimer)
       await pollLoop
       clearInterval(stickerInterval)
       clearTimeout(stickerTimer)
@@ -7842,10 +7908,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         clearInterval(updateDrainTimer)
         updateDrainTimer = undefined
       }
-      for (const srv of httpsServers) {
-        await new Promise<void>(r => srv.close(() => r()))
-      }
-      await new Promise<void>(r => httpServer.close(() => r()))
+      await Promise.all([httpServer, ...httpsServers].map(server => closeStandaloneListener(server)))
       await turnReceipts?.close()
       workspace?.close()
       eventStore?.close()

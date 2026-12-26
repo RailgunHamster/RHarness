@@ -9,6 +9,7 @@ import {
   type PeerOperation,
 } from './device-group.ts'
 import type { NativeCreation, RuntimeId } from './federation-types.ts'
+import { permissionFields, permissionsSchema, type NativePermissions } from './federation-permissions.ts'
 import type { SpacesSyncSnapshot } from './federation-spaces.ts'
 
 const runtimeSchema = z.enum(['dsh', 'codex', 'antigravity', 'cursor', 'claude', 'chatgpt'])
@@ -27,10 +28,7 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
       provider: z.string().trim().min(1).max(250).optional(),
       model: z.string().trim().min(1).max(250).optional(),
       effort: z.string().trim().min(1).max(250).optional(),
-      approvalPolicy: z.enum(['untrusted', 'on-failure', 'on-request', 'never']).optional(),
-      sandbox: z.enum(['read-only', 'workspace-write', 'danger-full-access']).optional(),
-      permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']).optional(),
-      cursorMode: z.enum(['agent', 'plan', 'ask']).optional(),
+      ...permissionFields,
       systemPrompt: z.string().trim().min(1).max(8000).optional(),
     }).strict(),
   }),
@@ -43,15 +41,39 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     mode: z.enum(['steer', 'queue']).default('queue'),
   }),
   z.object({ kind: z.literal('cancel'), runtime: runtimeSchema, id: nativeIdSchema }),
+  z.object({ kind: z.literal('delete_empty'), runtime: runtimeSchema, id: nativeIdSchema }),
   z.object({ kind: z.literal('rename'), runtime: runtimeSchema, id: nativeIdSchema, title: z.string().trim().min(1).max(250) }),
+  z.object({
+    kind: z.literal('set_model'),
+    runtime: runtimeSchema,
+    id: nativeIdSchema,
+    provider: z.string().trim().max(250).optional(),
+    model: z.string().trim().min(1).max(250),
+    effort: z.string().trim().max(250).optional(),
+  }),
+  z.object({ kind: z.literal('set_team_mode'), runtime: runtimeSchema, id: nativeIdSchema, enabled: z.boolean() }),
+  z.object({ kind: z.literal('set_permissions'), runtime: runtimeSchema, id: nativeIdSchema, permissions: permissionsSchema }).strict(),
+  z.object({ kind: z.literal('codex_approval'), id: nativeIdSchema, key: z.string().uuid(), accept: z.boolean() }).strict(),
+  z.object({ kind: z.literal('goal_action'), runtime: runtimeSchema, id: nativeIdSchema, action: z.enum(['pause', 'resume', 'complete', 'clear']) }),
   z.object({
     kind: z.literal('watch'),
     runtime: runtimeSchema,
     ids: z.array(nativeIdSchema).max(64),
   }),
   z.object({ kind: z.literal('spaces_sync'), snapshot: z.unknown() }),
-  z.object({ kind: z.literal('fs_list'), path: z.string().max(4096).optional(), showHidden: z.boolean().optional() }),
+  z.object({
+    kind: z.literal('fs_list'),
+    path: z.string().max(4096).optional(),
+    showHidden: z.boolean().optional(),
+    includeFiles: z.boolean().optional(),
+  }),
   z.object({ kind: z.literal('fs_mkdir'), parent: z.string().trim().min(1).max(4096), name: z.string().trim().min(1).max(255) }),
+  z.object({
+    kind: z.literal('fs_upload'),
+    name: z.string().trim().min(1).max(255),
+    dataBase64: z.string().min(1).max(46 * 1024 * 1024),
+    targetDir: z.string().trim().max(4096).optional(),
+  }),
   z.object({
     kind: z.literal('worktree_create'),
     repoDir: z.string().trim().min(1).max(4096),
@@ -77,9 +99,16 @@ const isWrite = (cmd: FederationPeerCommand) =>
   cmd.kind === 'create' ||
   cmd.kind === 'send' ||
   cmd.kind === 'cancel' ||
+  cmd.kind === 'delete_empty' ||
   cmd.kind === 'rename' ||
+  cmd.kind === 'set_model' ||
+  cmd.kind === 'set_permissions' ||
+  cmd.kind === 'codex_approval' ||
+  cmd.kind === 'set_team_mode' ||
+  cmd.kind === 'goal_action' ||
   cmd.kind === 'watch' ||
   cmd.kind === 'fs_mkdir' ||
+  cmd.kind === 'fs_upload' ||
   cmd.kind === 'worktree_create' ||
   cmd.kind === 'worktree_ensure'
 const digestOf = (cmd: FederationPeerCommand) => sha256Hex(JSON.stringify(cmd))
@@ -91,11 +120,18 @@ export interface FederationPeerExecutor {
   create(runtime: RuntimeId, options: NativeCreation): Promise<unknown>
   send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue'): Promise<void>
   cancel(runtime: RuntimeId, id: string): Promise<void>
+  deleteEmpty?(runtime: RuntimeId, id: string): Promise<void>
   rename?(runtime: RuntimeId, id: string, title: string): Promise<void>
+  setModel?(runtime: RuntimeId, id: string, opts: { provider?: string; model: string; effort?: string }): Promise<unknown>
+  setTeamMode?(runtime: RuntimeId, id: string, enabled: boolean): Promise<unknown>
+  setPermissions?(runtime: RuntimeId, id: string, settings: NativePermissions): Promise<unknown>
+  answerApproval?(id: string, key: string, accept: boolean): Promise<unknown>
+  goalAction?(runtime: RuntimeId, id: string, action: 'pause' | 'resume' | 'complete' | 'clear'): Promise<unknown>
   watch(runtime: RuntimeId, ids: string[]): Promise<void>
   syncSpaces(incoming: SpacesSyncSnapshot): SpacesSyncSnapshot
-  fsList?(path?: string, showHidden?: boolean): Promise<unknown>
+  fsList?(path?: string, showHidden?: boolean, includeFiles?: boolean): Promise<unknown>
   fsMkdir?(parent: string, name: string): Promise<unknown>
+  fsUpload?(name: string, dataBase64: string, targetDir?: string): Promise<unknown>
   worktreeCreate?(repoDir: string, trackName: string, branch?: string): Promise<unknown>
   worktreeEnsure?(spaceCwd: string | undefined, trackName: string, requestedCwd?: string, branch?: string): Promise<unknown>
 }
@@ -143,16 +179,42 @@ export class FederationPeerReceiver {
           case 'create': result = { value: await executor.create(command.runtime, command.options) }; break
           case 'send': await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode); result = { value: { ok: true } }; break
           case 'cancel': await executor.cancel(command.runtime, command.id); result = { value: { ok: true } }; break
+          case 'delete_empty': await executor.deleteEmpty?.(command.runtime, command.id); result = { value: { ok: true } }; break
           case 'rename': await executor.rename?.(command.runtime, command.id, command.title); result = { value: { ok: true } }; break
+          case 'set_model':
+            if (!executor.setModel) throw new Error('远程设备不支持会话内切换模型')
+            result = { value: await executor.setModel(command.runtime, command.id, { ...(command.provider ? { provider: command.provider } : {}), model: command.model, ...(command.effort ? { effort: command.effort } : {}) }) }
+            break
+          case 'codex_approval':
+            if (!executor.answerApproval) throw new Error('远程设备不支持手动审批')
+            result = { value: await executor.answerApproval(command.id, command.key, command.accept) }
+            break
+          case 'set_permissions':
+            if (!executor.setPermissions) throw new Error('远程设备尚不支持切换权限预设')
+            if (command.permissions.runtime !== command.runtime) throw new Error('权限预设与平台不匹配')
+            result = { value: await executor.setPermissions(command.runtime, command.id, command.permissions) }
+            break
+          case 'set_team_mode':
+            if (!executor.setTeamMode) throw new Error('远程设备不支持智能体团队协作开关')
+            result = { value: await executor.setTeamMode(command.runtime, command.id, command.enabled) }
+            break
+          case 'goal_action':
+            if (!executor.goalAction) throw new Error('远程设备不支持原生目标控制')
+            result = { value: await executor.goalAction(command.runtime, command.id, command.action) }
+            break
           case 'watch': await executor.watch(command.runtime, command.ids); result = { value: { ok: true } }; break
           case 'spaces_sync': result = { value: executor.syncSpaces(command.snapshot as SpacesSyncSnapshot) }; break
           case 'fs_list':
             if (!executor.fsList) throw new Error('远程设备不支持目录浏览')
-            result = { value: await executor.fsList(command.path, command.showHidden) }
+            result = { value: await executor.fsList(command.path, command.showHidden, command.includeFiles) }
             break
           case 'fs_mkdir':
             if (!executor.fsMkdir) throw new Error('远程设备不支持新建目录')
             result = { value: await executor.fsMkdir(command.parent, command.name) }
+            break
+          case 'fs_upload':
+            if (!executor.fsUpload) throw new Error('远程设备不支持上传文件')
+            result = { value: await executor.fsUpload(command.name, command.dataBase64, command.targetDir) }
             break
           case 'worktree_create':
             if (!executor.worktreeCreate) throw new Error('远程设备不支持创建隔离 Worktree')
@@ -220,8 +282,9 @@ export async function callFederationPeer<T = unknown>(
   if (!write) return accepted.result.value as T
   const nonce = z.uuid().parse(accepted.result.value)
   let reply: Reply
+  const writeTimeoutMs = parsed.kind === 'fs_upload' ? 60_000 : 30_000
   try {
-    reply = (await sendOnce(accepted.endpoint, { command: parsed, nonce }, AbortSignal.timeout(30_000))).result
+    reply = (await sendOnce(accepted.endpoint, { command: parsed, nonce }, AbortSignal.timeout(writeTimeoutMs))).result
   } catch {
     throw new FederationPeerUnavailable(`尚未收到设备 ${peer.deviceName} 的投递回执，请先核对状态`)
   }

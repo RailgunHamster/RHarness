@@ -340,6 +340,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/scheduled-reviews.ts` | Checkpointed panel review schedules and deterministic machine-generated triggers |
 | `src/app/report-files.ts` | Validate and fingerprint report deliverables from ticket artifact directories |
 | `src/app/federation-types.ts` | Cross-device, multi-runtime native session contract, capabilities, Spaces and Agent Identities |
+| `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-codex.ts` | Persistent JSON-RPC stdio adapter for native Codex App Server threads |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
@@ -347,10 +348,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-registry.ts` | Per-device multi-runtime registry and honest capability matrix aggregation |
-| `src/app/federation-spaces.ts` | Durable SQLite store for persistent Agent Identities, project/group-level Collaboration Spaces with parallel task tracks (`N × 1:1` or `M × 1:N`), global & per-track criteria, events and sync snapshots |
+| `src/app/federation-spaces.ts` | SQLite storage for agent identities, groups of native chat references, optional project leads, explicit task tracks, criteria, events and sync snapshots. Resolves message recipients for the UI and MCP |
 | `src/app/federation-peer.ts` | ECDSA P-256 signed device-group peer RPC and challenge-nonce write transport for the cross-device Coordination Broker (协调中介) |
 | `src/app/federation-fs.ts` | Cross-platform local and remote directory listing & folder creation for Web GUI working-directory selection |
 | `src/app/federation-bootstrap.ts` | Self-bootstrapping toolkit: per-track Git worktree isolation, isolated staging preview launcher (port 4319), real headless Chrome/Edge CDP Visual & DOM Geometry QA, and role protocol card generator |
+| `src/app/federation-drafts.ts` | Atomic JSON persistence for broker-created CLI session drafts (Antigravity, Claude Code, Cursor) so unsent drafts survive browser reloads and service restarts |
 | `src/app/federation-audit.ts` | Durable 1:1 / 1:N / M:N review state machine (role-cycle protected), correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
@@ -433,11 +435,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/panel.ts` | The Local Panel Source kind and plugin entry, exported as `./panel-watch` |
 | `src/server/standalone.ts` | The standalone HTTP server and process entry hosting `Runtime`, the built-in Sources and the Web Panel |
 | `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
-| `src/server/federation-mcp.ts` | Built-in Streamable HTTP JSON-RPC 2.0 MCP Server exposing all 15 `rh_*` collaboration & self-bootstrap tools (including `rh_verify_preview` and `rh_manage_backlog`) |
+| `src/server/federation-mcp.ts` | Streamable HTTP JSON-RPC 2.0 MCP server for collaboration, opt-in member history via `rh_read_session`, preview verification and backlog management |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
 | `src/server/native-plugin.ts` | Managed plugin process transport for the existing web entry point, with request status and graceful retirement |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
-| `src/client/federation.tsx` | Unified Coordination Broker (协调中介) UI: Native Chats (1:1 / 1:N review panel, search, prompt navigator & SSE live stream), Project/Group Collaboration Spaces (multi-track dashboard) and Agents/Runtimes/MCP |
+| `src/client/federation.tsx` | Coordination broker UI for direct native chats, audit bindings, group overviews, advanced task tracks, runtimes and MCP |
+| `src/client/federation-groups.tsx` | Shared chat tree with nested auditors, multi-selection, group creation and history sharing settings |
+| `src/client/federation-permissions.tsx` | Shared native permission controls for creation and active conversations |
 | `src/client/select-menu.tsx` | Shared custom themed dropdown (`SelectMenu`) replacing native `<select>` elements across broker modals/filters with reliable re-click toggle, outside/Escape dismissal, viewport-clamped `fixed` positioning, and auto-flip |
 | `src/client/session-picker.tsx` | Dedicated searchable, filterable, timestamp-rich conversation picker modal & form field (single/multi-select with created/updated timestamps, device/runtime/folder/time filters and sorting) |
 | `src/client/federation.css` | Responsive styles for the Coordination Broker (Native Chats, Collaboration Spaces and Runtime Capability Matrix) |
@@ -459,6 +463,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/video-player.tsx` | Themed custom HTML5 video player for Markdown media with globally persisted volume, playback speed, loop, direct download, PiP, and fullscreen controls |
 | `src/client/context-menu.tsx` | Full-page custom right-click context menu unifying session ID, native deep-link, RHarness link, file path, message, and clipboard actions |
 | `src/client/directory-picker.tsx` | Cross-machine Web GUI directory browser modal & input for choosing local or remote working directories |
+| `src/client/resource-picker.tsx` | Cross-node media/file resource picker modal with image/video thumbnail grid, Android/mobile file upload, removable attachment chips, and rich Markdown sub-goal editor (`RichGoalEditor`) |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |

@@ -79,3 +79,28 @@ it('reads a rotated rendezvous, only using loopback, and does not follow redirec
     expect(hit).toHaveBeenCalledTimes(3)
   } finally {server.closeAllConnections();server.close();rmSync(dir,{recursive:true,force:true})}
 })
+
+it('uses the DSH native catalog and refuses unavailable creation presets before creating a session', async () => {
+  const dsh = new DshConnector()
+  const permissionPresets = [{ value: 'team', name: 'Team custom' }]
+  const call = vi.fn(async (op: string, _body?: object) => op === 'models' ? { models: [], permissionPresets }
+    : op === 'create' ? { id: 's' } : { runtime: 'dsh', dshPreset: 'team' })
+  Object.assign(dsh, { call })
+  await expect(dsh.create({ dshPreset: 'unknown' })).rejects.toThrow('未提供')
+  expect(call).toHaveBeenCalledTimes(1)
+  await dsh.create({ dshPreset: 'team' })
+  expect(call).toHaveBeenLastCalledWith('create', { dshPreset: 'team' })
+  await dsh.setPermissions('s', { runtime: 'dsh', dshPreset: 'team' })
+  expect(call).toHaveBeenLastCalledWith('set_permissions', { id: 's', dshPreset: 'team' })
+})
+
+it('declares Cordis inject as a plain array of required services without optional pseudo-keys',async()=>{
+  const mod = await import(pathToFileURL(join(process.cwd(),'connectors/dsh/index.js')).href)
+  expect(Array.isArray(mod.inject)).toBe(true)
+  for (const key of ['sessionController','modelController','workspaceRegistry','webApp','llm','systemPrompt','connection']) {
+    expect(mod.inject).toContain(key)
+  }
+  for (const key of ['required','optional','agentTeams','goals']) {
+    expect(mod.inject).not.toContain(key)
+  }
+})

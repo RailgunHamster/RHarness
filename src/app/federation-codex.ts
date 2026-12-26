@@ -1,10 +1,16 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { codexPermissionParams } from './federation-permissions.ts'
 import type {
+  CodexApproval,
   NativeCreation,
+  NativePermissions,
+  NativeGoalInfo,
+  NativeGoalStep,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -82,6 +88,31 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>
 }
 
+function mapCodexPlanGoal(rawPlan: unknown, fallbackTitle?: string): NativeGoalInfo | undefined {
+  if (!Array.isArray(rawPlan) || !rawPlan.length) return undefined
+  const steps: NativeGoalStep[] = []
+  for (const item of rawPlan) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as Record<string, unknown>
+    const label = String(row.step ?? row.title ?? row.content ?? '').trim()
+    if (!label) continue
+    const stRaw = String(row.status ?? '').toLowerCase()
+    const status: NativeGoalStep['status'] =
+      stRaw === 'completed' || stRaw === 'done' ? 'done'
+        : stRaw === 'in_progress' || stRaw === 'inprogress' ? 'in_progress'
+          : 'pending'
+    steps.push({ label, status })
+  }
+  if (!steps.length) return undefined
+  const active = steps.find(s => s.status === 'in_progress') ?? steps[0]!
+  return {
+    objective: fallbackTitle?.trim() || active.label,
+    phase: steps.every(s => s.status === 'done') ? 'completed' : 'active',
+    steps,
+    source: 'Codex',
+  }
+}
+
 export function projectCodexThread(
   thread: CodexThreadRow,
   liveState?: { running: boolean; live: string; lastEnd?: string },
@@ -91,6 +122,7 @@ export function projectCodexThread(
   let turnIndex = 0
   let delivered: number | undefined
   let lastEnd = liveState?.lastEnd
+  let goal: NativeGoalInfo | undefined
 
   for (const turn of thread.turns ?? []) {
     turnIndex++
@@ -127,6 +159,13 @@ export function projectCodexThread(
         messages.push(msg)
         lastAssistant = msg
         candidateDelivery = DELIVERY_LINE.test(item.text) ? msg.seq : undefined
+      } else if ((item.type === 'plan' || item.type === 'functionCall') && (item as { name?: unknown }).name === 'update_plan') {
+        const rawArgs = (item as { arguments?: unknown; input?: unknown }).arguments ?? (item as { input?: unknown }).input
+        let parsed: Record<string, unknown> | undefined
+        if (typeof rawArgs === 'string') { try { parsed = JSON.parse(rawArgs) as Record<string, unknown> } catch {} }
+        else if (rawArgs && typeof rawArgs === 'object') parsed = rawArgs as Record<string, unknown>
+        const nextGoal = mapCodexPlanGoal(parsed?.plan, typeof parsed?.explanation === 'string' ? parsed.explanation : undefined)
+        if (nextGoal) goal = nextGoal
       }
     }
     const turnDone = !turn.status || turn.status === 'completed'
@@ -160,6 +199,7 @@ export function projectCodexThread(
     pending: [],
     delivered: running ? undefined : delivered,
     lastEnd,
+    ...(goal ? { goal } : {}),
   }
 }
 
@@ -328,10 +368,14 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private ready?: Promise<void>
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
+  private approvals = new Map<string, {
+    threadId: string; requestId: string | number; request: CodexApproval; permissions?: unknown
+  }>()
   private loaded = new Set<string>()
   private watched = new Set<string>()
   private sent = new Set<string>()
   private live = new Map<string, { running: boolean; live: string; lastEnd?: string }>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private rolloutCache = new Map<string, { mtimeMs: number; size: number; view: NativeView }>()
   private lastIndexCache?: { at: number; sessions: NativeSession[] }
   private closed = false
@@ -363,6 +407,11 @@ export class CodexConnector implements NativeRuntimeAdapter {
         if (!line.trim()) return
         let msg: Record<string, unknown>
         try { msg = JSON.parse(line) as Record<string, unknown> } catch { return }
+        // Server requests and responses have independent JSON-RPC id spaces.
+        if (typeof msg.method === 'string' && (typeof msg.id === 'string' || typeof msg.id === 'number')) {
+          if (this.proc === child) this.onServerRequest(msg.id, msg.method, (msg.params ?? {}) as Record<string, unknown>)
+          return
+        }
         if (typeof msg.id === 'number') {
           const entry = this.pending.get(msg.id)
           if (!entry) return
@@ -383,6 +432,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
           this.proc = undefined
           this.ready = undefined
           this.loaded.clear()
+          this.approvals.clear()
         }
         for (const [id, entry] of this.pending) {
           clearTimeout(entry.timer)
@@ -406,6 +456,41 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return this.ready
   }
 
+  private onServerRequest(requestId: string | number, method: string, params: Record<string, unknown>) {
+    const kind = method === 'item/commandExecution/requestApproval' ? 'command'
+      : method === 'item/fileChange/requestApproval' ? 'files'
+      : method === 'item/permissions/requestApproval' ? 'permissions' : undefined
+    const { threadId, startedAtMs: _started, ...details } = params
+    if (!kind || typeof threadId !== 'string') {
+      this.proc?.stdin?.write(JSON.stringify({ jsonrpc: '2.0', id: requestId, error: { code: -32601, message: 'Unsupported client request' } }) + '\n')
+      return
+    }
+    const key = randomUUID()
+    this.approvals.set(key, { threadId, requestId, permissions: params.permissions,
+      request: { key, kind, details: JSON.stringify(details, null, 2) } })
+  }
+
+  private clearApprovals(threadId: string, requestId?: unknown) {
+    for (const [key, record] of this.approvals) {
+      if (record.threadId === threadId && (requestId === undefined || record.requestId === requestId)) this.approvals.delete(key)
+    }
+  }
+
+  async answerApproval(id: string, key: string, accept: boolean) {
+    const pending = this.approvals.get(key)
+    if (!pending || pending.threadId !== id) throw new Error('该审批已失效或不属于当前会话')
+    const stdin = this.proc?.stdin
+    if (!stdin?.writable) throw new Error('Codex app-server 已断开')
+    // The browser can only answer the original request. Never accept a grant profile from the client.
+    const result = pending.request.kind === 'permissions'
+      ? { permissions: accept ? pending.permissions : {}, scope: 'turn' }
+      : { decision: accept ? 'accept' : 'decline' }
+    this.approvals.delete(key)
+    await new Promise<void>((resolve, reject) => {
+      stdin.write(JSON.stringify({ jsonrpc: '2.0', id: pending.requestId, result }) + '\n', err => err ? reject(err) : resolve())
+    })
+  }
+
   private onNotification(method: string, params: Record<string, unknown>) {
     const threadId = typeof params.threadId === 'string'
       ? params.threadId
@@ -413,6 +498,8 @@ export class CodexConnector implements NativeRuntimeAdapter {
         ? (params.thread as { id: string }).id
         : undefined
     if (!threadId) return
+    if (method === 'serverRequest/resolved') this.clearApprovals(threadId, params.requestId)
+    if (['turn/completed', 'turn/aborted', 'turn/interrupted', 'thread/closed'].includes(method)) this.clearApprovals(threadId)
     const state = this.live.get(threadId) ?? { running: false, live: '' }
     if (method === 'turn/started') {
       state.running = true
@@ -541,6 +628,14 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return view
   }
 
+  private applyModelOverride(id: string, view: NativeView): NativeView {
+    const approvalRequests = [...this.approvals.values()].filter(a => a.threadId === id).map(a => a.request)
+    if (approvalRequests.length) view = { ...view, approvalRequests }
+    const ov = this.modelOverrides.get(id)
+    if (!ov) return view
+    return { ...view, model: ov.model, ...(ov.effort ? { effort: ov.effort } : {}) }
+  }
+
   async view(id: string): Promise<NativeView> {
     // 1. Fetch lightweight metadata (~1ms) to check rollout size before asking app-server to parse 100MB+ files.
     const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5_000).catch(() => undefined)
@@ -549,19 +644,24 @@ export class CodexConnector implements NativeRuntimeAdapter {
       const st = statSync(metaPath, { throwIfNoEntry: false })
       if (st?.isFile() && st.size > LARGE_ROLLOUT_BYTES) {
         const fast = this.readFromRolloutCached(meta.thread)
-        if (fast) return fast
+        if (fast) return this.applyModelOverride(id, fast)
       }
     }
     try {
       const res = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: true }, 8_000)
-      return projectCodexThread(res.thread, this.live.get(id))
+      return this.applyModelOverride(id, projectCodexThread(res.thread, this.live.get(id)))
     } catch (err) {
       if (meta?.thread) {
         const fallback = this.readFromRolloutCached(meta.thread)
-        if (fallback) return fallback
+        if (fallback) return this.applyModelOverride(id, fallback)
       }
       throw err
     }
+  }
+
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    return { provider: opts.provider ?? 'codex', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
   }
 
   async create(options: NativeCreation): Promise<{ id: string }> {
@@ -570,6 +670,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     if (options.model) params.model = options.model
     if (options.effort) params.reasoningEffort = options.effort
     if (options.approvalPolicy) params.approvalPolicy = options.approvalPolicy
+    if (options.approvalsReviewer) params.approvalsReviewer = options.approvalsReviewer
     if (options.sandbox) params.sandbox = options.sandbox
     if (options.systemPrompt?.trim()) params.developerInstructions = options.systemPrompt.trim()
     const res = await this.rpc<{ thread?: { id: string }; threadId?: string }>('thread/start', params, 25_000)
@@ -582,7 +683,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     return { id: threadId }
   }
 
-  async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue'): Promise<void> {
+  async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
     if (!this.loaded.has(id)) {
@@ -601,7 +702,14 @@ export class CodexConnector implements NativeRuntimeAdapter {
         await this.rpc('turn/steer', { threadId: id, input: [{ type: 'text', text: payload }] }, 25_000)
       } else {
         this.live.set(id, { running: true, live: '' })
-        await this.rpc('turn/start', { threadId: id, input: [{ type: 'text', text: payload }] }, 25_000)
+        const ov = this.modelOverrides.get(id)
+        await this.rpc('turn/start', {
+          threadId: id,
+          ...codexPermissionParams(permissions),
+          input: [{ type: 'text', text: payload }],
+          ...(ov?.model ? { model: ov.model } : {}),
+          ...(ov?.effort ? { effort: ov.effort } : {}),
+        }, 25_000)
       }
     } catch (err) {
       this.sent.delete(dedup)
@@ -623,12 +731,19 @@ export class CodexConnector implements NativeRuntimeAdapter {
     }
   }
 
+  async deleteEmpty(id: string): Promise<void> {
+    await this.rpc('thread/archive', { threadId: id }, 8_000).catch(() => {})
+    this.loaded.delete(id)
+    this.live.delete(id)
+  }
+
   async watch(executors: string[]): Promise<void> {
     this.watched = new Set(executors)
   }
 
   close(): void {
     this.closed = true
+    this.approvals.clear()
     if (this.proc && !this.proc.killed) {
       try { this.proc.kill() } catch {}
     }

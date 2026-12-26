@@ -7,8 +7,13 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { discoverAntigravity, findAntigravity } from './antigravity-driver.ts'
+import { agyPermissionArgs } from './federation-permissions.ts'
+import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
+  NativePermissions,
+  NativeGoalInfo,
+  NativeGoalStep,
   NativeMessage,
   NativeModel,
   NativeRuntimeAdapter,
@@ -61,6 +66,7 @@ interface DraftConversation {
   systemPrompt?: string
   systemPromptSent?: boolean
   createdAt: number
+  updatedAt?: number
   messages: NativeMessage[]
 }
 
@@ -118,6 +124,51 @@ export function parsePbtxtTitle(raw: string): string | undefined {
   }
   const decoded = Buffer.from(bytes).toString('utf8').trim()
   return decoded || undefined
+}
+
+export function parseAgyGoalFromTranscript(raw: string): NativeGoalInfo | undefined {
+  let steps: NativeGoalStep[] | undefined
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line || !line.includes('update_steps')) continue
+    let row: Record<string, unknown>
+    try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
+    const calls = Array.isArray(row.tool_calls) ? row.tool_calls : []
+    for (const call of calls) {
+      if (!call || typeof call !== 'object') continue
+      const c = call as Record<string, unknown>
+      if (c.name !== 'update_steps') continue
+      const args = (c.args ?? c.arguments ?? c.input) as Record<string, unknown> | string | undefined
+      let obj: Record<string, unknown> | undefined
+      if (typeof args === 'string') { try { obj = JSON.parse(args) as Record<string, unknown> } catch {} }
+      else if (args && typeof args === 'object') obj = args
+      const list = obj?.steps
+      if (!Array.isArray(list) || !list.length) continue
+      const mapped: NativeGoalStep[] = []
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const s = item as Record<string, unknown>
+        const label = String(s.title ?? s.label ?? '').trim()
+        if (!label) continue
+        const stRaw = String(s.status ?? '').toLowerCase()
+        const status: NativeGoalStep['status'] =
+          stRaw === 'done' || stRaw === 'completed' ? 'done'
+            : stRaw === 'in_progress' || stRaw === 'active' ? 'in_progress'
+              : stRaw === 'failed' ? 'failed'
+                : stRaw === 'skipped' ? 'skipped'
+                  : 'pending'
+        mapped.push({ label, status })
+      }
+      if (mapped.length) steps = mapped
+    }
+  }
+  if (!steps) return undefined
+  const current = steps.find(s => s.status === 'in_progress') ?? steps[0]!
+  return {
+    objective: current.label,
+    phase: steps.every(s => s.status === 'done' || s.status === 'skipped') ? 'completed' : 'active',
+    steps,
+    source: 'Antigravity',
+  }
 }
 
 export function parseAgyTranscript(raw: string): NativeMessage[] {
@@ -278,13 +329,44 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   readonly label = 'Antigravity'
 
   private drafts = new Map<string, DraftConversation>()
+  private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private active = new Map<string, ActiveTurn>()
   private watched = new Set<string>()
   private sent = new Set<string>()
   private cachedIndex?: { at: number; sessions: NativeSession[] }
   private cachedModels?: { at: number; models: NativeModel[] }
 
-  constructor(private readonly home = homedir(), private readonly findBin: () => string | undefined = findAntigravity) {}
+  constructor(
+    private readonly home = homedir(),
+    private readonly findBin: () => string | undefined = findAntigravity,
+    private readonly stateDir?: string,
+  ) {
+    for (const d of loadPersistedDrafts<DraftConversation>(this.stateDir, 'antigravity')) {
+      if (d?.id) {
+        this.drafts.set(d.id, {
+          ...d,
+          messages: Array.isArray(d.messages) ? d.messages : [],
+          createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+          updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : (typeof d.createdAt === 'number' ? d.createdAt : Date.now()),
+        })
+      }
+    }
+  }
+
+  private persistDrafts(): void {
+    savePersistedDrafts(this.stateDir, 'antigravity', this.drafts.values())
+  }
+
+  permissionKey(id: string) { return this.findDraft(id)?.id ?? id }
+
+  private findDraft(id: string): DraftConversation | undefined {
+    const direct = this.drafts.get(id)
+    if (direct) return direct
+    for (const d of this.drafts.values()) {
+      if (d.nativeId === id) return d
+    }
+    return undefined
+  }
 
   get capabilities(): RuntimeCapabilities {
     return this.findBin() ? ANTIGRAVITY_CAPABILITIES : ANTIGRAVITY_DESKTOP_CAPABILITIES
@@ -340,17 +422,20 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const merged = new Map<string, NativeSession>()
     for (const d of this.drafts.values()) {
       const key = d.nativeId ?? d.id
+      const isPendingDraft = !d.nativeId && d.messages.length === 0
       merged.set(key, {
         id: d.id,
         nativeSessionId: key,
+        ...(d.nativeId && d.nativeId !== d.id ? { aliases: [d.id] } : {}),
         runtime: 'antigravity',
         title: d.title,
         cwd: d.cwd,
         model: d.model,
         running: this.active.has(d.id),
-        nativeHint: 'agy agentview',
+        nativeHint: isPendingDraft ? '草稿 · 发送首条消息后由 agy 正式落盘' : 'agy agentview',
         createdAt: d.createdAt,
-        updatedAt: d.createdAt,
+        updatedAt: d.updatedAt ?? d.messages.at(-1)?.at ?? d.createdAt,
+        ...(isPendingDraft ? { empty: true } : {}),
         capabilities: this.capabilities,
       })
     }
@@ -384,10 +469,12 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   }
 
   async view(id: string): Promise<NativeView> {
-    const draft = this.drafts.get(id)
+    const draft = this.findDraft(id)
+    const activeKey = draft?.id ?? id
     const nativeId = draft?.nativeId ?? id
     const caps = this.capabilities
     let messages: NativeMessage[] = []
+    let goal: NativeGoalInfo | undefined
     let title = draft?.title
     let model = draft?.model
     const transcriptPath = findAgyTranscriptPath(nativeId, this.home)
@@ -395,7 +482,9 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       try {
         const info = await stat(transcriptPath)
         if (info.size <= 16 * 1024 * 1024) {
-          messages = parseAgyTranscript(await readFile(transcriptPath, 'utf8'))
+          const raw = await readFile(transcriptPath, 'utf8')
+          messages = parseAgyTranscript(raw)
+          goal = parseAgyGoalFromTranscript(raw)
         }
       } catch {}
       if (!title || !model) {
@@ -407,7 +496,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     if (draft && draft.messages.length > messages.length) {
       messages = [...draft.messages]
     }
-    const runningTurn = this.active.get(id)
+    const runningTurn = this.active.get(activeKey)
     if (runningTurn?.userMessage && !messages.some(m => m.requestId && m.requestId === runningTurn.userMessage?.requestId)) {
       messages = [...messages, runningTurn.userMessage]
     }
@@ -416,6 +505,11 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const delivered = !running && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
+    const override = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
+    if (override) {
+      model = override.model
+    }
+    const isPendingDraft = Boolean(draft && !draft.nativeId && !messages.length)
     return {
       id,
       nativeSessionId: nativeId,
@@ -423,8 +517,13 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       title: title || `Antigravity · ${nativeId.slice(0, 8)}`,
       cwd: draft?.cwd,
       model,
+      ...((override?.effort ?? draft?.effort) ? { effort: override?.effort ?? draft?.effort } : {}),
       running,
-      nativeHint: caps.send ? 'agy agentview' : 'Antigravity Desktop（只读）',
+      nativeHint: isPendingDraft
+        ? '草稿 · 发送首条消息后由 agy 正式落盘'
+        : caps.send ? 'agy agentview' : 'Antigravity Desktop（只读）',
+      createdAt: draft?.createdAt,
+      updatedAt: draft?.updatedAt ?? last?.at ?? draft?.createdAt,
       capabilities: caps,
       messages,
       cursor: last?.seq ?? 0,
@@ -432,6 +531,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       pending: [],
       delivered,
       lastEnd: running ? undefined : last ? 'completed' : undefined,
+      ...(goal ? { goal } : {}),
     }
   }
 
@@ -439,6 +539,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const bin = this.findBin()
     if (!bin) throw Object.assign(new Error('当前设备仅检测到 Antigravity 桌面端会话库（只读）；安装 agy CLI 后可从协调中介新建会话。'), { notSent: true })
     const id = `agy-${randomUUID()}`
+    const now = Date.now()
     this.drafts.set(id, {
       id,
       title: options.title?.trim() || `Antigravity · ${id.slice(4, 12)}`,
@@ -446,58 +547,92 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       model: options.model,
       effort: options.effort,
       systemPrompt: options.systemPrompt?.trim() || undefined,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
       messages: [],
     })
+    this.persistDrafts()
+    this.cachedIndex = undefined
     return { id }
   }
 
-  async send(id: string, text: string, requestId: string): Promise<void> {
-    const dedup = `${id}:${requestId}`
+  async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    const draft = this.findDraft(id)
+    const activeKey = draft?.id ?? id
+    this.modelOverrides.set(activeKey, { model: opts.model, effort: opts.effort })
+    this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
+    if (draft) {
+      draft.model = opts.model
+      draft.effort = opts.effort
+      draft.updatedAt = Date.now()
+      this.persistDrafts()
+    }
+    return { provider: opts.provider ?? 'antigravity', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
+  }
+
+  async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
+    const found = this.findDraft(id)
+    const activeKey = found?.id ?? id
+    const dedup = `${activeKey}:${requestId}`
     if (this.sent.has(dedup)) return
-    if (this.active.has(id)) throw Object.assign(new Error('Antigravity 会话正在执行中，请等待本轮结束或先停止'), { notSent: true })
+    if (this.active.has(activeKey)) throw Object.assign(new Error('Antigravity 会话正在执行中，请等待本轮结束或先停止'), { notSent: true })
     const bin = this.findBin()
     if (!bin) throw Object.assign(new Error('当前设备仅检测到 Antigravity 桌面端会话库（只读）；安装 agy CLI 后可双向发送消息。'), { notSent: true })
 
-    let draft = this.drafts.get(id)
+    let draft = found
     if (!draft) {
-      draft = { id, nativeId: id, title: `Antigravity · ${id.slice(0, 8)}`, createdAt: Date.now(), messages: [] }
+      const now = Date.now()
+      draft = { id, nativeId: id, title: `Antigravity · ${id.slice(0, 8)}`, createdAt: now, updatedAt: now, messages: [] }
       this.drafts.set(id, draft)
     }
     const nextTurn = (draft.messages.at(-1)?.turn ?? 0) + 1
     const nextSeq = (draft.messages.at(-1)?.seq ?? 0) + 1
-    const userMessage: NativeMessage = { seq: nextSeq, role: 'user', text, at: Date.now(), turn: nextTurn, requestId }
+    const now = Date.now()
+    const userMessage: NativeMessage = { seq: nextSeq, role: 'user', text, at: now, turn: nextTurn, requestId }
     draft.messages.push(userMessage)
+    draft.updatedAt = now
+    this.persistDrafts()
 
-    const basePayload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
+    const basePayload = (this.watched.has(activeKey) || this.watched.has(id)) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
     const payload = draft.systemPrompt && !draft.systemPromptSent
       ? `[会话初始角色/规则要求]\n${draft.systemPrompt}\n\n[消息正文]\n${basePayload}`
       : basePayload
     if (draft.systemPrompt && !draft.systemPromptSent) draft.systemPromptSent = true
-    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', ...agyPermissionArgs(permissions)]
     if (draft.nativeId) args.push('--conversation', draft.nativeId)
-    if (draft.model) args.push('--model', draft.model)
-    if (draft.effort) args.push('--effort', draft.effort)
+    const ov = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
+    const effectiveModel = ov?.model ?? draft.model
+    const effectiveEffort = ov ? ov.effort : draft.effort
+    if (effectiveModel) args.push('--model', effectiveModel)
+    if (effectiveEffort) args.push('--effort', effectiveEffort)
 
     const abort = new AbortController()
     const turnState: ActiveTurn = { abort, live: '', userMessage }
-    this.active.set(id, turnState)
+    this.active.set(activeKey, turnState)
     if (this.sent.size >= 2048) this.sent.delete(this.sent.values().next().value!)
     this.sent.add(dedup)
+    this.cachedIndex = undefined
 
     const child = spawn(bin, args, {
       cwd: draft.cwd || process.cwd(),
       signal: abort.signal,
       windowsHide: true,
     })
+    let stderrBuf = ''
+    child.stderr?.setEncoding('utf8').on('data', chunk => {
+      stderrBuf = (stderrBuf + String(chunk)).slice(-2000)
+    })
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
     let finalResponse = ''
+    let resultError = ''
     rl.on('line', line => {
       if (!line.trim()) return
       try {
         const ev = JSON.parse(line) as Record<string, unknown>
         if (typeof ev.conversation_id === 'string' && !draft!.nativeId) {
           draft!.nativeId = ev.conversation_id
+          draft!.updatedAt = Date.now()
+          this.persistDrafts()
         }
         if (ev.event === 'delta' && typeof ev.text === 'string') {
           turnState.live += ev.text
@@ -506,14 +641,40 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
           if (typeof update?.delta === 'string') turnState.live += update.delta
           else if (typeof update?.text === 'string' && update.text.length > turnState.live.length) turnState.live = update.text
         } else if (ev.event === 'result') {
-          const result = ev.result as { response?: string; conversation_id?: string } | undefined
-          if (result?.conversation_id && !draft!.nativeId) draft!.nativeId = result.conversation_id
+          const result = ev.result as { response?: string; conversation_id?: string; status?: string; error?: string | null } | undefined
+          if (result?.conversation_id && !draft!.nativeId) {
+            draft!.nativeId = result.conversation_id
+            draft!.updatedAt = Date.now()
+            this.persistDrafts()
+          }
           if (typeof result?.response === 'string') finalResponse = result.response
+          if (typeof result?.error === 'string' && result.error.trim()) resultError = result.error.trim()
+          else if (typeof result?.status === 'string' && result.status !== 'SUCCESS') resultError = result.status
         }
       } catch {}
     })
+    let settled = false
+    const finishWithError = (msg: string) => {
+      if (settled) return
+      settled = true
+      this.active.delete(activeKey)
+      const seq = (draft!.messages.at(-1)?.seq ?? 0) + 1
+      draft!.messages.push({
+        seq,
+        role: 'assistant',
+        text: msg,
+        at: Date.now(),
+        turn: nextTurn,
+        final: true,
+      })
+      draft!.updatedAt = Date.now()
+      this.persistDrafts()
+      this.cachedIndex = undefined
+    }
     child.on('close', code => {
-      this.active.delete(id)
+      if (settled) return
+      settled = true
+      this.active.delete(activeKey)
       const body = (finalResponse || turnState.live).trim()
       if (body) {
         const seq = (draft!.messages.at(-1)?.seq ?? 0) + 1
@@ -525,21 +686,55 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
           turn: nextTurn,
           final: code === 0 && !abort.signal.aborted,
         })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
+      } else if (!abort.signal.aborted && (code !== 0 || resultError)) {
+        const detail = resultError || stderrBuf.trim() || `exit ${code}`
+        const seq = (draft!.messages.at(-1)?.seq ?? 0) + 1
+        draft!.messages.push({
+          seq,
+          role: 'assistant',
+          text: `⚠️ Antigravity CLI 执行失败：${detail}`,
+          at: Date.now(),
+          turn: nextTurn,
+          final: true,
+        })
+        draft!.updatedAt = Date.now()
+        this.persistDrafts()
       }
       this.cachedIndex = undefined
     })
-    child.on('error', () => {
-      this.active.delete(id)
+    child.on('error', err => {
+      if (abort.signal.aborted) {
+        settled = true
+        this.active.delete(activeKey)
+        return
+      }
+      finishWithError(`⚠️ 无法启动 Antigravity CLI：${err.message}`)
     })
+    child.stdin.on('error', () => {})
     child.stdin.end(JSON.stringify({ event: 'user', message: { content: payload } }) + '\n')
   }
 
   async cancel(id: string): Promise<void> {
-    const turn = this.active.get(id)
+    const activeKey = this.findDraft(id)?.id ?? id
+    const turn = this.active.get(activeKey)
     if (turn) {
       turn.abort.abort()
-      this.active.delete(id)
+      this.active.delete(activeKey)
     }
+  }
+
+  async deleteEmpty(id: string): Promise<void> {
+    const draft = this.findDraft(id)
+    if (!draft) return
+    if (this.active.has(draft.id)) throw new Error('该会话正在运行中，无法删除')
+    if (draft.nativeId || draft.messages.length > 0) {
+      throw new Error('仅允许删除尚未发过任何消息的空草稿')
+    }
+    this.drafts.delete(draft.id)
+    this.persistDrafts()
+    this.cachedIndex = undefined
   }
 
   async watch(executors: string[]): Promise<void> {
