@@ -2657,6 +2657,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   } | undefined
   let updateDownloadInFlight = false
   let updateDrainTimer: ReturnType<typeof setInterval> | undefined
+  let hubUpdateTimer: ReturnType<typeof setTimeout> | undefined
 
   const isNodeBusyForUpdate = (): { busy: boolean; reasons: string[] } => {
     const reasons: string[] = []
@@ -2760,6 +2761,26 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }),
     )
     return notified
+  }
+
+  // A Hub publishing its own build must also switch the running service after notifying its peers.
+  const distributeHubRelease = async (packageGz: Buffer) => {
+    const manifest = storeVerifiedRelease(packageGz)
+    clearTimeout(hubUpdateTimer)
+    const notifiedPeers = await notifyOnlinePeersOfRelease(manifest)
+    const result = { manifest, notifiedPeers }
+    if (readCheckpoint()?.signature !== manifest.signature) return { ...result, selfOutcome: { superseded: true } }
+    if (manifest.buildId === currentBuild.buildId) return { ...result, selfOutcome: { upToDate: true } }
+    if (!options.onUpdateRestart) return { ...result, selfOutcome: await stageVerifiedReleaseBuffer(packageGz) }
+    // Let the response and peer downloads get under way before the normal idle check.
+    hubUpdateTimer = setTimeout(() => {
+      hubUpdateTimer = undefined
+      void stageVerifiedReleaseBuffer(packageGz).catch(error => {
+        lastUpdateError = error instanceof Error ? error.message : 'Update failed'
+      })
+    }, 1800)
+    hubUpdateTimer.unref()
+    return { ...result, selfOutcome: { waiting: true } }
   }
 
   const pullAndStageReleaseFromNode = async (node: { endpoints?: string[]; url: string }): Promise<boolean> => {
@@ -6144,19 +6165,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               return
             }
             const pkgBuf = Buffer.from(pkgB64, 'base64')
-            const manifest = storeVerifiedRelease(pkgBuf)
-            const notified = await notifyOnlinePeersOfRelease(manifest)
-            // Delay Data Center's own restart slightly (~1.8s) so peers finish pulling `latest.pkg.gz` first
-            let selfOutcome: { upToDate?: boolean; applied?: boolean; waiting?: boolean } = {}
-            if (manifest.buildId === currentBuild.buildId) {
-              selfOutcome = { upToDate: true }
-            } else if (options.onUpdateRestart) {
-              setTimeout(() => { void stageVerifiedReleaseBuffer(pkgBuf, false).catch(() => {}) }, 1800)
-              selfOutcome = { waiting: true }
-            } else {
-              selfOutcome = await stageVerifiedReleaseBuffer(pkgBuf, false)
-            }
-            sendJson(res, 200, { ok: true, manifest, notifiedPeers: notified, selfOutcome })
+            sendJson(res, 200, { ok: true, ...await distributeHubRelease(pkgBuf) })
             return
           }
 
@@ -6186,16 +6195,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               generation: Math.max(now.getTime(), (readCheckpoint()?.generation ?? 0) + 1),
               ...(typeof body.rollbackOf === 'string' ? { rollbackOf: body.rollbackOf } : {}),
             })
-            const pkgB64 = built.packageGz.toString('base64')
             if (isLocalDataCenter()) {
-              const manifest = storeVerifiedRelease(built.packageGz)
-              const notifiedPeers = await notifyOnlinePeersOfRelease(manifest)
               sendJson(res, 200, {
                 ok: true,
                 storedOn: 'local-datacenter',
-                manifest,
                 packageBytes: built.packageGz.length,
-                notifiedPeers,
+                ...await distributeHubRelease(built.packageGz),
               })
               return
             }
@@ -6215,6 +6220,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               return
             }
             const eps = [...new Set([...(dc.endpoints ?? []), dc.url])].filter(Boolean)
+            const pkgB64 = built.packageGz.toString('base64')
             let uploadOut: Record<string, unknown> | undefined
             let lastErr = '无法连接数据中心节点上传更新包'
             for (const ep of eps) {
@@ -7879,6 +7885,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       await storage.close()
       connectivity.close()
       pollStop.abort()
+      clearTimeout(hubUpdateTimer)
       await pollLoop
       clearInterval(stickerInterval)
       clearTimeout(stickerTimer)
