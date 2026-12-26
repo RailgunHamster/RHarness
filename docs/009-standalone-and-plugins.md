@@ -18,9 +18,24 @@ RHarness 通过一等公民 Cordis 插件 `dsh-federation` 彻底替代旧工作
 
 **自动发现**。打开对话时，RHarness 会检查当前用户的 Codex 原生控制套接字。如果存在，RHarness 通过官方 `codex app-server proxy` 查询持有这条对话的服务。只有对话已加载且服务确认当前轮次正在执行时，网页才显示“原生服务已连接”，允许即时引导和停止。此过程不会启动守护服务、修改 Codex 设置或接管对话。
 
-Windows 桌面版 26.1218.6710.0 普通启动时使用独立的标准输入输出通道。即使预先运行本机守护服务，桌面端也没有自动加入它。因此该版本普通启动的桌面对话仍只能排队。要使用实时操作，可通过下面的共享入口启动，继续使用原对话。
+**Windows 原图标启动**。Windows 桌面版 26.1218.6710.0 默认使用独占标准输入输出。要让原图标也能使用网页实时控制，可在运行 Codex 的电脑上安装一次独立桥接。需要商店版 Codex、Node.js 24、标准安装位置的 PowerShell 7 和已构建的 RHarness。安装仅对当前用户生效，集群发布不会替其他用户修改启动配置。
 
-**Windows 共享启动**。在运行 Codex 的电脑上，等现有任务结束后完全退出桌面客户端，双击“Codex (RHarness)”快捷方式，或在 RHarness 目录运行 `node lib/cli.js codex-desktop`。用命令行启动时请保留该终端。以后每次需要网页实时控制时都从此入口启动。已经用独占标准输入输出启动的客户端无法在运行中改接共享端口。
+```powershell
+pwsh -NoProfile -File .\scripts\codex-bridge.ps1 -Action Install
+pwsh -NoProfile -File .\scripts\codex-bridge.ps1 -Action Status
+```
+
+等当前任务结束后完全退出 Codex（包括托盘），再用原图标打开。已经启动的客户端无法中途更换后端。首次连接时需等待数秒。状态应显示 `Configured` 和 `Listening` 均为 `True`，连接后 `DesktopConnections` 大于零。打开正在执行的原对话，网页显示“原生服务已连接”即可使用“即时引导”和“停止”。如果原有启动进程仍使用旧环境，退出并重新登录 Windows 后再试。
+
+安装器在 `%LOCALAPPDATA%\RHarness\CodexBridge` 保存独立副本，在任务计划程序中创建当前用户的登录任务，在本机健康检查通过后设置用户级 `CODEX_APP_SERVER_WS_URL`。已有连接设置会阻止安装。桥接只监听回环地址，依据连接两端端口核对 Windows 用户、登录会话和已安装的官方程序路径，拒绝带浏览器 Origin 的升级请求。它使用 `codex app-server proxy`，需要时启动本机 `unix://` 服务。RHarness 退出不影响桥接。监督进程在桥接异常退出后会尝试重启，断线中的任务需在原客户端核实，未确认的指令不会自动重放。
+
+**恢复默认连接**。如果桥接或官方程序升级后无法建立连接，完全退出桌面端，再执行下列命令。卸载只清除仍指向本桥接的用户设置和本安装创建的任务及文件。重新打开原图标即可恢复独占模式。升级独立副本时先卸载，再安装。
+
+```powershell
+pwsh -NoProfile -File "$env:LOCALAPPDATA\RHarness\CodexBridge\codex-bridge.ps1" -Action Uninstall
+```
+
+**单次共享启动**。未安装独立桥接时，也可完全退出桌面客户端后在 RHarness 目录运行 `node lib/cli.js codex-desktop`。用命令行启动时请保留该终端。此方式只影响本次启动。
 
 打开原对话并开始一轮任务。网页显示“桌面已连接”时，选择“即时引导”并发送可向当前轮追加指令，“停止”会请求中断该轮。两者均沿用桌面本轮模型、权限和原生审批流程。网页携带看到的轮次 ID，执行节点核对会话和轮次后才操作。切换轮次或连接中断时，网页不会自动转成排队、分支或新一轮。回执不明确时请先查看原对话。
 

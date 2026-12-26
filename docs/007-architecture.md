@@ -343,6 +343,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-activity.ts` | Native display summaries, tool names and Codex user attachment projection, kept separate from assistant replies |
 | `src/app/federation-codex-state.ts` | Codex goal status and bounded lifecycle lookup for Desktop-owned rollouts |
 | `src/app/codex-desktop.ts` | Windows desktop launcher for a shared authenticated Codex app server on loopback |
+| `src/app/codex-bridge.ts`, `scripts/codex-bridge.ps1` | Optional per-user Windows bridge for the original app icon. Validates the desktop connection and forwards it through Codex's local proxy independently of the RHarness web process |
 | `src/app/federation-codex-shared.ts` | Discovers Codex's local control socket through the official CLI proxy or connects to the shared desktop server. Verifies the active turn before steering or interrupting it |
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
@@ -557,6 +558,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
 | `tests/federation-platform.spec.ts` | Cordis `dsh-federation` plugin, multi-runtime adapters (Codex/AGY/Claude/ChatGPT), 13-tool MCP Server and signed cross-device peer RPC |
 | `tests/federation-codex-queue.spec.ts` | Desktop-owned and local Codex queue delivery, setting changes, durable receipts and withdrawal |
+| `tests/codex-bridge.spec.ts` | Desktop identity checks, loopback upgrade validation, service reuse, concurrent startup and proxy recovery |
 | `tests/conversations.spec.ts` | External conversation discovery, scope enforcement, pagination, formats and historical records |
 | `tests/native-gateway.spec.ts` | Rust gateway continuity, signed-build compatibility, rejected plugin profiles and cold recovery |
 | `tests/antigravity.spec.ts` | CLI conversation binding, restricted host tool execution and terminal failure handling |
