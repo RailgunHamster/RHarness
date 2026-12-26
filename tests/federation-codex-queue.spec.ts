@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
 import { connect } from 'node:net'
@@ -93,7 +93,7 @@ it('routes a desktop turn exactly once without a writer, and never queues a fail
   const {client, state, methods} = fixture()
   const turnId = randomUUID(), requestId = randomUUID()
   const control = vi.fn(async () => {})
-  const activeTurn = vi.fn(async (): Promise<string | undefined> => turnId)
+  const activeTurn = vi.fn(async (): Promise<{id:string;native:boolean} | undefined> => ({id:turnId, native:false}))
   Object.assign(client,{shared:{activeTurn, control, close: vi.fn()}})
   // Desktop live state wins even while our own rollout snapshot is idle.
   expect(await client.view('x')).toMatchObject({running:true,codexSharedTurnId:turnId,capabilities:{steer:true,cancel:true}})
@@ -107,6 +107,8 @@ it('routes a desktop turn exactly once without a writer, and never queues a fail
   await expect(client.send('x','next',randomUUID(),'steer',undefined,false,turnId)).rejects.toThrow('connection lost')
   await expect(client.cancel('x',turnId)).rejects.toThrow('connection lost')
   state.running = true
+  activeTurn.mockResolvedValue({id:turnId, native:true})
+  expect(await client.view('x')).toMatchObject({codexSharedTurnId:turnId, codexNativeSocket:true})
   activeTurn.mockResolvedValue(undefined)
   expect(await client.view('x')).toMatchObject({codexExternal:true, capabilities:{steer:false,cancel:false}})
   expect(methods().filter(m => /resume|queue\/add|turn\//.test(m))).toEqual([])
@@ -129,7 +131,7 @@ it('checks loaded, active, exact turn and native confirmation for each shared op
   state.loaded = true
   expect(await shared.activeTurn('x')).toBeUndefined()
   state.active = true
-  expect(await shared.activeTurn('x')).toBe(turnId)
+  expect(await shared.activeTurn('x')).toEqual({id:turnId,native:false})
   await expect(shared.control('x',randomUUID())).rejects.toThrow('切换')
   expect(rpc.mock.calls.some(([m])=>m.startsWith('turn/'))).toBe(false)
   await shared.control('x',turnId,{text:'test',requestId})
@@ -139,6 +141,53 @@ it('checks loaded, active, exact turn and native confirmation for each shared op
   await expect(shared.control('x',turnId)).rejects.toThrow('尚未确认')
   expect(rpc).toHaveBeenCalledWith('turn/interrupt',{threadId:'x',turnId})
   expect(await shared.activeTurn('x')).toBeUndefined()
+})
+
+it('discovers a late control socket, backs off a broken proxy and never launches a daemon', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rh-codex-proxy-'))
+  dirs.push(dir)
+  vi.stubEnv('CODEX_HOME',dir)
+  const binary = vi.fn(() => join(dir,'unavailable-codex'))
+  const control = new CodexSharedControl(undefined,binary)
+  try {
+    expect(await control.activeTurn('x')).toBeUndefined()
+    expect(binary).not.toHaveBeenCalled()
+    mkdirSync(join(dir,'app-server-control'))
+    writeFileSync(join(dir,'app-server-control','app-server-control.sock'),'')
+    expect(await control.activeTurn('x')).toBeUndefined()
+    await expect(control.control('x',randomUUID())).rejects.toThrow('断开')
+    expect(binary).toHaveBeenCalledTimes(1)
+  } finally { control.close(); vi.unstubAllEnvs() }
+})
+
+it('finds the native owner on a later page and pins writes to its exact active turn', async () => {
+  const control = new CodexSharedControl()
+  let turnId = randomUUID(), status = 'inProgress'
+  let loaded = true
+  const native = vi.fn(async (method:string, params:{cursor?:string}) => {
+    if (method === 'thread/loaded/list') return params.cursor
+      ? {data:loaded ? ['x'] : [], nextCursor:null} : {data:['other'],nextCursor:'page2'}
+    if (method === 'thread/read') return {thread:{id:'x',status:{type:'active'}}}
+    if (method === 'thread/turns/list') return {data:[{id:turnId,status}]}
+    if (method === 'turn/steer') return {turnId}
+    if (method === 'turn/interrupt') { status='interrupted'; return {} }
+    throw new Error('unexpected call')
+  })
+  const desktop = vi.fn(async (_method:string) => ({data:['unrelated']}))
+  Object.assign(control,{connect:async()=>desktop,connectNative:async()=>native})
+  expect(await control.activeTurn('x')).toEqual({id:turnId,native:true})
+  const requestId = randomUUID()
+  await control.control('x',turnId,{text:'update',requestId})
+  expect(native).toHaveBeenLastCalledWith('turn/steer',expect.objectContaining({expectedTurnId:turnId,clientUserMessageId:requestId}))
+  const old = turnId
+  turnId = randomUUID()
+  await expect(control.control('x',old)).rejects.toThrow('切换')
+  await control.control('x',turnId)
+  expect(native.mock.calls.filter(([m])=>m==='turn/interrupt')).toEqual([['turn/interrupt',{threadId:'x',turnId}]])
+  loaded = false
+  expect(await control.activeTurn('x')).toBeUndefined()
+  expect(desktop.mock.calls.every(([method])=>method==='thread/loaded/list')).toBe(true)
+  control.close()
 })
 
 it('queues once on the owning Codex client and remembers the receipt across restart and withdrawal', async () => {

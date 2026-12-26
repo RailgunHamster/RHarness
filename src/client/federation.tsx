@@ -5008,11 +5008,11 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 </div>
               )}
               <div className="rf-row">
-                {view?.codexSharedTurnId && <span className="rf-owner-mode" title={zh ? '插话和停止只作用于桌面端正在执行的这一轮，沿用桌面端模型与权限' : 'Steer or stop only the current desktop turn with its native settings'}>
-                  <Icon name="running" size={14} />{zh ? '桌面已连接' : 'Desktop connected'}
+                {view?.codexSharedTurnId && <span className="rf-owner-mode" title={zh ? '插话和停止只作用于当前轮次，沿用原客户端的模型与权限' : 'Steer or stop only the current turn with its native settings'}>
+                  <Icon name="running" size={14} />{view.codexNativeSocket ? (zh ? '原生服务已连接' : 'Native server connected') : (zh ? '桌面已连接' : 'Desktop connected')}
                 </span>}
                 {view?.codexExternal
-                  ? <span className="rf-owner-mode"><Icon name="clock" size={14} />
+                  ? <span className="rf-owner-mode" title={zh ? '原客户端未开放当前轮次的实时控制，只能排队发送' : 'The original client has not exposed live controls for this turn. Messages can only be queued.'}><Icon name="clock" size={14} />
                     {view.running ? (zh ? '原客户端 · 本轮结束后发送' : 'Native client · After this turn')
                       : (zh ? '原客户端 · 排队' : 'Native client · Queue')}</span>
                   : <SegmentedControl<Mode> label={zh ? '发送方式' : 'Delivery'} value={active?.capabilities?.steer === false ? 'queue' : mode} onChange={setMode} options={[

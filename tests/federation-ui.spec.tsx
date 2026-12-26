@@ -136,19 +136,19 @@ it('filters projects and searches message content only on submission, with a sni
   expect(host.querySelectorAll('.rf-list .rf-session')).toHaveLength(2)
 })
 
-it('pins desktop steering and stop to the displayed turn, but leaves queue submissions unbound', async () => {
+it.each([false,true])('pins shared controls to the displayed turn and leaves queues unbound (native socket %s)', async (codexNativeSocket) => {
   const codexSharedTurnId = '22222222-2222-4222-8222-222222222222'
   const previous = transport.getMockImplementation()!
   let rejectSteer = true
   transport.mockImplementation(async (url, req) => {
-    if (url.startsWith(server+'view?')) return Response.json({...view(),runtime:'codex',running:true,codexSharedTurnId,
+    if (url.startsWith(server+'view?')) return Response.json({...view(),runtime:'codex',running:true,codexSharedTurnId,codexNativeSocket,
       capabilities:{steer:true,cancel:true}})
     if (url === server+'send' && rejectSteer) return Response.json({error:'当前轮次已结束'}, {status:400})
     return previous(url,req)
   })
   await mount()
   await selectSession(first.title)
-  expect(host.querySelector('.rf-owner-mode')?.textContent).toContain('桌面已连接')
+  expect(host.querySelector('.rf-owner-mode')?.textContent).toContain(codexNativeSocket ? '原生服务已连接' : '桌面已连接')
   await fill('.rf-compose textarea','revise now')
   await click('发送')
   expect(bodies('send')).toMatchObject([{id:first.id,mode:'steer',codexSharedTurnId,text:'revise now'}])

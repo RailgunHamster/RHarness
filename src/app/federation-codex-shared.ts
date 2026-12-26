@@ -1,7 +1,11 @@
-import { readFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { readdir, readFile } from 'node:fs/promises'
+import type { Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { Duplex } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
+import WebSocket from 'ws'
 import { z } from 'zod'
 
 // The desktop launcher owns this per-user file. Neither the endpoint nor its
@@ -22,6 +26,31 @@ type Rpc = <T>(method: string, params: object) => Promise<T>
 const disconnected = 'Codex 共享连接已断开，请刷新后核对当前轮次。'
 const changed = 'Codex 当前轮次已结束或切换，操作未执行。请刷新对话。'
 
+// The official CLI proxies raw WebSocket bytes, not newline-delimited RPCs.
+// Supplying the pipe as createConnection keeps all traffic off TCP. The CLI
+// chooses and validates the socket in its own CODEX_HOME.
+function nativeSocket(binary: string) {
+  const proxy = spawn(binary, ['app-server', 'proxy'], {windowsHide:true, stdio:['pipe','pipe','ignore']})
+  const stream = Duplex.from({readable:proxy.stdout, writable:proxy.stdin})
+  const dispose = () => {
+    stream.destroy()
+    if (proxy.pid && proxy.exitCode === null && !proxy.killed) proxy.kill()
+  }
+  proxy.once('error', dispose)
+  proxy.once('exit', () => stream.destroy())
+  stream.on('error', dispose)
+  stream.once('close', dispose)
+  try {
+    const socket = new WebSocket('ws://localhost/', {
+      createConnection: () => stream as Socket,
+      perMessageDeflate: false,
+      handshakeTimeout: 2500,
+    })
+    socket.once('close', dispose)
+    return socket
+  } catch (error) { dispose(); throw error }
+}
+
 /**
  * Secondary app-server client. It never starts, resumes or subscribes to
  * threads, leaving tool and approval requests with the desktop.
@@ -32,11 +61,10 @@ class SharedConnection {
   private readonly pending = new Map<number, (result?: unknown, error?: Error) => void>()
   readonly ready: Promise<void>
 
-  constructor(readonly address: Endpoint) {
-    // Node's built-in WebSocket accepts WebSocketInit; lib.dom only types the
-    // browser overload. Never accept a URL, headers or a token from the web UI.
-    const options = {headers: {Authorization: 'Bearer ' + address.token}}
-    const socket = this.socket = new WebSocket('ws://127.0.0.1:' + address.port, options as unknown as string[])
+  constructor(readonly address: Endpoint | string) {
+    const socket = this.socket = typeof address === 'string'
+      ? nativeSocket(address)
+      : new WebSocket('ws://127.0.0.1:' + address.port, {headers:{Authorization:'Bearer ' + address.token}})
     this.ready = new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => { this.close(); reject(new Error(disconnected)) }, 2500)
       const fail = () => {
@@ -68,7 +96,7 @@ class SharedConnection {
   }
 
   usable() { return this.socket.readyState < WebSocket.CLOSING }
-  close() { this.socket.close() }
+  close() { this.socket.terminate() }
 
   readonly rpc: Rpc = <T>(method: string, params: object) => new Promise<T>((resolve, reject) => {
     if (this.socket.readyState !== WebSocket.OPEN) return reject(new Error(disconnected))
@@ -88,24 +116,49 @@ class SharedConnection {
   })
 }
 
-/** Reads the desktop's active turn and binds each live action to that exact turn. */
+/** Binds controls to an active turn confirmed by its own app-server. */
 export class CodexSharedControl {
   private connection?: SharedConnection
+  private native?: SharedConnection
+  private retryAfter = 0
   private closed = false
-  constructor(private readonly file = sharedCodexFile()) {}
+  constructor(private readonly file = sharedCodexFile(), private readonly findBinary?: () => string | undefined) {}
 
   private async connect() {
     const address = endpoint.parse(JSON.parse(await readFile(this.file, 'utf8')))
     if (this.closed) throw new Error(disconnected)
     process.kill(address.pid, 0) // Check liveness only. Never signal a desktop process.
     const prev = this.connection
-    if (!prev?.usable() || prev.address.token !== address.token || prev.address.port !== address.port || prev.address.pid !== address.pid) {
+    if (!prev?.usable() || typeof prev.address === 'string' || prev.address.token !== address.token || prev.address.port !== address.port || prev.address.pid !== address.pid) {
       prev?.close()
       this.connection = new SharedConnection(address)
     }
     const connection = this.connection!
     await connection.ready
     return connection.rpc
+  }
+
+  private async connectNative() {
+    if (this.closed || !this.findBinary || Date.now() < this.retryAfter) return
+    if (!this.native?.usable()) {
+      const home = process.env.CODEX_HOME || join(homedir(), '.codex')
+      // On Windows stat/existsSync can report false for a real AF_UNIX entry.
+      const entries = await readdir(join(home, 'app-server-control')).catch((): string[] => [])
+      if (this.closed || !entries.includes('app-server-control.sock')) return
+      if (!this.native?.usable()) {
+        const binary = this.findBinary()
+        if (!binary) return
+        this.native = new SharedConnection(binary)
+      }
+    }
+    const client = this.native!
+    try {
+      await client.ready
+      return client.rpc
+    } catch {
+      if (this.native === client) this.retryAfter = Date.now() + 10_000
+      client.close()
+    }
   }
 
   private async turns(rpc: Rpc, threadId: string, limit: number) {
@@ -116,21 +169,40 @@ export class CodexSharedControl {
   }
 
   private async current(rpc: Rpc, threadId: string) {
-    const {data} = await rpc<{data:string[]}>('thread/loaded/list', {})
-    if (!data.includes(threadId)) return
+    let cursor: string | undefined
+    const visited = new Set<string>()
+    for (;;) {
+      const page = await rpc<{data:string[];nextCursor?:string}>('thread/loaded/list', cursor ? {cursor} : {})
+      if (page.data.includes(threadId)) break
+      cursor = page.nextCursor
+      if (!cursor || visited.has(cursor)) return
+      visited.add(cursor)
+    }
     const {thread} = await rpc<{thread:{id:string;status:{type:string}}}>('thread/read', {threadId,includeTurns:false})
     if (thread.id !== threadId || thread.status?.type !== 'active') return
     const [turn] = await this.turns(rpc, threadId, 1)
     if (turn?.status === 'inProgress' && z.uuid().safeParse(turn.id).success) return turn.id
   }
 
+  private async locate(threadId: string) {
+    const desktop = await this.connect().catch(() => undefined)
+    const desktopTurn = desktop && await this.current(desktop, threadId).catch(() => undefined)
+    if (desktop && desktopTurn) return {rpc: desktop, id: desktopTurn, native: false}
+    const native = await this.connectNative().catch(() => undefined)
+    const nativeTurn = native && await this.current(native, threadId)
+    if (native && nativeTurn) return {rpc: native, id: nativeTurn, native: true}
+    if (!desktop && !native) throw new Error(disconnected)
+  }
+
   async activeTurn(threadId: string) {
-    try { return await this.current(await this.connect(), threadId) } catch { return undefined }
+    const match = await this.locate(threadId).catch(() => undefined)
+    if (match) return {id:match.id, native:match.native}
   }
 
   async control(threadId: string, turnId: string, input?: {text:string; requestId:string}) {
-    const rpc = await this.connect().catch(() => { throw new Error(disconnected) })
-    if (!turnId || await this.current(rpc, threadId) !== turnId) throw new Error(changed)
+    const current = await this.locate(threadId)
+    if (!turnId || current?.id !== turnId) throw new Error(changed)
+    const {rpc} = current
     if (input) {
       const accepted = await rpc<{turnId:string}>('turn/steer', {
         threadId, expectedTurnId:turnId, input:[{type:'text',text:input.text}], clientUserMessageId:input.requestId,
@@ -153,5 +225,6 @@ export class CodexSharedControl {
   close() {
     this.closed = true
     this.connection?.close()
+    this.native?.close()
   }
 }

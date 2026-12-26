@@ -447,7 +447,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private watched = new Set<string>()
   private sent = new Map<string, NativeSendReceipt | void>()
   private readonly nativeQueue: CodexNativeQueue
-  private readonly shared = new CodexSharedControl()
+  private readonly shared = new CodexSharedControl(undefined, () => this.findBinary())
   private live = new Map<string, CodexLive>()
   private activity = new RolloutStatus()
   private settings = new RolloutSettings()
@@ -864,13 +864,14 @@ export class CodexConnector implements NativeRuntimeAdapter {
     const live = this.live.get(id)
     const goal = this.goals.get(id)
     const plan = live?.plan ?? base.goal
-    const codexSharedTurnId = this.loaded.has(id) ? undefined : sharedTurn
+    const codexSharedTurnId = this.loaded.has(id) ? undefined : sharedTurn?.id
     const running = !!codexSharedTurnId || base.running || !!live?.running
     const external = !codexSharedTurnId && !this.loaded.has(id) && (running || !!queue?.length)
     return this.applyModelOverride(id, {
       ...base, running, delivered: running || queue?.length ? undefined : base.delivered,
       ...(queue ? {codexQueue: queue, pending: queue.map(item => item.id)} : {}),
       ...(codexSharedTurnId ? {codexSharedTurnId, capabilities: CODEX_CAPABILITIES} : {}),
+      ...(codexSharedTurnId && sharedTurn?.native ? {codexNativeSocket:true} : {}),
       ...(external ? {codexExternal: true, capabilities: {...CODEX_CAPABILITIES, steer: false, cancel: false}} : {}),
       lastEnd: running ? undefined : base.lastEnd ?? live?.lastEnd,
       live: running ? live?.live || base.live : '',
