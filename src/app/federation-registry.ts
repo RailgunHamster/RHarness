@@ -209,6 +209,7 @@ export class LocalRuntimeRegistry {
     const dev = this.device()
     const created = await this.adapter(runtime).create(options)
     if ((runtime === 'codex' && (options.approvalPolicy || options.approvalsReviewer || options.sandbox)) ||
+        (runtime === 'cursor' && (options.cursorMode || options.cursorSandbox || options.cursorTrust || options.cursorApproveMcps)) ||
         (runtime === 'antigravity' && (options.agyMode || options.agySandbox))) {
       this.permissions.set(created.id, initialPermissions(runtime, options)!)
     }
