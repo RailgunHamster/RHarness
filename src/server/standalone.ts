@@ -1,5 +1,7 @@
-import { serveTeamWeb } from './team-web.ts'
-import { federationHttp, readJsonBody, sendJson } from './federation-http.ts'
+import { ServerCore, closeStandaloneListener } from './server-core.ts'
+import { acceptsRoute, serverProfile, unavailablePlugins, type NodeSelection } from './server-profile.ts'
+export { closeStandaloneListener } from './server-core.ts'
+import { readJsonBody, sendJson } from './federation-http.ts'
 import { CursorConnector } from '../app/federation-cursor.ts'
 import { discoverCursorCatalog, resolveCursorAuthToken } from '../app/local-drivers.ts'
 import { randomUUID } from 'node:crypto'
@@ -8,7 +10,7 @@ import { randomUUID } from 'node:crypto'
  * Hosts the full `Runtime`, registers built-in Sources (`panel`, `feishu`, and `github`), serves the bundled React Web Panel,
  * and exposes standalone endpoints (`/orchestrator/standalone/*`) for the Local Panel Source and Session Console.
  */
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
 import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -17,7 +19,6 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { markdownSources, proxyMarkdownAsset, serveMarkdownAsset, videoTransferPriority } from './markdown-assets.ts'
 import { parseArgs } from 'node:util'
 import { Runtime } from '../app/runtime.ts'
-import { Federation, federationPlugin } from './federation.ts'
 import { z } from 'zod'
 import { createStandaloneHost, type RegisteredToolSpec } from '../app/standalone-host.ts'
 import { queuedStickerId } from '../app/session-events.ts'
@@ -265,6 +266,7 @@ export interface StandaloneServerOptions {
   stateDir?: string
   repoDir?: string
   liveAgents?: boolean
+  profile?: NodeSelection
   /** Explicit endpoints for an isolated local model and search service. */
   discoveryEndpoints?: { ollama: string; searxng: string }
   /** Optional hook invoked after a staged cluster update swaps `lib/` on disk (CLI passes graceful stop + exit 75). */
@@ -527,30 +529,15 @@ export function recoverStaleStateLock(stateDir: string): boolean {
   return false
 }
 
-/** A connected stream can outlive the last task and hold a staged update open indefinitely. */
-export function closeStandaloneListener(server: ReturnType<typeof createServer> | HttpsServer, graceMs = 5000) {
-  return new Promise<void>(done => {
-    const deadline = setTimeout(() => server.closeAllConnections(), graceMs)
-    deadline.unref()
-    server.close(() => {
-      clearTimeout(deadline)
-      done()
-    })
-  })
-}
-
 export async function startStandaloneServer(options: StandaloneServerOptions = {}) {
   const port = options.port ?? (Number(process.env.DSH_SUPERAGENT_PORT ?? process.env.PORT ?? 4318) || 4318)
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
   const repoDir = resolve(options.repoDir ?? process.cwd())
   const liveAgents = options.liveAgents ?? true
   const prioritizePlayback = isMain && liveAgents && process.platform === 'win32' ? videoTransferPriority() : undefined
-  let federationFork: { dispose(): void } | undefined
-  const getFederation = () => (host.ctx as unknown as { get(key: string): Federation | undefined }).get('federation')
   const pullUrl = options.pullHub?.url ?? (liveAgents ? process.env.RHARNESS_PULL_HUB : undefined)
   let outboundStatus: 'connecting' | 'idle' | 'working' | 'retrying' = 'connecting'
   const outbound = pullUrl ? pullConfig(pullUrl, options.pullHub?.hubId ?? process.env.RHARNESS_PULL_HUB_ID ?? '') : undefined
-  const privateToolkitMod = await loadRHToolkitDynamicModule()
   mkdirSync(stateDir, { recursive: true })
   recoverStaleStateLock(stateDir)
 
@@ -558,18 +545,22 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const receipts = () => turnReceipts ??= new TurnReceipts(join(stateDir, 'turn-receipts.sqlite'))
   let mailbox: PullMailbox | undefined
   const pullMailbox = () => mailbox ??= new PullMailbox(join(stateDir, 'worker-pull.sqlite'))
-  const runRemote = (body: RemoteTurnRequestBody, onEvent?: (event: { type: string; data: unknown }) => void) =>
-    handleIncomingRemoteTurn(body, {
-      stateDir, repoRoot: repoDir, onEvent,
-      ...(options.driver ? { customDriver: reqItem => options.driver!({ ...reqItem, onToolResult: () => {} }) } : {}),
-    })
+  let activeRemoteTurns = 0
+  const runRemote = async (body: RemoteTurnRequestBody, onEvent?: (event: { type: string; data: unknown }) => void) => {
+    activeRemoteTurns++
+    try {
+      return await handleIncomingRemoteTurn(body, {
+        stateDir, repoRoot: repoDir, onEvent,
+        ...(options.driver ? { customDriver: reqItem => options.driver!({ ...reqItem, onToolResult: () => {} }) } : {}),
+      })
+    } finally { activeRemoteTurns-- }
+  }
   const activeProbes = new Set<string>()
   const recentProbes = new Map<string, ProbeResult>()
   let browserInput: BrowserInputLease | undefined
   const browserLease = () => browserInput ??= new BrowserInputLease(runtime.store.get(KV.browser.paused) ?? false)
   let workspace: WorkspaceRecords | undefined
   const workspaceRecords = () => workspace ??= new WorkspaceRecords(join(stateDir, 'workspace-records.sqlite'))
-  if (existsSync(join(stateDir,'workspace-records.sqlite'))) workspaceRecords()
 
   // Seed default sources on first run: Panel + Feishu enabled by default, GitHub disabled until configured.
   const dbPath = join(stateDir, 'orchestrator.sqlite')
@@ -578,7 +569,29 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const defaultPrepare = liveAgents && existsSync(join(process.cwd(), '.git'))
     ? `git -C "${repoRoot}" worktree add -B "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" HEAD`
     : ''
-  if (!existsSync(dbPath)) {
+  let tags: string[] = []
+  let hub = false
+  if (existsSync(dbPath)) {
+    const settings = new Store(dbPath)
+    try {
+      const identity = settings.get(KV.deviceGroup.identity)
+      const group = settings.get(KV.deviceGroup.packet)
+      hub = isDataCenterNode(identity?.tags)
+      if (identity && group) {
+        const self = verifyAndExtractGroupMembers(group).find(m => m.deviceId === identity.deviceId && m.publicKeyB64 === identity.publicKeyB64)
+        if (self) tags = self.tags
+      }
+    } catch (error) {
+      console.warn('Cannot verify node role. Keeping the full host.', error instanceof Error ? error.message : '')
+    } finally { settings.close() }
+  }
+  const profile = serverProfile(stateDir, tags, options.profile, hub)
+  const core = new ServerCore(profile)
+  const workspaceEnabled = core.has('workspace')
+  const excluded = unavailablePlugins(profile)
+  const privateToolkitMod = core.has('toolkit') ? await loadRHToolkitDynamicModule() : undefined
+  if (workspaceEnabled && existsSync(join(stateDir,'workspace-records.sqlite'))) workspaceRecords()
+  if (!existsSync(dbPath) && workspaceEnabled) {
     const seedStore = new Store(dbPath)
     const initial = seedStore.settings()
     seedStore.saveSettings(SettingsSchema.parse({
@@ -602,7 +615,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       },
     }))
     seedStore.close()
-  } else if (defaultPrepare) {
+  } else if (defaultPrepare && workspaceEnabled) {
     const checkStore = new Store(dbPath)
     const current = checkStore.settings()
     if (!current.executor.prepare.trim() || current.executor.prepare.trim() === legacyDetachPrepare) {
@@ -649,10 +662,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const getDcBackupCfg = () => getBackupCfg().datacenter
   const getMemoryTrashOpts = () => getBackupCfg().memoryTrash
   const getChatTrashOpts = () => getBackupCfg().assistantChatTrash
-  const getDisabledPlugins = (): string[] => {
-    if (!runtime) return []
-    return runtime.store.get(KV.plugins.state)?.disabledPlugins ?? []
-  }
+  const savedDisabled = () => runtime?.store.get(KV.plugins.state)?.disabledPlugins ?? []
+  const getDisabledPlugins = () => [...new Set([...savedDisabled(), ...excluded])]
 
   const isPluginEnabled = (pluginId: string): boolean => !getDisabledPlugins().includes(pluginId)
   const readPersonalNotices = createPersonalNoticeReader()
@@ -1235,8 +1246,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   const host = createStandaloneHost({
     stateDir,
+    context: core.ctx,
     port,
-    liveAgents,
+    liveAgents: liveAgents && workspaceEnabled,
     roleModel: sessionId => {
       if (!runtime) return undefined
       const savedProfiles = runtime.store.get(KV.modelProfiles.config)
@@ -1517,7 +1529,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       return result
     },
   })
-  if (liveAgents) {
+  if (liveAgents && workspaceEnabled) {
     void host.getCatalog().catch(() => {})
   }
   const tryAutoMergeTicket = (sessionId: string) => {
@@ -2171,7 +2183,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     )
   }
 
-  host.ctx.on('session/event' as never, ((session: { id: string }, event: { type: string; data?: { turn?: number; model?: { provider: string; model: string; reasoningEffort?: string }; tool?: string; name?: string; arguments?: unknown; output?: unknown; text?: string; streaming?: boolean; message?: { content?: { type: string; text?: string }[] } } }) => {
+  if (workspaceEnabled) host.ctx.on('session/event' as never, ((session: { id: string }, event: { type: string; data?: { turn?: number; model?: { provider: string; model: string; reasoningEffort?: string }; tool?: string; name?: string; arguments?: unknown; output?: unknown; text?: string; streaming?: boolean; message?: { content?: { type: string; text?: string }[] } } }) => {
     if (event.type === 'tool/result' && (event.data?.tool === 'orchestrator_report' || event.data?.name === 'orchestrator_report')) {
       tryAutoMergeTicket(session.id)
     }
@@ -2273,7 +2285,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }
     }
   }) as never)
-  host.ctx.on('agent/status' as never, (({ agent, status }: { agent: { id: string }; status: string }) => {
+  if (workspaceEnabled) host.ctx.on('agent/status' as never, (({ agent, status }: { agent: { id: string }; status: string }) => {
     if (status === 'idle' && agent.id.startsWith('worker-')) {
       setTimeout(() => tryAutoMergeTicket(agent.id), 120)
     }
@@ -2303,12 +2315,13 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   // Mount first-class plugins onto Agent Sessions while keeping Engineering Eval (`orchestrator-*`) 100% pure
-  host.ctx.on('agent/created' as never, (({ agent }: { agent: { id: string; ctx: { tools?: { register: (t: unknown) => void }; systemPrompt?: { section: (s: unknown) => void } } } }) => {
+  if (workspaceEnabled) host.ctx.on('agent/created' as never, (({ agent }: { agent: { id: string; ctx: { tools?: { register: (t: unknown) => void }; systemPrompt?: { section: (s: unknown) => void } } } }) => {
     const isAssistant = agent.id === ASSISTANT_SESSION_ID
     const isWorker = agent.id.startsWith('worker-')
     // Never pollute the Engineering Eval (`orchestrator-*`) session with personal assistant or memory tools
     if (!isAssistant && !isWorker) return
-    const registerPluginTool = (plugin: string, spec: RegisteredToolSpec) => agent.ctx.tools?.register({
+    if (isAssistant && !core.has('assistant')) return
+    const registerPluginTool = (plugin: string, spec: RegisteredToolSpec) => !excluded.includes(plugin) && agent.ctx.tools?.register({
       ...spec, registration: { plugin, enabled: () => isPluginEnabled(plugin) },
     })
 
@@ -2555,7 +2568,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     )) {
       registerPluginTool('dsh-web-research', wrt)
     }
-    for (const bbt of buildBrowserBridgeTools(getRegisteredNodes, () => isPluginEnabled('dsh-browser-bridge'), { lease: browserLease(), session: agent.id })) {
+    if (core.has('browser')) for (const bbt of buildBrowserBridgeTools(getRegisteredNodes, () => isPluginEnabled('dsh-browser-bridge'), { lease: browserLease(), session: agent.id })) {
       registerPluginTool('dsh-browser-bridge', bbt)
     }
     for (const pct of buildProgressCardTools({
@@ -2620,7 +2633,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     })
   }) as never)
 
-  runtime = new Runtime(host.ctx, machine, () => { void restartRuntime() })
+  runtime = new Runtime(host.ctx, machine, () => { void restartRuntime() }, workspaceEnabled ? 'workspace' : 'node')
 
   // ---- Cluster Auto-Update (Data-Center authoritative + drain-before-restart) & Data-Center Rolling Backups ----
   let currentBuild = inspectLocalBuild(repoDir)
@@ -2661,6 +2674,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 
   const isNodeBusyForUpdate = (): { busy: boolean; reasons: string[] } => {
     const reasons: string[] = []
+    if (activeRemoteTurns > 0) reasons.push('远程任务正在执行')
     if (summarizeSessionLiveRun(ASSISTANT_SESSION_ID)) reasons.push('个人助理正在回复')
     if (pendingFeishuDmQueue.length > 0) reasons.push('飞书流式卡片正在输出')
     if (runtime && summarizeSessionLiveRun(runtime.masterId)) reasons.push('Eval 正在评估')
@@ -2916,6 +2930,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   let nextPlacementSync = 0
   const runDiscoveryTick = () => {
     if (discoveryTick) return
+    // Workstations can still proxy discovery UI requests to the elected owner.
+    if (profile.source === 'roles' && profile.preset === 'custom' && !tags.includes('主动发现') && centralizedDiscovery()) return
     discoveryTick = (async () => {
       if (liveAgents && runtime.store.get(KV.deviceGroup.packet) && Date.now() >= nextPlacementSync) {
         nextPlacementSync = Date.now()+60_000
@@ -2926,12 +2942,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     })().catch(error => console.warn('Discovery scheduler:', error.message))
       .finally(() => { discoveryTick = undefined })
   }
-  const scheduleTimer = setInterval(() => {
-    if (runtime.lifetime.aborted) return
-    runScheduledReviews()
-    runDiscoveryTick()
-  }, 15_000)
-  scheduleTimer.unref()
+  await core.mount('discovery', () => {
+    const timer = setInterval(() => { if (!runtime.lifetime.aborted) runDiscoveryTick() }, 15_000)
+    timer.unref()
+    return async () => { clearInterval(timer); await discoveryTick }
+  })
   const maybeRunAutoDailyDataCenterBackup = () => {
     try {
       if (!runtime || !liveAgents || !isLocalDataCenter()) return
@@ -2964,7 +2979,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     backupCheckTimer = setInterval(() => { maybeRunAutoDailyDataCenterBackup() }, targetMs)
     backupCheckTimer.unref?.()
   }
-  layeredConfig.onChange((next, prev) => {
+  if (workspaceEnabled) layeredConfig.onChange((next, prev) => {
     rescheduleAutoBackupTimer()
     if (!prev || next.backup.datacenter.auto.enabled !== prev.backup.datacenter.auto.enabled || next.backup.datacenter.auto.intervalMs !== prev.backup.datacenter.auto.intervalMs || next.backup.datacenter.auto.dailyAt !== prev.backup.datacenter.auto.dailyAt) {
       maybeRunAutoDailyDataCenterBackup()
@@ -2977,25 +2992,37 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     }
   }) as never)
 
-  // Warm ambient caches shortly after boot, then keep weather/news fresh in the background
-  setTimeout(() => { void refreshAmbientCachesInBackground() }, 3000)
-  // Non-data-center nodes reconcile persona/ambient state & cluster releases on boot + every 15 min.
-  setTimeout(() => {
-    void pullPersonaStateFromDataCenter()
-    if (liveAgents) void reconcileClusterUpdateFromDataCenter()
-  }, 6000)
-  backupStartupTimer = setTimeout(() => { maybeRunAutoDailyDataCenterBackup() }, Math.max(0, getDcBackupCfg().auto.startupDelayMs))
-  backupStartupTimer.unref?.()
-  rescheduleAutoBackupTimer()
-  const ambientRefreshTimer = setInterval(() => {
-    void refreshAmbientCachesInBackground()
-    void pullPersonaStateFromDataCenter()
-    if (liveAgents) void reconcileClusterUpdateFromDataCenter()
-  }, 15 * 60 * 1000)
-  ambientRefreshTimer.unref?.()
-  if (liveAgents) queueStickerSync()
-  const stickerInterval = liveAgents ? setInterval(queueStickerSync, 3 * 60_000) : undefined
-  stickerInterval?.unref()
+  await core.mount('cluster', () => {
+    if (!liveAgents) return
+    const reconcile = () => { void reconcileClusterUpdateFromDataCenter() }
+    const first = setTimeout(reconcile, 6000)
+    const timer = setInterval(reconcile, 15 * 60_000)
+    first.unref()
+    timer.unref()
+    return () => { clearTimeout(first); clearInterval(timer) }
+  })
+
+  await core.mount('assistant', () => {
+    const warm = setTimeout(() => { void refreshAmbientCachesInBackground() }, 3000)
+    const sync = setTimeout(() => { void pullPersonaStateFromDataCenter() }, 6000)
+    const refresh = setInterval(() => {
+      void refreshAmbientCachesInBackground()
+      void pullPersonaStateFromDataCenter()
+    }, 15 * 60_000)
+    refresh.unref()
+    if (liveAgents) queueStickerSync()
+    const stickerInterval = liveAgents ? setInterval(queueStickerSync, 3 * 60_000) : undefined
+    stickerInterval?.unref()
+    return async () => {
+      clearTimeout(warm)
+      clearTimeout(sync)
+      clearInterval(refresh)
+      clearInterval(stickerInterval)
+      clearTimeout(stickerTimer)
+      stickerStop.abort()
+      await stickerJob
+    }
+  })
 
   const runEphemeralBtwSideQuestion = async (question: string): Promise<string> => {
     const activeModels = resolveActiveRoleModels()
@@ -3041,13 +3068,13 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   }
 
   const registerSources = (rt: Runtime) => {
-    repairStoredMemoryScopes()
+    if (core.has('assistant')) repairStoredMemoryScopes()
     rt.sources.register(panelKind)
     rt.sources.register(feishuKind)
     rt.sources.register(githubKind)
     const panelCtx = rt.context(panelKind)
     panelCtx.report('panel', health('ready', 'panelReady'))
-    if (loadStandaloneFeishuCredentials()) {
+    if (core.has('assistant') && loadStandaloneFeishuCredentials()) {
       const fCtx = rt.context(feishuKind)
       fCtx.report('feishu', { state: 'ready', detail: 'Native Feishu DM & REST Bridge ready (feishu.json)', at: new Date().toISOString() })
       startNativeFeishuDmBridge({
@@ -3164,16 +3191,267 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     if (!ghCtx.config('github')) ghCtx.report('github', health('paused', 'sourceOff'))
   }
 
-  registerSources(runtime)
+  await core.mount('workspace', () => {
+    registerSources(runtime)
+    const reviews = setInterval(() => { if (!runtime.lifetime.aborted) runScheduledReviews() }, 15_000)
+    reviews.unref()
+    backupStartupTimer = setTimeout(maybeRunAutoDailyDataCenterBackup, Math.max(0, getDcBackupCfg().auto.startupDelayMs))
+    backupStartupTimer.unref()
+    rescheduleAutoBackupTimer()
+    return () => {
+      clearInterval(reviews)
+      clearInterval(backupCheckTimer)
+      clearTimeout(backupStartupTimer)
+    }
+  })
   await runtime.ready
 
   async function restartRuntime(): Promise<void> {
     await runtime.stop()
     host.routes.length = 0
-    runtime = new Runtime(host.ctx, machine, () => { void restartRuntime() })
-    registerSources(runtime)
+    runtime = new Runtime(host.ctx, machine, () => { void restartRuntime() }, workspaceEnabled ? 'workspace' : 'node')
+    if (workspaceEnabled) registerSources(runtime)
     await runtime.ready
   }
+
+  await core.mountApi('toolkit', 'rhtoolkit', async (req, res, url, sub) => {
+    // Optional Private Pack RHToolkit routes (active only when `~/.rharness/private-pack` mounts `rhtoolkit`)
+    if (sub.startsWith('rhtoolkit/')) {
+      if (!privateToolkitMod) {
+        sendJson(res, 404, { error: 'Private pack extension (rhtoolkit) is not installed on this deployment' })
+        return
+      }
+      if (!isPluginEnabled('dsh-rhtoolkit')) {
+        sendJson(res, 403, { error: 'RHToolkit plugin (dsh-rhtoolkit) is disabled' })
+        return
+      }
+      const packDefaults: Partial<PrivatePackRHToolkitSpec> = loadPrivatePack()?.manifest.rhtoolkit ?? {}
+      const rawCfg: Record<string, unknown> = { ...packDefaults, ...(runtime.store.get(KV.plugins.config('dsh-rhtoolkit')) ?? {}) }
+      const localHost = privateToolkitMod.isToolkitHostedLocally(rawCfg)
+      const remoteEp = String(rawCfg.remoteEndpoint || privateToolkitMod.DEFAULT_RHTOOLKIT_CONFIG.remoteEndpoint)
+
+      if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'rhtoolkit/stream') {
+        const kindParam = url.searchParams.get('kind')
+        const kind: 'download' | 'backup' | 'zip' =
+          kindParam === 'backup' ? 'backup' : kindParam === 'zip' ? 'zip' : 'download'
+        const relPath = url.searchParams.get('path') ?? ''
+        const asAttachment = url.searchParams.get('dl') === '1'
+        if (localHost) {
+          privateToolkitMod.serveLocalToolkitStream(req, res, { kind, relativePath: relPath, asAttachment }, rawCfg)
+        } else {
+          privateToolkitMod.proxyToolkitStreamToRemote(
+            remoteEp,
+            `/orchestrator/standalone/rhtoolkit/stream?${url.searchParams.toString()}`,
+            req,
+            res,
+          )
+        }
+        return
+      }
+
+      if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'rhtoolkit/thumb') {
+        const relPath = url.searchParams.get('path') ?? ''
+        if (localHost) {
+          if (typeof privateToolkitMod.serveLocalToolkitThumb === 'function') {
+            await privateToolkitMod.serveLocalToolkitThumb(req, res, { relativePath: relPath }, rawCfg)
+          } else {
+            sendJson(res, 404, { error: 'Thumbnail generation is not supported by this toolkit module' })
+          }
+        } else {
+          privateToolkitMod.proxyToolkitStreamToRemote(
+            remoteEp,
+            `/orchestrator/standalone/rhtoolkit/thumb?${url.searchParams.toString()}`,
+            req,
+            res,
+          )
+        }
+        return
+      }
+
+      if (req.method === 'GET' && sub === 'rhtoolkit/state') {
+        const state = localHost
+          ? privateToolkitMod.getLocalToolkitOverview(rawCfg)
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/state', 'GET')
+        sendJson(res, 200, state)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/download') {
+        const body = await readJsonBody(req, 64 * 1024)
+        const out = localHost
+          ? privateToolkitMod.startLocalToolkitDownload(
+              {
+                target: String(body.target ?? ''),
+                ...(typeof body.subfolder === 'string' ? { subfolder: body.subfolder } : {}),
+                ...(typeof body.quality === 'string' ? { quality: body.quality } : {}),
+              },
+              rawCfg,
+            )
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/download', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/cancel') {
+        const out = localHost
+          ? privateToolkitMod.cancelLocalToolkitDownload()
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/cancel', 'POST', {})
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/space-fetch') {
+        const body = await readJsonBody(req, 64 * 1024)
+        const out = localHost
+          ? await privateToolkitMod.fetchLocalBilibiliSpaceVideos(String(body.spaceUrl ?? ''), rawCfg)
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/space-fetch', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/space-download') {
+        const body = await readJsonBody(req, 256 * 1024)
+        const out = localHost
+          ? privateToolkitMod.startLocalBilibiliSpaceBatchDownload(
+              {
+                uid: String(body.uid ?? ''),
+                ...(typeof body.username === 'string' ? { username: body.username } : {}),
+                bvIds: Array.isArray(body.bvIds) ? body.bvIds.map(String) : [],
+              },
+              rawCfg,
+            )
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/space-download', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/zip') {
+        const body = await readJsonBody(req, 64 * 1024)
+        const out = localHost
+          ? privateToolkitMod.prepareLocalZipJob(
+              {
+                ...(typeof body.folder === 'string' ? { folder: body.folder } : {}),
+                videosOnly: Boolean(body.videosOnly),
+              },
+              rawCfg,
+            )
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/zip', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/backup') {
+        const body = await readJsonBody(req, 64 * 1024)
+        const out = localHost
+          ? privateToolkitMod.startLocalFolderBackup(
+              {
+                sourceFolder: String(body.sourceFolder ?? ''),
+                ...(typeof body.backupName === 'string' ? { backupName: body.backupName } : {}),
+              },
+              rawCfg,
+            )
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/backup', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/backup-history-delete') {
+        const body = await readJsonBody(req, 64 * 1024)
+        const out = localHost
+          ? typeof privateToolkitMod.deleteLocalBackupHistory === 'function'
+            ? privateToolkitMod.deleteLocalBackupHistory(
+                {
+                  ...(typeof body.path === 'string' ? { path: body.path } : {}),
+                  ...(typeof body.index === 'number' ? { index: body.index } : {}),
+                },
+                rawCfg,
+              )
+            : { ok: false, message: 'Backup history deletion is not supported by this toolkit module' }
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/backup-history-delete', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/delete') {
+        const body = await readJsonBody(req, 64 * 1024)
+        const out = localHost
+          ? privateToolkitMod.deleteLocalToolkitItem(
+              {
+                kind: body.kind === 'backup' ? 'backup' : 'download',
+                relativePath: String(body.relativePath ?? ''),
+              },
+              rawCfg,
+            )
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/delete', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (req.method === 'POST' && sub === 'rhtoolkit/rename-folder') {
+        const body = await readJsonBody(req, 64 * 1024)
+        const out = localHost
+          ? privateToolkitMod.renameLocalToolkitFolder(
+              {
+                oldFolder: String(body.oldFolder ?? ''),
+                newFolder: String(body.newFolder ?? ''),
+              },
+              rawCfg,
+            )
+          : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/rename-folder', 'POST', body)
+        sendJson(res, 200, out)
+        return
+      }
+    }
+    sendJson(res, 404, { error: 'Unknown rhtoolkit route' })
+  })
+
+  await core.mountApi('siyuan', 'siyuan', async (req, res, url, sub) => {
+    // Dual-Instance SiYuan Knowledge Base endpoints (`siyuan` = family shared, `siyuan-rh` = owner private)
+    if (req.method === 'GET' && sub === 'siyuan/notebooks') {
+      const instance = url.searchParams.get('instance') ?? 'all'
+      const out = await executePersonalSkillWithRemoteFallback(
+        'siyuan_notebooks',
+        { instance },
+        getRegisteredNodes,
+      )
+      sendJson(res, 200, out)
+      return
+    }
+
+    if (req.method === 'GET' && sub === 'siyuan/search') {
+      const q = String(url.searchParams.get('q') ?? '').trim()
+      const instance = url.searchParams.get('instance') ?? 'all'
+      if (!q) {
+        sendJson(res, 200, { ok: true, query: '', count: 0, items: [] })
+        return
+      }
+      const out = await executePersonalSkillWithRemoteFallback(
+        'siyuan_search',
+        { query: q, instance, limit: 30 },
+        getRegisteredNodes,
+      )
+      sendJson(res, 200, out)
+      return
+    }
+    sendJson(res, 404, { error: 'Unknown siyuan route' })
+  })
+
+  await core.mountApi('browser', 'browser', async (req, res, url, sub) => {
+    if (sub === 'browser/control' && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      if (typeof body.paused !== 'boolean') throw new Error('Expected a browser ownership decision')
+      browserLease().setPaused(body.paused)
+      runtime.store.set(KV.browser.paused, body.paused)
+      sendJson(res, 200, { paused: browserLease().paused })
+      return
+    }
+    if (req.method === 'GET' && sub === 'browser/status') {
+      const status = await inspectLocalBrowserBridge()
+      sendJson(res, 200, status)
+      return
+    }
+    sendJson(res, 404, { error: 'Unknown browser route' })
+  })
 
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0]!.trim() : undefined
@@ -3209,6 +3487,12 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     }
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `127.0.0.1:${port}`}`)
 
+    if (await core.route(req, res, url, sameOrigin(req, actualPort), isPluginEnabled('dsh-federation'))) return
+    if (!workspaceEnabled && !url.pathname.startsWith('/orchestrator/standalone/')) {
+      sendJson(res, 404, { error: 'Workspace is not mounted on this node' })
+      return
+    }
+
     // 1. Standard dsh-superagent management API (`/orchestrator/api/...`)
     if (url.pathname.startsWith('/orchestrator/api/')) {
       const handler = host.routes[0]?.handler
@@ -3220,8 +3504,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     // 2. Standalone extensions (`/orchestrator/standalone/...`)
     if (url.pathname.startsWith('/orchestrator/standalone/')) {
       const sub = url.pathname.slice('/orchestrator/standalone/'.length)
-      if (sub.startsWith('federation/') || (sub === 'mcp' && req.method === 'POST')) {
-        await federationHttp(req, res, url, sub, getFederation(), isPluginEnabled('dsh-federation'), sameOrigin(req, actualPort))
+      if (!acceptsRoute(profile, sub)) {
+        sendJson(res, 404, { error: 'Plugin not mounted on this node' })
         return
       }
       const isLanWorkerCall =
@@ -3251,6 +3535,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
       }
       try {
         await runtime.ready
+        if (await core.dispatch(req, res, url, sub)) return
 
         if (sub === 'network/health' && req.method === 'GET') {
           sendJson(res, 200, await connectivity.health()); return
@@ -3375,14 +3660,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             protocol: 1, outbound: outbound ? outboundStatus : undefined, lastReceipt: existsSync(join(stateDir, 'turn-receipts.sqlite')) ? receipts().diagnostics() : null, modelQueue: nativeModelQueue.snapshot(),
             models: capabilities, probes: Object.fromEntries(recentProbes), browserConnected: browser.connected, browserPaused: browserLease().paused,
           })
-          return
-        }
-        if (sub === 'browser/control' && req.method === 'POST') {
-          const body = await readJsonBody(req)
-          if (typeof body.paused !== 'boolean') throw new Error('Expected a browser ownership decision')
-          browserLease().setPaused(body.paused)
-          runtime.store.set(KV.browser.paused, body.paused)
-          sendJson(res, 200, { paused: browserLease().paused })
           return
         }
         if (sub === 'workspace/file' && req.method === 'GET') {
@@ -3617,6 +3894,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             pendingQuestions: collectPendingQuestions(runtime),
             pipeline: pipelineList,
             serverBuild: {
+              serverProfile: core.status(),
               buildId: currentBuild.buildId,
               shortCommit: currentBuild.shortCommit,
               subject: currentBuild.subject,
@@ -4118,12 +4396,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           if (!question) throw new Error('Side question is required')
           const answer = await runEphemeralBtwSideQuestion(question)
           sendJson(res, 200, { ok: true, question, answer, at: new Date().toISOString() })
-          return
-        }
-
-        if (req.method === 'GET' && sub === 'browser/status') {
-          const status = await inspectLocalBrowserBridge()
-          sendJson(res, 200, status)
           return
         }
 
@@ -4666,34 +4938,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           return
         }
 
-        // Dual-Instance SiYuan Knowledge Base endpoints (`siyuan` = family shared, `siyuan-rh` = owner private)
-        if (req.method === 'GET' && sub === 'siyuan/notebooks') {
-          const instance = url.searchParams.get('instance') ?? 'all'
-          const out = await executePersonalSkillWithRemoteFallback(
-            'siyuan_notebooks',
-            { instance },
-            getRegisteredNodes,
-          )
-          sendJson(res, 200, out)
-          return
-        }
-
-        if (req.method === 'GET' && sub === 'siyuan/search') {
-          const q = String(url.searchParams.get('q') ?? '').trim()
-          const instance = url.searchParams.get('instance') ?? 'all'
-          if (!q) {
-            sendJson(res, 200, { ok: true, query: '', count: 0, items: [] })
-            return
-          }
-          const out = await executePersonalSkillWithRemoteFallback(
-            'siyuan_search',
-            { query: q, instance, limit: 30 },
-            getRegisteredNodes,
-          )
-          sendJson(res, 200, out)
-          return
-        }
-
         if (req.method === 'GET' && sub === 'personal-notices') {
           const pack = loadPrivatePack()?.manifest
           const legacy = async () => {
@@ -4958,7 +5202,8 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         if (req.method === 'POST' && sub.startsWith('plugins/') && sub.endsWith('/toggle')) {
           const pluginId = decodeURIComponent(sub.slice('plugins/'.length, -'/toggle'.length))
           const body = await readJsonBody(req, 64 * 1024)
-          const disabled = new Set(getDisabledPlugins())
+          if (excluded.includes(pluginId)) { sendJson(res, 409, { error: 'Plugin excluded by node profile' }); return }
+          const disabled = new Set(savedDisabled())
           const enabled = typeof body.enabled === 'boolean' ? body.enabled : disabled.has(pluginId)
           if (enabled) disabled.delete(pluginId)
           else disabled.add(pluginId)
@@ -4969,7 +5214,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const rawAssistantMsgs = runtime.store.get(KV.assistant.messages) ?? []
           const pipelineList = buildPipelineRows(runtime)
           const pluginsList = buildPluginCatalog({
-            disabledPlugins: [...disabled],
+            disabledPlugins: getDisabledPlugins(),
             memoryCount: memoriesList.length,
             pinnedMemoryCount: memoriesList.filter(m => m.pinned).length,
             nodeCount: nodesList.filter(n => n.status === 'online').length,
@@ -5763,198 +6008,11 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           return
         }
 
-        // Optional Private Pack RHToolkit routes (active only when `~/.rharness/private-pack` mounts `rhtoolkit`)
-        if (sub.startsWith('rhtoolkit/')) {
-          if (!privateToolkitMod) {
-            sendJson(res, 404, { error: 'Private pack extension (rhtoolkit) is not installed on this deployment' })
-            return
-          }
-          if (!isPluginEnabled('dsh-rhtoolkit')) {
-            sendJson(res, 403, { error: 'RHToolkit plugin (dsh-rhtoolkit) is disabled' })
-            return
-          }
-          const packDefaults: Partial<PrivatePackRHToolkitSpec> = loadPrivatePack()?.manifest.rhtoolkit ?? {}
-          const rawCfg: Record<string, unknown> = { ...packDefaults, ...(runtime.store.get(KV.plugins.config('dsh-rhtoolkit')) ?? {}) }
-          const localHost = privateToolkitMod.isToolkitHostedLocally(rawCfg)
-          const remoteEp = String(rawCfg.remoteEndpoint || privateToolkitMod.DEFAULT_RHTOOLKIT_CONFIG.remoteEndpoint)
-
-          if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'rhtoolkit/stream') {
-            const kindParam = url.searchParams.get('kind')
-            const kind: 'download' | 'backup' | 'zip' =
-              kindParam === 'backup' ? 'backup' : kindParam === 'zip' ? 'zip' : 'download'
-            const relPath = url.searchParams.get('path') ?? ''
-            const asAttachment = url.searchParams.get('dl') === '1'
-            if (localHost) {
-              privateToolkitMod.serveLocalToolkitStream(req, res, { kind, relativePath: relPath, asAttachment }, rawCfg)
-            } else {
-              privateToolkitMod.proxyToolkitStreamToRemote(
-                remoteEp,
-                `/orchestrator/standalone/rhtoolkit/stream?${url.searchParams.toString()}`,
-                req,
-                res,
-              )
-            }
-            return
-          }
-
-          if ((req.method === 'GET' || req.method === 'HEAD') && sub === 'rhtoolkit/thumb') {
-            const relPath = url.searchParams.get('path') ?? ''
-            if (localHost) {
-              if (typeof privateToolkitMod.serveLocalToolkitThumb === 'function') {
-                await privateToolkitMod.serveLocalToolkitThumb(req, res, { relativePath: relPath }, rawCfg)
-              } else {
-                sendJson(res, 404, { error: 'Thumbnail generation is not supported by this toolkit module' })
-              }
-            } else {
-              privateToolkitMod.proxyToolkitStreamToRemote(
-                remoteEp,
-                `/orchestrator/standalone/rhtoolkit/thumb?${url.searchParams.toString()}`,
-                req,
-                res,
-              )
-            }
-            return
-          }
-
-          if (req.method === 'GET' && sub === 'rhtoolkit/state') {
-            const state = localHost
-              ? privateToolkitMod.getLocalToolkitOverview(rawCfg)
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/state', 'GET')
-            sendJson(res, 200, state)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/download') {
-            const body = await readJsonBody(req, 64 * 1024)
-            const out = localHost
-              ? privateToolkitMod.startLocalToolkitDownload(
-                  {
-                    target: String(body.target ?? ''),
-                    ...(typeof body.subfolder === 'string' ? { subfolder: body.subfolder } : {}),
-                    ...(typeof body.quality === 'string' ? { quality: body.quality } : {}),
-                  },
-                  rawCfg,
-                )
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/download', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/cancel') {
-            const out = localHost
-              ? privateToolkitMod.cancelLocalToolkitDownload()
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/cancel', 'POST', {})
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/space-fetch') {
-            const body = await readJsonBody(req, 64 * 1024)
-            const out = localHost
-              ? await privateToolkitMod.fetchLocalBilibiliSpaceVideos(String(body.spaceUrl ?? ''), rawCfg)
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/space-fetch', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/space-download') {
-            const body = await readJsonBody(req, 256 * 1024)
-            const out = localHost
-              ? privateToolkitMod.startLocalBilibiliSpaceBatchDownload(
-                  {
-                    uid: String(body.uid ?? ''),
-                    ...(typeof body.username === 'string' ? { username: body.username } : {}),
-                    bvIds: Array.isArray(body.bvIds) ? body.bvIds.map(String) : [],
-                  },
-                  rawCfg,
-                )
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/space-download', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/zip') {
-            const body = await readJsonBody(req, 64 * 1024)
-            const out = localHost
-              ? privateToolkitMod.prepareLocalZipJob(
-                  {
-                    ...(typeof body.folder === 'string' ? { folder: body.folder } : {}),
-                    videosOnly: Boolean(body.videosOnly),
-                  },
-                  rawCfg,
-                )
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/zip', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/backup') {
-            const body = await readJsonBody(req, 64 * 1024)
-            const out = localHost
-              ? privateToolkitMod.startLocalFolderBackup(
-                  {
-                    sourceFolder: String(body.sourceFolder ?? ''),
-                    ...(typeof body.backupName === 'string' ? { backupName: body.backupName } : {}),
-                  },
-                  rawCfg,
-                )
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/backup', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/backup-history-delete') {
-            const body = await readJsonBody(req, 64 * 1024)
-            const out = localHost
-              ? typeof privateToolkitMod.deleteLocalBackupHistory === 'function'
-                ? privateToolkitMod.deleteLocalBackupHistory(
-                    {
-                      ...(typeof body.path === 'string' ? { path: body.path } : {}),
-                      ...(typeof body.index === 'number' ? { index: body.index } : {}),
-                    },
-                    rawCfg,
-                  )
-                : { ok: false, message: 'Backup history deletion is not supported by this toolkit module' }
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/backup-history-delete', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/delete') {
-            const body = await readJsonBody(req, 64 * 1024)
-            const out = localHost
-              ? privateToolkitMod.deleteLocalToolkitItem(
-                  {
-                    kind: body.kind === 'backup' ? 'backup' : 'download',
-                    relativePath: String(body.relativePath ?? ''),
-                  },
-                  rawCfg,
-                )
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/delete', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-
-          if (req.method === 'POST' && sub === 'rhtoolkit/rename-folder') {
-            const body = await readJsonBody(req, 64 * 1024)
-            const out = localHost
-              ? privateToolkitMod.renameLocalToolkitFolder(
-                  {
-                    oldFolder: String(body.oldFolder ?? ''),
-                    newFolder: String(body.newFolder ?? ''),
-                  },
-                  rawCfg,
-                )
-              : await privateToolkitMod.proxyToolkitJsonToRemote(remoteEp, 'rhtoolkit/rename-folder', 'POST', body)
-            sendJson(res, 200, out)
-            return
-          }
-        }
-
         // ---- Cluster Auto-Update (`cluster-update/*`) & Data-Center Backup (`datacenter-backup/*`) ----
         if (sub.startsWith('cluster-update/')) {
           if (req.method === 'GET' && sub === 'cluster-update/node-status') {
             sendJson(res, 200, {
+              serverProfile: core.status(),
               ...(url.searchParams.get('includeRuntime') === '1' ? {native: await native.health()} : {}),
               buildId: currentBuild.buildId,
               shortCommit: currentBuild.shortCommit,
@@ -6040,6 +6098,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               }),
             )
             sendJson(res, 200, {
+              serverProfile: core.status(),
               localBuild: currentBuild,
               ...(includeRuntime ? {native: await native.health()} : {}),
               isDataCenter: isLocalDataCenter(),
@@ -7310,7 +7369,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           // Direct SiYuan document virtual path: `siyuan/<instance>/<docId>.md`
           if (!isAsset) {
             const siyuanMatch = /^siyuan\/(siyuan|siyuan-rh)\/([0-9a-z-]+)\.md$/i.exec(cleanPath.replaceAll('\\', '/'))
-            if (siyuanMatch) {
+            if (siyuanMatch && core.has('siyuan')) {
               const inst = siyuanMatch[1]!.toLowerCase()
               const docId = siyuanMatch[2]!
               const syOut = (await executePersonalSkillWithRemoteFallback(
@@ -7480,12 +7539,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     }
 
     const isGetOrHead = req.method === 'GET' || req.method === 'HEAD'
-    if (req.method === 'GET' && url.pathname === '/rteam/status') {
-      sendJson(res, 200, { product: 'RHarness', coordinator: !!getFederation() && isPluginEnabled('dsh-federation'), protocol: 1 })
-      return
-    }
-    if (await serveTeamWeb(req, res, url, packagePath('lib', 'rteam-web.js'))) return
-
     // 3. Static web assets & Mobile PWA (`lib/standalone-web.js`, `/manifest.webmanifest`, `/sw.js`, `/favicon.svg`, or `index.html`)
     if (isGetOrHead && url.pathname === '/manifest.webmanifest') {
       res.writeHead(200, { 'content-type': 'application/manifest+json; charset=utf-8', 'cache-control': 'public, max-age=3600' })
@@ -7639,20 +7692,22 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     res.writeHead(404).end('Not found')
   }
 
-  const httpServer = createServer(handleHttpRequest)
-  // Keep a Windows gateway responsive between seeks. It may be starved before
-  // the very first HTTP callback if the scheduled task runs BelowNormal.
-  if (prioritizePlayback && isDataCenterNode(runtime.store.get(KV.deviceGroup.identity)?.tags ?? [])) {
-    prioritizePlayback(httpServer)
-  }
   const listenHost = options.host ?? process.env.DSH_SUPERAGENT_HOST ?? '0.0.0.0'
-  await new Promise<void>((resolveListen, rejectListen) => {
-    httpServer.once('error', rejectListen)
-    httpServer.listen(port, listenHost, () => resolveListen())
+  await core.coordination(packagePath('lib', 'rteam-web.js'), liveAgents ? {
+      stateDir,
+      cursor: new CursorConnector(undefined, undefined, undefined, resolveCursorAuthToken, discoverCursorCatalog, stateDir),
+      peers: {
+        // Signing and session references only need the current persisted
+        // identity. Resolve routes separately from the paired claims.
+        identity: storageIdentity,
+        members: pairedGroupMembers,
+        endpoints: peerEndpoints,
+        baseUrl: () => `http://127.0.0.1:${actualPort}`,
+      },
+    } : undefined)
+  actualPort = await core.listen(listenHost, port, handleHttpRequest, server => {
+    if (prioritizePlayback && isLocalDataCenter()) prioritizePlayback(server)
   })
-
-  const address = httpServer.address()
-  actualPort = typeof address === 'object' && address ? address.port : port
   ;(host.ctx.webServer as { port: number }).port = actualPort
 
   // Optional Direct Tailscale HTTPS Server(s) (`https://<node>.<tailnet>.ts.net` on `:443` + `:8443`) for zero-port LAN + Tailscale PWA
@@ -7694,41 +7749,34 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     }
   }
 
-  const pollStop = new AbortController()
-  if (liveAgents) {
-    federationFork = host.ctx.plugin(federationPlugin, {
-      stateDir,
-      cursor: new CursorConnector(undefined, undefined, undefined, resolveCursorAuthToken, discoverCursorCatalog, stateDir),
-      peers: {
-        // Signing and session references only need the current persisted
-        // identity. Resolve routes separately from the paired claims.
-        identity: storageIdentity,
-        members: pairedGroupMembers,
-        endpoints: peerEndpoints,
-        baseUrl: () => `http://127.0.0.1:${actualPort}`,
-      },
-    })
-  }
-  const eventTimer = liveAgents ? setInterval(() => void storage.tick(),60_000) : undefined
-  eventTimer?.unref()
-  const poll = outbound && createWorkerPoll(outbound, getDeviceIdentity, trustedPeers, receipts, runRemote)
-  const pollLoop = poll && (async () => {
-    let interval = 0
-    while (!pollStop.signal.aborted) {
-      if (interval) await waitForPoll(interval, undefined, { signal: pollStop.signal }).catch(() => {})
-      if (pollStop.signal.aborted) break
-      try {
-        const working = await poll(pollStop.signal)
-        outboundStatus = working ? 'working' : 'idle'
-        interval = working ? 500 : 5000
-      } catch {
-        outboundStatus = 'retrying'
-        interval = Math.min(30_000, Math.max(1000, interval * 2))
+  await core.mount('storage', () => {
+    const timer = liveAgents ? setInterval(() => void storage.tick(), 60_000) : undefined
+    timer?.unref()
+    return async () => { clearInterval(timer); await storage.close() }
+  })
+  await core.mount('execution', () => {
+    const pollStop = new AbortController()
+    const poll = outbound && createWorkerPoll(outbound, getDeviceIdentity, trustedPeers, receipts, runRemote)
+    const pollLoop = poll && (async () => {
+      let interval = 0
+      while (!pollStop.signal.aborted) {
+        if (interval) await waitForPoll(interval, undefined, { signal: pollStop.signal }).catch(() => {})
+        if (pollStop.signal.aborted) break
+        try {
+          const working = await poll(pollStop.signal)
+          outboundStatus = working ? 'working' : 'idle'
+          interval = working ? 500 : 5000
+        } catch {
+          outboundStatus = 'retrying'
+          interval = Math.min(30_000, Math.max(1000, interval * 2))
+        }
       }
-    }
-  })()
-  runDiscoveryTick()
+    })()
+    return async () => { pollStop.abort(); await pollLoop }
+  })
+  if (core.has('discovery')) runDiscoveryTick()
   return {
+    profile: core.status(),
     port: actualPort,
     ...(actualHttpsPort !== undefined ? { httpsPort: actualHttpsPort } : {}),
     url: `http://127.0.0.1:${actualPort}`,
@@ -7738,48 +7786,35 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     config: layeredConfig,
     host,
     stop: async () => {
-      const fed = getFederation()
-      federationFork?.dispose()
-      await fed?.close()
-      clearInterval(scheduleTimer)
-      clearInterval(backupCheckTimer)
-      clearTimeout(backupStartupTimer)
       layeredConfig.close()
-      await discoveryTick
-      await native.stop()
-      clearInterval(eventTimer)
-      await storage.close()
-      connectivity.close()
-      pollStop.abort()
       clearTimeout(hubUpdateTimer)
-      await pollLoop
-      clearInterval(stickerInterval)
-      clearTimeout(stickerTimer)
-      stickerStop.abort()
-      await stickerJob
-      clearInterval(ambientRefreshTimer)
+      await core.drain()
+      await native.stop()
+      connectivity.close()
       if (updateDrainTimer) {
         clearInterval(updateDrainTimer)
         updateDrainTimer = undefined
       }
-      await Promise.all([httpServer, ...httpsServers].map(server => closeStandaloneListener(server)))
+      await Promise.all(httpsServers.map(server => closeStandaloneListener(server)))
       await turnReceipts?.close()
       workspace?.close()
       eventStore?.close()
-      await runtime.stop()
-      mailbox?.close()
+      try { await runtime.stop() } finally {
+        mailbox?.close()
+        await core.close()
+      }
     },
   }
 }
 
 // Run directly when executed from CLI (`node lib/standalone.js` or `tsx src/server/standalone.ts`)
 const isMain = process.argv[1] && (process.argv[1].endsWith('standalone.ts') || process.argv[1].endsWith('standalone.js'))
-if (isMain) {
-  const { values } = parseArgs({
+const cli = isMain ? parseArgs({
     options: {
       host: { type: 'string', short: 'h' },
       port: { type: 'string', short: 'p' },
       'state-dir': { type: 'string', short: 'd' },
+      profile: { type: 'string' },
       daemon: { type: 'boolean' },
       supervisor: { type: 'boolean' },
       stop: { type: 'boolean' },
@@ -7787,7 +7822,13 @@ if (isMain) {
       set: { type: 'string', multiple: true },
     },
     strict: false,
-  })
+  }) : undefined
+if (cli?.values.profile === 'rteam') {
+  const { launchTeam } = await import('./rteam.ts')
+  await launchTeam()
+} else if (cli) {
+  const { values } = cli
+  const profile = typeof values.profile === 'string' ? { preset: values.profile as NodeSelection['preset'] } : undefined
   const runtimeConfigOverrides: Record<string, unknown> = {}
   const setArgs = Array.isArray(values.set) ? values.set : typeof values.set === 'string' ? [values.set] : []
   for (const item of setArgs) {
@@ -7863,6 +7904,7 @@ if (isMain) {
       '--host', host,
       '--port', String(port),
       '--state-dir', stateDir,
+      ...(profile ? ['--profile', values.profile as string] : []),
     ], {
       cwd: process.cwd(),
       detached: true,
@@ -7927,6 +7969,7 @@ if (isMain) {
         '--host', host,
         '--port', String(port),
         '--state-dir', stateDir,
+        ...(profile ? ['--profile', values.profile as string] : []),
       ], {
         cwd: process.cwd(),
         windowsHide: true,
@@ -7993,6 +8036,7 @@ if (isMain) {
     let activeSrv: Awaited<ReturnType<typeof startStandaloneServer>> | undefined
     let updateExiting = false
     startStandaloneServer({
+      profile,
       host,
       port,
       stateDir,

@@ -1,14 +1,14 @@
-import { Context } from '@deepseek-ai/cordis'
+import { ServerCore } from './server-core.ts'
+import { teamProfile } from './server-profile.ts'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { type IncomingMessage, type ServerResponse } from 'node:http'
+import { parseArgs } from 'node:util'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { federationPlugin, type Federation } from './federation.ts'
-import { federationHttp, sendJson } from './federation-http.ts'
-import { serveTeamWeb } from './team-web.ts'
+import { sendJson } from './federation-http.ts'
 import { serveMarkdownAsset } from './markdown-assets.ts'
 
 interface Options {
@@ -52,96 +52,68 @@ function equal(a: string, b: string) {
   return first.length === second.length && timingSafeEqual(first, second)
 }
 
-// The listener is a separate Cordis adapter. The coordinator has no dependency on a web server.
-export const teamWebPlugin = {
-  name: 'rteam-web',
-  apply(ctx: Context, options: Options & { portOf: () => number }) {
-    const remote = options.origin ? new URL(options.origin) : undefined
-    if (remote && (!/^https?:$/.test(remote.protocol) || remote.origin !== options.origin || (options.token?.length ?? 0) < 20))
-      throw Error('RTEAM_ORIGIN 需要准确的 http(s) 源地址，RTEAM_TOKEN 至少 20 个字符')
-    const sessions = new Map<string, number>()
-    const bundle = fileURLToPath(new URL('./rteam-web.js', import.meta.url))
-    const handle = async (req: IncomingMessage, res: ServerResponse) => {
-      const host = req.headers.host
-      const port = options.portOf()
-      const local = !remote && (host === '127.0.0.1:' + port || host === 'localhost:' + port)
-      const origin = local ? 'http://' + host : remote?.origin
-      const deny = () => sendJson(res, 403, { error: '需要从 RTeam 节点登录' })
-      if (!origin || (!local && host !== remote?.host) || (req.headers.origin && req.headers.origin !== origin)
-        || req.headers['sec-fetch-site'] === 'cross-site') return deny()
-      const url = new URL(req.url ?? '/', origin)
-      const prefix = '/orchestrator/standalone/'
-      const sub = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : ''
-      const fed = (ctx as unknown as { get(key: string): Federation }).get('federation')
-      if (sub === 'mcp' && req.method === 'POST') return federationHttp(req, res, url, sub, fed, true, false)
-      if (remote) {
-        const stamp = Date.now()
-        for (const [id, until] of sessions) if (until < stamp) sessions.delete(id)
-        if (url.pathname === '/login' && req.method === 'POST' && req.headers.origin === origin) {
-          let body = ''
-          for await (const data of req) {
-            body += data
-            if (body.length > 4096) return deny()
-          }
-          if (!equal(new URLSearchParams(body).get('key') ?? '', options.token!)) return loginPage(res, true)
-          const key = randomBytes(32).toString('hex')
-          if (sessions.size >= 128) sessions.delete(sessions.keys().next().value!)
-          sessions.set(key, stamp + 86400000)
-          res.writeHead(303, { location: '/rteam/', 'set-cookie': 'rteam=' + key + '; HttpOnly; Path=/; SameSite=Strict; Max-Age=86400' + (remote.protocol === 'https:' ? '; Secure' : '') })
-          res.end()
-          return
+// The public distribution supplies only its access policy and local document adapter.
+function teamGateway(core: ServerCore, options: Options, portOf: () => number) {
+  const remote = options.origin ? new URL(options.origin) : undefined
+  if (remote && (!/^https?:$/.test(remote.protocol) || remote.origin !== options.origin || (options.token?.length ?? 0) < 20))
+    throw Error('RTEAM_ORIGIN 需要准确的 http(s) 源地址，RTEAM_TOKEN 至少 20 个字符')
+  const sessions = new Map<string, number>()
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
+    const host = req.headers.host
+    const port = portOf()
+    const local = !remote && (host === '127.0.0.1:' + port || host === 'localhost:' + port)
+    const origin = local ? 'http://' + host : remote?.origin
+    const deny = () => sendJson(res, 403, { error: '需要从 RTeam 节点登录' })
+    if (!origin || (!local && host !== remote?.host) || (req.headers.origin && req.headers.origin !== origin)
+      || req.headers['sec-fetch-site'] === 'cross-site') return deny()
+    const url = new URL(req.url ?? '/', origin)
+    const prefix = '/orchestrator/standalone/'
+    const sub = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : ''
+    if (sub === 'mcp' && req.method === 'POST') { await core.route(req, res, url, false); return }
+    if (remote) {
+      const stamp = Date.now()
+      for (const [id, until] of sessions) if (until < stamp) sessions.delete(id)
+      if (url.pathname === '/login' && req.method === 'POST' && req.headers.origin === origin) {
+        let body = ''
+        for await (const data of req) {
+          body += data
+          if (body.length > 4096) return deny()
         }
-        const session = /(?:^|;\s*)rteam=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1]
-        if (!session || !sessions.has(session)) return req.method === 'GET' && !sub ? loginPage(res) : deny()
+        if (!equal(new URLSearchParams(body).get('key') ?? '', options.token!)) return loginPage(res, true)
+        const key = randomBytes(32).toString('hex')
+        if (sessions.size >= 128) sessions.delete(sessions.keys().next().value!)
+        sessions.set(key, stamp + 86400000)
+        res.writeHead(303, { location: '/rteam/', 'set-cookie': 'rteam=' + key + '; HttpOnly; Path=/; SameSite=Strict; Max-Age=86400' + (remote.protocol === 'https:' ? '; Secure' : '') })
+        res.end()
+        return
       }
-      if (url.pathname === '/') { res.writeHead(302, { location: '/rteam/' }); res.end(); return }
-      if (req.method === 'GET' && url.pathname === '/rteam/status') {
-        return sendJson(res, 200, { product: 'RTeam', coordinator: !!fed, protocol: 1 })
-      }
-      if (await serveTeamWeb(req, res, url, bundle)) return
-      const sameSite = req.headers['x-orchestrator-request'] === '1'
-      if (sub.startsWith('federation/')) return federationHttp(req, res, url, sub, fed, true, sameSite)
-      const asset = sub === 'markdown/asset'
-      if ((asset || (sub === 'markdown/read' && sameSite)) && ['GET','HEAD'].includes(req.method ?? '')) {
-        if (asset && !sameSite && req.headers['sec-fetch-site'] !== 'same-origin' && !req.headers.referer?.startsWith(origin + '/')) return deny()
-        return documentRequest(req, res, url, asset)
-      }
-      sendJson(res, 404, { error: 'RTeam 路由不存在' })
+      const session = /(?:^|;\s*)rteam=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1]
+      if (!session || !sessions.has(session)) return req.method === 'GET' && !sub ? loginPage(res) : deny()
     }
-    const server = createServer((req, res) => {
-      void handle(req, res).catch(() => {
-        if (!res.headersSent) sendJson(res, 400, { error: '请求无效或文件无法读取' })
-        else res.destroy()
-      })
-    })
-    ctx.reflect.provide('teamWeb', server)
-    ctx.effect(() => () => {
-      server.close()
-      server.closeAllConnections()
-      sessions.clear()
-    })
-  },
+    const sameSite = req.headers['x-orchestrator-request'] === '1'
+    if (await core.route(req, res, url, sameSite)) return
+    const asset = sub === 'markdown/asset'
+    if ((asset || (sub === 'markdown/read' && sameSite)) && ['GET','HEAD'].includes(req.method ?? '')) {
+      if (asset && !sameSite && req.headers['sec-fetch-site'] !== 'same-origin' && !req.headers.referer?.startsWith(origin + '/')) return deny()
+      return documentRequest(req, res, url, asset)
+    }
+    sendJson(res, 404, { error: 'RTeam 路由不存在' })
+  }
+  return handle
 }
 
 export async function startTeam(options: Options) {
   mkdirSync(options.stateDir, { recursive: true, mode: 0o700 })
-  const ctx = new Context()
+  const core = new ServerCore(teamProfile())
   let port = options.port ?? 4328
   const baseUrl = () => options.origin || 'http://127.0.0.1:' + port
   try {
-    await ctx.plugin(federationPlugin, { stateDir: options.stateDir, baseUrl })
-    await ctx.plugin(teamWebPlugin, { ...options, portOf: () => port })
-    const server = (ctx as unknown as { get(key: string): ReturnType<typeof createServer> }).get('teamWeb')
-    if (!server) throw Error('RTeam 适配插件未启动，请检查节点地址和访问口令')
-    await new Promise<void>((accept, reject) => {
-      server.once('error', reject)
-      server.listen(port, options.origin ? '0.0.0.0' : '127.0.0.1', accept)
-    })
-    const addr = server.address()
-    if (addr && typeof addr === 'object') port = addr.port
-    return { url: baseUrl(), close: () => ctx.fiber.dispose() }
+    const handler = teamGateway(core, options, () => port)
+    await core.coordination(fileURLToPath(new URL('./rteam-web.js', import.meta.url)), { stateDir: options.stateDir, baseUrl })
+    port = await core.listen(options.origin ? '0.0.0.0' : '127.0.0.1', port, handler)
+    return { url: baseUrl(), close: () => core.close() }
   } catch (error) {
-    await ctx.fiber.dispose()
+    await core.close()
     throw error
   }
 }
@@ -163,18 +135,24 @@ export async function existingCoordinator(port = 4318) {
   return origin + '/rteam/'
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+export async function launchTeam() {
+  const { values } = parseArgs({ options: {
+    profile: { type: 'string' }, port: { type: 'string', short: 'p' }, 'state-dir': { type: 'string', short: 'd' },
+  } })
+  const port = Number(values.port ?? process.env.RTEAM_PORT ?? 4328)
   const existing = process.env.RTEAM_INDEPENDENT === '1' ? undefined :
     await existingCoordinator(Number(process.env.RHARNESS_PORT || 4318)) ??
-    await existingCoordinator(Number(process.env.RTEAM_PORT || 4328))
+    await existingCoordinator(port)
   if (existing) {
     console.log('RTeam 已复用现有协调中介  ' + existing)
   } else {
     const app = await startTeam({
-      stateDir: process.env.RTEAM_STATE || join(homedir(), '.rteam'),
-      port: Number(process.env.RTEAM_PORT || 4328), origin: process.env.RTEAM_ORIGIN, token: process.env.RTEAM_TOKEN,
+      stateDir: values['state-dir'] || process.env.RTEAM_STATE || join(homedir(), '.rteam'),
+      port, origin: process.env.RTEAM_ORIGIN, token: process.env.RTEAM_TOKEN,
     })
     console.log('RTeam  ' + app.url + '/rteam/')
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void app.close() })
   }
 }
+
+if (process.argv[1] && /[\\/]rteam\.(?:js|ts)$/.test(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await launchTeam()

@@ -34,7 +34,7 @@ export async function federationHttp(req: IncomingMessage, res: ServerResponse, 
     return
   }
   if (sub === 'federation/peer' && req.method === 'POST') {
-    if (!fed) { sendJson(res, 503, { error: '协调中介服务未运行' }); return }
+    if (!fed || !enabled) { sendJson(res, 503, { error: '协调中介服务未运行' }); return }
     try {
       const envelope = await readJsonBody(req, 48 * 1024 * 1024)
       const reply = await fed.receivePeer(envelope)

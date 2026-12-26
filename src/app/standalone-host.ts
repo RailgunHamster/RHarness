@@ -82,6 +82,7 @@ export const FALLBACK_CATALOG: DiscoveredCatalog = {
 }
 
 export interface StandaloneHostOptions {
+  context?: Context
   stateDir: string
   port: number
   /** When true, automatically discovers local DSH + Codex models on startup and executes live agent turns. */
@@ -112,7 +113,7 @@ export interface StandaloneHostOptions {
  * and interactive session control methods.
  */
 export function createStandaloneHost(options: StandaloneHostOptions) {
-  const ctx = new Context()
+  const ctx = options.context ?? new Context()
   const sessionsDir = join(options.stateDir, 'sessions')
   const catalogCacheFile = join(options.stateDir, 'model-catalog-cache.json')
   mkdirSync(sessionsDir, { recursive: true })

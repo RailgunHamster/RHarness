@@ -449,6 +449,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/server/federation-http.ts` | Shared coordinator API, streaming, uploads and MCP transport |
 | `src/server/team-web.ts` | RTeam page and web bundle served by both node hosts |
 | `src/server/rteam.ts` | Minimal Cordis node, listener discovery, login and local document delivery |
+| `src/server/server-core.ts` | Shared Cordis plugin lifetimes, coordination, web routing and HTTP listener |
+| `src/server/server-profile.ts` | Select role and distribution modules with local configuration and hub protections |
 | `src/client/rteam-web.tsx` | RTeam client root with the coordinator, context menu and isolated reader |
 | `src/client/rteam.css` | RTeam shell layout and palette |
 | `src/client/shared-controls.css` | Shared primitive, media, document and menu styles |
@@ -568,6 +570,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/markdown-assets.spec.ts` | Media route preference, range forwarding, stream cancellation and interrupted transfers |
 | `tests/federation-audit.spec.ts` | Review correlation, restarts, invalidated results and rework budget |
 | `tests/team.spec.ts` | RTeam Cordis composition, node reuse, access checks, document preview and isolation |
+| `tests/server-profile.spec.ts` | Signed role selection, hub protection, cluster/execution routes, isolation and restart |
 | `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |
 | `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
 | `tests/federation-platform.spec.ts` | Cordis `dsh-federation` plugin, multi-runtime adapters (Codex/AGY/Claude/ChatGPT), 13-tool MCP Server and signed cross-device peer RPC |

@@ -14,6 +14,9 @@ it('mounts the same coordinator without unrelated RHarness routes and reuses its
     const base = app.url + '/orchestrator/standalone/'
     const status = await fetch(app.url + '/rteam/status')
     expect(await status.json()).toEqual({ product: 'RTeam', protocol: 1, coordinator: true })
+    expect(await (await fetch(base + 'server-profile', { headers })).json()).toEqual({
+      preset: 'rteam', source: 'distribution', modules: ['coordinator', 'team-web', 'http'],
+    })
     expect(await existingCoordinator(Number(new URL(app.url).port))).toBe(app.url + '/rteam/')
     const page = await (await fetch(app.url)).text()
     expect(page).toContain('/rteam-web.js')

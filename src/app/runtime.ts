@@ -84,7 +84,7 @@ export class Runtime implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(readonly ctx: Context, readonly machine: Machine, restart: () => void) {
+  constructor(readonly ctx: Context, readonly machine: Machine, restart: () => void, mode: 'workspace' | 'node' = 'workspace') {
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
@@ -162,7 +162,9 @@ export class Runtime implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
-      this.ready = this.initialize()
+      // Node-only deployments own the durable store and lock but never start an
+      // orchestrator, resume local tickets or install management and source routes.
+      this.ready = mode === 'workspace' ? this.initialize() : Promise.resolve()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
       try { opened?.close() } finally { release() }

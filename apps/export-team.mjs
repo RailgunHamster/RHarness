@@ -35,7 +35,7 @@ function include(file) {
     if (name.startsWith('.')) include(posix.join(posix.dirname(file),name.split('?')[0]))
 }
 for (const entry of ['src/client/rteam-web.tsx','src/client/css.d.ts','src/server/rteam.ts','tests/team.spec.ts','rteam.config.ts']) include(entry)
-for (const file of ['apps/android/AndroidManifest.xml','apps/android/MainActivity.java','apps/windows/Client.csproj','apps/windows/Program.cs','apps/build.mjs']) put(src,file)
+for (const file of ['apps/android/AndroidManifest.xml','apps/android/MainActivity.java','apps/windows/Client.csproj','apps/windows/Program.cs','apps/macos/build.sh','apps/macos/Client.swift','apps/build.mjs']) put(src,file)
 put(src,'.gitignore','node_modules/\nlib/\n.artifacts/\n.env*\n*.p12\n*.jks\napps/windows/bin/\napps/windows/obj/\n')
 const deps = names => Object.fromEntries(names.map(id => {
   const version = get(id)

@@ -1,8 +1,8 @@
 # RHarness (`dsh-superagent`)
 
-## Windows 和 Android 客户端
+## Windows、macOS 和 Android 客户端
 
-Windows 运行对应的 `*-Setup.exe`，Android 安装对应的 APK。填写已有可信 RHarness 节点的源地址。RHarness 打开完整工作区，RTeam 打开 `/rteam/`，两者在同一节点共用一套协调中介、原生会话和审计记录。安装任一客户端都不会在设备上启动新的协调中介。Windows 使用 Edge WebView2，Android 使用系统 WebView。按返回键或从屏幕左侧向右滑，依次退出弹层、审计面板和当前对话。
+Windows 运行对应的 `*-Setup.exe`，Android 安装对应的 APK。macOS 13 及以上安装 Apple 命令行工具后，在源码根目录执行 `bash apps/macos/build.sh --install`，应用安装到 `~/Applications`，使用本机临时签名。填写已有可信 RHarness 节点的源地址。RHarness 打开完整工作区，RTeam 打开 `/rteam/`，两者在同一节点共用一套协调中介、原生会话和审计记录。安装任一客户端都不会在设备上启动新的协调中介。Windows 使用 Edge WebView2，Android 使用系统 WebView。按返回键或从屏幕左侧向右滑，依次退出弹层、审计面板和当前对话。
 
 * 执行 `pnpm build:clients` 生成 Windows x64 和 Android 安装包。可单独运行 `node apps/build.mjs windows` 或 `node apps/build.mjs android`。
 * 执行 `pnpm pack:rteam` 生成独立的协调中介服务包和可单独构建的源码包。`pnpm start:rteam` 优先复用本机在运行的节点。
@@ -10,6 +10,20 @@ Windows 运行对应的 `*-Setup.exe`，Android 安装对应的 APK。填写已�
 
 视频完全移出可视区后暂停。对话里的本地 HTML 文件、资源选择器中的 HTML 和带语言标记的 HTML 代码块可在沙箱内静态预览。
 
+
+## 节点服务组合
+
+服务端共用一个 Cordis 根上下文。默认按本机在已签名设备组里的角色选择组合，支持在状态目录写入 `server-profile.json`，重启后生效。命令行 `--profile` 优先于文件。配置不进入发布包，节点升级时保留。
+
+| 配置 | 用途 |
+| --- | --- |
+| `auto` | 工作站使用可裁剪的工作区，普通执行节点使用 worker。带 cloud 和 rhtoolkit 标签的节点也使用 worker。未配对或无法确认角色时保留完整工作区。 |
+| `full` | 启动完整工作区、个人助理、主动发现、存储、浏览器、思源和工具箱适配。数据中心始终用此组合，原有插件开关继续生效。 |
+| `custom` | 保留工作区，按 include 选择可选模块。省略 include 时保留全部适配，集中发现交给指定节点。 |
+| `worker` | 保留设备组、签名更新、远程执行、原生对话和协调界面，根页面转到 RTeam。默认启用存储监测并按标签加载专属适配，无个人助理和项目工单调度。 |
+| `rteam` | 独立前台入口 `node lib/standalone.js --profile rteam`，仅加载协调中介、精简界面和 HTTP 服务。优先复用本机服务，沿用 RTeam 的连接与认证规则。 |
+
+比如工作站只使用存储监测和浏览器插件，可写入 `{"preset":"custom","include":["storage","browser"]}`。其他可选项有 `assistant`、`discovery`、`toolkit` 和 `siyuan`。工具箱仍需本机私有扩展。worker 不接受 assistant。配置只控制服务组合，不授予额外权限。使用带同源请求头的 `GET /orchestrator/standalone/server-profile` 检查已挂载模块，集群更新状态也会显示各节点组合。
 
 > **迈向更自主的智能体系统（Towards a More Autonomous Agent System）。** 基于 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) 架构构建，支持独立常驻服务、全模块化插件架构（涵盖 **个人助理 Claw**、**工程对话**、**长期记忆**、**前端 UI 视图插槽 `ctx.slots`**、**RHFiles/RHRemote 多路径分布式设备组** 与 **角色分时模型配置组**），并支持在 **DSH**、**Antigravity CLI**、**Cursor** 与 **Human（人工控制台）** 之间按角色独立选型。
 
