@@ -541,6 +541,18 @@ export function recoverStaleStateLock(stateDir: string): boolean {
   return false
 }
 
+/** A connected stream can outlive the last task and hold a staged update open indefinitely. */
+export function closeStandaloneListener(server: ReturnType<typeof createServer> | HttpsServer, graceMs = 5000) {
+  return new Promise<void>(done => {
+    const deadline = setTimeout(() => server.closeAllConnections(), graceMs)
+    deadline.unref()
+    server.close(() => {
+      clearTimeout(deadline)
+      done()
+    })
+  })
+}
+
 export async function startStandaloneServer(options: StandaloneServerOptions = {}) {
   const port = options.port ?? (Number(process.env.DSH_SUPERAGENT_PORT ?? process.env.PORT ?? 4318) || 4318)
   const stateDir = resolve(options.stateDir ?? process.env.DSH_SUPERAGENT_STATE_DIR ?? '.rharness-dev/superagent')
@@ -7896,10 +7908,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
         clearInterval(updateDrainTimer)
         updateDrainTimer = undefined
       }
-      for (const srv of httpsServers) {
-        await new Promise<void>(r => srv.close(() => r()))
-      }
-      await new Promise<void>(r => httpServer.close(() => r()))
+      await Promise.all([httpServer, ...httpsServers].map(server => closeStandaloneListener(server)))
       await turnReceipts?.close()
       workspace?.close()
       eventStore?.close()

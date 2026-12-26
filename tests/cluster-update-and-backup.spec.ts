@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,7 +22,7 @@ import {
   writeDataCenterRollingSnapshot,
 } from '../src/app/cluster-update-and-backup.ts'
 import { DATA_CENTER_TAG, ensureDeviceIdentity } from '../src/app/device-group.ts'
-import { recoverStaleStateLock, startStandaloneServer } from '../src/server/standalone.ts'
+import { closeStandaloneListener, recoverStaleStateLock, startStandaloneServer } from '../src/server/standalone.ts'
 
 const PNG_BYTES = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.from('backup-sticker-png')])
 
@@ -130,6 +131,28 @@ describe('cluster auto-update, supervisor lock safety, and data-center backup/im
       for (const d of [pubRepo, cleanPeerRepo, dirtyDevRepo, stateDir]) {
         try { rmSync(d, { recursive: true, force: true }) } catch {}
       }
+    }
+  })
+
+  it('closes a long-lived event stream after a shutdown grace period so updates can finish', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write('data: connected\n\n')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    const abort = new AbortController()
+    try {
+      const res = await fetch('http://127.0.0.1:' + port, { signal: abort.signal })
+      const reader = res.body!.getReader()
+      expect((await reader.read()).done).toBe(false)
+      await closeStandaloneListener(server, 40)
+      expect(server.listening).toBe(false)
+      await expect(reader.read()).rejects.toThrow()
+    } finally {
+      abort.abort()
+      server.closeAllConnections()
+      server.close()
     }
   })
 

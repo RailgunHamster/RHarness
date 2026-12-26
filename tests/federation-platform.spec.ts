@@ -13,7 +13,7 @@ import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrac
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
-import { agyPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
+import { agyPermissionArgs, cursorPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
 import { parseDshGoalFromJsonl, parseDshMetaFromJsonl } from '../src/app/federation-dsh.ts'
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
@@ -191,6 +191,16 @@ it('answers only live Codex requests for the selected thread once, and grants on
   codex['onServerRequest'](4, 'item/fileChange/requestApproval', item)
   codex['onNotification']('turn/completed', item)
   expect((await codex.view('first')).approvalRequests).toBeUndefined()
+})
+
+it('keeps Cursor smart review, force, trust, MCP approval and sandbox grants independent', () => {
+  const runtime = 'cursor'
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'normal' })).toEqual([])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'agent' })).toEqual(['--force', '--trust'])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'agent', cursorTrust: false })).toEqual(['--force'])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'auto-review', cursorSandbox: 'enabled' })).toEqual(['--auto-review', '--sandbox', 'enabled'])
+  expect(cursorPermissionArgs({ runtime, cursorMode: 'plan', cursorApproveMcps: true })).toEqual(['--mode', 'plan', '--approve-mcps'])
+  expect(permissionsSchema.safeParse({ runtime, cursorMode: 'normal', cursorSandbox: 'allow-all' }).success).toBe(false)
 })
 
 it('keeps Antigravity auto, Turbo and sandbox independent and rejects unrecognized flags', () => {

@@ -23,7 +23,9 @@ export function permissionLabel(runtime: RuntimeId, value: CreationPermissions, 
       const mode = value.agyMode && value.agyMode !== 'default' ? value.agyMode === 'turbo' ? 'Turbo' : value.agyMode : fallback
       return value.agySandbox ? mode + (zh ? ' · 沙箱' : ' · Sandbox') : mode
     }
-    case 'cursor': return value.cursorMode === 'agent' ? 'Agent · Force' : value.cursorMode || fallback
+    case 'cursor': return [value.cursorMode === 'agent' ? 'Agent · Force' : value.cursorMode === 'auto-review'
+      ? 'Smart Auto' : value.cursorMode === 'normal' ? 'Agent' : value.cursorMode || fallback,
+      value.cursorSandbox === 'enabled' && (zh ? '沙箱' : 'Sandbox')].filter(Boolean).join(' · ')
     case 'claude': return value.permissionMode || fallback
     default: return fallback
   }
@@ -31,7 +33,8 @@ export function permissionLabel(runtime: RuntimeId, value: CreationPermissions, 
 
 function elevated(v: CreationPermissions) {
   return v.agyMode === 'turbo' || v.sandbox === 'danger-full-access' || v.permissionMode === 'bypassPermissions'
-    || v.dshPreset === 'danger-full-access' || v.cursorMode === 'agent'
+    || v.dshPreset === 'danger-full-access' || v.cursorMode === 'agent' || v.cursorSandbox === 'disabled'
+    || v.cursorTrust || v.cursorApproveMcps
 }
 
 export function PermissionFields({ runtime, value: v, onChange, zh, presets, editing = false }: {
@@ -42,16 +45,16 @@ export function PermissionFields({ runtime, value: v, onChange, zh, presets, edi
   presets?: PermissionPreset[]
   editing?: boolean
 }) {
-  function menu(key: Exclude<keyof CreationPermissions, 'agySandbox'>, aria: string, title: string, options: SelectMenuOption[]) {
+  function menu(key: Exclude<keyof CreationPermissions, 'agySandbox' | 'cursorTrust' | 'cursorApproveMcps'>, aria: string, title: string, options: SelectMenuOption[]) {
     const value = v[key] ?? ''
     const choices = [...options]
-    if ((!editing && key !== 'cursorMode') || !value || !choices.some(o => o.value === value)) {
+    if (!editing || key === 'cursorSandbox' || !value || !choices.some(o => o.value === value)) {
       choices.unshift({ value: '', label: zh ? '沿用原生默认设置' : 'Inherit runtime default' })
       if (value && !options.some(o => o.value === value)) choices.unshift({ value, label: permissionLabel(runtime, v, zh, presets) })
     }
     return <div className="rf-field"><span>{title}</span>
       <SelectMenu ariaLabel={aria} value={value} options={choices}
-        onChange={next => onChange({ ...v, [key]: next || undefined })} />
+        onChange={next => onChange({ ...v, ...(key === 'cursorMode' ? { cursorTrust: !!v.cursorTrust } : {}), [key]: next || undefined })} />
     </div>
   }
   if (runtime === 'chatgpt') return null
@@ -105,10 +108,23 @@ export function PermissionFields({ runtime, value: v, onChange, zh, presets, edi
     ])}
     {runtime === 'cursor' && menu('cursorMode', 'cursor-mode', zh ? 'Cursor 执行模式' : 'Cursor mode', [
       { value: 'normal', label: zh ? 'Agent · 按原生权限执行' : 'Agent · Native permissions' },
+      { value: 'auto-review', label: zh ? 'Smart Auto · 自动审查' : 'Smart Auto' },
       { value: 'plan', label: zh ? 'Plan · 只读规划' : 'Plan' },
       { value: 'ask', label: zh ? 'Ask · 只读问答' : 'Ask' },
-      { value: 'agent', label: 'Agent · Force (--force --trust)' },
+      { value: 'agent', label: 'Run Everything (--force / --yolo)' },
     ])}
+    {runtime === 'cursor' && <>
+      {menu('cursorSandbox', 'cursor-sandbox', zh ? 'Cursor 沙箱' : 'Cursor sandbox', [
+        { value: 'enabled', label: zh ? '启用沙箱' : 'Enabled' },
+        { value: 'disabled', label: zh ? '关闭沙箱' : 'Disabled' },
+      ])}
+      <div className="rf-row"><span>{zh ? '信任当前工作区 (--trust)' : 'Trust workspace (--trust)'}</span>
+        <Switch label="cursor-trust" checked={v.cursorTrust ?? v.cursorMode === 'agent'} onChange={cursorTrust => onChange({ ...v, cursorTrust })} />
+      </div>
+      <div className="rf-row"><span>{zh ? '自动批准所有 MCP 服务器' : 'Approve all MCP servers'}</span>
+        <Switch label="cursor-approve-mcps" checked={!!v.cursorApproveMcps} onChange={cursorApproveMcps => onChange({ ...v, cursorApproveMcps })} />
+      </div>
+    </>}
     {runtime === 'dsh' && menu('dshPreset', 'dsh-permission-preset', zh ? 'DSH 权限预设' : 'DSH permission preset',
       (presets ?? []).map(p => ({ value: p.value, label: p.name, title: p.description })))}
     {description && <small>{description}</small>}

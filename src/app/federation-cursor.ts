@@ -14,6 +14,7 @@ import {
   type CatalogGroup,
 } from './local-drivers.ts'
 import { createCursorEventCollector } from './session-events.ts'
+import { cursorPermissionArgs } from './federation-permissions.ts'
 import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
@@ -548,7 +549,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       id,
       nativeSessionId: id,
       runtime: 'cursor',
-      permissions: { runtime: 'cursor', cursorMode: draft?.cursorMode ?? 'agent' },
+      permissions: { runtime: 'cursor', cursorMode: draft?.cursorMode ?? 'agent', cursorTrust: (draft?.cursorMode ?? 'agent') === 'agent' },
       title,
       ...(cwd ? { cwd } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -653,9 +654,8 @@ export class CursorConnector implements NativeRuntimeAdapter {
       payload += DELIVERY_HINT
     }
 
-    const mode = permissions?.runtime === 'cursor' ? permissions.cursorMode : draft.cursorMode
-    const modeFlags = mode === 'ask' || mode === 'plan' ? ['--mode', mode]
-      : mode === 'normal' ? [] : ['--force', '--trust']
+    const modeFlags = cursorPermissionArgs(permissions?.runtime === 'cursor' ? permissions
+      : { runtime: 'cursor', cursorMode: draft.cursorMode ?? 'agent' })
 
     const args = [
       bundle.indexJs,

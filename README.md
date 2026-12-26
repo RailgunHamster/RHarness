@@ -39,7 +39,7 @@ pnpm start
   - **Codex**：通过 `codex app-server` JSON-RPC 发现与双向操作真实 Codex Desktop / CLI 线程（支持历史、流式输出、即时引导与中断）。
   - **Antigravity CLI (`agy`)**：自动发现本地会话与模型，支持读取公开对话与流式发送（原生查看 `agy agentview`）。
   - **Claude Code**：检测到本机 `claude` CLI 时自动发现与连接原生会话。
-  - **Cursor** 支持原生 Agent、Plan、Ask 和显式 Force 模式。新建时默认沿用 CLI 权限，已有对话保留原配置。
+  - **Cursor** 支持 Agent、Smart Auto、Plan、Ask 和 Run Everything。沙箱、信任工作区和自动批准 MCP 服务器可独立设置。新建时默认沿用 CLI 权限，已有对话保留原配置。
   - **会话权限** 可在创建时选择，已有对话可点输入框下方的盾牌。预设仅用于当前对话，切换设备或平台会清空创建表单中的权限选择。只读会话不提供权限开关。
     - DSH 直接读写目标设备上原生会话的权限预设。更新会话桥后需在 DSH 中重载插件或重启 DSH。
     - Codex 可选审批策略、人工审批或自动审查、沙箱。人工审批时，点输入框下方的待审批按钮查看请求，允许一次、仅允许本轮或拒绝。权限预设不改变运行中任务的权限。
