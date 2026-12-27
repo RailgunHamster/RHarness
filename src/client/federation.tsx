@@ -3804,7 +3804,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
           </div>
         </div>
 
-        <form ref={spaceMention.wrapRef} className="rf-compose" onSubmit={async e => {
+        <form ref={spaceMention.wrapRef} className="rf-compose" data-update-busy={busy || spaceUploading} onSubmit={async e => {
           e.preventDefault()
           if (!effectiveRelayTarget || (!relayText.trim() && !relayAttachments.length) || busy) return
           const payload = {
@@ -5082,7 +5082,7 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
                 navOpen={navOpen}
               />
             ) : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
-            <form ref={chatMention.wrapRef} className="rf-compose" onSubmit={e => { e.preventDefault(); void send() }}>
+            <form ref={chatMention.wrapRef} className="rf-compose" data-update-busy={busy || chatUploading || sessionControlBusy || !!waiting || !!view?.running} onSubmit={e => { e.preventDefault(); void send() }}>
               {!!displayedQueue.length && <div className="rf-native-queue" role="status" aria-live="polite">
                 <div className="rf-native-queue-title"><Icon name="clock" size={14} />
                   <strong>{zh ? 'Codex 原生队列' : 'Codex queue'} · {displayedQueue.length}</strong>

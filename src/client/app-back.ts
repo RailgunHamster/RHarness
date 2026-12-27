@@ -22,7 +22,7 @@ export function useBackAction(enabled: boolean, priority: number, close: () => v
 }
 
 export function clientSettingsLink() {
-  return typeof navigator !== 'undefined' && /\bCordisAndroid\/1\b/.test(navigator.userAgent)
+  return typeof navigator !== 'undefined' && /\bCordisAndroid\/[12]\b/.test(navigator.userAgent)
     ? '/__cordis_client__/settings' : undefined
 }
 

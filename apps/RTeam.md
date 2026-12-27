@@ -43,6 +43,12 @@ Android 支持系统返回、左侧边缘右滑和顶部返回按钮。Windows �
 * Android 使用 JDK 21、ANDROID_HOME、Android SDK Platform 35 和 Build Tools 35.0.0，运行 `npm run clients -- android`。支持 Android 8 及更新的系统，建议使用最新系统 WebView。可通过 CLIENT_KEYSTORE 和 CLIENT_PASS 指定自有的 PKCS12 签名。没有指定时自动生成本地签名，妥善备份 .artifacts/apps/private，后续升级需使用相同签名。切勿把私钥、密码或服务状态目录上传到仓库。
 * 客户端输出位于 `.artifacts/apps/release`。源码包仅构建 RTeam 客户端。
 
+## 热更新
+
+页面会在恢复联网、返回前台和前台每隔 45 秒检查节点的界面版本。新版下载完成后，等输入、选择、发送、视频播放等操作结束再自动刷新当前页面。部署新版界面无需重装客户端。
+
+要同时提供安卓原生更新，先用原签名运行 `npm run clients -- android`，再运行 `npm run build`，将生成的 `lib/client-updates` 与服务文件一同部署。也可将 `.artifacts/apps/release` 里的 `RTeam.apk` 和 `RTeam.json` 放到服务器入口文件同级的 `client-updates` 目录。认证节点沿用当前登录会话。安卓客户端连接节点或返回前台时自动检查，另可在节点设置中手动检查。通过版本、包名、摘要和已安装签名核对后，点击“安装更新”并在系统安装器中确认。旧版首次需覆盖安装一次。密钥和密码只在签名机保留。
+
 ## 许可
 
 沿用仓库的 MIT 许可。第三方组件归各自权利人所有，见 LICENSE 和 THIRD-PARTY.txt。

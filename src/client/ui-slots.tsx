@@ -1750,7 +1750,7 @@ export function PersonalAssistantSlotView(props: {
         )}
 
         {/* Message & Image Composer (docked at the bottom in Chat App style via `.dt-assistant-composer`) */}
-        <form className="dt-form dt-assistant-composer" data-draft-managed onSubmit={event => { void submitMessage(event) }}>
+        <form className="dt-form dt-assistant-composer" data-update-busy={locked || images.length > 0} data-draft-managed onSubmit={event => { void submitMessage(event) }}>
           <div
             className="dt-image-drop"
             onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}

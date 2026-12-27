@@ -1,3 +1,4 @@
+import { useClientUpdates } from './client-updates.ts'
 import { GlobalContextMenu } from './context-menu.tsx'
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -48,8 +49,10 @@ function DocumentReader() {
 export function RTeam() {
   useGlobalInputDrafts()
   useAppNavigation()
+  const androidUpgrade = useClientUpdates('RTeam')
   return <main className="team">
     <style>{controls + '\n' + styles}</style>
+    {androidUpgrade && <a className="dt-btn dt-btn-outline dt-btn-sm" href={androidUpgrade}>升级安卓客户端</a>}
     <FederationView lang="zh" />
     <DocumentReader />
     <GlobalContextMenu lang="zh" />

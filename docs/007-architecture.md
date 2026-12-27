@@ -449,6 +449,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/same-origin.ts` | Loopback origin and request header checks |
 | `src/server/federation-http.ts` | Shared coordinator API, streaming, uploads and MCP transport |
 | `src/server/team-web.ts` | RTeam page and web bundle served by both node hosts |
+| `src/server/client-updates.ts` | Web bundle revisions, versioned caching and product-specific Android downloads |
 | `src/server/rteam.ts` | Minimal Cordis node, listener discovery, login and local document delivery |
 | `src/server/server-core.ts` | Shared Cordis plugin lifetimes, coordination, web routing and HTTP listener |
 | `src/server/server-profile.ts` | Select role and distribution modules with local configuration and hub protections |
@@ -459,6 +460,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/node-api.ts` | Same-origin fetch, language and timestamp helpers |
 | `src/client/video-visibility.ts` | Pause on complete viewport exit, preserving playback position |
 | `src/client/app-back.ts` | Back action ordering and mobile edge gesture handling |
+| `src/client/client-updates.ts` | Checks for new web bundles and waits for a safe time to refresh the current view |
 | `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
 | `src/server/federation-mcp.ts` | Streamable HTTP JSON-RPC 2.0 MCP server for collaboration, opt-in member history via `rh_read_session`, preview verification and backlog management |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |
@@ -571,6 +573,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/markdown-assets.spec.ts` | Media route preference, range forwarding, stream cancellation and interrupted transfers |
 | `tests/federation-audit.spec.ts` | Review correlation, restarts, invalidated results and rework budget |
 | `tests/team.spec.ts` | RTeam Cordis composition, node reuse, access checks, document preview and isolation |
+| `tests/client-updates.spec.ts` | Update timing, input and media protection, failed downloads and watcher cleanup |
 | `tests/server-profile.spec.ts` | Signed role selection, hub protection, cluster/execution routes, isolation and restart |
 | `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |
 | `tests/federation-history.spec.ts` | Recent pages, cross-page navigation, archive completeness, stable UTF-8 and compressed log offsets |

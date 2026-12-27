@@ -236,7 +236,7 @@ export function PanelConversation({
         ...topics,
       ]
 
-  return <section id="local-chat" className="dt-panel-conversation" data-draft-managed data-ctx-conversation-id={conversation} aria-labelledby="local-chat-title" hidden={!visible} style={!visible ? { display: 'none' } : undefined}>
+  return <section id="local-chat" data-update-busy={busy} className="dt-panel-conversation" data-draft-managed data-ctx-conversation-id={conversation} aria-labelledby="local-chat-title" hidden={!visible} style={!visible ? { display: 'none' } : undefined}>
     <div className="dt-chat-top">
       <div className="dt-live-head">
         <div className="dt-chat-head-title">

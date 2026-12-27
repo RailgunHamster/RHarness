@@ -1,3 +1,4 @@
+import { useClientUpdates } from './client-updates.ts'
 import { clientSettingsLink, useAppNavigation, useBackAction } from './app-back.ts'
 import { HtmlPreview } from './html-preview.tsx'
 /** Standalone workspace: 3-column coordinated workbench, RHFiles/RHRemote-style multi-address device group, per-role N-segment time-window model profiles, 4-stage pipeline audit, and session console. */
@@ -2939,21 +2940,6 @@ export function StandaloneRoot() {
   const [pendingQuestions, setPendingQuestions] = useState<PendingUserQuestionInfo[]>([])
   const [pipelineRows, setPipelineRows] = useState<PipelineRow[]>([])
   const [serverBuild, setServerBuild] = useState<ServerBuildInfo>()
-  const initialBuildIdRef = useRef<string | null>(null)
-  const lastTypingAtRef = useRef<number>(0)
-
-  useEffect(() => {
-    const markTyping = () => { lastTypingAtRef.current = Date.now() }
-    document.addEventListener('keydown', markTyping, true)
-    document.addEventListener('input', markTyping, true)
-    document.addEventListener('compositionstart', markTyping, true)
-    return () => {
-      document.removeEventListener('keydown', markTyping, true)
-      document.removeEventListener('input', markTyping, true)
-      document.removeEventListener('compositionstart', markTyping, true)
-    }
-  }, [])
-
   const handleMetaUpdate = useCallback((meta: {
     roleModels?: RoleModelsSummary
     modelProfiles?: ModelProfilesState
@@ -2993,12 +2979,7 @@ export function StandaloneRoot() {
     if (meta.progressCards) setProgressCards(meta.progressCards)
     if (meta.pendingQuestions) setPendingQuestions(meta.pendingQuestions)
     if (meta.pipeline) setPipelineRows(meta.pipeline)
-    if (meta.serverBuild) {
-      if (!initialBuildIdRef.current && meta.serverBuild.buildId && !meta.serverBuild.buildId.startsWith('unknown')) {
-        initialBuildIdRef.current = meta.serverBuild.buildId
-      }
-      setServerBuild(meta.serverBuild)
-    }
+    if (meta.serverBuild) setServerBuild(meta.serverBuild)
   }, [])
 
   const refreshAssistantMessages = useCallback(async () => {
@@ -3023,34 +3004,7 @@ export function StandaloneRoot() {
       ),
   )
 
-  const frontendOutdated = Boolean(
-    initialBuildIdRef.current &&
-      serverBuild?.buildId &&
-      !serverBuild.buildId.startsWith('unknown') &&
-      serverBuild.buildId !== initialBuildIdRef.current,
-  )
-
-  // Idle-auto-reload: when the backend upgrades to a new buildId, reload seamlessly once the user
-  // is not actively typing in an input (<8s) and no live reply stream / nodes modal is open.
-  useEffect(() => {
-    if (!frontendOutdated) return
-    const attemptReloadIfIdle = () => {
-      if (hasActiveAssistantOrHandoffRun || nodesModalOpen) return
-      const active = document.activeElement
-      const inEditable = Boolean(
-        active && (
-          active.tagName === 'INPUT' ||
-          active.tagName === 'TEXTAREA' ||
-          (active as HTMLElement).isContentEditable
-        ),
-      )
-      if (inEditable && Date.now() - lastTypingAtRef.current < 8000) return
-      try { window.location.reload() } catch {}
-    }
-    attemptReloadIfIdle()
-    const timer = setInterval(attemptReloadIfIdle, 2000)
-    return () => clearInterval(timer)
-  }, [frontendOutdated, hasActiveAssistantOrHandoffRun, nodesModalOpen])
+  const androidUpgrade = useClientUpdates('RHarness', hasActiveAssistantOrHandoffRun || nodesModalOpen)
 
   useEffect(() => {
     if (viewMode !== 'assistant' || !hasActiveAssistantOrHandoffRun) return
@@ -3158,6 +3112,7 @@ export function StandaloneRoot() {
     ? `${onlineNodes}/${nodeHealth.nodes.length} ${lang === 'zh' ? '在线' : 'online'}`
     : healthFailed ? (lang === 'zh' ? '状态未知' : 'Unknown') : (lang === 'zh' ? '检测中' : 'Checking')
   const utilities = <>
+    {androidUpgrade && <a href={androidUpgrade} className="dt-btn dt-btn-outline dt-btn-sm">{lang === 'zh' ? '升级安卓客户端' : 'Update Android app'}</a>}
     {clientSettingsLink() && <a className="dt-btn dt-btn-outline dt-btn-sm" href={clientSettingsLink()}>{lang === 'zh' ? '客户端设置' : 'Client settings'}</a>}
     <Button variant="outline" size="sm" onClick={() => { setMoreOpen(false); setMdReaderOpen(true) }} data-testid="open-markdown-reader-btn">
       {lang === 'zh' ? '文档' : 'Documents'}
@@ -3268,17 +3223,7 @@ export function StandaloneRoot() {
             <span className="dt-health-dot" data-ok={!!nodeHealth && onlineNodes === nodeHealth.nodes.length} />
             {mobile && nodeHealth ? `${onlineNodes}/${nodeHealth.nodes.length}` : `${nodeLabel} · ${nodeStatus}`}
           </Button>}
-          {frontendOutdated && serverBuild && (
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => { try { window.location.reload() } catch {} }}
-              data-testid="frontend-update-ready-btn"
-            >
-              {lang === 'zh' ? `✨ 新版 #${serverBuild.shortCommit} 已就绪（停手自动刷新 / 点此立刷）` : `✨ Update #${serverBuild.shortCommit} ready`}
-            </Button>
-          )}
-          {serverBuild?.pendingUpdate && !frontendOutdated && (
+          {serverBuild?.pendingUpdate && (
             <span className="dt-model-pill" data-testid="backend-pending-update-pill">
               {lang === 'zh' ? `⏳ 后端待空闲更新 #${serverBuild.pendingUpdate.shortCommit}` : `⏳ Draining for #${serverBuild.pendingUpdate.shortCommit}`}
             </span>

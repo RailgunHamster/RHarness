@@ -23,8 +23,13 @@ public final class MainActivity extends Activity {
     private TextView notice;
     private ScrollView settingsPage;
     private Button retryButton;
+    private ClientUpdate updates;
+    private LinearLayout updateBar;
     private boolean pageReady;
     private boolean foreground, failed, resumed;
+    private final Runnable updateCheck = () -> {
+        if (foreground && pageReady && !failed) updates.check(false);
+    };
     private int attempt;
     private final Runnable retry = () -> {
         if (foreground && origin != null && failed) loadHome();
@@ -78,7 +83,16 @@ public final class MainActivity extends Activity {
         web.setVisibility(View.GONE);
         layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));
         WebSettings settings = web.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " CordisAndroid/1");
+        settings.setUserAgentString(settings.getUserAgentString() + " CordisAndroid/2");
+        updateBar = new LinearLayout(this);
+        updateBar.setGravity(Gravity.CENTER_VERTICAL);
+        updateBar.setPadding(dp(16),0,dp(6),0);
+        updateBar.setVisibility(View.GONE);
+        updates = new ClientUpdate(this,product(),() -> updateBar.setVisibility(View.VISIBLE));
+        updateBar.addView(label("有新版可用",14,INK),new LinearLayout.LayoutParams(0,-2,1));
+        updateBar.addView(action("稍后",v -> updateBar.setVisibility(View.GONE)));
+        updateBar.addView(action("安装更新",v -> updates.install()));
+        layout.addView(updateBar,new LinearLayout.LayoutParams(-1,-2));
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
@@ -107,6 +121,8 @@ public final class MainActivity extends Activity {
                     if (settingsPage == null) web.setVisibility(View.VISIBLE);
                     getSharedPreferences("node",MODE_PRIVATE).edit().putString("origin",origin).apply();
                     CookieManager.getInstance().flush();
+                    layout.removeCallbacks(updateCheck);
+                    layout.postDelayed(updateCheck, 1500);
                 }
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError error) {
@@ -250,6 +266,8 @@ public final class MainActivity extends Activity {
     private boolean connect(String input) {
         String next = parseOrigin(input);
         if (next == null) return false;
+        if (!next.equals(origin)) updateBar.setVisibility(View.GONE);
+        updates.select(next);
         origin = next;
         attempt = 0;
         loadHome();
@@ -354,6 +372,7 @@ public final class MainActivity extends Activity {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1,-2);
             params.topMargin = dp(6);
             form.addView(cancel,params);
+            form.addView(action("检查客户端更新",v -> updates.check(true)),new LinearLayout.LayoutParams(-1,-2));
         }
         // Resize against the space above the IME, including split screen and landscape.
         settingsPage.addOnLayoutChangeListener((v,l,t,r,b,oldL,oldT,oldR,oldB) -> {
@@ -440,6 +459,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() { goBack(); }
     @Override protected void onPause() {
         foreground=false;
+        layout.removeCallbacks(updateCheck);
         layout.removeCallbacks(retry);
         if (web != null) web.onPause();
         super.onPause();
@@ -450,6 +470,8 @@ public final class MainActivity extends Activity {
         waiting=false;
         if (web == null) return;
         web.onResume();
+        updates.resume();
+        if (pageReady) layout.postDelayed(updateCheck, 1500);
         if (failed) layout.postDelayed(retry, 350);
         else if (resumed && web.isShown()) {
             web.evaluateJavascript("window.dispatchEvent(new Event('cordis-resume'))", null);
@@ -457,6 +479,7 @@ public final class MainActivity extends Activity {
         resumed=true;
     }
     @Override protected void onDestroy() {
+        layout.removeCallbacks(updateCheck);
         if (pick != null) pick.onReceiveValue(null);
         layout.removeCallbacks(retry);
         if (web != null) { layout.removeView(web); web.destroy(); }

@@ -1,4 +1,5 @@
 import { ServerCore, closeStandaloneListener } from './server-core.ts'
+import { serveWebEntry, webEntry } from './client-updates.ts'
 import { acceptsRoute, serverProfile, unavailablePlugins, type NodeSelection } from './server-profile.ts'
 export { closeStandaloneListener } from './server-core.ts'
 import { readJsonBody, sendJson } from './federation-http.ts'
@@ -7591,6 +7592,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     }
 
     if (isGetOrHead && (url.pathname === '/' || url.pathname === '/index.html')) {
+      const entry = await webEntry('/standalone-web.js', packagePath('lib', 'standalone-web.js'))
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
       res.end(`<!doctype html>
 <html lang="zh-CN">
@@ -7660,22 +7662,15 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
 </head>
 <body>
   <div id="root"></div>
-  <script type="module" src="/standalone-web.js"></script>
+  <script type="module" src="${entry}"></script>
   <script>if ('serviceWorker' in navigator) { window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {})); }</script>
 </body>
 </html>`)
       return
     }
 
-    if (req.method === 'GET' && url.pathname === '/standalone-web.js') {
-      const builtPath = packagePath('lib', 'standalone-web.js')
-      if (existsSync(builtPath)) {
-        res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-store' })
-        res.end(readFileSync(builtPath))
-        return
-      }
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-      res.end('Run `pnpm build` to generate lib/standalone-web.js')
+    if (isGetOrHead && url.pathname === '/standalone-web.js') {
+      await serveWebEntry(req, res, url, packagePath('lib', 'standalone-web.js'))
       return
     }
 

@@ -35,7 +35,7 @@ function include(file) {
     if (name.startsWith('.')) include(posix.join(posix.dirname(file),name.split('?')[0]))
 }
 for (const entry of ['src/client/rteam-web.tsx','src/client/css.d.ts','src/server/rteam.ts','tests/team.spec.ts','rteam.config.ts']) include(entry)
-for (const file of ['apps/android/AndroidManifest.xml','apps/android/MainActivity.java','apps/windows/Client.csproj','apps/windows/Program.cs','apps/macos/build.sh','apps/macos/Client.swift','apps/macos/Icon.swift','apps/build.mjs']) put(src,file)
+for (const file of ['apps/android/AndroidManifest.xml','apps/android/MainActivity.java','apps/android/ClientUpdate.java','apps/windows/Client.csproj','apps/windows/Program.cs','apps/macos/build.sh','apps/macos/Client.swift','apps/macos/Icon.swift','apps/build.mjs']) put(src,file)
 put(src,'.gitignore','node_modules/\nlib/\n.artifacts/\n.env*\n*.p12\n*.jks\napps/windows/bin/\napps/windows/obj/\n')
 const deps = names => Object.fromEntries(names.map(id => {
   const version = get(id)
@@ -50,6 +50,9 @@ put(src,'package.json',{...base, scripts:{
 devDependencies:deps(['marked','typescript','tsdown','vitest','@types/node','@types/ws','@types/react','@types/react-dom'])})
 put(src,'tsconfig.json',{...JSON.parse(readFileSync('tsconfig.json','utf8')), include:['src','tests','rteam.config.ts']})
 put(node,'package.json',{...base, scripts:{start:'node rteam.js'}})
+if (existsSync('lib/client-updates/RTeam.json')) {
+  for (const name of ['RTeam.json','RTeam.apk']) put(node,'client-updates/'+name,readFileSync('lib/client-updates/'+name))
+}
 for (const name of ['rteam.js','rteam-web.js']) {
   const contents = readFileSync(join('lib',name),'utf8')
   if (/^import .* from ["'](?!node:)/m.test(contents)) throw Error(name + ' requires external modules')

@@ -1,6 +1,6 @@
 /** Build both clients from the same native shell. No workspace URLs or credentials are packaged. */
 import { execFileSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,7 +14,8 @@ const work = mkdtempSync(join(dir, 'build-'))
 const run = (bin, args, options) => execFileSync(bin, args, { windowsHide: true, stdio: 'inherit', ...options })
 const cmd = name => process.platform === 'win32' ? name + '.exe' : name
 const env = process.env
-const build = String(Math.floor(Date.now() / 60000))
+// Second precision from 2025 keeps the code increasing past the old Unix-minute scheme.
+const build = String(Math.max(Math.floor(Date.now() / 60000), Math.floor((Date.now() - Date.UTC(2025,0,1)) / 1000)))
 const products = existsSync('src/server/standalone.ts') ? ['RTeam', 'RHarness'] : ['RTeam']
 const only = process.argv.slice(2)
 const enabled = platform => !only.length || only.includes(platform)
@@ -85,7 +86,7 @@ function android(product) {
   const aapt = join(tools,cmd('aapt2'))
   exec(aapt,['compile','--dir','res','-o','res.zip'])
   exec(aapt,['link','-o','raw.apk','-I',lib,'--manifest','AndroidManifest.xml','res.zip'])
-  exec('javac',['-encoding','UTF-8','--release','8','-classpath',lib,'-d',classes,resolve('apps/android/MainActivity.java')])
+  exec('javac',['-encoding','UTF-8','--release','8','-classpath',lib,'-d',classes,resolve('apps/android/MainActivity.java'),resolve('apps/android/ClientUpdate.java')])
   exec('jar',['cf','app.jar','-C',classes,'.'])
   exec('java',['-cp',join(tools,'lib/d8.jar'),'com.android.tools.r8.D8','--min-api','26','--lib',lib,'--output',app,'app.jar'])
   exec('jar',['uf','raw.apk','classes.dex'])
@@ -97,6 +98,12 @@ function android(product) {
   exec('java',['-jar',signer,'verify','--verbose',apk])
   const meta = execFileSync(join(tools,cmd('aapt')),['dump','badging',apk],{encoding:'utf8',windowsHide:true})
   if (!meta.includes("name='app.cordis."+product.toLowerCase()+"'") || !meta.includes("launchable-activity: name='app.cordis.shell.MainActivity'")) throw Error('Invalid APK metadata')
+  if (!meta.includes("versionCode='"+build+"'")) throw Error('Invalid APK version')
+  const bytes = readFileSync(apk)
+  writeFileSync(join(output,product+'.json'),JSON.stringify({
+    packageName: 'app.cordis.'+product.toLowerCase(), versionCode:Number(build),
+    size:bytes.length, sha256:createHash('sha256').update(bytes).digest('hex')
+  })+'\n')
   console.log(meta.split('\n')[0])
 }
 

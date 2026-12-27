@@ -4,6 +4,8 @@ import type { Server as HttpsServer } from 'node:https'
 import { federationPlugin, type Federation, type FederationOptions } from './federation.ts'
 import { federationHttp, sendJson } from './federation-http.ts'
 import { serveTeamWeb } from './team-web.ts'
+import { dirname } from 'node:path'
+import { serveAndroidUpdate } from './client-updates.ts'
 import type { ModuleId, ServerProfile } from './server-profile.ts'
 
 type Stop = () => void | Promise<void>
@@ -80,6 +82,8 @@ export class ServerCore {
   async route(req: IncomingMessage, res: ServerResponse, url: URL, sameSite: boolean, enabled = true) {
     const team = this.profile.preset === 'rteam'
     const path = url.pathname
+    if (this.bundle && path.startsWith('/client-updates/') &&
+      await serveAndroidUpdate(req, res, path, dirname(this.bundle), team)) return true
     if (req.method === 'GET' && path === '/rteam/status') {
       sendJson(res, 200, { product: team ? 'RTeam' : 'RHarness', coordinator: !!this.coordinator && enabled, protocol: 1 })
       return true
