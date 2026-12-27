@@ -3407,7 +3407,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                 { label: zh ? '空间设置' : 'Space settings', onClick: () => group({ refs: [], edit: space }) },
                 { label: zh ? '新建对话' : 'New chat', onClick: () => newMember(space.id) },
                 ...(!simple ? [{ label: zh ? '添加已有对话' : 'Add existing chats', onClick: () => group({ refs: [], target: space.id }) }] : []),
-                ...(lead ? [{ label: zh ? '请总负责人查看进展' : 'Ask lead to review progress', disabled: busy,
+                ...(lead ? [{ label: zh ? '请总负责人查看进展与已通过的交付' : 'Ask lead to review progress and approved deliveries', disabled: busy,
                   onClick: () => void runAction({ spaceId: space.id, action: 'consult_role', sessionRef: lead.sessionRef }) }] : []),
                 ...(simple ? [{ label: zh ? '高级 · 新增任务线' : 'Advanced · Add track', onClick: () => setAddingTrack(true) }] : [{
                   label: tracks.length > 1 ? (zh ? '全部提交验收' : 'Review all tracks') : (zh ? '提交验收' : 'Submit review'),

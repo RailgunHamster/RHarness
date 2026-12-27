@@ -11,7 +11,7 @@ export interface McpFederationBridge {
   viewSession(sessionRef: string): Promise<NativeView>
   sendToSession(sessionRef: string, text: string, requestId: string, mode?: 'steer' | 'queue'): Promise<void>
   submitSpaceDelivery(spaceId: string, summary: string, actor?: string, trackId?: string): Promise<CollaborationSpace>
-  submitSpaceVerdict(spaceId: string, decision: 'approve' | 'rework' | 'ask_user', text: string, actor?: string, trackId?: string): Promise<CollaborationSpace>
+  submitSpaceVerdict(spaceId: string, decision: 'approve' | 'rework' | 'ask_user', text: string, actor?: string, trackId?: string, requestId?: string): Promise<CollaborationSpace>
   getEvidence(spaceId: string, trackId?: string): Promise<Record<string, unknown>>
   verifyPreview?(spaceId: string, opts?: { trackId?: string; cwd?: string; port?: number; existingUrl?: string; actor?: string }): Promise<{ report: VisualQaReport; space: CollaborationSpace }>
 }
@@ -161,7 +161,7 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
     description: '审计员发现缺陷后正式要求执行者返工（受空间/任务线最大返工预算约束）。',
     inputSchema: {
       type: 'object',
-      properties: { space_id: { type: 'string' }, track_id: { type: 'string' }, findings: { type: 'string' }, from: { type: 'string' } },
+      properties: { space_id: { type: 'string' }, track_id: { type: 'string' }, request_id: { type: 'string' }, findings: { type: 'string' }, from: { type: 'string' } },
       required: ['space_id', 'findings'],
     },
   },
@@ -174,6 +174,7 @@ export const FEDERATION_MCP_TOOLS: McpToolDef[] = [
         space_id: { type: 'string' },
         track_id: { type: 'string' },
         decision: { type: 'string', enum: ['approve', 'rework', 'ask_user'] },
+        request_id: { type: 'string', description: '审计请求中的本轮专属 ID，多人会签必填' },
         text: { type: 'string' },
         from: { type: 'string' },
       },
@@ -510,7 +511,7 @@ export class FederationMcpServer {
         const from = str('from') || '审计员'
         const trackId = str('track_id') || undefined
         if (!findings) throw new Error('findings 不能为空')
-        const updated = await this.bridge.submitSpaceVerdict(s.id, 'rework', findings, from, trackId)
+        const updated = await this.bridge.submitSpaceVerdict(s.id, 'rework', findings, from, trackId, str('request_id') || undefined)
         return { ok: true, phase: updated.phase, round: updated.round }
       }
       case 'rh_submit_verdict': {
@@ -522,7 +523,7 @@ export class FederationMcpServer {
         if ((decision !== 'approve' && decision !== 'rework' && decision !== 'ask_user') || !text) {
           throw new Error('decision 须为 approve/rework/ask_user 且 text 不能为空')
         }
-        const updated = await this.bridge.submitSpaceVerdict(s.id, decision, text, from, trackId)
+        const updated = await this.bridge.submitSpaceVerdict(s.id, decision, text, from, trackId, str('request_id') || undefined)
         return { ok: true, phase: updated.phase, round: updated.round, question: updated.question }
       }
       case 'rh_verify_preview': {

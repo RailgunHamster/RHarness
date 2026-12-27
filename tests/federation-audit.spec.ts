@@ -91,6 +91,73 @@ it('enforces role disjointness (no cycles), allows 1:N and M:1 bindings, integer
   expect(f.list()).toHaveLength(1)
 })
 
+it('keeps offline space members, preserves pending reviews across pause and drops removed managed pairs only', async () => {
+  const f = fixture()
+  const dir = mkdtempSync(join(tmpdir(), 'rh-roster-'))
+  const views = [f.main, f.audit, f.other, f.fourth]
+  const audit = new FederationAudit(dir, {
+    view: async id => {
+      if (id === 'audit' && f.flags.offline) throw Error('offline')
+      return views.find(v => v.id === id)!
+    },
+    send: async (id, text, requestId) => { f.sent.push({ id, text, requestId }) },
+  })
+  cleanups.push(() => { audit.close(); rmSync(dir, { recursive: true, force: true }) })
+  const config = { executor: 'main', auditor: 'audit', auto: true, prompt: '', maxReworks: 1 }
+  f.flags.offline = 'audit'
+  await audit.bind(config, 'space')
+  await audit.bind({ ...config, executor: 'other', auditor: 'fourth' })
+  message(f.main, 'user', '任务')
+  deliver(f.main, '交付')
+  await audit.tick(() => ['audit'])
+  expect(f.sent).toHaveLength(0)
+  f.flags.offline = ''
+  await audit.tick(() => ['audit'])
+  await audit.bind({ ...config, paused: true }, 'space')
+  await audit.syncPause('main', 'audit', true)
+  await audit.syncPause('main', 'audit', false)
+  expect(audit.list()[0]?.phase).toBe('reviewing')
+  await audit.tick(() => [])
+  expect(audit.list().map(b => b.executor)).toEqual(['other'])
+  expect(f.sent).toHaveLength(1)
+})
+
+it('waits through an outage and restart, merging both findings into one rework for the same delivery', async () => {
+  const f = fixture()
+  await f.bind()
+  await f.bind({ auditor: 'fourth' })
+  f.flags.offline = 'fourth'
+  message(f.main, 'user', '计算合计')
+  deliver(f.main, '27')
+  await f.tick()
+  f.verdict('rework', '缺少算式')
+  await f.tick()
+  expect(f.sent.map(s => s.id)).toEqual(['audit'])
+  f.restart()
+  f.flags.offline = ''
+  await f.tick()
+  expect(f.sent.map(s => s.id)).toEqual(['audit', 'fourth'])
+  message(f.fourth, 'assistant', JSON.stringify({ id: f.sent[1]!.requestId, decision: 'rework', text: '缺少单位' }))
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.sent.map(s => s.id)).toEqual(['audit', 'fourth', 'main'])
+  expect(f.sent[2]!.text).toContain('缺少算式')
+  expect(f.sent[2]!.text).toContain('缺少单位')
+  deliver(f.main, '24 + 3 = 27 件')
+  await f.tick()
+  expect(f.sent.slice(3).map(s => s.id)).toEqual(['audit', 'fourth'])
+})
+
+it('rejects a verdict if a native final changed in place even with the same sequence', async () => {
+  const f = fixture()
+  await f.start()
+  f.verdict('approve', 'OK')
+  f.main.messages.at(-1)!.text = '未经审核的新内容'
+  await f.tick()
+  expect(f.state().phase).not.toBe('approved')
+})
+
 it('runs 1:N parallel audits for one executor and serializes M:1 shared auditor cleanly', async () => {
   const f = fixture()
   await f.bind({ executor: 'main', auditor: 'audit', focus: '功能测试', auto: true, maxReworks: 2 })

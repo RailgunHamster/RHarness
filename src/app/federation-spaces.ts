@@ -60,6 +60,14 @@ export function aggregatePhase(phases: AuditState['phase'][]): AuditState['phase
   return 'waiting'
 }
 
+export function reviewPhase(matched: AuditState[], expected: number) {
+  const phase = aggregatePhase(matched.map(m => m.phase))
+  if (phase !== 'approved') return phase
+  if (matched.length !== expected || new Set(matched.map(m => m.auditor)).size !== expected ||
+      new Set(matched.map(m => m.deliveryDigest)).size !== 1) return 'reviewing'
+  return phase
+}
+
 export function collectSpaceParticipants(space: CollaborationSpace): SpaceParticipant[] {
   const map = new Map<string, SpaceParticipant>()
   for (const p of space.participants) map.set(p.sessionRef, p)
@@ -145,7 +153,7 @@ export function spaceRecipients(space: CollaborationSpace, target: string): Spac
 export class FederationSpaces {
   private readonly db: DatabaseSync
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, private readonly deviceId?: () => string) {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     const path = join(stateDir, 'federation-spaces.sqlite')
     this.db = new DatabaseSync(path)
@@ -284,6 +292,7 @@ export class FederationSpaces {
   }
 
   createSpace(input: {
+    auditOwnerDeviceId?: string
     id?: string
     name: string
     goal: string
@@ -386,6 +395,7 @@ export class FederationSpaces {
       phase: 'waiting', round: 0, createdAt: now, updatedAt: now, events: [],
     }).length
     const space: CollaborationSpace = {
+      ...(input.auditOwnerDeviceId ? { auditOwnerDeviceId: input.auditOwnerDeviceId } : {}),
       id,
       name: input.name.trim(),
       goal: input.goal.trim(),
@@ -649,6 +659,7 @@ export class FederationSpaces {
     spaceId: string,
     trackId: string,
     patch: {
+      review?: SpaceTrack['review']
       iterationConfig?: Partial<SpaceIterationConfig>
       name?: string
       goal?: string
@@ -681,6 +692,12 @@ export class FederationSpaces {
       if (space.leadRef === track.executor.sessionRef && patch.executor.sessionRef !== space.leadRef) delete space.leadRef
       track.executor = { ...patch.executor, role: 'executor' }
     }
+    if (patch.auditors || patch.executor || patch.goal || patch.rules || patch.review) {
+      delete track.review
+      delete track.approvedDigest
+      if (track.phase === 'approved' || track.phase === 'reviewing') track.phase = 'waiting'
+    }
+    if (patch.review) track.review = patch.review
     if (patch.auditors) track.auditors = patch.auditors
     if (patch.rules) track.rules = { ...track.rules, ...patch.rules }
     if (patch.phase !== undefined) track.phase = patch.phase
@@ -909,6 +926,7 @@ export class FederationSpaces {
     for (const b of bindings) byPair.set(`${b.executor}\0${b.auditor}`, b)
 
     for (const space of this.listSpaces()) {
+      if (space.auditOwnerDeviceId && this.deviceId && space.auditOwnerDeviceId !== this.deviceId()) continue
       let dirty = false
       const tracks = space.tracks
       if (tracks && tracks.length) {
@@ -920,18 +938,27 @@ export class FederationSpaces {
             .filter((x): x is AuditState => Boolean(x))
           if (!matched.length) continue
           const prevPhase = track.phase
-          const nextPhase = aggregatePhase(matched.map(m => m.phase))
+          if (track.review) {
+            // Idle bindings must not overwrite an explicit MCP ballot on the next watch tick.
+            if (!matched.some(m => m.deliveryDigest && !track.review!.baseline.includes(m.deliveryDigest))) continue
+            delete track.review
+            dirty = true
+          }
+          const nextPhase = reviewPhase(matched, track.auditors.length)
+          const approvedDigest = nextPhase === 'approved' ? matched[0]?.deliveryDigest : undefined
           const nextRound = matched.reduce((max, m) => Math.max(max, m.round), 0)
           const asked = matched.find(m => m.phase === 'asked' && m.question)
           const nextQ = asked?.question
           const nextQA = asked?.auditor
           if (
             track.phase !== nextPhase ||
+            track.approvedDigest !== approvedDigest ||
             track.round !== nextRound ||
             track.question !== nextQ ||
             track.questionAuditor !== nextQA
           ) {
             track.phase = nextPhase
+            track.approvedDigest = approvedDigest
             track.round = nextRound
             if (nextQ) track.question = nextQ
             else delete track.question
@@ -942,7 +969,10 @@ export class FederationSpaces {
             if (prevPhase !== 'approved' && nextPhase === 'approved') {
               newlyApproved.push({ spaceId: space.id, trackId: track.id })
             }
-            const latestLog = matched
+            const latestLog = nextPhase === 'approved' && matched.length > 1
+              ? `会签通过（${matched.length}/${track.auditors.length}）\n` + matched.map((m, i) =>
+                  `${track.auditors[i]!.name}：${m.approvalText ?? '通过'}`).join('\n')
+              : matched
               .map(m => m.log.at(-1))
               .filter((x): x is { at: number; text: string } => Boolean(x))
               .sort((a, b) => b.at - a.at)[0]?.text
@@ -976,7 +1006,7 @@ export class FederationSpaces {
           .map(a => byPair.get(`${exec.sessionRef}\0${a.sessionRef}`))
           .filter((x): x is AuditState => Boolean(x))
         if (!matched.length) continue
-        const nextPhase = aggregatePhase(matched.map(m => m.phase))
+        const nextPhase = reviewPhase(matched, auditors.length)
         const nextRound = matched.reduce((max, m) => Math.max(max, m.round), 0)
         const nextQ = matched.find(m => m.phase === 'asked' && m.question)?.question
         if (space.phase !== nextPhase || space.round !== nextRound || space.question !== nextQ) {

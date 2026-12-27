@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
+import { pairedPanelOrigin, sameOrigin } from '../src/app/same-origin.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
@@ -65,6 +66,25 @@ it('decodes path parameters and parses each route\'s query', async () => {
   // Invalid offsets default to 0, and limits above the route maximum are clamped.
   expect(await call('GET', 'decisions?kind=accept%2Creopen&limit=500&offset=x&window=24h')).toEqual({ status: 200, body: { items: [], next_offset: null } })
   expect(seen).toEqual(['feishu:oc_1:om/root', { filter: { kinds: ['accept', 'reopen'], since: expect.any(String) }, offset: 0, limit: 200 }])
+})
+
+it('accepts direct same-origin panel requests from paired tailnet addresses on an explicitly bound node only', () => {
+  const ip = '100.64.3.20', host = ip + ':4318'
+  const headers = { host, origin: 'http://' + host, 'x-orchestrator-request': '1' }
+  const socket = { localAddress: ip, remoteAddress: '100.112.3.3' }
+  const req = { headers, socket, method: 'POST' }
+  const paired = (peer: string) => peer === socket.remoteAddress
+  expect(pairedPanelOrigin(req, ip, 4318, paired)).toBe(true)
+  expect(sameOrigin(req, 4318)).toBe(false)
+  expect(pairedPanelOrigin({ ...req, method: 'GET', headers: { ...headers, origin: undefined } }, ip, 4318, paired)).toBe(true)
+  expect(pairedPanelOrigin(req, ip, 4318, () => false)).toBe(false)
+  expect(pairedPanelOrigin(req, '0.0.0.0', 4318, paired)).toBe(false)
+  expect(pairedPanelOrigin(req, ip, 4319, paired)).toBe(false)
+  expect(pairedPanelOrigin({ ...req, socket: { ...socket, remoteAddress: '192.0.2.1' } }, ip, 4318, () => true)).toBe(false)
+  for (const bad of [{ origin: 'https://example.org' }, { origin: undefined }, { host: 'localhost:4318' },
+    { 'sec-fetch-site': 'cross-site' }, { 'x-forwarded-for': socket.remoteAddress }, { 'x-orchestrator-request': undefined }]) {
+    expect(pairedPanelOrigin({ ...req, headers: { ...headers, ...bad } }, ip, 4318, paired)).toBe(false)
+  }
 })
 
 it('answers only a same-origin request from the panel on the loopback address', async () => {

@@ -14,6 +14,8 @@ interface AuditIO {
 type Action = 'submit' | 'pause' | 'resume' | 'unbind' | 'answer'
 type Request = { kind: 'audit' | 'rework'; id: string; after: number; checkpoint?: boolean; goalRound?: number }
 interface Binding extends AuditState {
+  managedBy?: string
+  pendingFinding?: string
   autoAfter: number
   submitted: number
   owner: number
@@ -61,6 +63,10 @@ function decision(text: string, id: string, isCheckpoint = false): Decision | un
       return { decision: normalized, text: object.text.trim() }
     }
   } catch { /* Prose, partial JSON and ordinary private messages are not decisions. */ }
+}
+
+export function deliveryDigest(message: Pick<NativeMessage, 'seq' | 'text'>): string {
+  return createHash('sha256').update(JSON.stringify([message.seq, message.text])).digest('hex')
 }
 
 function findingDigest(text: string): string {
@@ -154,7 +160,7 @@ export class FederationAudit {
     return this.bindings().map(({
       executor, auditor, prompt, focus, auto, maxReworks, unlimitedReworks,
       maxDurationMinutes, maxNoProgressRounds, checkpointEveryRounds, checkpointEveryMinutes,
-      stopCondition, startedAt, phase, round, question, log,
+      stopCondition, startedAt, phase, round, question, log, deliveryDigest, approvalText,
     }) => ({
       executor,
       auditor,
@@ -173,6 +179,8 @@ export class FederationAudit {
       round,
       ...(question ? { question } : {}),
       log,
+      ...(deliveryDigest ? { deliveryDigest } : {}),
+      ...(approvalText ? { approvalText } : {}),
     }))
   }
 
@@ -188,7 +196,7 @@ export class FederationAudit {
     return view
   }
 
-  bind(config: AuditConfig & { paused?: boolean }): Promise<void> {
+  bind(config: AuditConfig & { paused?: boolean }, managedBy?: string): Promise<void> {
     return this.serialize(async () => {
       const {
         executor, auditor, auto, maxReworks, prompt, focus,
@@ -228,7 +236,8 @@ export class FederationAudit {
         previous.checkpointEveryRounds === cleanCpRounds &&
         previous.checkpointEveryMinutes === cleanCpMinutes &&
         previous.stopCondition === cleanStop &&
-        (paused === undefined || (previous.phase === 'paused') === paused)
+        // Spaces apply pause via syncPause, preserving pending votes and request IDs.
+        (managedBy || paused === undefined || (previous.phase === 'paused') === paused)
       ) return
       // Prevent role inversion/cycles (a session cannot simultaneously be an executor AND an auditor),
       // while allowing 1:1, 1:N (one executor with multiple auditors), M:1 (shared auditor), and M:N.
@@ -237,7 +246,8 @@ export class FederationAudit {
       if (!previous && (existingAuditors.has(executor) || existingExecutors.has(auditor))) {
         throw new Error('会话角色冲突：同一会话不能同时担任执行者和审计员，请先解绑原角色')
       }
-      const [main] = await Promise.all([this.view(executor), this.view(auditor)])
+      // A managed roster survives offline auditors. advance verifies the exact identity before sending.
+      const [main] = await Promise.all([this.view(executor), managedBy ? undefined : this.view(auditor)])
       const user = main.messages.findLast(m => m.role === 'user')
       const sameTask = previous && (previous.owner === user?.seq ||
         (user && previous.request?.kind === 'rework' && echo(user, previous.request)))
@@ -249,6 +259,7 @@ export class FederationAudit {
       // the current answer under the new rules; an edit cannot replenish the rework budget.
       this.save({
         executor, auditor, auto, maxReworks, prompt,
+        ...(managedBy ? { managedBy } : {}),
         ...(cleanFocus ? { focus: cleanFocus } : {}),
         ...(cleanUnlimited ? { unlimitedReworks: true } : {}),
         ...(cleanDuration ? { maxDurationMinutes: cleanDuration } : {}),
@@ -361,16 +372,26 @@ export class FederationAudit {
     return busy
   }
 
-  tick(): Promise<void> {
+  tick(roster?: (spaceId: string, executor: string) => string[]): Promise<void> {
     return this.serialize(async () => {
       const list = this.bindings()
       for (const b of list) {
+        if (roster && b.managedBy) {
+          const expected = roster(b.managedBy, b.executor)
+          if (!expected.includes(b.auditor)) {
+            // A deleted space/track no longer has permission to drive this pair.
+            this.db.prepare('DELETE FROM bindings WHERE executor=? AND auditor=?').run(b.executor, b.auditor)
+            continue
+          }
+          if (expected.some(id => !list.some(p => p.executor === b.executor && p.auditor === id))) continue
+        }
         if (b.phase === 'paused' || (!b.auto && b.phase === 'waiting')) continue
         try { await this.advance(b, undefined, undefined, this.inFlightAuditors(this.bindings(), b)) } catch {
           const offline = '暂时无法核对会话，恢复连接后继续'
           if (b.log.at(-1)?.text !== offline) this.save(b, offline)
         }
       }
+      await this.finishReviews(roster)
     })
   }
 
@@ -379,7 +400,10 @@ export class FederationAudit {
     const request = b.request
     const user = main.messages.findLast(m => m.role === 'user' && m.seq > b.owner && !isRework(m) &&
       !(request?.kind === 'rework' && echo(m, request)))
-    const superseded = !request?.checkpoint && request?.kind !== 'rework' && b.submitted >= 0 && lastSeq(main) > b.submitted && b.phase !== 'waiting'
+    const latest = main.messages.at(-1)
+    const replaced = latest && latest.seq === b.submitted && b.deliveryDigest && deliveryDigest(latest) !== b.deliveryDigest
+    const superseded = !request?.checkpoint && request?.kind !== 'rework' && b.submitted >= 0 &&
+      (lastSeq(main) > b.submitted || replaced) && b.phase !== 'waiting'
     if (!user && !superseded) return
     if (user) {
       b.owner = user.seq
@@ -395,6 +419,10 @@ export class FederationAudit {
     }
     delete b.request
     delete b.question
+    delete b.pendingFinding
+    delete b.deliveryDigest
+    delete b.approvalText
+    if (replaced) b.submitted = -1
     b.phase = 'waiting'
     this.save(b, b.submitted < 0 ? '已收到新的主会话目标' : user ? '主会话有新要求，旧审计已作废' : '主会话答案已更新，旧审计已作废')
   }
@@ -515,7 +543,7 @@ export class FederationAudit {
       return
     }
     // Re-check the source after awaiting a remote session: never submit an outdated delivery.
-    if (!isCheckpoint && !await this.current(b, latest.seq, !action)) {
+    if (!isCheckpoint && !await this.current(b, latest.seq, !action, deliveryDigest(latest))) {
       if (action) throw new Error('主会话已更新，请重新确认')
       return
     }
@@ -523,6 +551,9 @@ export class FederationAudit {
     b.target ??= main.messages.filter(m => m.role === 'user' && m.turn === user.turn && !isRework(m))
       .map(m => m.text).join('\n') || user.text
     if (!isCheckpoint) b.owner = user.seq
+    delete b.pendingFinding
+    delete b.approvalText
+    b.deliveryDigest = isCheckpoint ? undefined : deliveryDigest(latest)
     b.submitted = latest.seq
     b.autoAfter = Math.max(b.autoAfter, latest.seq)
     if (!b.startedAt) b.startedAt = Date.now()
@@ -537,10 +568,11 @@ export class FederationAudit {
     await this.dispatch(b, r, body, answer ? '已提交用户答复' : isCheckpoint ? '已发起运行中阶段抽检' : '已提交最新交付审计')
   }
 
-  private async current(b: Binding, seq: number, requireDelivery = false) {
+  private async current(b: Binding, seq: number, requireDelivery = false, digest = b.deliveryDigest) {
     const main = await this.view(b.executor)
     this.refresh(b, main)
-    return idle(main) && lastSeq(main) === seq && (!requireDelivery || main.delivered === seq)
+    return idle(main) && lastSeq(main) === seq && (!digest || deliveryDigest(main.messages.at(-1)!) === digest) &&
+      (!requireDelivery || main.delivered === seq)
   }
 
   private async dispatch(b: Binding, r: Request, text: string, event: string, mode: 'steer' | 'queue' = 'queue') {
@@ -603,6 +635,7 @@ export class FederationAudit {
       this.save(b, `巡检发现严重偏差，已暂停执行者目标并请用户确认：${result.text}`)
     } else if (result.decision === 'approve') {
       b.phase = 'approved'
+      b.approvalText = result.text
       this.save(b, `已通过：${result.text}`)
     } else if (result.decision === 'ask_user') {
       b.phase = 'asked'
@@ -611,47 +644,77 @@ export class FederationAudit {
     } else if (!b.auto) {
       b.phase = 'waiting'
       this.save(b, `手动模式，修改建议：${result.text}`)
+    } else if (!r.checkpoint && this.bindings().some(p => p.executor === b.executor && p.auto && p.auditor !== b.auditor)) {
+      b.pendingFinding = result.text
+      b.phase = 'reviewing'
+      this.save(b, '已收到修改意见，等待会签')
     } else {
-      const elapsedMinutes = b.startedAt ? Math.floor((Date.now() - b.startedAt) / 60_000) : 0
-      const digest = findingDigest(result.text)
-      const sameCount = b.lastFindingDigest === digest ? (b.consecutiveSameFindings ?? 1) + 1 : 1
-      b.lastFindingDigest = digest
-      b.consecutiveSameFindings = sameCount
+      await this.rework(b, result.text, checkpointMain)
+    }
+  }
 
-      if (!b.unlimitedReworks && b.round >= b.maxReworks) {
+  private async finishReviews(roster?: (spaceId: string, executor: string) => string[]) {
+    const groups = Map.groupBy(this.bindings().filter(b => b.auto), b => b.executor)
+    for (const group of groups.values()) {
+      const dissent = group.filter(b => b.phase === 'reviewing' && b.pendingFinding)
+      const first = dissent[0]
+      if (first?.managedBy && roster?.(first.managedBy, first.executor).some(id => !group.some(b => b.auditor === id))) continue
+      if (!first || !first.deliveryDigest || group.some(b =>
+        b.deliveryDigest !== first.deliveryDigest || (b.phase !== 'approved' && !dissent.includes(b)))) continue
+      // Re-read the source after the last remote vote. An outage keeps all votes for the next tick.
+      if (!await this.current(first, first.submitted).catch(() => false)) continue
+      const findings = dissent.map(b => `审计员 ${group.indexOf(b) + 1}：${b.pendingFinding}`).join('\n')
+      first.round = Math.max(...group.map(b => b.round))
+      delete first.pendingFinding
+      await this.rework(first, findings)
+      for (const b of dissent.slice(1)) {
+        delete b.pendingFinding
         b.phase = 'waiting'
-        this.save(b, `已达自动返工次数上限（${b.maxReworks} 次），修改建议：${result.text}`)
-      } else if (b.maxDurationMinutes && b.maxDurationMinutes > 0 && elapsedMinutes >= b.maxDurationMinutes) {
-        if (r.checkpoint) await this.io.halt?.(b.executor, result.text).catch(() => {})
-        b.phase = 'asked'
-        b.question = `自动返工已耗时 ${elapsedMinutes} 分钟，达到设定上限（${b.maxDurationMinutes} 分钟）。请决定是否继续返工或人工介入。\n\n最新审计意见：\n${result.text}`
-        this.save(b, `已达最长耗时上限（${b.maxDurationMinutes} 分钟），暂停并请用户确认`)
-      } else if (b.maxNoProgressRounds && b.maxNoProgressRounds > 0 && sameCount >= b.maxNoProgressRounds) {
-        if (r.checkpoint) await this.io.halt?.(b.executor, result.text).catch(() => {})
-        b.phase = 'asked'
-        b.question = `审计员已连续 ${sameCount} 轮报告相似缺陷（触发无进展熔断），请人工拍板如何处理。\n\n最新审计意见：\n${result.text}`
-        this.save(b, `连续 ${sameCount} 轮相似缺陷触发熔断，暂停并请用户确认`)
-      } else {
-        b.round++
-        const next: Request = {
-          kind: 'rework',
-          id: randomUUID(),
-          after: checkpointMain ? lastSeq(checkpointMain) : b.submitted,
-          ...(r.checkpoint ? { checkpoint: true } : {}),
-        }
-        const steerBody = r.checkpoint
-          ? [header(next), '【运行中巡检纠偏】请结合以下审计意见及时纠偏，无需中断整体目标；待全部目标真正完成时再按原约定交付。',
-              JSON.stringify({ findings: result.text })].join('\n')
-          : [header(next), '请按原目标核实以下审计意见并修正，仅处理与任务相关的问题。',
-              JSON.stringify({ findings: result.text }), '确认完成并交付后，请在回复末尾单独一行写 [RH:DELIVER]。'].join('\n')
-        await this.dispatch(
-          b,
-          next,
-          steerBody,
-          r.checkpoint ? `运行中纠偏（第 ${b.round} 次）：${result.text}` : `第 ${b.round} 次返工：${result.text}`,
-          r.checkpoint ? 'steer' : 'queue',
-        )
+        this.save(b, '修改意见已合并至本轮会签')
       }
+    }
+  }
+
+  private async rework(b: Binding, text: string, checkpointMain?: NativeView) {
+    const elapsedMinutes = b.startedAt ? Math.floor((Date.now() - b.startedAt) / 60_000) : 0
+    const digest = findingDigest(text)
+    const sameCount = b.lastFindingDigest === digest ? (b.consecutiveSameFindings ?? 1) + 1 : 1
+    b.lastFindingDigest = digest
+    b.consecutiveSameFindings = sameCount
+
+    if (!b.unlimitedReworks && b.round >= b.maxReworks) {
+      b.phase = 'waiting'
+      this.save(b, `已达自动返工次数上限（${b.maxReworks} 次），修改建议：${text}`)
+    } else if (b.maxDurationMinutes && b.maxDurationMinutes > 0 && elapsedMinutes >= b.maxDurationMinutes) {
+      if (checkpointMain) await this.io.halt?.(b.executor, text).catch(() => {})
+      b.phase = 'asked'
+      b.question = `自动返工已耗时 ${elapsedMinutes} 分钟，达到设定上限（${b.maxDurationMinutes} 分钟）。请决定是否继续返工或人工介入。\n\n最新审计意见：\n${text}`
+      this.save(b, `已达最长耗时上限（${b.maxDurationMinutes} 分钟），暂停并请用户确认`)
+    } else if (b.maxNoProgressRounds && b.maxNoProgressRounds > 0 && sameCount >= b.maxNoProgressRounds) {
+      if (checkpointMain) await this.io.halt?.(b.executor, text).catch(() => {})
+      b.phase = 'asked'
+      b.question = `审计员已连续 ${sameCount} 轮报告相似缺陷（触发无进展熔断），请人工拍板如何处理。\n\n最新审计意见：\n${text}`
+      this.save(b, `连续 ${sameCount} 轮相似缺陷触发熔断，暂停并请用户确认`)
+    } else {
+      b.round++
+      const next: Request = {
+        kind: 'rework',
+        id: randomUUID(),
+        after: checkpointMain ? lastSeq(checkpointMain) : b.submitted,
+        ...(checkpointMain ? { checkpoint: true } : {}),
+      }
+      const steerBody = checkpointMain
+        ? [header(next), '【运行中巡检纠偏】请结合以下审计意见及时纠偏，无需中断整体目标；待全部目标真正完成时再按原约定交付。',
+            JSON.stringify({ findings: text })].join('\n')
+        : [header(next), '请按原目标核实以下审计意见并修正，仅处理与任务相关的问题。',
+            JSON.stringify({ findings: text }), '确认完成并交付后，请在回复末尾单独一行写 [RH:DELIVER]。'].join('\n')
+      await this.dispatch(
+        b,
+        next,
+        steerBody,
+        checkpointMain ? `运行中纠偏（第 ${b.round} 次）：${text}` : `第 ${b.round} 次返工：${text}`,
+        checkpointMain ? 'steer' : 'queue',
+      )
     }
   }
 }

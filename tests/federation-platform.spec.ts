@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createDeviceGroup, ensureDeviceIdentity, signClaim, verifySignedClaim } from '../src/app/device-group.ts'
 import { AntigravityConnector, parseAgyConversationsList, parseAgyGoalFromTranscript, parseAgyTranscript, parsePbtxtTitle } from '../src/app/federation-antigravity.ts'
-import { FederationAudit } from '../src/app/federation-audit.ts'
+import { deliveryDigest, FederationAudit } from '../src/app/federation-audit.ts'
 import { buildBootstrapProtocolMessage, createTrackWorktree, ensureBootstrapTrackWorktree, inspectTrackWorktree, mergeTrackWorktree } from '../src/app/federation-bootstrap.ts'
 import { ChatGptWorkspaceConnector } from '../src/app/federation-chatgpt.ts'
 import { ClaudeConnector, parseClaudeGoalFromTranscript, parseClaudeTranscript } from '../src/app/federation-claude.ts'
@@ -856,6 +856,20 @@ it('browses and creates directories via fs/list and fs/mkdir, enforces multi-dim
     await fed.call('POST', 'space-action', { spaceId, action: 'consult_role', sessionRef: 'local:dsh:design-1' })
     expect(sent.some(s => s.id === 'design-1' && s.text.includes('[RH:CONSULT:') && s.text.includes('验证多维返工限制'))).toBe(true)
 
+    const consult = async () => {
+      await fed.call('POST', 'space-action', { spaceId, action: 'consult_role', sessionRef: 'local:dsh:coord-1' })
+      return sent.at(-1)!.text
+    }
+    const approve = (text: string) => fed.spaces.syncAuditStates([{
+      executor: 'local:dsh:exec-1', auditor: 'local:dsh:audit-1', auto: true, prompt: '', maxReworks: 1,
+      phase: 'approved', round: 0, log: [], deliveryDigest: deliveryDigest({ seq: 1, text }),
+    }])
+    expect(await consult()).not.toContain('已提交第一版')
+    approve('已作废的交付')
+    expect(await consult()).toContain('无法核实当前交付版本')
+    approve('已提交第一版')
+    expect(await consult()).toContain('已提交第一版')
+
     // Repeated identical rework finding triggers no-progress fuse on round 2 -> asked
     const r1 = await fed.mcp.callTool('rh_submit_verdict', { space_id: spaceId, decision: 'rework', text: '缺少单元测试' }) as { phase: string; round: number }
     expect(r1.phase).toBe('reworking')
@@ -1125,6 +1139,31 @@ it('supports project-level spaces with N parallel tracks (1:1 and 1:N with share
     expect(progress.tracks.find(t => t.id === trackEcs!.id)?.phase).toBe('approved')
     expect(progress.tracks.find(t => t.id === trackRender!.id)?.phase).toBe('asked')
     expect(progress.tracks.find(t => t.id === trackRender!.id)?.question).toContain('RayQuery')
+
+    const scope = { space_id: spaceId, track_id: trackRender!.id }
+    const submit = async () => {
+      sent.length = 0
+      await fed.mcp.callTool('rh_submit_delivery', { ...scope, summary: '渲染结果' })
+      expect(sent).toHaveLength(2)
+      return sent.map(m => /request_id="([^"]+)"/.exec(m.text)![1]!)
+    }
+    const vote = (request_id?: string, decision = 'approve') => fed.mcp.callTool('rh_submit_verdict',
+      { ...scope, request_id, decision, text: decision === 'approve' ? '核对无误' : '缺少帧耗时', from: '冒名' })
+    const [old] = await submit()
+    const [a, b] = await submit()
+    await expect(vote()).rejects.toThrow('request_id')
+    await expect(vote(old)).rejects.toThrow('失效')
+    await expect(vote(a)).resolves.toMatchObject({ phase: 'reviewing' })
+    await expect(vote(a)).rejects.toThrow('重复')
+    await expect(vote(b)).resolves.toMatchObject({ phase: 'approved' })
+    await expect(vote(b)).rejects.toThrow('失效')
+    const [c, d] = await submit()
+    await expect(vote(c, 'rework')).resolves.toMatchObject({ phase: 'reviewing' })
+    expect(sent).toHaveLength(2)
+    await expect(vote(d)).resolves.toMatchObject({ phase: 'reworking' })
+    expect(sent).toHaveLength(3)
+    expect(sent[2]?.text).toContain('缺少帧耗时')
+    expect(sent[2]?.text).toContain('核对无误')
   } finally {
     await fed.close()
   }
@@ -1587,6 +1626,17 @@ it('preserves paused space tracks against stale bindings and suppresses transien
     const afterResume = spaces.getSpace(sp.id)!
     expect(afterResume.tracks![0]!.phase).toBe('waiting')
     expect(afterResume.events.some(e => e.text.includes('暂时无法核对会话'))).toBe(false)
+
+    const additional = { ...sp.tracks![0]!.auditors[0]!, sessionRef: 'local:dsh:aud-q', nativeSessionId: 'aud-q', name: 'Other' }
+    spaces.updateTrack(sp.id, sp.tracks![0]!.id, { auditors: [...sp.tracks![0]!.auditors, additional] })
+    const first = { ...staleBinding, phase: 'approved' as const, approvalText: '完整', deliveryDigest: 'v1' }
+    const second = { ...first, auditor: additional.sessionRef, approvalText: '正确' }
+    expect(spaces.syncAuditStates([first])).toEqual([])
+    expect(spaces.syncAuditStates([first, { ...second, deliveryDigest: 'v0' }])).toEqual([])
+    expect(spaces.getSpace(sp.id)?.phase).toBe('reviewing')
+    expect(spaces.syncAuditStates([first, second])).toHaveLength(1)
+    expect(spaces.syncAuditStates([first, second])).toEqual([])
+    expect(spaces.getSpace(sp.id)?.events.at(-1)?.text).toContain('会签通过（2/2）\nAudit：完整\nOther：正确')
 
     // mergeSnapshot reports updated space IDs
     const updatedIds = spacesB.mergeSnapshot(spaces.exportSnapshot())

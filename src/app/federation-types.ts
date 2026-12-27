@@ -162,6 +162,8 @@ export interface AuditConfig {
 }
 
 export interface AuditState extends AuditConfig {
+  deliveryDigest?: string
+  approvalText?: string
   phase: 'waiting' | 'reviewing' | 'reworking' | 'asked' | 'approved' | 'paused' | 'error'
   round: number
   startedAt?: number
@@ -300,6 +302,12 @@ export interface SpaceTrackAuditor {
 }
 
 export interface SpaceTrack {
+  approvedDigest?: string
+  /** Explicit MCP submissions have their own per-auditor, single-use request IDs. */
+  review?: {
+    baseline: string[]
+    votes: Array<{ auditor: string; requestHash: string; decision?: 'approve' | 'rework'; text?: string }>
+  }
   /** A reference to an existing chat. Its audit bindings belong to the chat, never the space. */
   native?: boolean
   iterationConfig?: SpaceIterationConfig
@@ -335,6 +343,7 @@ export interface SpaceEvent {
 }
 
 export interface CollaborationSpace {
+  auditOwnerDeviceId?: string
   /** Optional, on-demand coordination by an existing member. */
   leadRef?: string
   shareHistory?: boolean

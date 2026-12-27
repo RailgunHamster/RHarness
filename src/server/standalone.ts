@@ -32,6 +32,7 @@ import { PANEL_MESSAGE_BODY_BYTES, panelContent, panelWireContent, readPanelImag
 import { health } from '../sources/host.ts'
 import { packagePath } from '../infra/paths.ts'
 import { sameOrigin } from '../app/http.ts'
+import { pairedPanelOrigin } from '../app/same-origin.ts'
 import { ConversationHistory } from './conversations.ts'
 import {
   ASSISTANT_SESSION_ID,
@@ -3488,7 +3489,14 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     }
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `127.0.0.1:${port}`}`)
 
-    if (await core.route(req, res, url, sameOrigin(req, actualPort), isPluginEnabled('dsh-federation'))) return
+    const panel = sameOrigin(req, actualPort) || (
+      url.pathname.startsWith('/orchestrator/standalone/federation/') &&
+      pairedPanelOrigin(req, listenHost, actualPort, ip => pairedGroupMembers().some(member =>
+        member.tailscaleIps?.includes(ip) || member.endpoints.some(endpoint => {
+          try { return new URL(endpoint).hostname === ip } catch { return false }
+        })))
+    )
+    if (await core.route(req, res, url, panel, isPluginEnabled('dsh-federation'))) return
     if (!workspaceEnabled && !url.pathname.startsWith('/orchestrator/standalone/')) {
       sendJson(res, 404, { error: 'Workspace is not mounted on this node' })
       return
