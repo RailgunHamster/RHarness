@@ -464,7 +464,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/node-api.ts` | Same-origin fetch, language and timestamp helpers |
 | `src/client/video-visibility.ts` | Pause on complete viewport exit, preserving playback position |
 | `src/client/app-back.ts` | Back action ordering and mobile edge gesture handling |
-| `src/client/diagnostics.ts` | Opt-in bounded activity history and request timelines |
+| `src/client/diagnostics.ts` | Bounded local activity history with reload recovery, recording preferences and request timelines |
 | `src/client/diagnostics-panel.tsx` | Trace settings, report preview, upload and offline export |
 | `src/client/client-updates.ts` | Checks for new web bundles and waits for a safe time to refresh the current view |
 | `src/client/client-settings.tsx` | Shared client settings for automatic web updates, manual refresh and Android node options |

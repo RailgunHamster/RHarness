@@ -9,7 +9,7 @@ import { pruneReports } from '../src/server/diagnostics.ts'
 
 afterEach(() => { vi.unstubAllGlobals(); trace.setLevel('off') })
 
-it('keeps trace text opt-in, coalesces typing bursts and clears on downgrade', () => {
+it('respects the selected trace level, coalesces typing bursts and clears on downgrade', () => {
   const recorder = new TraceBuffer()
   const data = { target: 'chat', length: 5, text: 'draft' }
   recorder.record('input', data, 0)

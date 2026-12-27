@@ -9,9 +9,9 @@ const label = (zh: boolean) => zh ? '报告问题' : 'Report a problem'
 function preference(key: string): TraceLevel {
   try {
     const value = localStorage.getItem(key)
-    if (value === 'text' || value === 'activity') return value
-  } catch { /* Start without recording. */ }
-  return 'off'
+    if (value === 'off' || value === 'activity') return value
+  } catch { /* The current page can still record in memory. */ }
+  return 'text'
 }
 
 function freeze(product: Product): DiagnosticReport {
@@ -27,30 +27,63 @@ export function useDiagnostics(product: Product, zh: boolean, closeSettings: () 
   const [level, setLevel] = useState(() => preference(key))
   const [frozen, setFrozen] = useState<DiagnosticReport>()
   const [temporary, setTemporary] = useState(false)
+  const [memoryOnly, setMemoryOnly] = useState(false)
+  const [cleared, setCleared] = useState(false)
+  useEffect(() => {
+    if (!cleared) return
+    const timer = window.setTimeout(() => setCleared(false), 1800)
+    return () => window.clearTimeout(timer)
+  }, [cleared])
   const active = level !== 'off'
 
   function change(next: TraceLevel) {
-    try { localStorage.setItem(key, next); setTemporary(false) } catch { setTemporary(true) }
+    trace.setLevel(next)
+    setCleared(false)
+    try {
+      localStorage.setItem(key, next)
+      if (next === 'off') localStorage.setItem(key + '.resume', level)
+      setTemporary(false)
+    } catch { setTemporary(true) }
     setLevel(next)
   }
+  function forget() {
+    trace.clear()
+    try { localStorage.setItem(key + '.clear', String(Date.now())) } catch { setMemoryOnly(true) }
+    setCleared(true)
+  }
+  function resumeLevel(): TraceLevel {
+    try { if (localStorage.getItem(key + '.resume') === 'activity') return 'activity' } catch { /* memory only */ }
+    return 'text'
+  }
+  useEffect(() => {
+    trace.open(product, preference(key), () => setMemoryOnly(true))
+    return () => trace.detach()
+  }, [product, key])
   useEffect(() => {
     const sync = (event: StorageEvent) => {
+      if (event.key === key + '.clear') {
+        setFrozen(undefined)
+        trace.open(product, preference(key), () => setMemoryOnly(true))
+        return
+      }
       if (event.key !== key && event.key !== null) return
+      const next = preference(key)
       setFrozen(undefined)
-      setLevel(preference(key))
+      if (event.key === null) trace.clear()
+      trace.setLevel(next)
+      setLevel(next)
     }
     window.addEventListener('storage', sync)
     return () => window.removeEventListener('storage', sync)
-  }, [key])
+  }, [key, product])
   useEffect(() => {
     trace.setLevel(level)
     if (level === 'off') return
-    trace.record('capture', { action: level })
+    trace.record('capture', { action: level, length: trace.snapshot().length })
     const stop = watchActivity()
     window.dispatchEvent(new Event('diagnostics-start'))
     return stop
   }, [level])
-  useEffect(() => () => trace.setLevel('off'), [])
   useEffect(() => {
     const open = () => setFrozen(old => old ?? freeze(product))
     window.addEventListener('diagnostics-open', open)
@@ -62,10 +95,10 @@ export function useDiagnostics(product: Product, zh: boolean, closeSettings: () 
   const settings = <div className="dt-trace-settings">
     <div className="dt-client-setting">
       <strong>{tracking}</strong>
-      <Switch checked={active} label={tracking} onChange={on => change(on ? 'activity' : 'off')} />
+      <Switch checked={active} label={tracking} onChange={on => change(on ? resumeLevel() : 'off')} />
     </div>
-    <p>{zh ? '仅在本页内存保留最近 15 分钟的操作、输入长度、请求和会话状态，最多 1,800 条或 512 KB。刷新或关闭追踪即清空。'
-      : 'Keep up to 15 minutes of actions, input lengths, requests and session state in this tab (1,800 events or 512 KB). Cleared on reload or when turned off.'}</p>
+    <p>{zh ? '本机保留最近 15 分钟的操作、请求和会话变化，最多 1,800 条或 512 KB。刷新或崩溃后可恢复。关闭追踪会清空记录。'
+      : 'Keep 15 minutes of activity on this device across reloads and crashes (1,800 events or 512 KB). Turning tracing off clears it.'}</p>
     {active && <>
       <div className="dt-client-setting">
         <strong>{content}</strong>
@@ -74,9 +107,13 @@ export function useDiagnostics(product: Product, zh: boolean, closeSettings: () 
       <p>{zh ? '含未发送的草稿，每条最多 4,096 字符。关闭正文会清空已有记录。敏感信息可能漏过滤，请在提交前预览。'
         : 'Includes unsent drafts up to 4,096 characters. Turning this off clears history. Review for sensitive text before submitting.'}</p>
     </>}
+    {active && <p>{zh ? '仅点击「提交报告」时上传。' : 'Only uploaded when you submit a report.'}</p>}
+    {memoryOnly && <p role="alert">{zh ? '本机存储不可用或空间不足，部分追踪记录可能无法保存或清除。' : 'Local storage unavailable or full. Some events may not be saved or cleared.'}</p>}
     {temporary && <p role="status">{zh ? '设置仅本页有效' : 'This setting applies to this tab only.'}</p>}
     <div className="dt-client-setting">
-      <span role="status">{active ? zh ? '追踪中 · 仅手动上传' : 'Recording · manual upload' : zh ? '追踪已关闭' : 'Tracing off'}</span>
+      {active ? <Button variant="ghost" onClick={forget}>
+        {cleared ? zh ? '已清空' : 'Cleared' : zh ? '清空记录' : 'Clear history'}
+      </Button> : <span role="status">{zh ? '追踪已关闭' : 'Tracing off'}</span>}
       <Button variant="outline" onClick={() => { setFrozen(freeze(product)); closeSettings() }}>{label(zh)}</Button>
     </div>
   </div>

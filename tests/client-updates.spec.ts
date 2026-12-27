@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { canSwitchClient, watchClient } from '../src/client/client-updates.ts'
+import { TraceBuffer } from '../src/client/diagnostics.ts'
+import { traceCount, traceWindowMs } from '../src/app/diagnostic-report.ts'
 import { ClientSettings } from '../src/client/client-settings.tsx'
 
 const old = '0'.repeat(64), next = 'a'.repeat(64)
@@ -35,7 +37,7 @@ function settingsFixture() {
   }
 }
 
-it('only offers direct APK links in capable shells and enables text capture separately', async () => {
+it('only offers direct APK links in capable shells and remembers explicit tracing opt-outs', async () => {
   const ua = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('CordisAndroid/2')
   const { show } = settingsFixture()
   await show(true)
@@ -45,13 +47,82 @@ it('only offers direct APK links in capable shells and enables text capture sepa
   await show(true)
   expect(link()).toBeTruthy()
   const switches = () => document.querySelectorAll<HTMLButtonElement>('.dt-trace-settings [role=switch]')
+  expect(Array.from(switches(), el => el.getAttribute('aria-checked'))).toEqual(['true', 'true'])
+  await act(() => switches()[1]!.click())
+  expect(localStorage.getItem('RHarness.diagnostics.level')).toBe('activity')
+  await act(() => switches()[0]!.click())
+  expect(localStorage.getItem('RHarness.diagnostics.level')).toBe('off')
+  await show(true, 'RTeam')
+  expect(Array.from(switches(), el => el.getAttribute('aria-checked'))).toEqual(['true', 'true'])
+  await show(true)
   expect(switches()).toHaveLength(1)
+  expect(switches()[0]!.getAttribute('aria-checked')).toBe('false')
   await act(() => switches()[0]!.click())
   expect(switches()[1]!.getAttribute('aria-checked')).toBe('false')
   await act(() => switches()[1]!.click())
   expect(localStorage.getItem('RHarness.diagnostics.level')).toBe('text')
-  await act(() => switches()[0]!.click())
-  expect(localStorage.getItem('RHarness.diagnostics.level')).toBe('off')
+})
+
+it('recovers the last sanitized draft without a pagehide event and isolates products', () => {
+  const failed = vi.fn()
+  const first = new TraceBuffer()
+  first.open('RHarness', 'text', failed, 100)
+  first.record('input', { target: 'chat', text: 'original' }, 101)
+  first.record('input', { target: 'chat', text: 'edited token=SECRET' }, 102)
+  expect(JSON.stringify(localStorage)).not.toMatch(/original|SECRET/)
+  const second = new TraceBuffer()
+  second.open('RTeam', 'text', failed, 103)
+  expect(second.snapshot(103)).toEqual([])
+  second.record('input', { target: 'space', text: 'team text' }, 104)
+  first.detach()
+  first.open('RHarness', 'text', failed, 105)
+  expect(first.snapshot(105).map(e => e.data.text)).toEqual(['edited [redacted]'])
+  first.record('error', { line: 123 }, 106)
+  const restarted = new TraceBuffer()
+  restarted.open('RHarness', 'text', failed, 107)
+  expect(restarted.snapshot(107)).toEqual(first.snapshot(107))
+  restarted.setLevel('activity')
+  expect(JSON.stringify(localStorage)).not.toContain('edited')
+  expect(JSON.stringify(localStorage)).toContain('team text')
+  restarted.record('input', { text: 'do not store', length: 12 }, 108)
+  expect(JSON.stringify(localStorage)).not.toContain('do not store')
+  restarted.setLevel('off')
+  expect(JSON.stringify(localStorage)).not.toContain('RHarness.diagnostics.history')
+  expect(failed).not.toHaveBeenCalled()
+})
+
+it('trims persisted events across reloads and recovers around invalid or expired pages', () => {
+  const failed = vi.fn()
+  const recorder = new TraceBuffer()
+  recorder.open('RHarness', 'text', failed, 10)
+  for (let i = 0; i < traceCount + 15; i++) recorder.record('screen', { op: i }, 10 + i)
+  localStorage.setItem('RHarness.diagnostics.history.v1.broken', 'bad json')
+  localStorage.setItem('other', 'keep')
+  const next = new TraceBuffer()
+  next.open('RHarness', 'text', failed, 2000)
+  expect(next.snapshot(2000)).toHaveLength(traceCount)
+  expect(next.snapshot(2000)[0]?.data.op).toBe(15)
+  expect(localStorage.getItem('RHarness.diagnostics.history.v1.broken')).toBeNull()
+  for (let i = 0; i < 64; i++) next.record('send', { text: '界'.repeat(4096) }, 3000 + i)
+  const current = next.snapshot(3200)
+  expect(current.length).toBeLessThan(64)
+  recorder.open('RHarness', 'text', failed, 3300)
+  expect(recorder.snapshot(3300)).toEqual(current)
+  recorder.open('RHarness', 'text', failed, 3300 + traceWindowMs)
+  expect(recorder.snapshot(3300 + traceWindowMs)).toEqual([])
+  expect(localStorage.length).toBe(1)
+  expect(localStorage.getItem('other')).toBe('keep')
+  expect(failed).not.toHaveBeenCalled()
+})
+
+it('keeps a usable in-memory report if local storage runs out of space', () => {
+  const recorder = new TraceBuffer()
+  const failed = vi.fn()
+  recorder.open('RHarness', 'text', failed, 100)
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('full') })
+  recorder.record('error', { line: 77 }, 102)
+  expect(failed).toHaveBeenCalled()
+  expect(recorder.snapshot(103)[0]?.data.line).toBe(77)
 })
 
 it('persists the web update switch by product and starts a single watcher when enabled', async () => {
