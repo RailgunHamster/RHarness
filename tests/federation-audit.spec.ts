@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { FederationAudit } from '../src/app/federation-audit.ts'
+import { haltNative, operationSignals } from '../src/app/federation-review.ts'
 import type { AuditConfig, NativeMessage, NativeView } from '../src/app/federation-types.ts'
 
 const cleanups: (() => void)[] = []
@@ -25,7 +26,7 @@ function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'rh-audit-'))
   const main = session('main'), audit = session('audit'), other = session('other'), fourth = session('fourth')
   const config: AuditConfig = { executor: main.id, auditor: audit.id, auto: true, maxReworks: 2, prompt: '检查输出格式' }
-  const sent: { id: string; text: string; requestId: string; mode?: string }[] = []
+  const sent: { id: string; text: string; requestId: string; mode?: string; sharedTurnId?: string }[] = []
   const halted: { id: string; reason?: string }[] = []
   const flags = { offline: '', loseAck: false, noEcho: false, echoId: true, onRead: (_id: string) => {} }
   const get = (id: string) => [main, audit, other, fourth].find(v => v.id === id)!
@@ -35,8 +36,8 @@ function fixture() {
       flags.onRead(id)
       return structuredClone(get(id))
     },
-    async send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue') {
-      sent.push({ id, text, requestId, mode })
+    async send(id: string, text: string, requestId: string, mode?: 'steer' | 'queue', sharedTurnId?: string) {
+      sent.push({ id, text, requestId, mode, sharedTurnId })
       if (!flags.noEcho) message(get(id), 'user', text, flags.echoId ? requestId : undefined)
       if (flags.loseAck) throw new Error('lost ACK')
     },
@@ -583,6 +584,191 @@ it('only auto-patrols active autonomous targets and applies graded continue/rewo
   expect(f.halted[0]!.id).toBe('main')
   expect(f.state().phase).toBe('asked')
   expect(f.state().question).toContain('巡检急刹')
+})
+
+it('requires read-only evidence from the actual matching turn, without sharing shell output', async () => {
+  const f = fixture()
+  Object.assign(f.main, {deviceId:'local'})
+  Object.assign(f.audit, {deviceId:'local', permissions:{runtime:'codex', sandbox:'read-only'}})
+  await f.start({requireEvidence:true})
+  expect(f.sent[0]?.text).toContain('原生只读工具')
+  const proof = {decision:'approve', evidence:'a.ts:42 passed 3 checks', text:'ok'}
+  message(f.audit, 'assistant', JSON.stringify({...proof, id:f.sent[0]!.requestId}))
+  await f.tick()
+  expect(f.state().phase).toBe('asked')
+  await f.action('answer','retest')
+  const r = message(f.audit,'assistant',JSON.stringify({...proof, id:f.sent[1]!.requestId}))
+  Object.assign(r,{progress:'PRIVATE_STDERR\n⚙ Command'})
+  await f.tick()
+  expect(f.state()).toMatchObject({phase:'approved', evidence:proof.evidence})
+  expect(JSON.stringify(f.list())).not.toContain('PRIVATE_STDERR')
+})
+
+it('never delegates evidence to a writable session or to the same path on a different machine', async () => {
+  const f = fixture()
+  Object.assign(f.main, {deviceId:'a'})
+  Object.assign(f.audit, {deviceId:'b', permissions:{runtime:'dsh',dshPreset:'read-only'}})
+  await f.start({requireEvidence:true})
+  f.audit.deviceId='a'
+  f.audit.nextPermissions={runtime:'dsh',dshPreset:'workspace-write'}
+  await f.tick()
+  expect(f.sent).toEqual([])
+  delete f.audit.nextPermissions
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+})
+
+it.each(['timeout','quota','offline'] as const)('replaces exactly one vote on %s and ignores the former primary after restart', async fault => {
+  const f=fixture()
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+    await f.start({backupAuditor:'other',reviewTimeoutMinutes:1})
+    if(fault==='timeout') vi.advanceTimersByTime(61_000)
+    if(fault==='quota') message(f.audit,'assistant','429 quota exceeded')
+    if(fault==='offline') f.flags.offline=f.audit.id
+    f.restart()
+    await Promise.all([f.tick(),f.tick()])
+    f.flags.offline=''
+    expect(f.sent).toHaveLength(2)
+    expect(f.sent[1]!.id).toBe('other')
+    expect(f.sent[1]!.requestId).not.toBe(f.sent[0]!.requestId)
+    f.verdict('approve','late',f.sent[0]!.requestId)
+    await f.tick()
+    expect(f.state().phase).toBe('reviewing')
+    message(f.other,'assistant',JSON.stringify({id:f.sent[1]!.requestId,decision:'approve',text:'independent'}))
+    await f.tick()
+    expect(f.state()).toMatchObject({phase:'approved',reviewingWith:'other',approvalText:'independent'})
+  } finally {vi.useRealTimers()}
+})
+
+it('revokes a timed out request without resending to the same session or waiting forever', async () => {
+  const f=fixture()
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+    await f.start({reviewTimeoutMinutes:1})
+    vi.advanceTimersByTime(60_001)
+    await f.tick()
+    f.verdict('approve','late')
+    await f.tick()
+    expect(f.sent).toHaveLength(1)
+    expect(f.state().phase).toBe('error')
+    await f.action('submit')
+    expect(f.sent[1]!.requestId).not.toBe(f.sent[0]!.requestId)
+  } finally {vi.useRealTimers()}
+})
+
+it('asks once on a split vote and rechecks the dissent after a human answer', async () => {
+  const f=fixture()
+  await f.bind({auditor:'other',askOnConflict:true})
+  await f.start({askOnConflict:true})
+  const other=f.sent.find(s=>s.id==='other')!
+  const primary=f.sent.find(s=>s.id==='audit')!
+  message(f.other,'assistant',JSON.stringify({id:other.requestId,decision:'approve',text:'unit pass'}))
+  f.verdict('rework','integration failed',primary.requestId)
+  await f.tick()
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  expect(f.list().find(b=>b.phase==='asked')?.question).toContain('integration failed')
+  await f.action('answer','verify integration')
+  expect(f.sent.at(-1)!.text).toContain('verify integration')
+  f.verdict('approve','now passed')
+  await f.tick()
+  expect(f.list().every(b=>b.phase==='approved')).toBe(true)
+})
+
+it('keeps steering for the current target and corrects only its shared Codex turn', async () => {
+  const f=fixture()
+  message(f.main,'user','previous private task')
+  await f.bind({checkpointEveryRounds:30})
+  f.main.goal={objective:'deliver',phase:'active',autonomous:true,round:1}
+  f.main.running=true
+  f.main.codexSharedTurnId='shared'
+  await f.tick()
+  message(f.main,'user','preserve migration files')
+  message(f.main,'assistant','准备清空缓存数据')
+  await f.tick()
+  expect(f.sent[0]?.text).toContain('preserve migration files')
+  expect(f.sent[0]?.text).not.toContain('previous private task')
+  f.verdict('rework','exclude migrations')
+  await f.tick()
+  expect(f.sent[1]).toMatchObject({id:'main', mode:'steer', sharedTurnId:'shared'})
+})
+
+it('only interrupts the same live turn after confirming that the original goal paused', async () => {
+  const v=session('executor')
+  Object.assign(v,{running:true, codexSharedTurnId:'one', goalControlSupported:true,
+    goal:{id:'a', objective:'test', phase:'active'}})
+  const cancel=vi.fn(async () => { v.running=false })
+  const io={view:async () => structuredClone(v), pause:async () => {v.goal!.phase='paused'}, cancel}
+  await expect(haltNative(io)).resolves.toBe('goal_paused')
+  expect(cancel).toHaveBeenCalledWith('one')
+  v.running=true
+  v.goal!.phase='active'
+  await expect(haltNative({...io,pause:async () => {await io.pause(); v.codexSharedTurnId='two'}})).rejects.toThrow('轮次已变更')
+  expect(cancel).toHaveBeenCalledTimes(1)
+})
+
+it('reduces real Codex command arrays and patch records to anonymous counts', () => {
+  const ops=operationSignals()
+  const failed={type:'CommandExecution', command:['pwsh','-Command','pnpm test'],exit_code:1}
+  ops.add({...failed,hidden:true})
+  ops.add(failed)
+  expect(ops.signal()).toBeUndefined()
+  ops.add(failed)
+  expect(ops.signal()).toEqual({kind:'checks',count:2})
+  ops.add({...failed,exit_code:0})
+  expect(ops.signal()).toEqual({kind:'repeat',count:3})
+  const files=operationSignals()
+  const changes=Array.from({length:10},(_,n)=>({path:'private/'+n}))
+  files.add({type:'FileChange',changes:changes.slice(1)})
+  files.add({type:'FileChange',changes:changes.slice(1)})
+  expect(files.signal()).toBeUndefined()
+  files.add({type:'patch_apply_end',changes:{'private/0':{}}})
+  expect(files.signal()).toEqual({kind:'files',count:1})
+})
+
+it('uses operation and approval signals without requiring a final reply or exposing commands', async () => {
+  const f=fixture()
+  await f.bind({checkpointEveryRounds:20})
+  f.main.goal={objective:'check',phase:'active',autonomous:true,round:1}
+  f.main.running=true
+  message(f.main,'user','work')
+  f.main.approvalRequests=[{key:'PRIVATE_ID',kind:'command',details:'PRIVATE_COMMAND'}]
+  await f.tick()
+  expect(f.sent[0]?.text).toContain('等待人工批准')
+  expect(f.sent[0]?.text).not.toContain('PRIVATE')
+  f.verdict('continue','ok')
+  await f.tick()
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  f.main.approvalRequests=[]
+  for (const kind of ['checks','files','repeat'] as const) {
+    f.main.reviewSignal={kind,count:1}
+    await f.tick()
+    expect(f.sent.at(-1)?.text).toContain({checks:'连续构建',files:'大范围',repeat:'重复同一操作'}[kind])
+    f.verdict('continue','ok')
+    await f.tick()
+  }
+  expect(f.sent).toHaveLength(4)
+})
+
+it('detects public events before cadence and ignores plain tasks and private activity', async () => {
+  const f=fixture()
+  await f.bind({checkpointEveryRounds:50})
+  f.main.running=true
+  message(f.main,'assistant','准备清空缓存')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  f.main.goal={objective:'QA',autonomous:true,phase:'active',round:1}
+  f.main.liveProgress='连续构建失败'
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  for (const text of ['准备清空缓存','连续构建失败','已修改 20 个文件','相同操作','相同操作','相同操作']){
+    message(f.main,'assistant',text)
+    await f.tick()
+    if(f.state().phase==='reviewing'){f.verdict('continue','ok');await f.tick()}
+  }
+  expect(f.sent).toHaveLength(4)
 })
 
 it('patrols Codex commentary before turn completion, then signs off with the whole roster only after goal completion', async () => {

@@ -363,6 +363,24 @@ it('serializes legacy Codex writer handshakes and steers only after the first tu
   codex.close()
 })
 
+it('targets the current autonomous turn after a goal edit and refuses an already completed turn', async () => {
+  const codex = new CodexConnector()
+  let status = 'inProgress'
+  const rpc = vi.fn(async (method:string, _params:unknown) => {
+    if (method === 'thread/turns/list') return {data:[{id:'new', status}]}
+    return {}
+  })
+  Object.assign(codex, {rpc, live:new Map([['x',{running:true,turnId:'old'}]]),
+    goals:new Map([['x',{id:'edited', phase:'active'}]])})
+  try {
+    await codex.cancel('x')
+    expect(rpc).toHaveBeenLastCalledWith('turn/interrupt', {threadId:'x',turnId:'new'})
+    status='completed'
+    await expect(codex.cancel('x')).rejects.toThrow('已变化')
+    expect(rpc.mock.calls.filter(([method]) => method === 'turn/interrupt')).toHaveLength(1)
+  } finally { codex.close() }
+})
+
 it('streams concatenated zstd frames, handles split UTF-8 records and invalidates cached search hits', async () => {
   const path = join(makeDir(), 'rollout.jsonl')
   const codex = new CodexConnector()

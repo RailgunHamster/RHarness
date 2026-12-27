@@ -11,6 +11,7 @@ import { codexPermissionParams } from './federation-permissions.ts'
 import { CodexNativeQueue } from './federation-codex-queue.ts'
 import { CodexSharedControl } from './federation-codex-shared.ts'
 import { appendProgress, codexUserContent, visibleActivity } from './federation-activity.ts'
+import { operationSignals } from './federation-review.ts'
 import { boundary, codexSettings, projectCodexGoal, RolloutSettings, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
 import type {
   GoalEdit,
@@ -145,6 +146,7 @@ export function projectCodexThread(
   let lastEnd = liveState?.lastEnd
   let goal: NativeGoalInfo | undefined
   let progress = ''
+  const activity = operationSignals()
 
   for (const turn of thread.turns ?? []) {
     turnIndex++
@@ -153,6 +155,7 @@ export function projectCodexThread(
     let lastAssistant: NativeMessage | undefined
     let candidateDelivery: number | undefined
     for (const item of turn.items ?? []) {
+      if (turn === thread.turns?.at(-1)) activity.add(item)
       if (item.type === 'userMessage') {
         const text = (item.content ?? [])
           .filter(part => part.type === 'text' && typeof part.text === 'string')
@@ -229,6 +232,7 @@ export function projectCodexThread(
     capabilities: CODEX_CAPABILITIES,
     messages,
     cursor: seq,
+    reviewSignal: activity.signal(),
     live: running ? (liveState?.live ?? '') : '',
     liveProgress: running ? liveState?.progress || progress : undefined,
     pending: [],
@@ -255,6 +259,7 @@ function extractRolloutText(item: Record<string, unknown>): string {
 // One projector for incremental archive reads and fast tail snapshots. A byte offset
 // stays attached to the same event when another client appends to the rollout.
 function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
+  let activity = operationSignals()
   let openTurn: boolean | undefined
   let progress = ''
   let plan: NativeGoalInfo | undefined
@@ -300,11 +305,13 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
       return
     }
     if (row.type !== 'event_msg') return
+    activity.add(payload)
     const state = boundary(pType)
     if (state) {
       openTurn = state.running
       localLastEnd = state.end
       if (state.running) {
+        activity = operationSignals()
         progress = ''
         lastItemAssistant = lastLegacyAssistant = undefined
         itemDelivered = legacyDelivered = undefined
@@ -322,6 +329,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
 
     if (pType === 'item_completed' && payload.item && typeof payload.item === 'object') {
       const item = payload.item as Record<string, unknown>
+      activity.add(item)
       const iType = String(item.type ?? '')
       const turn = turnNoOf(typeof payload.turn_id === 'string' ? payload.turn_id : undefined)
       if (iType === 'UserMessage') {
@@ -386,7 +394,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
     const chosenLast = itemMsgs.length ? lastItemAssistant : lastLegacyAssistant
     if (chosenLast && localLastEnd === 'completed') chosenLast.final = true
     const delivered = localLastEnd === 'completed' ? itemMsgs.length ? itemDelivered : legacyDelivered : undefined
-    return {messages:chosen, lastEnd:localLastEnd, delivered, progress, plan, openTurn}
+    return {messages:chosen, lastEnd:localLastEnd, delivered, progress, plan, openTurn, reviewSignal: activity.signal()}
   }
   return {push, finish}
 }
@@ -419,6 +427,7 @@ export function projectCodexRolloutTail(
   let openTurn: boolean | undefined
   let progress = ''
   let plan: NativeGoalInfo | undefined
+  let reviewSignal: NativeView['reviewSignal']
   for (const winBytes of windows) {
     progress = ''
     openTurn = undefined
@@ -447,6 +456,7 @@ export function projectCodexRolloutTail(
     progress = result.progress
     plan = result.plan
     openTurn = result.openTurn
+    reviewSignal = result.reviewSignal
     hasMore ||= result.messages.length > messages.length
     if (messages.length >= (paged === 'preview' ? 1 : paged ? 12 : 6) || !hasMore) break
   }
@@ -470,6 +480,7 @@ export function projectCodexRolloutTail(
     capabilities: CODEX_CAPABILITIES,
     messages,
     cursor: lastSeq + 1,
+    reviewSignal,
     goal: plan,
     liveProgress: running ? liveState?.progress || progress : undefined,
     live: running ? (liveState?.live ?? '') : '',
@@ -1146,7 +1157,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     const clientId = /^[a-f\d-]{36}$/i.test(requestId) ? {clientUserMessageId: requestId} : {}
     try {
       if (isRunning && mode === 'steer') {
-        const expectedTurnId = this.live.get(id)?.turnId
+        const expectedTurnId = await this.controlTurn(id)
         if (!expectedTurnId) throw new Error('Codex 尚未确认当前轮次，请稍后重试')
         await this.rpc('turn/steer', { threadId: id, expectedTurnId, input, ...clientId }, 25_000)
       } else {
@@ -1173,11 +1184,30 @@ export class CodexConnector implements NativeRuntimeAdapter {
     }
   }
 
+  private async controlTurn(id: string) {
+    const state = this.live.get(id)
+    const cached = state?.turnId
+    // Editing an autonomous goal can advance the turn without a matching turn/started event.
+    // Ask the owning app-server before targeting a turn. Never guess from an error string.
+    if (!this.goals.get(id) && cached) return cached
+    const result = await this.rpc<{data: CodexTurn[]}>('thread/turns/list', {
+      threadId: id, limit: 1, sortDirection:'desc', itemsView:'notLoaded',
+    }, 5000).catch(() => undefined)
+    const latest = result?.data?.[0]
+    if (!latest) return cached
+    if (latest.status !== 'inProgress' || !latest.id || this.live.get(id) !== state || state?.turnId !== cached)
+      throw new Error('Codex 当前轮次已变化，请刷新后再操作')
+    if (state) state.turnId = latest.id
+    return latest.id
+  }
+
   async cancel(id: string, sharedTurnId?: string): Promise<void> {
     if (sharedTurnId !== undefined) return this.exclusive(id, () => this.shared.control(id, sharedTurnId))
-    await this.rpc('turn/interrupt', { threadId: id, turnId: this.live.get(id)?.turnId })
+    const turnId = await this.controlTurn(id)
+    if (!turnId) throw new Error('Codex 尚未确认当前轮次，请稍后重试')
+    await this.rpc('turn/interrupt', { threadId: id, turnId })
     const state = this.live.get(id)
-    if (state) {
+    if (state?.turnId === turnId) {
       state.running = false
       state.live = ''
       state.lastEnd = 'aborted'

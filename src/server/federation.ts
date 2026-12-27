@@ -8,6 +8,7 @@ import { z } from 'zod'
 import type { DeviceIdentityRecord, GroupClaim } from '../app/device-group.ts'
 import { sameOrigin } from '../app/same-origin.ts'
 import { deliveryDigest, FederationAudit } from '../app/federation-audit.ts'
+import { haltNative } from '../app/federation-review.ts'
 import {
   buildBootstrapProtocolMessage,
   createTrackWorktree,
@@ -105,7 +106,14 @@ const renameSchema = z.object({
   id: sessionRefSchema,
   title: z.string().trim().max(250),
 }).strict()
+const reviewOptions = {
+  backupAuditor: sessionRefSchema.or(z.literal('')).optional(),
+  reviewTimeoutMinutes: z.int().min(1).max(240).optional(),
+  requireEvidence: z.boolean().optional(),
+  askOnConflict: z.boolean().optional(),
+}
 const binding = z.object({
+  ...reviewOptions,
   executor: sessionRefSchema,
   auditor: sessionRefSchema,
   prompt: z.string().trim().max(12000),
@@ -144,6 +152,7 @@ const trackAuditorInputSchema = z.object({
   focus: z.string().trim().max(240).optional(),
 }).strict()
 const spaceRulesSchema = z.object({
+  ...reviewOptions,
   autoReview: z.boolean().optional(),
   maxReworks: z.int().min(0).max(999).optional(),
   unlimitedReworks: z.boolean().optional(),
@@ -153,7 +162,6 @@ const spaceRulesSchema = z.object({
   checkpointEveryMinutes: z.number().int().min(0).max(240).optional(),
   stopCondition: z.string().trim().max(2000).optional(),
   syncRequirements: z.boolean().optional(),
-  askOnConflict: z.boolean().optional(),
 })
 const iterationConfigSchema = z.object({
   enabled: z.boolean().optional(),
@@ -378,7 +386,11 @@ export class Federation {
 
     const auditIo = {
       view: (ref: string) => this.viewSession(ref),
-      send: async (ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue') => {
+      send: async (ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', sharedTurnId?: string) => {
+        if (mode === 'steer' && sharedTurnId) {
+          await this.controlCodex(ref, sharedTurnId, {kind:'steer', text, requestId})
+          return
+        }
         await this.sendSession(ref, text, requestId, mode)
       },
       halt: async (ref: string) => { await this.haltExecutor(ref) },
@@ -1493,13 +1505,14 @@ export class Federation {
   }
 
   private async haltExecutor(ref: string): Promise<'goal_paused' | 'cancelled'> {
-    const view = await this.viewSession(ref).catch(() => undefined)
-    if (view?.goalControlSupported && view.goal?.phase === 'active') {
-      await this.goalAction(ref, 'pause')
-      return 'goal_paused'
-    }
-    await this.cancelSession(ref)
-    return 'cancelled'
+    return haltNative({
+      view: () => this.viewSession(ref),
+      pause: () => this.goalAction(ref, 'pause'),
+      cancel: async turn => {
+        if (turn) await this.controlCodex(ref, turn, {kind: 'interrupt'})
+        else await this.cancelSession(ref)
+      },
+    })
   }
 
   private readonly retryBindings = new Set<string>()
@@ -1534,6 +1547,10 @@ export class Federation {
             prompt: promptLines.join('\n'),
             ...(auditor.focus ? { focus: auditor.focus } : {}),
             auto: track.rules.autoReview,
+            requireEvidence: track.rules.requireEvidence,
+            backupAuditor: track.rules.backupAuditor,
+            reviewTimeoutMinutes: track.rules.reviewTimeoutMinutes,
+            askOnConflict: track.rules.askOnConflict,
             maxReworks: track.rules.maxReworks,
             ...(track.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
             ...(track.rules.maxDurationMinutes ? { maxDurationMinutes: track.rules.maxDurationMinutes } : {}),
@@ -1570,6 +1587,10 @@ export class Federation {
         auditor: auditor.sessionRef,
         prompt: promptLines.join('\n'),
         auto: space.rules.autoReview,
+        requireEvidence: space.rules.requireEvidence,
+        backupAuditor: space.rules.backupAuditor,
+        reviewTimeoutMinutes: space.rules.reviewTimeoutMinutes,
+        askOnConflict: space.rules.askOnConflict,
         maxReworks: space.rules.maxReworks,
         ...(space.rules.unlimitedReworks ? { unlimitedReworks: true } : {}),
         ...(space.rules.maxDurationMinutes ? { maxDurationMinutes: space.rules.maxDurationMinutes } : {}),
@@ -1592,13 +1613,14 @@ export class Federation {
     if (!space) throw new Error('未找到协作空间')
     const track = this.resolveSpaceTrack(space, trackId)
     if (!trackId && (space.tracks?.length ?? 0) > 1) throw new Error('请指定交付的对话 track_id')
-    if (track?.native) {
+    if (track && (track.native || track.rules.requireEvidence || track.rules.backupAuditor)) {
       const pair = this.audit.list().find(b => this.liveRef(b.executor) === this.liveRef(track.executor.sessionRef))
       if (pair) {
         await this.audit.action(pair.executor, 'submit', undefined, undefined, { allowRunning: true })
         this.spaces.addEvent(spaceId, 'delivery_submitted', actor, summary, { role: 'executor' })
         return this.projectNativeTracks(this.spaces.getSpace(spaceId)!)
       }
+      if (track.rules.requireEvidence || track.rules.backupAuditor) throw new Error('没有已就绪的原生审计绑定，无法绕过取证要求')
     }
     const labelPrefix = track && (space.tracks?.length ?? 0) > 1 ? `[${track.name}] ` : ''
     this.spaces.addEvent(spaceId, 'delivery_submitted', actor, `${labelPrefix}${summary}`, { role: 'executor' })
@@ -1681,7 +1703,8 @@ export class Federation {
     if (!space) throw new Error('未找到协作空间')
     const track = this.resolveSpaceTrack(space, trackId)
     if (!trackId && (space.tracks?.length ?? 0) > 1) throw new Error('请指定对应的对话 track_id')
-    if (track?.native && decision !== 'ask_user') throw new Error('原生对话请通过对应审计请求回复结论')
+    if (track && (track.native || track.rules.requireEvidence || track.rules.backupAuditor) && decision !== 'ask_user')
+      throw new Error('原生对话请通过对应审计请求回复结论')
     const roster = track?.auditors ?? space.participants.filter(p => p.role === 'auditor')
     let replying = roster[0]
     if (decision !== 'ask_user' && new Set(roster.map(a => a.sessionRef)).size !== roster.length) {
@@ -2783,7 +2806,7 @@ export class Federation {
             : (space.tracks ?? [])
           if (targetTracks.length) {
             for (const tr of targetTracks) {
-              const mode = await this.haltExecutor(tr.executor.sessionRef).catch(() => 'cancelled' as const)
+              const mode = await this.haltExecutor(tr.executor.sessionRef)
               this.spaces.addEvent(
                 a.spaceId,
                 'status_changed',

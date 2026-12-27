@@ -363,6 +363,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-bootstrap.ts` | Self-bootstrapping toolkit: per-track Git worktree isolation, isolated staging preview launcher (port 4319), real headless Chrome/Edge CDP Visual & DOM Geometry QA, and role protocol card generator |
 | `src/app/federation-drafts.ts` | Atomic JSON persistence for broker-created CLI session drafts (Antigravity, Claude Code, Cursor) so unsent drafts survive browser reloads and service restarts |
 | `src/app/federation-audit.ts` | Durable 1:1 / 1:N / M:N review state machine (role-cycle protected), correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
+| `src/app/federation-review.ts` | Native read-only inspection eligibility, evidence checks, anonymous action counters, patrol triggers and confirmed goal interruption |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |

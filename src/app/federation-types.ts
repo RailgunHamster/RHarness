@@ -119,6 +119,7 @@ export interface NativeSendReceipt {
 }
 
 export interface NativeView extends NativeSession {
+  reviewSignal?: {kind: 'checks' | 'repeat' | 'files'; count: number}
   liveProgress?: string
   goalEditSupported?: boolean
   approvalRequests?: CodexApproval[]
@@ -149,7 +150,14 @@ export interface NativeView extends NativeSession {
   goalControlSupported?: boolean
 }
 
-export interface AuditConfig {
+export interface ReviewOptions {
+  requireEvidence?: boolean
+  reviewTimeoutMinutes?: number
+  backupAuditor?: string
+  askOnConflict?: boolean
+}
+
+export interface AuditConfig extends ReviewOptions {
   executor: string
   auditor: string
   prompt: string
@@ -165,6 +173,8 @@ export interface AuditConfig {
 }
 
 export interface AuditState extends AuditConfig {
+  reviewingWith?: string
+  evidence?: string
   deliveryDigest?: string
   approvalText?: string
   phase: 'waiting' | 'reviewing' | 'reworking' | 'asked' | 'approved' | 'paused' | 'error'
@@ -213,7 +223,7 @@ export interface SpaceParticipant {
   nativeUrl?: string
 }
 
-export interface SpaceRules {
+export interface SpaceRules extends ReviewOptions {
   autoReview: boolean
   maxReworks: number
   unlimitedReworks?: boolean

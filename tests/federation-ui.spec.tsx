@@ -628,8 +628,13 @@ it('pairs distinct free main sessions, switches to the auditor and back, answers
   await fill('.rf-decision textarea', 'main'); await click('提交决定')
   await click('修改审计设置')
   expect(host.querySelector('.rf-audit')?.textContent).toContain('作废')
-  await fill('.rf-audit textarea', 'New criteria'); await click('保存设置')
-  expect(bodies('bind')[1]).toEqual({ ...config, prompt: 'New criteria' })
+  await fill('.rf-audit textarea', 'New criteria')
+  for (const label of ['require-evidence', 'ask-on-conflict']) {
+    await act(async () => host.querySelector<HTMLButtonElement>(`.rf-audit [aria-label="${label}"]`)!.click())
+  }
+  await fill('.rf-audit [aria-label="review-timeout"]', '7')
+  await click('保存设置')
+  expect(bodies('bind')[1]).toEqual({ ...config, prompt: 'New criteria', requireEvidence:true, askOnConflict:true, reviewTimeoutMinutes:7 })
   index.bindings[1]!.phase = 'paused'; await click('暂停审计'); await click('恢复审计')
   await click('解除绑定'); await click('确认解除')
   expect(bodies('action')).toEqual(['submit', 'answer', 'pause', 'resume', 'unbind'].map(action => ({

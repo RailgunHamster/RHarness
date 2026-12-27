@@ -4,6 +4,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
   AgentRole,
   AuditConfig,
+  ReviewOptions,
   AuditState,
   CollaborationSpace,
   NativeCreation,
@@ -150,7 +151,7 @@ const ROLE_CONSULT_LABELS: Partial<Record<AgentRole, [string, string]>> = {
   assistant: ['整理纪要', 'Summarize'],
 }
 
-interface ReworkLimitsValue {
+interface ReworkLimitsValue extends ReviewOptions {
   maxReworks: number
   unlimitedReworks: boolean
   maxDurationMinutes: number
@@ -158,6 +159,37 @@ interface ReworkLimitsValue {
   checkpointEveryRounds: number
   checkpointEveryMinutes: number
   stopCondition: string
+}
+
+function reviewSettings(v: ReviewOptions): ReviewOptions {
+  return { requireEvidence: v.requireEvidence, reviewTimeoutMinutes: v.reviewTimeoutMinutes,
+    askOnConflict: v.askOnConflict, backupAuditor: v.backupAuditor }
+}
+
+function ReviewSettings({value, onChange, index, zh, excluded}: {
+  value: ReworkLimitsValue; onChange: (v: ReworkLimitsValue) => void
+  index: NativeIndex; zh: boolean; excluded: string[]
+}) {
+  const patch = (p: ReviewOptions) => onChange({...value, ...p})
+  const unavailable = new Set([...excluded, ...index.bindings.map(b => b.executor)])
+  return <details className="rf-limits-box">
+    <summary>{zh ? '原生取证与候补审计' : 'Native evidence and backup review'}</summary>
+    <div className="rf-row"><span>{zh ? '通过前必须独立取证' : 'Require evidence to approve'}</span>
+      <Switch label="require-evidence" checked={!!value.requireEvidence} onChange={requireEvidence => patch({requireEvidence})} /></div>
+    <small>{zh ? '优先用同节点、同目录的原生只读工具检查改动。强制取证时，缺少工具记录或证据不能通过。' : 'Reviewers in the same project can use native read-only tools. Required checks need both a tool record and evidence.'}</small>
+    <div className="rf-row"><span>{zh ? '会签意见不一致时询问我' : 'Ask me when reviewers disagree'}</span>
+      <Switch label="ask-on-conflict" checked={!!value.askOnConflict} onChange={askOnConflict => patch({askOnConflict})} /></div>
+    <label>{zh ? '审计超时（分钟）' : 'Review timeout (minutes)'}
+      <input type="number" min={1} max={240} aria-label="review-timeout" value={value.reviewTimeoutMinutes ?? ''} placeholder="10"
+        onBlur={e => { if (!e.target.value) patch({reviewTimeoutMinutes:10}) }}
+        onChange={e => patch({reviewTimeoutMinutes: e.target.value ? Math.min(240, Math.max(1, Math.floor(Number(e.target.value)))) : undefined})} /></label>
+    <SessionPickerField ariaLabel="backup-auditor" sessions={index.sessions.filter(s => ![s.id, ...(s.aliases ?? [])].some(id => unavailable.has(id)))}
+      devices={index.devices} value={value.backupAuditor ?? ''} onChange={backupAuditor => patch({backupAuditor})}
+      placeholder={zh ? '选择候补审计员（可选）' : 'Optional backup reviewer'}
+      modalTitle={zh ? '选择候补审计员' : 'Choose backup reviewer'} zh={zh} lang={zh ? 'zh' : 'en'} />
+    {value.backupAuditor && <Button type="button" size="sm" onClick={() => patch({backupAuditor: ''})}>{zh ? '移除候补' : 'Remove backup'}</Button>}
+    <small>{zh ? '主审离线、超时或额度不足时，同一份送审材料会发给候补。候补只代一票。' : 'When a reviewer goes offline, times out or reaches quota, the backup receives the same material and replaces one vote.'}</small>
+  </details>
 }
 
 function formatReworkLimits(
@@ -1157,7 +1189,11 @@ function CreateSession({
   const [cwd, setCwd] = useState(initialCwd ?? savedDraft?.cwd ?? '')
   const [choice, setChoice] = useState(savedDraft?.choice ?? ''), [effort, setEffort] = useState(savedDraft?.effort ?? '')
   // Permission grants belong to one session, never to the next saved creation draft.
-  const [permissions, setPermissions] = useState<CreationPermissions>({})
+  const [chosenPermissions, setPermissions] = useState<CreationPermissions>()
+  const permissions: CreationPermissions = chosenPermissions ?? (initialRole !== 'auditor' ? {} :
+    runtime === 'codex' ? {sandbox:'read-only'} :
+    runtime === 'dsh' && data?.permissionPresets?.some(p => p.value === 'read-only') ? {dshPreset:'read-only'} :
+    runtime === 'cursor' ? {cursorMode:'ask'} : {})
   const [systemPrompt, setSystemPrompt] = useState(savedDraft?.systemPrompt ?? '')
   useEffect(() => {
     if (!standalone) return
@@ -1215,7 +1251,7 @@ function CreateSession({
             value: d.deviceId,
             label: `${d.deviceName}${d.local ? (zh ? '（本机）' : ' (Local)') : ''}`,
           }))}
-          onChange={v => { setDeviceId(v); setPermissions({}); setChoice(''); setEffort('') }}
+          onChange={v => { setDeviceId(v); setPermissions(undefined); setChoice(''); setEffort('') }}
         />
       </div>}
       {!!index?.runtimes?.length && <div className="rf-field"><span>{zh ? '智能体平台 (Harness)' : 'Runtime'}</span>
@@ -1226,7 +1262,7 @@ function CreateSession({
             const st = index.runtimes?.find(r => r.runtime === rt && (!deviceId || r.deviceId === deviceId))
             return { value: rt, label: `${RUNTIME_LABELS[rt]}${st ? (st.available ? '' : (zh ? '（未连接）' : ' (offline)')) : ''}` }
           })}
-          onChange={v => { setRuntime(v as RuntimeId); setPermissions({}); setChoice(''); setEffort('') }}
+          onChange={v => { setRuntime(v as RuntimeId); setPermissions(undefined); setChoice(''); setEffort('') }}
         />
       </div>}
       <div className="rf-role-hint">
@@ -1250,7 +1286,7 @@ function CreateSession({
             zh={zh}
             deviceId={deviceId || index?.localDeviceId}
             devices={index?.devices}
-            onDeviceChange={nextDev => { setDeviceId(nextDev); setChoice(''); setEffort('') }}
+            onDeviceChange={nextDev => { setDeviceId(nextDev); setPermissions(undefined); setChoice(''); setEffort('') }}
           />
         </label>
         <div className="rf-field"><span>{zh ? '模型' : 'Model'}</span>
@@ -1413,6 +1449,7 @@ function TrackEditorModal({
   const [criteriaText, setCriteriaText] = useState(savedTrack?.criteriaText ?? '')
   const [autoReview, setAutoReview] = useState(track?.rules.autoReview ?? savedTrack?.autoReview ?? space.rules.autoReview)
   const [limits, setLimits] = useState<ReworkLimitsValue>(savedTrack?.limits ?? {
+    ...reviewSettings(track?.rules ?? space.rules),
     maxReworks: track?.rules.maxReworks ?? space.rules.maxReworks,
     unlimitedReworks: Boolean(track?.rules.unlimitedReworks ?? space.rules.unlimitedReworks),
     maxDurationMinutes: track?.rules.maxDurationMinutes ?? space.rules.maxDurationMinutes ?? 0,
@@ -1542,6 +1579,7 @@ function TrackEditorModal({
         .filter((a, i, arr) => arr.findIndex(x => x.sessionRef === a.sessionRef) === i)
       const rules = {
         autoReview,
+        ...reviewSettings(limits),
         maxReworks: limits.maxReworks,
         unlimitedReworks: limits.unlimitedReworks,
         maxDurationMinutes: limits.maxDurationMinutes,
@@ -1774,6 +1812,7 @@ function TrackEditorModal({
           <Switch label="inject-protocol" checked={injectProtocol} onChange={setInjectProtocol} />
         </div>}
         <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Auto review & rework'}</strong><Switch label="track-auto" checked={autoReview} onChange={setAutoReview} /></div>
+        <ReviewSettings value={limits} onChange={setLimits} index={index} zh={zh} excluded={[executor,...auditors.map(a => a.sessionRef)]} />
         {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
         {error && <p role="alert">{error}</p>}
         <Button type="submit" variant="primary" disabled={busy || !name.trim() || !executor}>
@@ -1928,7 +1967,8 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           ...(limits.checkpointEveryMinutes > 0 ? { checkpointEveryMinutes: limits.checkpointEveryMinutes } : {}),
           ...(limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
           syncRequirements: false,
-          askOnConflict: true,
+          ...reviewSettings(limits),
+          askOnConflict: limits.askOnConflict ?? true,
         },
       }, AbortSignal.timeout(30000))
       writePersistedState('fed:create-space-draft', undefined)
@@ -2062,6 +2102,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           <textarea rows={2} placeholder={zh ? '核对测试全部通过\n不破坏既有公开 ABI / 存档格式' : 'All tests pass\nPreserve existing APIs'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
         </label>
         <div className="rf-row"><strong>{zh ? '默认自动审计与返工控制' : 'Default auto review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
+        <ReviewSettings value={{...limits, askOnConflict: limits.askOnConflict ?? true}} onChange={setLimits} index={index} zh={zh} excluded={tracks.flatMap(t => [t.executor, ...t.auditors.map(a => a.sessionRef)])} />
         {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
         {error && <p role="alert">{error}</p>}
         <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
@@ -2772,6 +2813,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
       <form className="rf-form" onSubmit={async e => {
         e.preventDefault()
         const payload: AuditConfig = {
+          ...reviewSettings(limits),
           executor: editingBinding?.executor ?? executorRef,
           auditor: target!,
           prompt: prompt.trim(),
@@ -2834,8 +2876,9 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           value={prompt} onChange={e => setPrompt(e.target.value)} /></label>
         <p>{zh ? '送审会把本轮用户原文（含中途引导）、交付答复和审核要求发往所选会话及其模型服务。' : 'Review shares this turn’s user messages, delivery and criteria with the selected session and its model provider.'}</p>
         <div className="rf-row"><strong>{autoLabel}</strong><Switch label={autoLabel} checked={auto} onChange={setAuto} /></div>
-        <p>{auto ? (zh ? '执行者在交付末尾单独写一行 [RH:DELIVER]（或调用 MCP rh_submit_delivery）才会触发审计。' : 'Only a final line of [RH:DELIVER] triggers review, not ordinary chat.')
+        <p>{auto ? (zh ? '普通任务用 [RH:DELIVER] 交付。自主目标运行时按进展、风险和失败信号巡检，目标结束后终审。' : 'Use [RH:DELIVER] for regular tasks. Goals are checked on progress, risk or failures and reviewed on completion.')
           : (zh ? '仅手动提交验收，不自动返工。' : 'Submit for review manually. No automatic rework.')}</p>
+        <ReviewSettings value={limits} onChange={setLimits} index={index} zh={zh} excluded={[executorRef, target ?? '', ...alreadyBoundAuditors]} />
         {auto && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
         <Button variant="primary" type="submit" disabled={!target || disabled}>{editingBinding ? (zh ? '保存设置' : 'Save changes') : (zh ? '绑定审计员' : 'Bind auditor')}</Button>
         {(editingBinding || addingExtra) && <Button onClick={() => { setEditing(''); setAddingExtra(false) }}>{zh ? '取消' : 'Cancel'}</Button>}
@@ -2930,7 +2973,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
         </div>
         <div className="rf-peer">
           <small>{zh ? '审计员' : 'Auditor'}</small><strong>{peer ? nameOf(peer) : b.auditor}</strong>
-          <Button size="sm" variant="outline" icon={<Icon name="message" />} onClick={() => open(b.auditor)}>
+          <Button size="sm" variant="outline" icon={<Icon name="message" />} onClick={() => open(b.reviewingWith ?? b.auditor)}>
             {zh ? '与审计员交流' : 'Chat with auditor'}</Button>
         </div>
         {b.phase === 'asked' && b.question && <Decision key={`${b.auditor}:${b.round}:${b.question}`} binding={b} includeAuditor={isMulti} zh={zh} disabled={disabled} post={post} />}
@@ -2938,6 +2981,8 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
         {b.auto && <p>{zh ? '交付末尾单独一行 [RH:DELIVER] 触发自动审计；运行中也可点「阶段抽检」即时介入。' : 'Final [RH:DELIVER] triggers auto review; click Checkpoint Review while running.'}</p>}
         {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
+        {b.reviewingWith && b.reviewingWith === b.backupAuditor && <p>{zh ? '本轮由候补审计员接管' : 'Backup reviewing this version'}</p>}
+        {b.evidence && <details><summary>{zh ? '独立取证记录' : 'Independent evidence'}</summary><p>{b.evidence}</p></details>}
         <div className="rf-chips">
           <Button variant="primary" disabled={disabled || !idle || ['paused', 'reviewing', 'asked'].includes(b.phase)} onClick={() => void act('submit')}>
             {zh ? '提交验收' : 'Submit for review'}</Button>
@@ -2952,6 +2997,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
             setFocus(b.focus ?? '')
             setAuto(b.auto)
             setLimits({
+              ...reviewSettings(b),
               maxReworks: b.maxReworks,
               unlimitedReworks: Boolean(b.unlimitedReworks),
               maxDurationMinutes: b.maxDurationMinutes ?? 0,
@@ -3270,6 +3316,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
     if (!space) return
     setSpaceAuto(space.rules.autoReview)
     setSpaceLimits({
+      ...reviewSettings(space.rules),
       maxReworks: space.rules.maxReworks,
       unlimitedReworks: Boolean(space.rules.unlimitedReworks),
       maxDurationMinutes: space.rules.maxDurationMinutes ?? 0,
@@ -4000,6 +4047,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
             ) : (
               <div className="rf-form" style={{ marginTop: 8 }}>
                 <div className="rf-row"><strong>{zh ? '自动审计' : 'Auto review'}</strong><Switch label="auto" checked={spaceAuto} onChange={setSpaceAuto} /></div>
+                <ReviewSettings value={spaceLimits} onChange={setSpaceLimits} index={index} zh={zh} excluded={space.participants.map(p => p.sessionRef)} />
                 {spaceAuto && <ReworkLimitsEditor value={spaceLimits} onChange={setSpaceLimits} zh={zh} />}
                 <div className="rf-row">
                   <Button size="sm" variant="primary" disabled={busy} onClick={async () => {
@@ -4008,6 +4056,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                       action: 'update_rules',
                       rules: {
                         autoReview: spaceAuto,
+                        ...reviewSettings(spaceLimits),
                         maxReworks: spaceLimits.maxReworks,
                         unlimitedReworks: spaceLimits.unlimitedReworks,
                         maxDurationMinutes: spaceLimits.maxDurationMinutes,
