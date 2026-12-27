@@ -3,7 +3,7 @@ import type { HistoryPrompt, HistoryRequest } from '../app/federation-history.ts
 import { ResourceLibrary } from './federation-resources.tsx'
 import { useBackAction } from './app-back.ts'
 import { createPortal } from 'react-dom'
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentRole,
   AuditConfig,
@@ -38,6 +38,7 @@ import {
   type ResourceAttachment,
 } from './resource-picker.tsx'
 import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
+import { projectName, sessionSortOptions, type SessionSort } from './session-sort.ts'
 import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './node-api.ts'
 import styles from './federation.css?raw'
@@ -4404,6 +4405,9 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const searchRequest = useRef<AbortController | null>(null)
   const [query, setQuery] = useState(persisted.query ?? '')
   const [showFilters, setShowFilters] = useState(false)
+  const [sortBy, setSortBy] = usePersistedState<SessionSort>('fed:session-sort', 'default')
+  const sortOptions = sessionSortOptions(zh, true)
+  const sort = sortOptions.find(item => item.value === sortBy) ?? sortOptions[0]!
   const [deviceFilter, setDeviceFilter] = useState(persisted.deviceFilter ?? '')
   const [runtimeFilter, setRuntimeFilter] = useState(persisted.runtimeFilter ?? '')
   const [auditOpen, setAuditOpen] = useState(route.pane === 'audit' || (persisted.auditOpen ?? false))
@@ -4542,12 +4546,13 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
 
   const navMeta = usePromptDirectory(promptCache, view, navOpen, viewStale, zh)
   useEffect(() => { if (index?.pairing) promptCache.clear() }, [index?.pairing, promptCache])
-  const uniqueSessions = (() => {
+  const sessions = useMemo(() => {
     const map = new Map<string, NativeSession>()
     for (const s of index?.sessions ?? []) if (!map.has(s.id)) map.set(s.id, s)
     return [...map.values()]
-  })()
-  const sessions = uniqueSessions, draft = drafts.get(id) ?? ''
+  }, [index?.sessions])
+  const tree = useMemo(() => buildSessionGroups(index?.spaces ?? [], sessions), [index?.spaces, sessions])
+  const draft = drafts.get(id) ?? ''
   const chatRefs = chatRefsById[id] ?? []
   const setChatRefs = (next: string[]) => {
     setChatRefsById(prev => {
@@ -4575,7 +4580,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const term = query.trim().toLowerCase()
   const projectNames = new Map<string, string[]>()
   if (term && searchScope !== 'content') {
-    for (const {space, rows} of buildSessionGroups(index?.spaces ?? [], sessions).groups) {
+    for (const {space, rows} of tree.groups) {
       for (const row of rows) for (const s of [row.session, ...row.auditors]) {
         projectNames.set(s.id, [...(projectNames.get(s.id) ?? []), space.name, space.cwd ?? ''])
       }
@@ -4944,10 +4949,14 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
           {searchBusy ? (zh ? '搜索中' : 'Searching') : (zh ? '搜索' : 'Search')}
         </Button>}
       </div>
-      <div className="rf-search-tools">
+      <div className="rf-search-tools" data-lang={lang}>
         <SegmentedControl<'metadata' | 'project' | 'content'> label={zh ? '搜索范围' : 'Search in'} value={searchScope} onChange={setSearchScope}
           options={[{value: 'metadata', label: zh ? '会话' : 'Chats'}, {value: 'project', label: zh ? '项目' : 'Project'},
             {value: 'content', label: zh ? '内容' : 'Content'}]} />
+        <SelectMenu className="rf-session-sort" ariaLabel={zh ? '会话排序' : 'Sort chats'}
+          title={(zh ? '会话排序 · ' : 'Sort chats · ') + sort.label} triggerLabel={sort.compact}
+          value={sort.value} options={sortOptions} columns={2} minMenuWidth={zh ? 242 : 286}
+          onChange={value => setSortBy(value as SessionSort)} />
         {(!!index?.devices?.length || !!index?.runtimes?.length) && <Button size="sm" aria-expanded={showFilters}
           data-active={!!(runtimeFilter || deviceFilter)} title={zh ? '按设备和平台筛选' : 'Filter by device and runtime'}
           aria-label={zh ? '筛选设备和平台' : 'Filter devices and runtimes'} onClick={() => setShowFilters(open => !open)}>
@@ -4981,17 +4990,18 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
         </button>
       </div>}
       {skipped > 0 && <small role="status">{zh ? `有 ${skipped} 个会话未能完整搜索` : `${skipped} chats could not be fully searched`}</small>}
-      <div className="rf-list">
+      <div className="rf-list" key={sort.value}>
         {(!index || index.indexPending) && !error && <p role="status">{zh ? '正在加载会话列表…' : 'Loading chats…'}</p>}
         {!!incomplete.length && <small role="status">{zh ? '部分列表未更新，正在重试' : 'Some lists are out of date. Retrying'} · {incomplete.map(r => r.deviceName + ' ' + r.label).join('、')}</small>}
         {index && !index.indexPending && !incomplete.length && !visible.length && !searchBusy && (searchScope !== 'content' || contentHits) && <p>{filtering ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
-        {index && <SessionTree spaces={index.spaces ?? []} sessions={sessions} matches={matches} zh={zh}
+        {index && <SessionTree tree={tree} order={sort.value} matches={matches} zh={zh}
           filtering={filtering}
           activeSpace={section === 'spaces' ? spaceId || index.spaces?.[0]?.id || '' : ''}
           openSpace={next => { openSpace(next); onChoose?.() }}
           addTo={s => setGroupDraft({ target: s.id, refs: selection ?? [] })}
           render={(s, label) => {
             const running = s.id === view?.id ? view.running : s.running
+            const project = sort.value.startsWith('project') ? projectName(s.cwd) : ''
             const selected = selection?.includes(s.id)
             const toggle = () => {
               if (!selection) {
@@ -5011,7 +5021,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                 ? <span className="rf-running" role="img" aria-label={zh ? '运行中' : 'Running'}><StateDot state="ongoing" /></span>
                 : <Icon name={label === (zh ? '审计员' : 'Auditor') ? 'shield' : 'message'} size={15} />}
               <span>{nameOf(s)}</span>
-              <small title={[s.deviceName, s.model, s.cwd].filter(Boolean).join(' · ')}>{[label, RUNTIME_LABELS[s.runtime ?? 'dsh'], s.deviceName, s.model || s.cwd].filter(Boolean).join(' · ')}</small>
+              <small title={[s.deviceName, s.model, s.cwd].filter(Boolean).join(' · ')}>{[label, project, RUNTIME_LABELS[s.runtime ?? 'dsh'], s.deviceName, s.model || (!project && s.cwd)].filter(Boolean).join(' · ')}</small>
               {contentHits?.has(s.id) && <small className="rf-hit-snippet">{contentHits.get(s.id)}</small>}
             </button>
           }} />}

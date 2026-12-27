@@ -147,6 +147,46 @@ it('keeps the list after Back and reload, preserves drafts and respects an expli
   expect(reply()).toBeNull()
 })
 
+const chooseSessionOrder = async (label:string) => {
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-session-sort .rf-select-trigger')!.click() })
+  const option = [...host.querySelectorAll<HTMLButtonElement>('.rf-session-sort [role=option]')].find(e => e.textContent?.includes(label))!
+  await act(async () => { option.click() })
+}
+
+it('sorts the sidebar locally, including search results, and restores the order after reopening', async () => {
+  index.sessions = [
+    {...first,title:'Task 10',cwd:'D:\\work\\Alpha',model:'model'},
+    {...second,title:'Task 2',cwd:'/Users/dev/beta'},
+    {id:'misc',title:'Other',running:true},
+  ]
+  const names = () => [...host.querySelectorAll('.rf-list .rf-session > span')].filter(el => !el.classList.contains('rf-running')).map(el=>el.textContent)
+  await mount()
+  const reads = transport.mock.calls.length
+  const sort = host.querySelector<HTMLButtonElement>('.rf-session-sort button')!
+  const key = (key:string) => act(async () => { sort.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true})) })
+  await act(async () => { sort.click() })
+  await key('ArrowDown')
+  await key('ArrowRight')
+  expect(document.getElementById(sort.getAttribute('aria-activedescendant')!)?.textContent).toContain('名称 Z')
+  await key('ArrowLeft')
+  await key('Enter')
+  expect(names()).toEqual(['Other','Task 2','Task 10'])
+  await fill('.rf-session-search input','task')
+  await chooseSessionOrder('项目 A')
+  expect(names()).toEqual(['Task 10','Task 2'])
+  expect(host.querySelector('.rf-list .rf-session small')?.textContent).toContain('Alpha')
+  expect(transport.mock.calls.length).toBe(reads)
+  await fill('.rf-session-search input','')
+  await act(async () => { root.render(null) })
+  await mount()
+  expect(host.querySelector('.rf-session-sort button')?.getAttribute('data-value')).toBe('projectAsc')
+  expect(names()).toEqual(['Task 10','Task 2','Other'])
+  await chooseSessionOrder('运行中优先')
+  expect(names()).toEqual(['Other','Task 2','Task 10'])
+  await chooseSessionOrder('默认顺序')
+  expect(names()).toEqual(['Task 10','Task 2','Other'])
+})
+
 it('honors a list URL over stale saved chat or space selections, restores filters and lets users clear all', async () => {
   window.history.replaceState(null, '', '#federation')
   localStorage.setItem('rharness:federation:nav-v2', JSON.stringify({
@@ -414,6 +454,12 @@ it('keeps live aliases, shared chats and offline members in the tree, nesting at
   expect(tree.groups[1]?.rows[0]?.session.id).toBe(first.id)
   expect(tree.ungrouped.map(s => s.id)).toEqual(['free'])
   await mount()
+  await chooseSessionOrder('名称 Z')
+  expect([...host.querySelectorAll('.rf-folder-title > span')].map(el=>el.textContent)).toEqual(['Other','Engine'])
+  const engine = host.querySelectorAll('.rf-folder')[1]!
+  expect(engine.querySelector('.rf-folder-children > div:first-child')?.textContent).toContain('offline')
+  expect(engine.querySelector('.rf-folder-children > div:last-child .rf-folder-audits')?.textContent).toContain(second.title)
+  await chooseSessionOrder('项目 A')
   await click('项目')
   await fill('.rf-session-search input', 'Engine')
   expect(host.querySelector('.rf-list')?.textContent).toContain(second.title)
@@ -1436,6 +1482,12 @@ it('opens dedicated SessionPickerModal with filtering, sorting by created/update
   await act(async () => { oldestOpt.click() })
   const orderedTitles = [...modal.querySelectorAll('.rf-sp-title')].map(el => el.textContent)
   expect(orderedTitles[0]).toBe('Alpha Old')
+
+  await act(async () => { sortTrig.click() })
+  const projectOpt = [...modal.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="排序方式"] [role="option"]')]
+    .find(o => o.textContent?.includes('项目 Z'))!
+  await act(async () => { projectOpt.click() })
+  expect([...modal.querySelectorAll('.rf-sp-title')].map(el=>el.textContent)).toEqual(['Zeta New','Alpha Old'])
 
   // Filter by runtime pill (Codex)
   const codexPill = [...modal.querySelectorAll<HTMLButtonElement>('.rf-sp-pill')].find(b => b.textContent?.includes('Codex'))!

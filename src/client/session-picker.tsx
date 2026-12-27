@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { NativeDeviceInfo, NativeSession, RuntimeId } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal, StateDot } from './controls.tsx'
 import { usePersistedState } from './panel-draft.ts'
+import { sessionComparator, sessionSortOptions, type SessionSort } from './session-sort.ts'
 import { SelectMenu } from './select-menu.tsx'
 import { formatSmartTimestamp, type Lang } from './node-api.ts'
 
@@ -14,7 +15,6 @@ const RUNTIME_LABELS: Record<RuntimeId, string> = {
   chatgpt: 'ChatGPT',
 }
 
-type SortKey = 'updatedDesc' | 'createdDesc' | 'createdAsc' | 'titleAsc'
 type TimeFilter = 'all' | 'running' | '24h' | '7d'
 
 function formatFullTime(at: number | undefined, zh: boolean): string {
@@ -96,7 +96,7 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
   const [runtimeFilter, setRuntimeFilter] = useState<RuntimeId | ''>('')
   const [folderFilter, setFolderFilter] = useState('')
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('all')
-  const [sortBy, setSortBy] = usePersistedState<SortKey>('fed:sp-sort', 'updatedDesc')
+  const [sortBy, setSortBy] = usePersistedState<SessionSort>('fed:sp-sort', 'runningFirst')
   const [draftMulti, setDraftMulti] = useState<string[]>([])
   const searchRef = useRef<HTMLDivElement>(null)
 
@@ -176,22 +176,7 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
         s.id,
       ].join(' ').toLowerCase().includes(q)
     })
-    list.sort((a, b) => {
-      if (sortBy === 'updatedDesc') {
-        return (b.running ? 1 : 0) - (a.running ? 1 : 0) ||
-          (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0)
-      }
-      if (sortBy === 'createdDesc') {
-        return (b.createdAt ?? b.updatedAt ?? 0) - (a.createdAt ?? a.updatedAt ?? 0)
-      }
-      if (sortBy === 'createdAsc') {
-        const ca = a.createdAt ?? a.updatedAt ?? Number.MAX_SAFE_INTEGER
-        const cb = b.createdAt ?? b.updatedAt ?? Number.MAX_SAFE_INTEGER
-        return ca - cb
-      }
-      return sessionTitle(a).localeCompare(sessionTitle(b), zh ? 'zh-CN' : 'en')
-    })
-    return list
+    return list.sort(sessionComparator(sortBy, zh))
   }, [pool, query, deviceFilter, runtimeFilter, folderFilter, timeFilter, sortBy, zh])
 
   if (!open) return null
@@ -289,13 +274,9 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
           <SelectMenu
             ariaLabel={zh ? '排序方式' : 'Sort order'}
             value={sortBy}
-            onChange={v => setSortBy(v as SortKey)}
-            options={[
-              { value: 'updatedDesc', label: zh ? '最近修改（最新优先）' : 'Recently modified' },
-              { value: 'createdDesc', label: zh ? '创建时间（最新优先）' : 'Newest created' },
-              { value: 'createdAsc', label: zh ? '创建时间（最早优先）' : 'Oldest created' },
-              { value: 'titleAsc', label: zh ? '标题 A → Z' : 'Title A → Z' },
-            ]}
+            onChange={v => setSortBy(v as SessionSort)}
+            minMenuWidth={zh ? 172 : 185}
+            options={sessionSortOptions(zh).filter(item => item.value !== 'default')}
           />
         </div>
 

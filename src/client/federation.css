@@ -65,6 +65,18 @@
 .rf-sessions .rf-search-tools .dt-segmented { gap: 16px; }
 .rf-search-tools .dt-segment { height: 35px; font-size: 13px; }
 .rf-search-tools .dt-btn { color: var(--muted); padding: 6px; }
+.rf-session-sort { margin-left: auto; flex: none; }
+.rf-sessions .rf-search-tools[data-lang=en] { gap: 3px; }
+.rf-sessions .rf-search-tools[data-lang=en] .dt-segmented { gap: 7px; }
+.rf-sessions .rf-search-tools[data-lang=en] .dt-segment { font-size: 12px; padding-inline: 1px; min-width: 0; }
+.rf-search-tools[data-lang=en] .rf-select-trigger:not([data-value="default"]) svg { display: none; }
+.rf-session-sort .rf-select-trigger { color: var(--muted); background: transparent; border: 0; gap: 3px; padding: 5px; min-height: 31px; }
+.rf-session-sort .rf-select-trigger:is(:hover,:focus-visible,:not([data-value="default"])) { color: var(--accent); }
+.rf-select-popover[data-columns="2"] { overscroll-behavior: contain; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.rf-session-sort .rf-select-option { min-height: 33px; padding-inline: 9px; gap: 3px; }
+@media (pointer: coarse) {
+  .rf-session-sort .rf-select-option { min-height: 41px; font-size: 14px; }
+}
 .rf-search-tools button:is([aria-expanded=true],[data-active=true]), .rf-clear-filter { background: var(--wash); color: var(--accent); }
 .rf-filters[hidden] { display: none; }
 .rf-clear-filter { width: fit-content; max-width: 100%; border: none; padding: 3px 8px; border-radius: 5px; cursor: pointer; font-size: 12px; }
@@ -496,7 +508,13 @@
   .rf-source .rf-actions .dt-btn { padding-inline: 5px; }
   .rf-sessions header .dt-btn-primary span { display: none; }
   .rf-sessions header .dt-btn-primary { padding: 0; width: 31px; justify-content: center; }
-  .rf-sessions .rf-search-tools .dt-segmented { gap: 12px; }
+  .rf-sessions .rf-search-tools .dt-segmented { gap: 5px; min-width: 0; }
+  .rf-sessions .rf-search-tools .dt-segment { min-width: 0; padding-inline: 3px; }
+  .rf-sessions .rf-search-tools { gap: 2px; }
+  .rf-sessions .rf-search-tools[data-lang=en] .dt-segmented { gap: 4px; }
+  .rf-sessions .rf-search-tools[data-lang=en] .dt-segment { padding-inline: 0; }
+  .rf-sessions .rf-search-tools[data-lang=en] .rf-select-trigger { font-size: 11px; padding-inline: 2px; }
+  .rf-session-sort .rf-select-trigger { padding-inline: 4px; }
 }
 @container federation (max-width: 720px) {
   .rf-grid, .rf-grid[data-audit-open], .rf-grid[data-sessions-open][data-audit-open] { grid-template-columns: minmax(0, 1fr); }

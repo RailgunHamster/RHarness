@@ -1,7 +1,8 @@
-import { useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import type { CollaborationSpace, NativeIndex, NativeSession, SpaceParticipant, SpaceTrackAuditor } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal, Switch } from './controls.tsx'
 import { SelectMenu } from './select-menu.tsx'
+import { sessionComparator, type SessionSort } from './session-sort.ts'
 import { SessionPickerModal } from './session-picker.tsx'
 import { standaloneFetch, type Lang } from './node-api.ts'
 import { usePersistedState } from './panel-draft.ts'
@@ -51,9 +52,9 @@ export function buildSessionGroups(spaces: CollaborationSpace[], sessions: Nativ
   return { groups, ungrouped: sessions.filter(s => !grouped.has(s.id)) }
 }
 
-export function SessionTree({ spaces, sessions, matches, filtering, activeSpace, openSpace, addTo, render, zh }: {
-  spaces: CollaborationSpace[]
-  sessions: NativeSession[]
+export function SessionTree({ tree, order, matches, filtering, activeSpace, openSpace, addTo, render, zh }: {
+  tree: ReturnType<typeof buildSessionGroups>
+  order: SessionSort
   matches: (session: NativeSession) => boolean
   filtering: boolean
   activeSpace: string
@@ -63,7 +64,26 @@ export function SessionTree({ spaces, sessions, matches, filtering, activeSpace,
   zh: boolean
 }) {
   const [collapsed, setCollapsed] = usePersistedState<string[]>('fed:collapsed-groups', [])
-  const { groups, ungrouped } = buildSessionGroups(spaces, sessions)
+  const { groups, ungrouped } = useMemo(() => {
+    if (order === 'default') return tree
+    const compare = sessionComparator(order, zh)
+    // Sort siblings only. Each auditor stays under its executor.
+    const groups = tree.groups.map(({space, rows}) => ({
+      space,
+      rows: rows.map(row => ({...row, auditors:[...row.auditors].sort(compare)}))
+        .sort((a,b) => compare(a.session,b.session)),
+      folder: {
+        id:space.id, title:space.name, createdAt:space.createdAt, updatedAt:space.updatedAt,
+        running:rows.some(row => row.session.running || row.auditors.some(a => a.running)),
+      },
+    }))
+    if (!order.startsWith('device') && !order.startsWith('runtime')) {
+      const folders = order.startsWith('project')
+        ? sessionComparator(order === 'projectAsc' ? 'titleAsc' : 'titleDesc', zh) : compare
+      groups.sort((a,b) => folders(a.folder,b.folder))
+    }
+    return {groups, ungrouped:[...tree.ungrouped].sort(compare)}
+  }, [tree, order, zh])
   const toggle = (id: string) => setCollapsed(prev => prev.includes(id) ? prev.filter(k => k !== id) : [...prev, id])
   const rest = ungrouped.filter(matches)
   return <>
@@ -93,12 +113,12 @@ export function SessionTree({ spaces, sessions, matches, filtering, activeSpace,
         </div>}
       </div>
     })}
-    {!!spaces.length && !!rest.length && <button type="button" className="rf-ungrouped" aria-expanded={filtering || !collapsed.includes('_')}
+    {!!groups.length && !!rest.length && <button type="button" className="rf-ungrouped" aria-expanded={filtering || !collapsed.includes('_')}
       disabled={filtering} onClick={() => toggle('_')}>
       <Icon name={filtering || !collapsed.includes('_') ? 'chevron-down' : 'chevron-right'} size={14} />
       {zh ? '未分组' : 'Ungrouped'} <small>{rest.length}</small>
     </button>}
-    {(!spaces.length || filtering || !collapsed.includes('_')) && rest.map(s => render(s))}
+    {(!groups.length || filtering || !collapsed.includes('_')) && rest.map(s => render(s))}
   </>
 }
 
