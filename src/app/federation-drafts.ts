@@ -1,6 +1,46 @@
 /** Lightweight atomic JSON persistence for broker-created CLI session drafts (Antigravity, Claude Code, Cursor). */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { NativeMessage } from './federation-types.ts'
+
+/** CLI tools can emit partial text (even a delivery marker) before failing, or exit
+ * successfully with an error result. Record both signals before allowing a review. */
+export function finishCliTurn(draft: { messages: NativeMessage[]; updatedAt?: number }, result: {
+  label: string; turn: number; code: number | null; aborted: boolean
+  body: string; progress?: string; failure?: string; stderr?: string
+}) {
+  const body = result.body.trim()
+  const failed = result.code !== 0 || result.failure !== undefined || !body
+  const cliEnd = result.aborted ? 'cancelled' : failed ? 'failed' : undefined
+  const detail = result.failure?.trim() || result.stderr?.trim() || body ||
+    (result.code === 0 ? '未收到有效回复' : `exit ${result.code}`)
+  const text = result.aborted ? body || '本轮已停止'
+    : failed ? `⚠️ ${result.label} 执行失败：${detail.slice(0, 2000)}` : body
+  draft.updatedAt = Date.now()
+  draft.messages.push({
+    seq: (draft.messages.at(-1)?.seq ?? 0) + 1, role: 'assistant', turn: result.turn,
+    at: draft.updatedAt, text, final: !cliEnd, ...(cliEnd ? { cliEnd } : {}),
+    ...(result.progress ? { progress: result.progress } : {}),
+  })
+}
+
+/** Transcript files can contain the partial assistant text but omit the CLI exit status. */
+export function cliEndReason(messages: NativeMessage[], draft?: { messages: NativeMessage[] }) {
+  const last = messages.at(-1)
+  if (!last) return undefined
+  if (last.cliEnd) return last.cliEnd
+  const terminal = draft?.messages.at(-1)
+  if (terminal?.cliEnd && draft) {
+    const before = draft.messages.findLast(m => m.role === 'user')
+    const user = messages.findLast(m => m.role === 'user')
+    if (before && user && (before.requestId && before.requestId === user.requestId ||
+        before.text === user.text && user.at <= terminal.at)) {
+      if (last.role === 'assistant') last.final = false
+      return terminal.cliEnd
+    }
+  }
+  return last.role === 'assistant' && last.final === false ? 'failed' : 'completed'
+}
 
 interface DraftWithTime {
   createdAt?: number

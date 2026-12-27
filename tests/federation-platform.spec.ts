@@ -511,6 +511,23 @@ it('projects Codex threads, Antigravity transcripts/lists, and Claude transcript
   expect(claudeMsgs.map(m => `${m.role}:${m.text}`)).toEqual(['user:Review PR', 'assistant:Looks good'])
 })
 
+it('does not report an unconfigured workspace as online, even with registered agents', async () => {
+  vi.stubEnv('RHARNESS_CHATGPT_WORKSPACE_TOKEN', '')
+  const dir = makeDir()
+  const registry = new LocalRuntimeRegistry(dir, () => ({ deviceId: 'local', deviceName: 'test' }))
+  try {
+    for (const rt of ['dsh', 'codex', 'claude', 'cursor', 'antigravity'] as const) {
+      vi.spyOn(registry.adapter(rt), 'index').mockResolvedValue({ url: '', sessions: [] })
+    }
+    const status = async () => (await registry.index()).runtimes.find(r => r.runtime === 'chatgpt')
+    expect(await status()).toMatchObject({ available: false, sessionCount: 0 })
+    registry.chatgpt.registerAgent({ name: 'Offline', workspaceAgentId: 'qa-agent' })
+    expect(await status()).toMatchObject({ available: false, sessionCount: 1 })
+    registry.chatgpt.configure({ apiToken: 'qa-token' })
+    expect(await status()).toMatchObject({ available: true, sessionCount: 1 })
+  } finally { vi.unstubAllEnvs(); await registry.close() }
+})
+
 it('triggers official ChatGPT Workspace Agents API and records conversation_url + MCP replies', async () => {
   const dir = makeDir()
   const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ conversation_url: 'https://chatgpt.com/c/abc123' }))
@@ -1787,6 +1804,83 @@ it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd,
   expect((await rw.models()).models).toEqual([{ provider: 'cursor', runtime: 'cursor', id: 'auto', name: 'Auto', efforts: [] }])
 })
 
+it('closes Claude stdin, uses one native ID across restarts and rejects error results with a delivery marker', async () => {
+  const dir = makeDir()
+  const cli = join(dir, 'claude.cjs')
+  writeFileSync(cli, `
+    const args = process.argv.slice(2)
+    const first = args.includes('--session-id')
+    const id = args[args.indexOf(first ? '--session-id' : '--resume') + 1]
+    const error = args.includes('fail')
+    const emit = obj => console.log(JSON.stringify(obj))
+    process.stdin.on('end', () => {
+      emit({type:'assistant', message:{model:'claude-qa',content:[{type:'text',text:'partial'}]}})
+      emit({type:'result',is_error:error,result:(first?'start ':'resume ')+id+'\\n[RH:DELIVER]'})
+    })
+    process.stdin.resume()
+    setTimeout(()=>process.exit(1), 1800).unref()
+  `)
+  const connect = () => new ClaudeConnector(dir, () => process.execPath, dir, [cli])
+  let conn = connect()
+  const { id } = await conn.create({ cwd: dir })
+  const run = async (text: string) => {
+    await conn.send(id, text, text)
+    await vi.waitFor(async () => expect((await conn.view(id)).running).toBe(false), { timeout: 4000 })
+    return conn.view(id)
+  }
+  const first = await run('first')
+  expect(first.messages.at(-1)?.text).toBe(`start ${id}\n[RH:DELIVER]`)
+  expect(first.delivered).toBe(first.messages.at(-1)?.seq)
+  expect(first.model).toBe('claude-qa')
+  conn = connect()
+  expect((await run('second')).messages.at(-1)?.text).toBe(`resume ${id}\n[RH:DELIVER]`)
+  const failed = await run('fail')
+  expect(failed.lastEnd).toBe('failed')
+  expect(failed.messages.at(-1)?.final).toBe(false)
+  expect(failed.delivered).toBeUndefined()
+  expect((await connect().view(id)).lastEnd).toBe('failed')
+})
+
+it('refuses unsupported Cursor sandbox settings before creating a conversation or changing permissions', async () => {
+  const dir = makeDir()
+  const cursor = new CursorConnector(dir, dir, () => undefined, () => undefined)
+  const caps = { ...cursor.capabilities, supportsCursorSandbox: false, send: true }
+  vi.spyOn(cursor, 'capabilities', 'get').mockReturnValue(caps)
+  const create = vi.spyOn(cursor, 'create')
+  const registry = new LocalRuntimeRegistry(dir, () => ({deviceId:'local',deviceName:'test'}), { cursor })
+  try {
+    await expect(registry.create('cursor', {cursorSandbox:'enabled'})).rejects.toThrow('不支持')
+    expect(create).not.toHaveBeenCalled()
+    await expect(registry.setPermissions('cursor', 'qa', { runtime:'cursor', cursorMode:'ask', cursorSandbox:'enabled' })).rejects.toThrow('不支持')
+    await expect(registry.setPermissions('cursor', 'qa', { runtime:'cursor', cursorMode:'ask' })).resolves.toMatchObject({ cursorMode:'ask' })
+  } finally { await registry.close() }
+})
+
+it('never delivers Cursor partial output on nonzero exit or an explicit stream error', async () => {
+  const dir = makeDir()
+  const cli = join(dir, 'cursor.cjs')
+  writeFileSync(cli, `
+    const event = data => console.log(JSON.stringify(data))
+    if (process.argv.includes('create-chat')) process.exit(0)
+    event({type:'system',subtype:'init',model:'cursor-qa'})
+    event({type:'assistant',timestamp_ms:1,message:{content:[{type:'text',text:'partial\\n[RH:DELIVER]'}]}})
+    event({type:'result',is_error:process.argv.includes('error'),result:'partial\\n[RH:DELIVER]'})
+    if (process.argv.includes('nonzero')) process.exitCode=1
+  `)
+  const cursor = new CursorConnector(dir, dir, () => ({ nodeExe: process.execPath, indexJs: cli, version: 'qa' }),
+    () => 'test', async () => undefined, dir)
+  const { id } = await cursor.create({ cwd: dir, cursorMode: 'ask' })
+  for (const kind of ['nonzero', 'error', 'success']) {
+    await cursor.send(id, kind, kind)
+    await vi.waitFor(async () => expect((await cursor.view(id)).running).toBe(false), { timeout: 4000 })
+    const v = await cursor.view(id)
+    expect(v.model).toBe('cursor-qa')
+    expect(v.lastEnd).toBe(kind === 'success' ? 'completed' : 'failed')
+    expect(v.messages.at(-1)?.final).toBe(kind === 'success')
+    expect(v.delivered).toBe(kind === 'success' ? v.messages.at(-1)?.seq : undefined)
+  }
+})
+
 it('persists Antigravity drafts across restarts, resolves draft and nativeId views, and surfaces CLI stderr errors', async () => {
   const fakeHome = makeDir()
   const stateDir = makeDir()
@@ -1835,6 +1929,9 @@ it('persists Antigravity drafts across restarts, resolves draft and nativeId vie
   const errMsg = vErr.messages.find(m => m.role === 'assistant')
   expect(errMsg?.text).toContain('Antigravity CLI')
   expect(errMsg?.text).toContain('auth expired')
+  expect(errMsg?.final).toBe(false)
+  expect(vErr.lastEnd).toBe('failed')
+  expect(vErr.delivered).toBeUndefined()
 
   // Verify bidirectional lookup via nativeId once linked in persisted drafts
   const nativeId = '11111111-2222-3333-4444-555555555555'

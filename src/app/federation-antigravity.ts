@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { discoverAntigravity, findAntigravity } from './native-catalog.ts'
 import { agyPermissionArgs, permissionFields } from './federation-permissions.ts'
-import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
+import { cliEndReason, finishCliTurn, loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
   NativePermissions,
@@ -541,7 +541,8 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     }
     const running = !!runningTurn
     const last = messages.at(-1)
-    const delivered = !running && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
+    const lastEnd = running ? undefined : cliEndReason(messages, draft)
+    const delivered = lastEnd === 'completed' && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
     const override = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
@@ -572,7 +573,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       liveProgress: runningTurn?.progress,
       pending: [],
       delivered,
-      lastEnd: running ? undefined : last ? 'completed' : undefined,
+      lastEnd,
       ...(goal ? { goal } : {}),
     }
   }
@@ -699,65 +700,21 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       } catch {}
     })
     let settled = false
-    const finishWithError = (msg: string) => {
+    const finish = (code: number | null, launchError?: string) => {
       if (settled) return
       settled = true
-      this.active.delete(activeKey)
-      const seq = (draft!.messages.at(-1)?.seq ?? 0) + 1
-      draft!.messages.push({
-        seq,
-        role: 'assistant',
-        progress: turnState.progress,
-        text: msg,
-        at: Date.now(),
-        turn: nextTurn,
-        final: true,
+      if (this.active.get(activeKey) === turnState) this.active.delete(activeKey)
+      if (draft!.messages.at(-1)?.requestId !== requestId) return
+      finishCliTurn(draft!, {
+        label: 'Antigravity CLI', turn: nextTurn, code, aborted: abort.signal.aborted,
+        body: finalResponse || turnState.live, progress: turnState.progress,
+        failure: launchError ?? (resultError || undefined), stderr: stderrBuf,
       })
-      draft!.updatedAt = Date.now()
       this.persistDrafts()
       this.cachedIndex = undefined
     }
-    child.on('close', code => {
-      if (settled) return
-      settled = true
-      this.active.delete(activeKey)
-      const body = (finalResponse || turnState.live).trim()
-      if (body) {
-        const seq = (draft!.messages.at(-1)?.seq ?? 0) + 1
-        draft!.messages.push({
-          seq,
-          role: 'assistant',
-          text: body,
-          at: Date.now(),
-          turn: nextTurn,
-          final: code === 0 && !abort.signal.aborted,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      } else if (!abort.signal.aborted && (code !== 0 || resultError)) {
-        const detail = resultError || stderrBuf.trim() || `exit ${code}`
-        const seq = (draft!.messages.at(-1)?.seq ?? 0) + 1
-        draft!.messages.push({
-          seq,
-          role: 'assistant',
-          text: `⚠️ Antigravity CLI 执行失败：${detail}`,
-          at: Date.now(),
-          turn: nextTurn,
-          final: true,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      }
-      this.cachedIndex = undefined
-    })
-    child.on('error', err => {
-      if (abort.signal.aborted) {
-        settled = true
-        this.active.delete(activeKey)
-        return
-      }
-      finishWithError(`⚠️ 无法启动 Antigravity CLI：${err.message}`)
-    })
+    child.on('close', code => finish(code))
+    child.on('error', err => finish(null, err.message))
     child.stdin.on('error', () => {})
     child.stdin.end(JSON.stringify({ event: 'user', message: { content: payload } }) + '\n')
   }

@@ -18,7 +18,7 @@ import {
 } from './native-catalog.ts'
 import { createCursorEventCollector } from './session-events.ts'
 import { cursorPermissionArgs } from './federation-permissions.ts'
-import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
+import { cliEndReason, finishCliTurn, loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
   NativePermissions,
@@ -31,6 +31,7 @@ import type {
 } from './federation-types.ts'
 
 export const CURSOR_CAPABILITIES: RuntimeCapabilities = {
+  supportsCursorSandbox: process.platform !== 'win32',
   list: true,
   history: true,
   streaming: true,
@@ -63,6 +64,7 @@ const DELIVERY_HINT =
   '\n\n[RHarness] 此会话已连接独立审计员。仅在正式交付完整成果时，在最终回复末尾单独一行写 [RH:DELIVER]；普通沟通或未完成时不要加此标记。'
 
 interface CursorDraft {
+  reportedModel?: string
   id: string
   title: string
   cwd?: string
@@ -491,7 +493,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
         runtime: 'cursor',
         title: d.title,
         ...(d.cwd ? { cwd: d.cwd } : {}),
-        ...(d.model ? { model: d.model } : {}),
+        ...(d.reportedModel || d.model ? { model: d.reportedModel ?? d.model } : {}),
         running: this.active.has(d.id),
         nativeHint: isPendingDraft ? '草稿 · 发送首条消息后正式落盘' : 'Cursor Agent CLI',
         createdAt: d.createdAt,
@@ -565,12 +567,13 @@ export class CursorConnector implements NativeRuntimeAdapter {
       ?? (scanned ? await readFirstUserQueryPreview(scanned.filePath) : undefined)
       ?? `Cursor · ${id.slice(0, 8)}`
     const last = messages.at(-1)
-    const delivered = !turn && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
+    const lastEnd = turn ? undefined : cliEndReason(messages, draft)
+    const delivered = lastEnd === 'completed' && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
     const caps = this.capabilities
     const ov = this.modelOverrides.get(id)
-    const effectiveModel = meta?.model ?? ov?.model ?? draft?.model
+    const effectiveModel = meta?.model ?? draft?.reportedModel ?? ov?.model ?? draft?.model
     return {
       id,
       nativeSessionId: id,
@@ -594,7 +597,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
       live: turn?.live ?? '',
       pending: [],
       delivered,
-      lastEnd: turn ? undefined : last ? 'completed' : undefined,
+      lastEnd,
     }
   }
 
@@ -652,6 +655,9 @@ export class CursorConnector implements NativeRuntimeAdapter {
       throw Object.assign(new Error('本机 Cursor 当前为桌面端只读模式（未检测到 Cursor Agent CLI 或登录令牌）'), { notSent: true })
     }
     if (this.active.has(id)) throw Object.assign(new Error('Cursor 会话正在执行中'), { notSent: true })
+    if (permissions?.runtime === 'cursor' && permissions.cursorSandbox === 'enabled' && this.capabilities.supportsCursorSandbox === false) {
+      throw Object.assign(new Error('此节点不支持 Cursor 沙箱。请在对话权限中改选原生默认设置。'), { notSent: true })
+    }
 
     let draft = this.drafts.get(id)
     if (!draft) {
@@ -726,64 +732,32 @@ export class CursorConnector implements NativeRuntimeAdapter {
       if (!line.trim()) return
       try {
         const ev = JSON.parse(line)
+        if (ev.type === 'system' && ev.subtype === 'init' && typeof ev.model === 'string' && ev.model.trim()) {
+          draft!.reportedModel = ev.model.trim()
+        }
         activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity(ev), ev.subtype === 'delta')
         if (ev.type === 'assistant') activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity(ev.message?.content))
         collector.event(ev)
       } catch {}
     })
     let settled = false
-    child.on('close', code => {
+    const finish = (code: number | null, launchError?: string) => {
       if (settled) return
       settled = true
       collector.flush()
       collector.close()
-      this.active.delete(id)
-      const body = (collector.text || activeTurn.live).trim()
-      if (body) {
-        draft!.messages.push({
-          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
-          role: 'assistant',
-          progress: activeTurn.progress,
-          text: body,
-          at: Date.now(),
-          turn: turnNo,
-          final: true,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      } else if (!abort.signal.aborted && code !== 0) {
-        draft!.messages.push({
-          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
-          role: 'assistant',
-          text: `⚠️ Cursor Agent CLI 执行失败：${stderrBuf.trim() || `exit ${code}`}`,
-          at: Date.now(),
-          turn: turnNo,
-          final: true,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      }
+      if (this.active.get(id) === activeTurn) this.active.delete(id)
+      if (draft!.messages.at(-1)?.requestId !== requestId) return
+      finishCliTurn(draft!, {
+        label: 'Cursor Agent CLI', turn: turnNo, code, aborted: abort.signal.aborted,
+        body: collector.text || activeTurn.live, progress: activeTurn.progress,
+        failure: launchError ?? collector.failure, stderr: stderrBuf,
+      })
+      this.persistDrafts()
       this.cachedIndex = undefined
-    })
-    child.on('error', err => {
-      if (settled) return
-      settled = true
-      collector.close()
-      this.active.delete(id)
-      if (!abort.signal.aborted) {
-        draft!.messages.push({
-          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
-          role: 'assistant',
-          text: `⚠️ 无法启动 Cursor Agent CLI：${err.message}`,
-          at: Date.now(),
-          turn: turnNo,
-          final: true,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      }
-      this.cachedIndex = undefined
-    })
+    }
+    child.on('close', code => finish(code))
+    child.on('error', err => finish(null, err.message))
   }
 
   async cancel(id: string): Promise<void> {

@@ -13,6 +13,7 @@ export type RuntimeId = 'dsh' | 'codex' | 'antigravity' | 'cursor' | 'claude' | 
 export type AgentRole = 'executor' | 'auditor' | 'designer' | 'advisor' | 'coordinator' | 'assistant'
 
 export interface RuntimeCapabilities {
+  supportsCursorSandbox?: boolean
   list: boolean
   history: boolean
   streaming: boolean
@@ -66,6 +67,8 @@ export interface NativeMessage {
   turn: number
   requestId?: string
   final?: boolean
+  /** A partial response or diagnostic must never count as a signed-off deliverable. */
+  cliEnd?: 'failed' | 'cancelled'
   /** Display-only activity, separate from the text used by audits and relays. */
   progress?: string
   images?: string[]

@@ -1276,7 +1276,7 @@ function CreateSession({
           />
         </div>}
 
-        <PermissionFields runtime={runtime} zh={zh} presets={data?.permissionPresets} value={permissions} onChange={setPermissions} />
+        <PermissionFields supportsCursorSandbox={runtimeStatus?.capabilities?.supportsCursorSandbox} runtime={runtime} zh={zh} presets={data?.permissionPresets} value={permissions} onChange={setPermissions} />
 
         {(runtime === 'codex' || runtime === 'claude' || runtime === 'antigravity' || runtime === 'cursor') && (
           <label>{zh ? '附加角色 / 系统指令（可选，直传底层 Harness）' : 'Additional role / system instructions (optional)'}
@@ -5219,7 +5219,7 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                     <CodexApprovalControl key={request.key} request={request} zh={zh} disabled={sessionControlBusy || disabled}
                       failure={failure} answer={accept => runSessionControl('codex-approval', { id, key: request.key, accept })} />)}
                   {view?.permissions && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&
-                    <SessionPermissionControl key={id} current={view.permissions} unreported={view.permissionsUnreported} next={view.nextPermissions} presets={view.permissionPresets} zh={zh}
+                    <SessionPermissionControl key={id} supportsCursorSandbox={view.capabilities?.supportsCursorSandbox} current={view.permissions} unreported={view.permissionsUnreported} next={view.nextPermissions} presets={view.permissionPresets} zh={zh}
                       disabled={sessionControlBusy || disabled} failure={failure}
                       apply={permissions => runSessionControl('set-permissions', { id, permissions })} />}
                   {view && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&

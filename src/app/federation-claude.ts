@@ -8,7 +8,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
+import { cliEndReason, finishCliTurn, loadPersistedDrafts, savePersistedDrafts } from './federation-drafts.ts'
 import type {
   NativeCreation,
   NativePermissions,
@@ -144,6 +144,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     id: string
     title: string
     cwd?: string
+    reportedModel?: string
     model?: string
     permissionMode?: NativeCreation['permissionMode']
     systemPrompt?: string
@@ -160,6 +161,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     private readonly home = homedir(),
     private readonly findBinary: () => string | undefined = findClaudeBinary,
     private readonly stateDir?: string,
+    private readonly commandPrefix: string[] = [],
   ) {
     for (const d of loadPersistedDrafts<{
       id: string
@@ -230,7 +232,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
           runtime: 'claude' as const,
           title: d.title,
           cwd: d.cwd,
-          model: d.model,
+          model: d.reportedModel ?? d.model,
           running: this.active.has(d.id),
           createdAt: d.createdAt,
           updatedAt: d.updatedAt ?? d.messages.at(-1)?.at ?? d.createdAt,
@@ -294,7 +296,8 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     }
     const turn = this.active.get(id)
     const last = messages.at(-1)
-    const delivered = !turn && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
+    const lastEnd = turn ? undefined : cliEndReason(messages, draft)
+    const delivered = lastEnd === 'completed' && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
     const ov = this.modelOverrides.get(id)
@@ -305,7 +308,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       permissions: settings.permissions ?? (draft?.permissionMode ? { runtime: 'claude', permissionMode: draft.permissionMode } : undefined),
       title: draft?.title || `Claude · ${id.slice(0, 8)}`,
       cwd: draft?.cwd,
-      model: settings.model ?? ov?.model ?? draft?.model,
+      model: settings.model ?? draft?.reportedModel ?? ov?.model ?? draft?.model,
       ...(ov && settings.model && ov.model !== settings.model ? {nextModel:ov} : {}),
       ...(ov?.effort ? { effort: ov.effort } : {}),
       running: !!turn,
@@ -319,7 +322,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
       live: turn?.live ?? '',
       pending: [],
       delivered,
-      lastEnd: turn ? undefined : last ? 'completed' : undefined,
+      lastEnd,
       ...(goal ? { goal } : {}),
     }
   }
@@ -362,6 +365,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     if (this.active.has(id)) throw Object.assign(new Error('Claude 会话正在执行中'), { notSent: true })
 
     let draft = this.drafts.get(id)
+    const resume = !draft || this.files.has(id) || draft.messages.some(m => m.role === 'assistant' && !m.cliEnd)
     if (!draft) {
       const now = Date.now()
       draft = { id, title: `Claude · ${id.slice(0, 8)}`, createdAt: now, updatedAt: now, messages: [] }
@@ -374,7 +378,7 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     this.persistDrafts()
     const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
     const args = ['-p', payload, '--output-format', 'stream-json', '--verbose', '--include-partial-messages']
-    if (this.files.has(id) || draft.messages.length > 1) args.push('--resume', id)
+    args.push(resume ? '--resume' : '--session-id', id)
     const effectiveModel = this.modelOverrides.get(id)?.model ?? draft.model
     if (effectiveModel) args.push('--model', effectiveModel)
     const permissionMode = permissions?.runtime === 'claude' ? permissions.permissionMode : draft.permissionMode
@@ -385,13 +389,17 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
     const activeTurn = { abort, live: '', progress: '' }
     this.active.set(id, activeTurn)
     this.sent.add(dedup)
-    const child = spawn(bin, args, { cwd: draft.cwd || process.cwd(), signal: abort.signal, windowsHide: true })
+    // The prompt is supplied in argv. An open stdin pipe keeps Claude waiting for more input.
+    const child = spawn(bin, [...this.commandPrefix, ...args], {
+      cwd: draft.cwd || process.cwd(), signal: abort.signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    })
     let stderrBuf = ''
     child.stderr?.setEncoding('utf8').on('data', chunk => {
       stderrBuf = (stderrBuf + String(chunk)).slice(-2000)
     })
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
     let finalText = ''
+    let failure: string | undefined
     rl.on('line', line => {
       try {
         const ev = JSON.parse(line) as Record<string, unknown>
@@ -401,62 +409,34 @@ export class ClaudeConnector implements NativeRuntimeAdapter {
           activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity(part.delta), true)
           if (part.delta?.type === 'text_delta' && part.delta.text) activeTurn.live += part.delta.text
         } else if (ev.type === 'assistant' && ev.message && typeof ev.message === 'object') {
+          const model = (ev.message as {model?:unknown}).model
+          if (typeof model === 'string' && model && !model.startsWith('<')) draft!.reportedModel = model
           activeTurn.progress = appendProgress(activeTurn.progress, visibleActivity((ev.message as {content?:unknown}).content))
           const t = extractText((ev.message as { content?: unknown }).content)
           if (t) activeTurn.live = t
-        } else if (ev.type === 'result' && typeof ev.result === 'string') {
-          finalText = ev.result
+        } else if (ev.type === 'result') {
+          if (typeof ev.result === 'string') finalText = ev.result
+          if (ev.is_error || (ev.subtype && ev.subtype !== 'success')) {
+            failure = finalText || (Array.isArray(ev.errors) ? ev.errors.join('\n') : 'Claude Code 未正常完成')
+          }
         }
       } catch {}
     })
     let settled = false
-    child.on('close', code => {
+    const finish = (code: number | null, launchError?: string) => {
       if (settled) return
       settled = true
-      this.active.delete(id)
-      const body = (finalText || activeTurn.live).trim()
-      if (body) {
-        draft!.messages.push({
-          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
-          role: 'assistant',
-          progress: activeTurn.progress,
-          text: body,
-          at: Date.now(),
-          turn: turnNo,
-          final: code === 0 && !abort.signal.aborted,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      } else if (!abort.signal.aborted && code !== 0) {
-        draft!.messages.push({
-          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
-          role: 'assistant',
-          text: `⚠️ Claude Code CLI 执行失败：${stderrBuf.trim() || `exit ${code}`}`,
-          at: Date.now(),
-          turn: turnNo,
-          final: true,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      }
-    })
-    child.on('error', err => {
-      if (settled) return
-      settled = true
-      this.active.delete(id)
-      if (!abort.signal.aborted) {
-        draft!.messages.push({
-          seq: (draft!.messages.at(-1)?.seq ?? 0) + 1,
-          role: 'assistant',
-          text: `⚠️ 无法启动 Claude Code CLI：${err.message}`,
-          at: Date.now(),
-          turn: turnNo,
-          final: true,
-        })
-        draft!.updatedAt = Date.now()
-        this.persistDrafts()
-      }
-    })
+      if (this.active.get(id) === activeTurn) this.active.delete(id)
+      if (draft!.messages.at(-1)?.requestId !== requestId) return
+      finishCliTurn(draft!, {
+        label: 'Claude Code CLI', turn: turnNo, code, aborted: abort.signal.aborted,
+        body: finalText || activeTurn.live, progress: activeTurn.progress,
+        failure: launchError ?? failure, stderr: stderrBuf,
+      })
+      this.persistDrafts()
+    }
+    child.on('close', code => finish(code))
+    child.on('error', err => finish(null, err.message))
   }
 
   async cancel(id: string): Promise<void> {

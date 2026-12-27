@@ -124,15 +124,16 @@ export class LocalRuntimeRegistry {
           this.lastGoodIndex.set(runtime, { url: res.url ?? '', sessions: tagged, at: Date.now() })
           sessions.push(...tagged)
           const caps = adapter.capabilities
+          const workspaceMissingToken = runtime === 'chatgpt' && !this.chatgpt.summary().configured
           runtimes.push({
             runtime,
             label: adapter.label,
             deviceId: dev.deviceId,
             deviceName: dev.deviceName,
-            available: true,
+            available: !workspaceMissingToken,
             url: res.url || undefined,
-            detail: runtime === 'chatgpt' && !this.chatgpt.summary().configured
-              ? '已登记代理（未配置 Token）'
+            detail: workspaceMissingToken
+              ? (tagged.length ? '已登记代理（未配置 Token）' : '未配置 ChatGPT Workspace Token 和代理')
               : runtime === 'antigravity' && !caps.send
                 ? `桌面端只读 · ${tagged.length} 个主会话（安装 agy CLI 后可双向发消息）`
                 : runtime === 'cursor' && !caps.send
@@ -152,7 +153,7 @@ export class LocalRuntimeRegistry {
               label: adapter.label,
               deviceId: dev.deviceId,
               deviceName: dev.deviceName,
-              available: true,
+              available: runtime !== 'chatgpt' || this.chatgpt.summary().configured,
               indexState: loading ? 'loading' : 'cached',
               url: cached.url || undefined,
               detail: `在线（缓存）· ${cached.sessions.length} 个主会话`,
@@ -276,6 +277,9 @@ export class LocalRuntimeRegistry {
 
   async create(runtime: RuntimeId, options: NativeCreation): Promise<{ id: string }> {
     const dev = this.device()
+    if (runtime === 'cursor' && options.cursorSandbox === 'enabled' && this.cursor.capabilities.supportsCursorSandbox === false) {
+      throw new Error('此节点不支持 Cursor 沙箱，请选择原生默认设置')
+    }
     const created = await this.adapter(runtime).create(options)
     if ((runtime === 'codex' && (options.approvalPolicy || options.approvalsReviewer || options.sandbox)) ||
         (runtime === 'cursor' && (options.cursorMode || options.cursorSandbox || options.cursorTrust || options.cursorApproveMcps)) ||
@@ -316,6 +320,9 @@ export class LocalRuntimeRegistry {
     if (settings.runtime !== runtime) throw new Error('权限预设与会话所属平台不匹配')
     const adapter = this.adapter(runtime)
     if (!adapter.capabilities.send) throw new Error('只读会话无法调整权限')
+    if (settings.runtime === 'cursor' && settings.cursorSandbox === 'enabled' && adapter.capabilities.supportsCursorSandbox === false) {
+      throw new Error('此节点不支持 Cursor 沙箱，请选择原生默认设置')
+    }
     if (settings.runtime === 'dsh') {
       if (!adapter.setPermissions) throw new Error('当前 DSH 会话桥不支持权限预设')
       return adapter.setPermissions(nativeId, settings)

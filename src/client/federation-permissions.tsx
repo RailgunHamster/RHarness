@@ -40,12 +40,13 @@ function elevated(v: CreationPermissions) {
     || v.cursorTrust || v.cursorApproveMcps
 }
 
-export function PermissionFields({ runtime, value: v, onChange, zh, presets, editing = false }: {
+export function PermissionFields({ runtime, value: v, onChange, zh, presets, supportsCursorSandbox, editing = false }: {
   runtime: RuntimeId
   value: CreationPermissions
   onChange: (v: CreationPermissions) => void
   zh: boolean
   presets?: PermissionPreset[]
+  supportsCursorSandbox?: boolean
   editing?: boolean
 }) {
   function menu(key: Exclude<keyof CreationPermissions, 'agySandbox' | 'cursorTrust' | 'cursorApproveMcps'>, aria: string, title: string, options: SelectMenuOption[]) {
@@ -118,9 +119,10 @@ export function PermissionFields({ runtime, value: v, onChange, zh, presets, edi
     ])}
     {runtime === 'cursor' && <>
       {menu('cursorSandbox', 'cursor-sandbox', zh ? 'Cursor 沙箱' : 'Cursor sandbox', [
-        { value: 'enabled', label: zh ? '启用沙箱' : 'Enabled' },
+        ...(supportsCursorSandbox === false ? [] : [{ value: 'enabled', label: zh ? '启用沙箱' : 'Enabled' }]),
         { value: 'disabled', label: zh ? '关闭沙箱' : 'Disabled' },
       ])}
+      {supportsCursorSandbox === false && <small>{zh ? '此节点的 Cursor CLI 不支持启用沙箱。' : 'This node cannot enable the Cursor CLI sandbox.'}</small>}
       <div className="rf-row"><span>{zh ? '信任当前工作区 (--trust)' : 'Trust workspace (--trust)'}</span>
         <Switch label="cursor-trust" checked={v.cursorTrust ?? v.cursorMode === 'agent'} onChange={cursorTrust => onChange({ ...v, cursorTrust })} />
       </div>
@@ -174,11 +176,12 @@ export function CodexApprovalControl({ request, zh, disabled, answer, failure }:
   </>
 }
 
-export function SessionPermissionControl({ current, next, unreported, presets, disabled, zh, apply, failure }: {
+export function SessionPermissionControl({ current, next, unreported, presets, supportsCursorSandbox, disabled, zh, apply, failure }: {
   current: NativePermissions
   next?: NativePermissions
   unreported?: boolean
   presets?: PermissionPreset[]
+  supportsCursorSandbox?: boolean
   disabled: boolean
   zh: boolean
   apply: (settings: NativePermissions) => Promise<boolean>
@@ -214,7 +217,7 @@ export function SessionPermissionControl({ current, next, unreported, presets, d
         <Button variant="primary" disabled={disabled || !valid} onClick={() => void save()}>{zh ? '应用权限' : 'Apply permissions'}</Button>
       </>}>
       {nextLabel && <small>{zh ? '当前 · ' : 'Current · '}{label}</small>}
-      <PermissionFields editing runtime={runtime} zh={zh} presets={presets} value={draft} onChange={setDraft} />
+      <PermissionFields editing supportsCursorSandbox={supportsCursorSandbox} runtime={runtime} zh={zh} presets={presets} value={draft} onChange={setDraft} />
       {failed && <p role="alert">{failure || (zh ? '无法更新会话权限' : 'Failed to update permissions')}</p>}
     </Modal>}
   </>
