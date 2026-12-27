@@ -3,6 +3,11 @@ package app.cordis.shell;
 import android.app.*;
 import android.content.*;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.view.*;
@@ -16,6 +21,9 @@ public final class MainActivity extends Activity {
     private LinearLayout layout;
     private LinearLayout fallback;
     private TextView notice;
+    private ScrollView settingsPage;
+    private Button retryButton;
+    private boolean pageReady;
     private boolean foreground, failed, resumed;
     private int attempt;
     private final Runnable retry = () -> {
@@ -55,12 +63,16 @@ public final class MainActivity extends Activity {
         fallback = new LinearLayout(this);
         fallback.setOrientation(LinearLayout.VERTICAL);
         fallback.setGravity(Gravity.CENTER);
-        notice = new TextView(this);
+        fallback.setPadding(dp(24),dp(24),dp(24),dp(24));
+        fallback.addView(brand(),new LinearLayout.LayoutParams(-2,-2));
+        notice = label("",16,INK);
         notice.setGravity(Gravity.CENTER);
-        notice.setText(product());
+        notice.setPadding(0,dp(24),0,dp(18));
         fallback.addView(notice);
-        fallback.addView(action("设置节点", v -> configure()));
-        fallback.addView(action("重新连接", v -> { if (origin == null) configure(); else loadHome(); }));
+        retryButton = action("重新连接", v -> loadHome());
+        primary(retryButton);
+        fallback.addView(retryButton,new LinearLayout.LayoutParams(dp(200),-2));
+        fallback.addView(action("节点设置", v -> configure()));
         layout.addView(fallback,new LinearLayout.LayoutParams(-1,0,1));
         web = new WebView(this);
         web.setVisibility(View.GONE);
@@ -91,7 +103,8 @@ public final class MainActivity extends Activity {
                     attempt = 0;
                     layout.removeCallbacks(retry);
                     fallback.setVisibility(View.GONE);
-                    web.setVisibility(View.VISIBLE);
+                    pageReady = true;
+                    if (settingsPage == null) web.setVisibility(View.VISIBLE);
                     getSharedPreferences("node",MODE_PRIVATE).edit().putString("origin",origin).apply();
                     CookieManager.getInstance().flush();
                 }
@@ -138,9 +151,10 @@ public final class MainActivity extends Activity {
         layout.removeCallbacks(retry);
         failed = false;
         notice.setText("正在连接…");
+        retryButton.setVisibility(View.GONE);
+        pageReady = false;
         if (web != null) {
-            // Drop focus and keep an explicit escape hatch during a slow or failed first navigation.
-            if (!web.isShown()) fallback.setVisibility(View.VISIBLE);
+            if (!web.isShown() && settingsPage == null) fallback.setVisibility(View.VISIBLE);
             web.loadUrl(home());
         }
     }
@@ -148,7 +162,9 @@ public final class MainActivity extends Activity {
         if (origin == null || !uri.toString().startsWith(origin + "/") || web == null) return;
         failed = true;
         web.setVisibility(View.GONE);
-        fallback.setVisibility(View.VISIBLE);
+        pageReady = false;
+        retryButton.setVisibility(View.VISIBLE);
+        if (settingsPage == null) fallback.setVisibility(View.VISIBLE);
         notice.setText(retryable ? "连接暂时中断，正在重试…" : "无法打开节点，请检查地址和访问权限");
         layout.removeCallbacks(retry);
         if (retryable && foreground) layout.postDelayed(retry, 1000L << Math.min(5, attempt++));
@@ -177,25 +193,67 @@ public final class MainActivity extends Activity {
         }
         pick.onReceiveValue(items); pick=null;
     }
+    private static final int INK = 0xff172c35, MUTED = 0xff51656e, ERROR = 0xffb12529;
+    private int accent() { return team() ? 0xff24538f : 0xff106a5c; }
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+    private GradientDrawable box(int fill, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fill);
+        shape.setCornerRadius(dp(radius));
+        return shape;
+    }
+    private TextView label(String text, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(color);
+        t.setTextSize(size);
+        return t;
+    }
+    private LinearLayout brand() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logo = new ImageView(this);
+        logo.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+        logo.setBackground(box(accent(),10));
+        logo.setClipToOutline(true);
+        row.addView(logo,new LinearLayout.LayoutParams(dp(36),dp(36)));
+        TextView name = label(product(),19,INK);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setPadding(dp(10),0,0,0);
+        row.addView(name);
+        return row;
+    }
+    private void primary(Button button) {
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(16);
+        button.setMinHeight(dp(50));
+        button.setBackground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),box(accent(),12),null));
+    }
     private Button action(String text,View.OnClickListener listener) {
         Button b = new Button(this,null,android.R.attr.borderlessButtonStyle);
-        b.setAllCaps(false); b.setText(text); b.setTextColor(Color.rgb(22,87,79)); b.setOnClickListener(listener);
-        b.setTextSize(13); return b;
+        b.setAllCaps(false); b.setText(text); b.setTextColor(accent()); b.setOnClickListener(listener);
+        b.setTextSize(14); b.setMinHeight(dp(48)); return b;
     }
-    private boolean connect(String input) {
+    private String parseOrigin(String input) {
         try {
             URI u = URI.create(input.trim());
-            String scheme = u.getScheme();
+            if (u.getScheme() == null) return null;
+            String scheme = u.getScheme().toLowerCase(java.util.Locale.ROOT);
             if (!("https".equals(scheme)||"http".equals(scheme)) || u.getHost()==null || u.getUserInfo()!=null
                 || u.getPort()>65535 || u.getPort()==0 || u.getQuery()!=null || u.getFragment()!=null
-                || !u.getPath().matches("/?|/rteam/?")) return false;
+                || !u.getPath().matches("/?|/rteam/?")) return null;
             int port = u.getPort();
-            origin = scheme + "://" + u.getHost().toLowerCase(java.util.Locale.ROOT)
+            return scheme + "://" + u.getHost().toLowerCase(java.util.Locale.ROOT)
                 + (port==-1 || port==("https".equals(scheme)?443:80) ? "" : ":"+port);
-            attempt = 0;
-            loadHome();
-            return true;
-        } catch (IllegalArgumentException e) { return false; }
+        } catch (IllegalArgumentException e) { return null; }
+    }
+    private boolean connect(String input) {
+        String next = parseOrigin(input);
+        if (next == null) return false;
+        origin = next;
+        attempt = 0;
+        loadHome();
+        return true;
     }
     // Share only the server origin with the companion app signed by the same publisher.
     public static final class NodeHint extends ContentProvider {
@@ -216,26 +274,147 @@ public final class MainActivity extends Activity {
         @Override public Uri insert(Uri uri,ContentValues values) { return null; }
     }
 
+    private void closeSettings() {
+        if (settingsPage == null) return;
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(settingsPage.getWindowToken(),0);
+        layout.removeView(settingsPage);
+        settingsPage = null;
+        if (pageReady) web.setVisibility(View.VISIBLE);
+        else fallback.setVisibility(View.VISIBLE);
+    }
+
+    // A single native form works before the first page loads and while changing servers.
     private void configure() {
+        if (settingsPage != null) return;
+        fallback.setVisibility(View.GONE);
+        web.setVisibility(View.GONE);
+        settingsPage = new ScrollView(this);
+        settingsPage.setFillViewport(true);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setGravity(Gravity.CENTER_HORIZONTAL);
+        page.setPadding(dp(24),dp(20),dp(24),dp(20));
+        settingsPage.addView(page);
+        layout.addView(settingsPage,new LinearLayout.LayoutParams(-1,0,1));
+        page.addView(new Space(this),new LinearLayout.LayoutParams(-1,0,2));
+
+        LinearLayout form = new LinearLayout(this) {
+            @Override protected void onMeasure(int width, int height) {
+                int limit = Math.min(dp(400),MeasureSpec.getSize(width));
+                super.onMeasure(MeasureSpec.makeMeasureSpec(limit,MeasureSpec.EXACTLY),height);
+            }
+        };
+        form.setOrientation(LinearLayout.VERTICAL);
+        page.addView(form,new LinearLayout.LayoutParams(-1,-2));
+        page.addView(new Space(this),new LinearLayout.LayoutParams(-1,0,3));
+        LinearLayout logo = brand();
+        form.addView(logo);
+        TextView title = label(origin == null ? "连接节点" : "节点设置",26,INK);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(0,dp(34),0,dp(22));
+        form.addView(title);
+
+        TextView fieldLabel = label("节点地址",14,INK);
+        fieldLabel.setPadding(0,0,0,dp(8));
+        form.addView(fieldLabel);
+        LinearLayout field = new LinearLayout(this);
+        field.setGravity(Gravity.CENTER_VERTICAL);
+        field.setMinimumHeight(dp(54));
+        form.addView(field);
         EditText input = new EditText(this);
+        input.setId(View.generateViewId());
+        fieldLabel.setLabelFor(input.getId());
         input.setSingleLine(true);
-        input.setHint("https://node.example.org");
+        input.setHint("https://node.example.com");
+        input.setTextColor(INK);
+        input.setHintTextColor(0xff73828a);
+        input.setTextSize(16);
+        input.setBackground(null);
+        input.setPadding(dp(14),dp(12),0,dp(12));
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        input.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        field.addView(input,new LinearLayout.LayoutParams(0,-2,1));
+        Button clear = action("×",v -> { input.setText(""); input.requestFocus(); });
+        clear.setContentDescription("清空地址");
+        clear.setPadding(0,0,0,0);
+        clear.setTextSize(22);
+        clear.setTextColor(MUTED);
+        field.addView(clear,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        TextView hint = label("",13,MUTED);
+        hint.setPadding(0,dp(9),0,dp(24));
+        hint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        form.addView(hint);
+
+        Button submit = action("连接",null);
+        primary(submit);
+        form.addView(submit,new LinearLayout.LayoutParams(-1,-2));
+        if (origin != null) {
+            Button cancel = action("取消",v -> closeSettings());
+            cancel.setTextColor(MUTED);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1,-2);
+            params.topMargin = dp(6);
+            form.addView(cancel,params);
+        }
+        // Resize against the space above the IME, including split screen and landscape.
+        settingsPage.addOnLayoutChangeListener((v,l,t,r,b,oldL,oldT,oldR,oldB) -> {
+            if (b-t == oldB-oldT) return;
+            int height = b-t;
+            boolean compact = height < dp(420);
+            boolean minimal = height < dp(295);
+            logo.setVisibility(compact ? View.GONE : View.VISIBLE);
+            title.setVisibility(minimal ? View.GONE : View.VISIBLE);
+            page.setPadding(dp(24),dp(compact ? 8 : 20),dp(24),dp(compact ? 8 : 20));
+            title.setPadding(0,dp(compact ? 0 : 34),0,dp(compact ? 10 : 22));
+            hint.setPadding(0,dp(8),0,dp(compact ? 12 : 24));
+        });
         if (origin != null) input.setText(origin);
         else if (team()) {
             try {
-                Bundle hint = getContentResolver().call(Uri.parse("content://app.cordis.rharness.node"),"origin",null,null);
-                if (hint != null) input.setText(hint.getString("url",""));
+                Bundle saved = getContentResolver().call(Uri.parse("content://app.cordis.rharness.node"),"origin",null,null);
+                if (saved != null) input.setText(saved.getString("url",""));
             } catch (IllegalArgumentException | SecurityException ignored) {}
         }
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(product()+" 节点")
-            .setMessage("输入可信节点的完整地址。远程连接请使用 HTTPS。")
-            .setView(input).setNegativeButton("取消",null).setPositiveButton("连接",null)
-            .setNeutralButton("刷新页面",(d,which) -> { if (origin != null) loadHome(); }).show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            if (connect(input.getText().toString())) dialog.dismiss();
-            else input.setError("请输入 http(s)://主机:端口");
+        String prefilled = input.getText().toString();
+        Runnable update = () -> {
+            String value = input.getText().toString().trim();
+            boolean empty = value.isEmpty();
+            boolean current = origin != null && origin.equals(parseOrigin(value));
+            clear.setVisibility(empty ? View.GONE : View.VISIBLE);
+            submit.setEnabled(!empty);
+            submit.setAlpha(empty ? 0.48f : 1f);
+            submit.setText(current ? (pageReady ? "刷新页面" : "重新连接") : origin == null ? "连接" : "切换节点");
+            hint.setTextColor(MUTED);
+            hint.setText(origin == null && !empty && value.equals(prefilled) ? "已填入 RHarness 使用的节点地址" : "请使用可信节点，远程连接建议使用 HTTPS。");
+            paintField(field,input.hasFocus(),false);
+        };
+        input.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(android.text.Editable s) { update.run(); }
         });
+        input.setOnFocusChangeListener((v,focused) -> paintField(field,focused,hint.getCurrentTextColor()==ERROR));
+        submit.setOnClickListener(v -> {
+            if (settingsPage == null) return;
+            if (connect(input.getText().toString())) {
+                closeSettings();
+            } else {
+                input.requestFocus();
+                hint.setTextColor(ERROR);
+                hint.setText("请输入完整的节点地址，例如 https://node.example.com");
+                paintField(field,true,true);
+            }
+        });
+        input.setOnEditorActionListener((v,id,event) -> {
+            if (id != EditorInfo.IME_ACTION_GO && (event == null || event.getKeyCode() != KeyEvent.KEYCODE_ENTER)) return false;
+            if (submit.isEnabled() && (event == null || event.getAction() == KeyEvent.ACTION_DOWN)) submit.performClick();
+            return true;
+        });
+        update.run();
+    }
+    private void paintField(View field, boolean focused, boolean invalid) {
+        GradientDrawable shape = box(focused ? Color.WHITE : 0xfff7f9fa,12);
+        shape.setStroke(dp(focused ? 2 : 1),invalid ? ERROR : focused ? accent() : 0xffc4d0d5);
+        field.setBackground(shape);
     }
     private void exitMovie() {
         if (movie == null) return;
@@ -245,6 +424,11 @@ public final class MainActivity extends Activity {
     }
     private void goBack() {
         if (movie != null) { exitMovie(); return; }
+        if (settingsPage != null) {
+            if (origin == null) moveTaskToBack(true);
+            else closeSettings();
+            return;
+        }
         if (web == null || waiting) return;
         if (web.getVisibility() != View.VISIBLE) { moveTaskToBack(true); return; }
         waiting=true;
