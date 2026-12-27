@@ -43,6 +43,23 @@ function folderBasename(cwd: string): string {
   return parts.at(-1) || cwd
 }
 
+export function SessionPathButton({ session, zh, onInsert, convert = false }: {
+  session: NativeSession
+  zh: boolean
+  onInsert: (session: NativeSession) => void
+  convert?: boolean
+}) {
+  const path = session.cwd?.trim() ? session.cwd : ''
+  const action = convert ? (zh ? '改为路径' : 'Use path') : (zh ? '仅路径' : 'Path only')
+  const missing = zh ? '未提供工作目录' : 'No working directory'
+  return <button type="button" className="rf-path-only" disabled={!path}
+    title={path ? [zh ? '仅插入工作目录，不引用对话' : 'Insert the working directory without the chat', session.deviceName, path].filter(Boolean).join(' · ') : missing}
+    aria-label={[(path ? action : missing), sessionTitle(session), session.deviceName, path].filter(Boolean).join(' · ')}
+    onMouseDown={e => e.preventDefault()} onClick={() => onInsert(session)}>
+    {path ? action : zh ? '无路径' : 'No path'}
+  </button>
+}
+
 interface BaseProps {
   open: boolean
   onClose: () => void
@@ -69,6 +86,7 @@ interface MultiModeProps extends BaseProps {
   values: string[]
   maxSelect?: number
   onConfirm: (sessionRefs: string[]) => void
+  onInsertPath?: (session: NativeSession) => void
 }
 
 export type SessionPickerModalProps = SingleModeProps | MultiModeProps
@@ -181,6 +199,7 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
 
   if (!open) return null
   const isMulti = props.mode === 'multi'
+  const insertPath = props.mode === 'multi' ? props.onInsertPath : undefined
   const maxSelect = props.mode === 'multi' ? (props.maxSelect ?? 5) : 1
   const selectedSet = new Set(isMulti ? draftMulti : (props.value ? [props.value] : []))
 
@@ -197,7 +216,7 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
       open
       title={title}
       closeLabel={zh ? '关闭' : 'Close'}
-      className="rf-dialog rf-sp-modal"
+      className={'rf-dialog rf-sp-modal' + (insertPath ? ' rf-sp-reference' : '')}
       onClose={onClose}
       footer={(
         <div className="rf-sp-footer">
@@ -334,7 +353,7 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
           const selected = selectedSet.has(s.id)
           const disabledMulti = isMulti && !selected && draftMulti.length >= maxSelect
           const bestRecent = s.updatedAt ?? s.createdAt
-          return (
+          const item = (
             <button
               key={s.id}
               type="button"
@@ -370,6 +389,10 @@ export function SessionPickerModal(props: SessionPickerModalProps) {
               </div>
             </button>
           )
+          return insertPath ? <div className="rf-path-row" key={s.id}>
+            {item}
+            <SessionPathButton session={s} zh={zh} onInsert={session => { insertPath(session); onClose() }} />
+          </div> : item
         })}
       </div>
     </Modal>

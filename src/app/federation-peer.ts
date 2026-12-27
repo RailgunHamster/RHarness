@@ -57,7 +57,8 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('codex_control'), id: nativeIdSchema, turnId: z.uuid(),
     action: z.discriminatedUnion('kind', [
-      z.object({kind:z.literal('steer'), text:z.string().trim().min(1).max(100000), requestId:z.uuid()}).strict(),
+      z.object({kind:z.literal('steer'), text:z.string().trim().min(1).max(100000), requestId:z.uuid(),
+        queueIfCompleted:z.literal(true).optional()}).strict(),
       z.object({kind:z.literal('interrupt')}).strict(),
     ]),
   }).strict(),
@@ -148,7 +149,7 @@ export interface FederationPeerExecutor {
   send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue', allowNativeSettings?: boolean): Promise<void | NativeSendReceipt>
   withdrawQueued?(id: string, queuedSubmissionId: string): Promise<unknown>
   cancel(runtime: RuntimeId, id: string): Promise<void>
-  codexControl?(id: string, turnId: string, action: CodexControlAction): Promise<void>
+  codexControl?(id: string, turnId: string, action: CodexControlAction): Promise<void | NativeSendReceipt>
   deleteEmpty?(runtime: RuntimeId, id: string): Promise<void>
   rename?(runtime: RuntimeId, id: string, title: string): Promise<void>
   setModel?(runtime: RuntimeId, id: string, opts: { provider?: string; model: string; effort?: string }): Promise<unknown>
@@ -222,8 +223,7 @@ export class FederationPeerReceiver {
             break
           case 'codex_control':
             if (!executor.codexControl) throw new Error('该设备不支持共享 Codex 控制')
-            await executor.codexControl(command.id, command.turnId, command.action)
-            result = {value:{ok:true}}
+            result = {value:{ok:true, ...await executor.codexControl(command.id, command.turnId, command.action)}}
             break
           case 'cancel': await executor.cancel(command.runtime, command.id); result = { value: { ok: true } }; break
           case 'delete_empty': await executor.deleteEmpty?.(command.runtime, command.id); result = { value: { ok: true } }; break

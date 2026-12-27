@@ -9,7 +9,7 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { codexPermissionParams } from './federation-permissions.ts'
 import { CodexNativeQueue } from './federation-codex-queue.ts'
-import { CodexSharedControl } from './federation-codex-shared.ts'
+import { CodexSharedControl, rejectedInactiveTurn } from './federation-codex-shared.ts'
 import { appendProgress, codexUserContent, visibleActivity } from './federation-activity.ts'
 import { operationSignals } from './federation-review.ts'
 import { boundary, codexSettings, projectCodexGoal, RolloutSettings, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
@@ -1172,27 +1172,39 @@ export class CodexConnector implements NativeRuntimeAdapter {
       this.releaseWhenIdle(id)
       throw Object.assign(new Error('原对话已切换到网页接管，请核对当前设置后重新发送。'), {notSent: true})
     }
-    const isRunning = this.live.get(id)?.running === true
+    let isRunning = this.live.get(id)?.running === true
     const input = [{ type: 'text', text: payload }]
     const clientId = /^[a-f\d-]{36}$/i.test(requestId) ? {clientUserMessageId: requestId} : {}
     try {
       if (isRunning && mode === 'steer') {
-        const expectedTurnId = await this.controlTurn(id)
-        if (!expectedTurnId) throw new Error('Codex 尚未确认当前轮次，请稍后重试')
-        await this.rpc('turn/steer', { threadId: id, expectedTurnId, input, ...clientId }, 25_000)
-      } else {
-        const state: CodexLive = { running: true, live: '' }
-        this.live.set(id, state)
-        const ov = this.modelOverrides.get(id)
-        const started = await this.rpc<{turn?: CodexTurn}>('turn/start', {
-          threadId: id,
-          ...codexPermissionParams(permissions),
-          input, ...clientId,
-          ...(ov?.model ? { model: ov.model } : {}),
-          ...(ov?.effort ? { effort: ov.effort } : {}),
-        }, 25_000)
-        if (state.running && !state.turnId) state.turnId = started?.turn?.id
+        const owner = this.live.get(id)
+        let expectedTurnId = owner?.turnId
+        try {
+          expectedTurnId = await this.controlTurn(id)
+          if (!expectedTurnId) throw new Error('Codex 尚未确认当前轮次，请稍后重试')
+          await this.rpc('turn/steer', { threadId: id, expectedTurnId, input, ...clientId }, 25_000)
+          return
+        } catch (err) {
+          // Never replay an ambiguous write, or carry an audit command over to a new turn.
+          const rejected = err instanceof Error && typeof Reflect.get(err, 'code') === 'number' && rejectedInactiveTurn(err.message)
+          if (!expectedTurnId || text.startsWith('[RH:') || (!rejected && !(err as {turnChanged?:boolean})?.turnChanged)) throw err
+          const latest = await this.latestTurn(id)
+          if (latest?.id !== expectedTurnId || latest.status !== 'completed' ||
+              this.live.get(id) !== owner || owner?.turnId !== expectedTurnId) throw err
+          isRunning = false
+        }
       }
+      const state: CodexLive = { running: true, live: '' }
+      this.live.set(id, state)
+      const ov = this.modelOverrides.get(id)
+      const started = await this.rpc<{turn?: CodexTurn}>('turn/start', {
+        threadId: id,
+        ...codexPermissionParams(permissions),
+        input, ...clientId,
+        ...(ov?.model ? { model: ov.model } : {}),
+        ...(ov?.effort ? { effort: ov.effort } : {}),
+      }, 25_000)
+      if (state.running && !state.turnId) state.turnId = started?.turn?.id
     } catch (err) {
       if (err instanceof Error && /thread not found|thread .*not loaded/i.test(err.message)) this.loaded.delete(id)
       const current = this.live.get(id)
@@ -1204,19 +1216,23 @@ export class CodexConnector implements NativeRuntimeAdapter {
     }
   }
 
+  private async latestTurn(id: string) {
+    const result = await this.rpc<{data: CodexTurn[]}>('thread/turns/list', {
+      threadId: id, limit: 1, sortDirection:'desc', itemsView:'notLoaded',
+    }, 5000).catch(() => undefined)
+    return result?.data?.[0]
+  }
+
   private async controlTurn(id: string) {
     const state = this.live.get(id)
     const cached = state?.turnId
     // Editing an autonomous goal can advance the turn without a matching turn/started event.
     // Ask the owning app-server before targeting a turn. Never guess from an error string.
     if (!this.goals.get(id) && cached) return cached
-    const result = await this.rpc<{data: CodexTurn[]}>('thread/turns/list', {
-      threadId: id, limit: 1, sortDirection:'desc', itemsView:'notLoaded',
-    }, 5000).catch(() => undefined)
-    const latest = result?.data?.[0]
+    const latest = await this.latestTurn(id)
     if (!latest) return cached
     if (latest.status !== 'inProgress' || !latest.id || this.live.get(id) !== state || state?.turnId !== cached)
-      throw new Error('Codex 当前轮次已变化，请刷新后再操作')
+      throw Object.assign(new Error('Codex 当前轮次已变化，请刷新后再操作'), {turnChanged:true})
     if (state) state.turnId = latest.id
     return latest.id
   }

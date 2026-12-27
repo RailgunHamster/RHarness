@@ -336,7 +336,13 @@ export class LocalRuntimeRegistry {
 
   async controlCodex(id: string, turnId: string, action: CodexControlAction) {
     if (action.kind === 'interrupt') return this.codex.cancel(id, turnId)
-    await this.codex.send(id, action.text, action.requestId, 'steer', undefined, false, turnId)
+    try {
+      return await this.codex.send(id, action.text, action.requestId, 'steer', undefined, false, turnId)
+    } catch (error) {
+      // Only interactive sends opt in. Audit steers and interrupts stay bound to their original turn.
+      if (!action.queueIfCompleted || !(error as {completedBeforeSteer?:boolean})?.completedBeforeSteer) throw error
+      return this.send('codex', id, action.text, action.requestId, 'queue')
+    }
   }
 
   async cancel(runtime: RuntimeId, nativeId: string) {

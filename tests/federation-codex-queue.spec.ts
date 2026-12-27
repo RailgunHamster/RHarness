@@ -6,6 +6,7 @@ import { connect } from 'node:net'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { CodexConnector, projectCodexRolloutTail } from '../src/app/federation-codex.ts'
+import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
 import { CodexSharedControl } from '../src/app/federation-codex-shared.ts'
 import { desktopTransport } from '../src/app/codex-desktop.ts'
 
@@ -112,6 +113,85 @@ it('routes a desktop turn exactly once without a writer, and never queues a fail
   activeTurn.mockResolvedValue(undefined)
   expect(await client.view('x')).toMatchObject({codexExternal:true, capabilities:{steer:false,cancel:false}})
   expect(methods().filter(m => /resume|queue\/add|turn\//.test(m))).toEqual([])
+})
+
+it('delivers an interactive steer once as a queued follow-up only after the displayed Codex turn completed', async () => {
+  const {dir,client,pending,methods} = fixture()
+  const registry = new LocalRuntimeRegistry(dir, () => ({deviceId:'local',deviceName:'Test'}), {codex:client})
+  const turnId = randomUUID()
+  let latest = {id:turnId,status:'completed'}
+  let active = false
+  let rejection: Error | undefined
+  const shared = new CodexSharedControl()
+  const rpc = vi.fn(async (method:string) => {
+    if (method === 'thread/loaded/list') return {data:['x']}
+    if (method === 'thread/read') return {thread:{id:'x',status:{type:active?'active':'idle'}}}
+    if (method === 'thread/turns/list') return {data:[latest]}
+    if (method === 'turn/steer') {
+      latest = {id:turnId,status:'completed'}
+      if (rejection) throw rejection
+      return {turnId}
+    }
+    throw Error(method)
+  })
+  Object.assign(shared,{connect:async()=>rpc})
+  Object.assign(client,{shared})
+  const steer = (requestId = randomUUID()) => registry.controlCodex('x',turnId,{
+    kind:'steer',text:'follow up',requestId,queueIfCompleted:true,
+  })
+  try {
+    await expect(registry.controlCodex('x',turnId,{kind:'interrupt'})).rejects.toThrow('切换')
+    await expect(registry.controlCodex('x',turnId,{kind:'steer',text:'audit',requestId:randomUUID()})).rejects.toThrow('切换')
+    latest = {id:turnId,status:'interrupted'}
+    await expect(steer()).rejects.toThrow('切换')
+    latest = {id:randomUUID(),status:'completed'}
+    await expect(steer()).rejects.toThrow('切换')
+    active=true
+    latest = {id:randomUUID(),status:'inProgress'}
+    await expect(steer()).rejects.toThrow('切换')
+    expect(rpc.mock.calls.some(([method])=>method.startsWith('turn/'))).toBe(false)
+    latest = {id:turnId,status:'inProgress'}
+    rejection = new Error('lost ack')
+    await expect(steer()).rejects.toThrow('lost ack')
+    expect(methods()).toEqual([])
+    active=false
+    const requestId = randomUUID()
+    const [a,b] = await Promise.all([steer(requestId),steer(requestId)])
+    expect(a).toMatchObject({codexQueued:{clientUserMessageId:requestId}})
+    expect(b).toEqual(a)
+    expect(await steer(requestId)).toEqual(a)
+    expect(pending).toHaveLength(1)
+    expect(pending[0]?.input).toEqual([{type:'text',text:'follow up'}])
+    active=true
+    latest = {id:turnId,status:'inProgress'}
+    rejection = Object.assign(new Error('no active turn'),{inactiveTurn:true})
+    await steer()
+    expect(pending).toHaveLength(2)
+    expect(methods().filter(m=>m==='turn/start')).toHaveLength(0)
+  } finally { registry.close() }
+})
+
+it('checks the previous turn before starting a follow-up on a locally owned Codex thread', async () => {
+  const {client,state,rpc} = fixture()
+  state.locked=false
+  await client.send('x','start',randomUUID())
+  const previous = rpc.getMockImplementation()!
+  let status = 'interrupted'
+  let rejected: Error = Object.assign(new Error('No active turn'),{code:-32600})
+  Object.assign(client,{rpc:vi.fn(async (method:string,params:Record<string, unknown>) => {
+    if (method==='turn/steer') throw rejected
+    if (method==='thread/turns/list') return {data:[{id:'running',status}]}
+    return previous(method,params)
+  })})
+  const send = () => client.send('x','follow',randomUUID(),'steer')
+  await expect(send()).rejects.toThrow('No active turn')
+  status='completed'
+  rejected=new Error('reply timeout')
+  await expect(send()).rejects.toThrow('timeout')
+  rejected=Object.assign(new Error('No active turn'),{code:-32600})
+  await send()
+  const calls = vi.mocked(client['rpc']).mock.calls
+  expect(calls.filter(([m])=>m==='turn/start')).toHaveLength(1)
 })
 
 it('checks loaded, active, exact turn and native confirmation for each shared operation', async () => {

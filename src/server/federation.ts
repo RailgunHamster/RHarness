@@ -613,7 +613,7 @@ export class Federation {
     if (target.local) return this.registry.controlCodex(target.nativeId, turnId, action)
     // A distinct signed operation keeps older peers from silently treating an
     // immediate steer as ordinary queued delivery.
-    await callFederationPeer(this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
+    return callFederationPeer<NativeSendReceipt>(this.peers!.identity(), target.peer!, this.endpointsFor(target.peer!),
       {kind:'codex_control', id:target.nativeId, turnId, action}, undefined,
       ep => this.workingEndpoints.set(target.peer!.deviceId, ep))
   }
@@ -2164,8 +2164,10 @@ export class Federation {
         const parts = [m.text, attBlock, block].filter(Boolean)
         if (m.codexSharedTurnId) {
           if (m.mode !== 'steer' || m.allowNativeSettings) throw new Error('共享插话只能用于当前轮次')
-          await this.controlCodex(m.id, m.codexSharedTurnId, {kind:'steer', text:parts.join('\n\n'), requestId:m.requestId})
-          return {ok:true}
+          const receipt = await this.controlCodex(m.id, m.codexSharedTurnId, {
+            kind:'steer', text:parts.join('\n\n'), requestId:m.requestId, queueIfCompleted:true,
+          })
+          return {ok:true, ...receipt}
         }
         const receipt = await this.sendSession(m.id, parts.join('\n\n'), m.requestId, m.mode, m.allowNativeSettings)
         return {ok:true, ...receipt}

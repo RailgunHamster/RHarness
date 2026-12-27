@@ -39,7 +39,7 @@ import {
 } from './resource-picker.tsx'
 import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
 import { projectName, sessionSortOptions, type SessionSort } from './session-sort.ts'
-import { SessionPickerField, SessionPickerModal } from './session-picker.tsx'
+import { SessionPathButton, SessionPickerField, SessionPickerModal } from './session-picker.tsx'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './node-api.ts'
 import styles from './federation.css?raw'
 
@@ -715,9 +715,11 @@ function ReferenceChips({
   refs,
   sessions,
   onRemove,
+  onInsertPath,
   zh,
 }: {
   refs: string[]
+  onInsertPath: (session: NativeSession) => void
   sessions: NativeSession[]
   onRemove: (ref: string) => void
   zh: boolean
@@ -736,6 +738,7 @@ function ReferenceChips({
             <span>@</span>
             <span className="rf-badge" data-rt={rt}>{RUNTIME_LABELS[rt]}</span>
             <span>{s?.deviceName ? `${s.deviceName} · ` : ''}{label}</span>
+            {s?.cwd?.trim() && <SessionPathButton session={s} zh={zh} convert onInsert={onInsertPath} />}
             <button
               type="button"
               aria-label={zh ? `移除引用 ${label}` : `Remove reference ${label}`}
@@ -759,6 +762,7 @@ function MentionPopover({
   activeIdx,
   setActiveIdx,
   onPick,
+  onInsertPath,
   onOpenPicker,
   onOpenResourcePicker,
   lang,
@@ -772,6 +776,7 @@ function MentionPopover({
   activeIdx: number
   setActiveIdx: (i: number) => void
   onPick: (session: NativeSession) => void
+  onInsertPath: (session: NativeSession) => void
   onOpenPicker?: () => void
   onOpenResourcePicker?: () => void
   lang: Lang
@@ -814,9 +819,8 @@ function MentionPopover({
           const rt = s.runtime ?? 'dsh'
           const already = attachedSet.has(s.id)
           const when = s.updatedAt ?? s.createdAt
-          return (
+          return <div className="rf-path-row" key={s.id}>
             <button
-              key={s.id}
               type="button"
               role="option"
               aria-selected={idx === activeIdx}
@@ -831,7 +835,8 @@ function MentionPopover({
               <span>{nameOf(s)}{already ? (zh ? '（已引用）' : ' (added)') : ''}</span>
               <small>{[s.deviceName, s.cwd, when ? timestamp(when, lang) : ''].filter(Boolean).join(' · ')}</small>
             </button>
-          )
+            <SessionPathButton session={s} zh={zh} onInsert={onInsertPath} />
+          </div>
         })}
       </div>
       {(onOpenPicker || onOpenResourcePicker) && (
@@ -949,6 +954,29 @@ function useMentionComposer({
     setDismissedStart(null)
   }
 
+  // A path is ordinary draft text. Never request transcript or attachment data for it.
+  const insertPath = (session: NativeSession) => {
+    const path = session.cwd
+    const input = textareaRef.current
+    if (!path?.trim() || !input || input.readOnly || input.disabled) return
+    const start = input.selectionStart
+    const end = input.selectionEnd
+    // The expanded picker closes inline suggestions but leaves the @query in the draft.
+    const token = start === end ? matchMentionQuery(text, start) : null
+    const from = token?.start ?? start
+    const caret = from + path.length
+    setText(text.slice(0, from) + path + text.slice(end))
+    const remaining = attachedRefs.filter(ref => ref !== session.id && !session.aliases?.includes(ref))
+    if (remaining.length !== attachedRefs.length) setAttachedRefs(remaining)
+    closeAll()
+    setDismissedStart(null)
+    requestAnimationFrame(() => {
+      if (textareaRef.current !== input) return
+      input.focus()
+      input.setSelectionRange(caret, caret)
+    })
+  }
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
     if (!open) return false
     if (e.key === 'ArrowDown' && candidates.length) {
@@ -956,6 +984,12 @@ function useMentionComposer({
     }
     if (e.key === 'ArrowUp' && candidates.length) {
       e.preventDefault(); setActiveIdx(i => (i - 1 + candidates.length) % candidates.length); return true
+    }
+    if (e.key === 'Enter' && e.altKey) {
+      e.preventDefault()
+      const session = candidates[activeIdx]
+      if (session) insertPath(session)
+      return true
     }
     if ((e.key === 'Enter' || e.key === 'Tab') && candidates[activeIdx]) {
       e.preventDefault(); pick(candidates[activeIdx]!); return true
@@ -999,6 +1033,7 @@ function useMentionComposer({
     activeIdx,
     setActiveIdx,
     syncInline,
+    insertPath,
     pick,
     handleKeyDown,
     toggleButton,
@@ -3928,6 +3963,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
               activeIdx={spaceMention.activeIdx}
               setActiveIdx={spaceMention.setActiveIdx}
               onPick={spaceMention.pick}
+              onInsertPath={spaceMention.insertPath}
               onOpenPicker={() => { spaceMention.closeAll(); setSpaceRefPickerOpen(true) }}
               onOpenResourcePicker={() => { spaceMention.closeAll(); setSpaceResPickerOpen(true) }}
               lang={lang}
@@ -3936,6 +3972,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
           )}
           <ReferenceChips
             refs={relayRefs}
+            onInsertPath={spaceMention.insertPath}
             sessions={index.sessions}
             onRemove={ref => setRelayRefs(prev => prev.filter(r => r !== ref))}
             zh={zh}
@@ -4008,7 +4045,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
               className="rf-mention-btn"
               aria-expanded={spaceRefPickerOpen}
               aria-label={zh ? '引用其他对话' : 'Reference conversation'}
-              title={zh ? '打开对话选择器并引用为参考上下文（也可在输入框键入 @）' : 'Pick conversations to reference'}
+              title={zh ? '引用对话或仅插入路径' : 'Reference a chat or insert just its path'}
               onClick={() => { spaceMention.closeAll(); setSpaceRefPickerOpen(v => !v) }}
             >
               <Icon name="mention" size={17} /><span>{zh ? '引用' : 'Reference'}</span>
@@ -4164,10 +4201,11 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
       devices={index.devices}
       values={relayRefs}
       maxSelect={MAX_ATTACHED_REFS}
-      title={zh ? '选择要引用的参考对话（最多 5 个）' : 'Select reference conversations (max 5)'}
+      title={zh ? '引用对话或插入路径' : 'Reference chats or insert a path'}
       zh={zh}
       lang={lang}
       onConfirm={setRelayRefs}
+      onInsertPath={spaceMention.insertPath}
     />
     <ResourcePickerModal
       open={spaceResPickerOpen}
@@ -5249,6 +5287,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                   activeIdx={chatMention.activeIdx}
                   setActiveIdx={chatMention.setActiveIdx}
                   onPick={chatMention.pick}
+                  onInsertPath={chatMention.insertPath}
                   onOpenPicker={() => { chatMention.closeAll(); setChatRefPickerOpen(true) }}
                   onOpenResourcePicker={() => { chatMention.closeAll(); setChatResPickerOpen(true) }}
                   lang={lang}
@@ -5257,6 +5296,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
               )}
               <ReferenceChips
                 refs={chatRefs}
+                onInsertPath={chatMention.insertPath}
                 sessions={sessions}
                 onRemove={ref => setChatRefs(chatRefs.filter(r => r !== ref))}
                 zh={zh}
@@ -5410,7 +5450,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                   className="rf-mention-btn"
                   aria-expanded={chatRefPickerOpen}
                   aria-label={zh ? '引用其他对话' : 'Reference conversation'}
-                  title={zh ? '打开对话选择器并引用为参考上下文（也可在输入框键入 @）' : 'Pick conversations to reference'}
+                  title={zh ? '引用对话或仅插入路径' : 'Reference a chat or insert just its path'}
                   onClick={() => { chatMention.closeAll(); setChatRefPickerOpen(v => !v) }}
                 >
                   <Icon name="mention" size={17} /><span>{zh ? '引用' : 'Reference'}</span>
@@ -5473,10 +5513,11 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
       excludeIds={id ? [id] : undefined}
       values={chatRefs}
       maxSelect={MAX_ATTACHED_REFS}
-      title={zh ? '选择要引用的参考对话（最多 5 个）' : 'Select reference conversations (max 5)'}
+      title={zh ? '引用对话或插入路径' : 'Reference chats or insert a path'}
       zh={zh}
       lang={lang}
       onConfirm={setChatRefs}
+      onInsertPath={chatMention.insertPath}
     />
     <ResourcePickerModal
       open={chatResPickerOpen}

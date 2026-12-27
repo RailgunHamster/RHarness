@@ -1448,6 +1448,54 @@ it('supports renaming sessions via header and context menu, @ conversation refer
   expect(host.querySelector('.rf-ref-chip')).toBeNull()
 })
 
+it('inserts only the selected working directory, without a reference or transcript request', async () => {
+  const cwd = 'D:\\work tree\\商品 2'
+  index.sessions = [first, {...second, cwd, deviceName:'Remote'}, {id:'missing',title:'No folder',running:false}]
+  await mount()
+  await selectSession(first.title)
+  const calls = transport.mock.calls.length
+  await fill('.rf-compose textarea','检查 @rev')
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-mention-popover .rf-path-only')!.click() })
+  await tick(20)
+  expect(reply().value).toBe('检查 '+cwd)
+  expect(host.querySelector('.rf-ref-chip')).toBeNull()
+  await fill('.rf-compose textarea','定位 HERE 后继续')
+  reply().setSelectionRange(3,7)
+  await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="引用其他对话"]')!.click() })
+  expect(document.querySelector('.rf-sp-modal .rf-path-only:disabled')?.textContent).toBe('无路径')
+  await act(async () => { document.querySelector<HTMLButtonElement>('.rf-sp-modal .rf-path-only[aria-label*="Remote"]')!.click() })
+  await tick(20)
+  expect(reply().value).toBe('定位 '+cwd+' 后继续')
+  expect(reply().selectionStart).toBe(3+cwd.length)
+  expect(transport.mock.calls.length).toBe(calls)
+  await click('发送')
+  const [sent] = bodies('send')
+  expect(sent.text).toBe('定位 '+cwd+' 后继续')
+  expect(sent).not.toHaveProperty('references')
+  expect(sent).not.toHaveProperty('attachments')
+})
+
+it('can replace a full reference with a path and use the path shortcut even with five attached chats', async () => {
+  index.sessions=[first, ...Array.from({length:6},(_,i)=>({...second,id:'q'+i,title:'Review'+i,cwd:'/repo/'+i}))]
+  await mount()
+  await selectSession(first.title)
+  for(let i=0;i<5;i++) {
+    await fill('.rf-compose textarea','@Review'+i)
+    await act(async () => { host.querySelector<HTMLButtonElement>('.rf-mention-item')!.click() })
+  }
+  await fill('.rf-compose textarea','@Review5')
+  expect(host.querySelector<HTMLButtonElement>('.rf-mention-item')!.disabled).toBe(true)
+  await act(async () => { reply().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',altKey:true,bubbles:true,cancelable:true})) })
+  await tick(20)
+  expect(reply().value).toBe('/repo/5')
+  await fill('.rf-compose textarea','/repo/5 ')
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-ref-chip .rf-path-only')!.click() })
+  expect(reply().value).toBe('/repo/5 /repo/0')
+  expect(bodies('send')).toHaveLength(0)
+  await click('发送')
+  expect(bodies('send')[0]?.references).toEqual(['q1','q2','q3','q4'])
+})
+
 it('opens dedicated SessionPickerModal with filtering, sorting by created/updated time, and multi-select confirmation', async () => {
   const older = {
     id: 'old-dsh', runtime: 'dsh' as const, deviceId: 'dev1', deviceName: 'Desktop-A',

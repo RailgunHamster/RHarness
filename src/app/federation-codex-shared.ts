@@ -26,6 +26,11 @@ type Rpc = <T>(method: string, params: object) => Promise<T>
 const disconnected = 'Codex 共享连接已断开，请刷新后核对当前轮次。'
 const changed = 'Codex 当前轮次已结束或切换，操作未执行。请刷新对话。'
 
+// Only an explicit server rejection can prove that a steer RPC was not applied.
+export function rejectedInactiveTurn(message: string) {
+  return /\b(?:no active turn|expected active turn|no turn in progress|turn is not active)\b/i.test(message)
+}
+
 // The official CLI proxies raw WebSocket bytes, not newline-delimited RPCs.
 // Supplying the pipe as createConnection keeps all traffic off TCP. The CLI
 // chooses and validates the socket in its own CODEX_HOME.
@@ -80,7 +85,8 @@ class SharedConnection {
         try { packet = JSON.parse(event.data) } catch { return }
         if (!packet || packet.method || !Number.isInteger(packet.id)) return
         const error = packet.error
-          ? new Error(/expected active turn|no active turn|thread not found|not loaded/i.test(packet.error.message) ? changed : 'Codex 拒绝了本次共享操作，请检查原客户端。')
+          ? Object.assign(new Error(rejectedInactiveTurn(packet.error.message) || /thread not found|not loaded/i.test(packet.error.message)
+            ? changed : 'Codex 拒绝了本次共享操作，请检查原客户端。'), {inactiveTurn:rejectedInactiveTurn(packet.error.message)})
           : undefined
         this.pending.get(packet.id)?.(packet.result, error)
       }
@@ -184,12 +190,16 @@ export class CodexSharedControl {
     if (turn?.status === 'inProgress' && z.uuid().safeParse(turn.id).success) return turn.id
   }
 
-  private async locate(threadId: string) {
+  private async locate(threadId: string, checked?: Rpc[]) {
     const desktop = await this.connect().catch(() => undefined)
-    const desktopTurn = desktop && await this.current(desktop, threadId).catch(() => undefined)
+    const desktopTurn = desktop && await this.current(desktop, threadId).then(id => {
+      checked?.push(desktop)
+      return id
+    }).catch(() => undefined)
     if (desktop && desktopTurn) return {rpc: desktop, id: desktopTurn, native: false}
     const native = await this.connectNative().catch(() => undefined)
     const nativeTurn = native && await this.current(native, threadId)
+    if (native) checked?.push(native)
     if (native && nativeTurn) return {rpc: native, id: nativeTurn, native: true}
     if (!desktop && !native) throw new Error(disconnected)
   }
@@ -200,12 +210,28 @@ export class CodexSharedControl {
   }
 
   async control(threadId: string, turnId: string, input?: {text:string; requestId:string}) {
-    const current = await this.locate(threadId)
-    if (!turnId || current?.id !== turnId) throw new Error(changed)
+    const checked: Rpc[] = []
+    const current = await this.locate(threadId, checked)
+    const changedTurn = async (owners: Rpc[]) => {
+      // An empty active-turn lookup alone is inconclusive. Verify that the exact displayed
+      // turn is still the latest and completed normally. Never redirect into another turn.
+      if (input && turnId && owners.length) {
+        const latest = await Promise.all(owners.map(rpc => this.turns(rpc, threadId, 1).then(rows => rows[0]).catch(() => undefined)))
+        const known = latest.filter(t => t !== undefined)
+        if (known.length && known.every(t => t.id === turnId && t.status === 'completed'))
+          return Object.assign(new Error(changed), {completedBeforeSteer:true})
+      }
+      return new Error(changed)
+    }
+    if (!current) throw await changedTurn(checked)
+    if (!turnId || current.id !== turnId) throw new Error(changed)
     const {rpc} = current
     if (input) {
       const accepted = await rpc<{turnId:string}>('turn/steer', {
         threadId, expectedTurnId:turnId, input:[{type:'text',text:input.text}], clientUserMessageId:input.requestId,
+      }).catch(async error => {
+        if (error?.inactiveTurn === true) throw await changedTurn([rpc])
+        throw error
       })
       if (accepted?.turnId !== turnId) throw new Error('Codex 未确认插话，请核对原对话。未自动重发。')
       return
