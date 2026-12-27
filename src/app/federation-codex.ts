@@ -235,6 +235,7 @@ export function projectCodexThread(
     cursor: seq,
     reviewSignal: activity.signal(),
     reviewWork: activity.work(),
+    reviewCriteria: activity.criteria(),
     live: running ? (liveState?.live ?? '') : '',
     liveProgress: running ? liveState?.progress || progress : undefined,
     pending: [],
@@ -269,8 +270,6 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
   const legacyMsgs: NativeMessage[] = []
   const turnIds = new Map<string, number>()
   let turnCounter = 0
-  let seqItem = 1
-  let seqLegacy = 1
   let lastItemAssistant: NativeMessage | undefined
   let lastLegacyAssistant: NativeMessage | undefined
   let localLastEnd = liveState?.lastEnd
@@ -287,7 +286,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
     return num
   }
 
-  function push(line: string, offset?: number) {
+  function push(line: string, offset: number) {
     if (!line || !/item_completed|exec_command_end|patch_apply_end|user_message|agent_message|task_start|task_complete|turn_(started|aborted|complete|interrupted|failed)|update_plan|agent_reasoning|summary_text/.test(line)) {
       return
     }
@@ -339,7 +338,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
         const user = codexUserContent(extractRolloutText(item), item.content)
         if (!user.text && !user.images?.length) return
         const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(user.text)?.[1]
-        itemMsgs.push({ seq: offset ?? seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'user', ...user, at, turn,
+        itemMsgs.push({ seq: offset, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'user', ...user, at, turn,
           requestId: rhId ?? (typeof item.client_id === 'string' ? item.client_id : undefined) })
         lastItemAssistant = undefined
         itemDelivered = undefined
@@ -348,7 +347,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
       } else if (iType === 'AgentMessage') {
         const text = extractRolloutText(item)
         if (!text) return
-        const msg: NativeMessage = { seq: offset ?? seqItem++, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
+        const msg: NativeMessage = { seq: offset, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
         progress = ''
         itemMsgs.push(msg)
         lastItemAssistant = msg
@@ -364,12 +363,12 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
         if (!user.text && !user.images?.length) return
         turnCounter++
         const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
-        legacyMsgs.push({ seq: offset ?? seqLegacy++, role: 'user', ...user, at, turn: turnCounter, requestId: rhId })
+        legacyMsgs.push({ seq: offset, role: 'user', ...user, at, turn: turnCounter, requestId: rhId })
         localLastEnd = undefined
         lastLegacyAssistant = undefined
         legacyDelivered = undefined
       } else {
-        const msg: NativeMessage = { seq: offset ?? seqLegacy++, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false, ...(progress ? { progress } : {}) }
+        const msg: NativeMessage = { seq: offset, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false, ...(progress ? { progress } : {}) }
         progress = ''
         legacyMsgs.push(msg)
         lastLegacyAssistant = msg
@@ -378,11 +377,11 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
     }
   }
 
-  function finish(paged: boolean) {
+  function finish() {
     let chosen = itemMsgs.length ? itemMsgs : legacyMsgs
     // Older threads can switch event formats mid-file. Only collapse adjacent echoes
     // across formats, never two actual repeated prompts in the same format.
-    if (paged && itemMsgs.length && legacyMsgs.length) {
+    if (itemMsgs.length && legacyMsgs.length) {
       const items = new Set(itemMsgs)
       chosen = []
       for (const message of [...legacyMsgs,...itemMsgs].sort((a,b) => a.seq - b.seq)) {
@@ -399,7 +398,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
     const chosenLast = itemMsgs.length ? lastItemAssistant : lastLegacyAssistant
     if (chosenLast && localLastEnd === 'completed') chosenLast.final = true
     const delivered = localLastEnd === 'completed' ? itemMsgs.length ? itemDelivered : legacyDelivered : undefined
-    return {messages:chosen, lastEnd:localLastEnd, delivered, progress, plan, openTurn, reviewSignal: activity.signal(), reviewWork: activity.work()}
+    return {messages:chosen, lastEnd:localLastEnd, delivered, progress, plan, openTurn, reviewSignal: activity.signal(), reviewWork: activity.work(), reviewCriteria: activity.criteria()}
   }
   return {push, finish}
 }
@@ -409,7 +408,7 @@ export async function readCodexArchive(thread: CodexThreadRow, file: string) {
   await scanRecords(file, AbortSignal.timeout(26000), /user_message|agent_message|item_completed|task_start|task_complete|turn_(?:started|aborted|complete|interrupted|failed)|agent_reasoning|response_item.*reasoning/, (line, offset) => {
     projector.push(line, offset + 1)
   })
-  return projector.finish(true).messages
+  return projector.finish().messages
 }
 
 // Keep assistant messages as separators for cross-format echo detection, but skip
@@ -419,7 +418,7 @@ export async function readCodexPrompts(thread: CodexThreadRow, file: string) {
   await scanRecords(file, AbortSignal.timeout(26000), /user_message|agent_message|item_completed/, (line, offset) => {
     if (/user_message|agent_message|UserMessage|AgentMessage/.test(line)) projector.push(line, offset + 1)
   })
-  return projector.finish(true).messages.filter(m => m.role === 'user')
+  return projector.finish().messages.filter(m => m.role === 'user')
     .map(({seq, role, at, text, requestId, turn}) => ({seq, role, at, text:text.slice(0,240), requestId, turn}))
 }
 
@@ -445,6 +444,7 @@ export function projectCodexRolloutTail(
   let plan: NativeGoalInfo | undefined
   let reviewSignal: NativeView['reviewSignal']
   let reviewWork: NativeView['reviewWork']
+  let reviewCriteria: string | undefined
   for (const winBytes of windows) {
     progress = ''
     openTurn = undefined
@@ -463,10 +463,11 @@ export function projectCodexRolloutTail(
     const parser = rolloutProjector(thread, liveState)
     let offset = st.size - readSize + first
     for (const line of buf.toString('utf8', first).split('\n')) {
-      parser.push(line, paged ? offset + 1 : undefined)
-      if (paged) offset += Buffer.byteLength(line) + 1
+      // Background review and UI navigation must refer to the same byte, even after the tail slides.
+      parser.push(line, offset + 1)
+      offset += Buffer.byteLength(line) + 1
     }
-    const result = parser.finish(!!paged)
+    const result = parser.finish()
     messages = result.messages.slice(-160)
     lastEnd = result.lastEnd
     delivered = result.delivered
@@ -475,6 +476,7 @@ export function projectCodexRolloutTail(
     openTurn = result.openTurn
     reviewSignal = result.reviewSignal
     reviewWork = result.reviewWork
+    reviewCriteria = result.reviewCriteria
     hasMore ||= result.messages.length > messages.length
     if (messages.length >= (paged === 'preview' ? 1 : paged ? 12 : 6) || !hasMore) break
   }
@@ -498,8 +500,10 @@ export function projectCodexRolloutTail(
     capabilities: CODEX_CAPABILITIES,
     messages,
     cursor: lastSeq + 1,
+    sequenceSpace: ['codex-bytes-v1', st.ino, st.birthtimeMs].join(':'),
     reviewSignal,
     reviewWork,
+    reviewCriteria,
     goal: plan,
     liveProgress: running ? liveState?.progress || progress : undefined,
     live: running ? (liveState?.live ?? '') : '',

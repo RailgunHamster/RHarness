@@ -2869,6 +2869,16 @@ function History({
 
 type Post = (endpoint: string, body: object) => Promise<boolean>
 
+function ReviewIssues({ binding, zh }: { binding: AuditState; zh: boolean }) {
+  if (!binding.openIssues?.length) return null
+  return <details>
+    <summary>{zh ? '待复核问题' : 'Open review issues'} ({binding.openIssues.length})</summary>
+    <ol className="rf-log">{binding.openIssues.map(item => <li key={item.id}>
+      <time>{new Date(item.at).toLocaleString()}</time><div>{item.text}</div>
+    </li>)}</ol>
+  </details>
+}
+
 function Decision({ binding, includeAuditor = false, zh, disabled, post }: {
   binding: AuditState; includeAuditor?: boolean; zh: boolean; disabled: boolean; post: Post
 }) {
@@ -3085,6 +3095,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           <p>{b.auto ? (zh ? `自动审计 · ${formatReworkLimits(b, zh)}` : `Automatic review · ${formatReworkLimits(b, zh)}`)
             : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
           {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
+          <ReviewIssues binding={b} zh={zh} />
           <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
           {b.log.length ? <ol className="rf-log">{[...b.log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
             <time>{timestamp(item.at, lang)}</time><div>{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
@@ -3159,6 +3170,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
             {b.phase === 'paused' ? (zh ? '恢复审计' : 'Resume review') : (zh ? '暂停审计' : 'Pause review')}</Button>
           <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b.auditor)}>{zh ? '解除绑定' : 'Unbind'}</Button>
         </div>
+        <ReviewIssues binding={b} zh={zh} />
         <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
         {b.log.length ? <ol className="rf-log">{[...b.log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
           <time>{timestamp(item.at, lang)}</time><div>{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}

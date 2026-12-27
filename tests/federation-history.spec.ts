@@ -51,6 +51,21 @@ const codexLine = (i: number) => JSON.stringify({type:'event_msg', payload:{
   type: i % 2 ? 'agent_message' : 'user_message', message:'中文 ' + i + (i === 2 ? ' Rare' : ''),
 }}) + '\r\n'
 
+it('keeps background Codex audit cursors aligned with pages after a large UTF-8 window shift', () => {
+  const path = fixture()
+  const pad = JSON.stringify({type:'tool',output:'👍'.repeat(16*1024)}) + '\r\n'
+  writeFileSync(path, Array.from({length:144},(_,i)=>codexLine(i)+pad).join(''))
+  const before = projectCodexRolloutTail(thread,path)
+  const end = before.messages.at(-1)!
+  appendFileSync(path, pad.repeat(24)+codexLine(145))
+  const after = projectCodexRolloutTail(thread,path)
+  expect(after.messages.length).toBeLessThan(before.messages.length)
+  expect(after.messages.find(m=>m.text===end.text)?.seq).toBe(end.seq)
+  expect(after.messages.at(-1)!.seq).toBeGreaterThan(end.seq)
+  expect(after.messages.at(-1)?.seq).toBe(projectCodexRolloutTail(thread,path,undefined,true).messages.at(-1)?.seq)
+  expect(after.sequenceSpace).toBe(before.sequenceSpace)
+})
+
 it('keeps byte cursors stable for UTF-8 and CRLF across tail shifts, compressed history and appends', async () => {
   const path = fixture()
   const data = Array.from({length:400},(_,i) => codexLine(i) + JSON.stringify({type:'tool',output:'👍'.repeat(1024)}) + '\r\n').join('')

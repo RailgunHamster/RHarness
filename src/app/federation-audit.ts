@@ -3,9 +3,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { canInspect, findingKey, inspectPrompt, observedInspection, progressIds, quotaError, reviewEvent, riskNotice } from './federation-review.ts'
+import { acceptanceChange, canInspect, findingKey, inspectPrompt, observedInspection, progressIds, quotaError, reviewEvent, riskNotice, summarizeProgress, type ReviewChange } from './federation-review.ts'
 import { patrolTimeoutMinutes } from './federation-types.ts'
-import type { AuditConfig, AuditState, NativeGoalInfo, NativeMessage, NativeView } from './federation-types.ts'
+import type { AuditConfig, AuditState, NativeGoalInfo, NativeMessage, NativeView, ReviewIssue } from './federation-types.ts'
 
 interface AuditIO {
   view(id: string): Promise<NativeView>
@@ -16,6 +16,11 @@ interface AuditIO {
 type Action = 'submit' | 'pause' | 'resume' | 'unbind' | 'answer'
 type Request = {
   kind: 'audit' | 'rework'; id: string; after: number; checkpoint?: boolean
+  context?: {
+    changes: ReviewChange[]
+    issues: ReviewIssue[]
+    quote: string
+  }
   watchdog?: boolean
   urgent?: boolean
   goalRound?: number; recipient?: string; started?: number; inspect?: boolean
@@ -37,9 +42,11 @@ interface Binding extends AuditState {
   lastCheckpointAt?: number
   lastCheckpointSeq?: number
   observedSeq?: number
+  sequenceSpace?: string
   waitingSince?: number
   conflictResolved?: string
   lastSignal?: string
+  lastCriteria?: string
   workBaseline?: string[]
   goal?: {
     key: string
@@ -47,10 +54,11 @@ interface Binding extends AuditState {
     after: number
     since: number
     finished?: boolean
+    changes?: ReviewChange[]
     meter?: { revision: number; seen: string[]; units: number; reports?: number; quietChecks: number }
   }
 }
-interface Decision { decision: 'approve' | 'continue' | 'suggest' | 'rework' | 'halt' | 'ask_user'; text: string; evidence?: string }
+interface Decision { resolved?: {id:string; evidence:string}[]; decision: 'approve' | 'continue' | 'suggest' | 'rework' | 'halt' | 'ask_user'; text: string; evidence?: string }
 
 const idle = (view: NativeView) => !view.running && !view.pending.length
 const lastSeq = (view: NativeView) => view.messages.at(-1)?.seq ?? -1
@@ -96,11 +104,14 @@ function decision(text: string, id: string, isCheckpoint = false, inspect = fals
       ? ['continue', 'suggest', 'rework', 'halt', 'ask_user', 'approve']
       : ['approve', 'rework', 'ask_user']
     const evidence = inspect && typeof object?.evidence === 'string' && object.evidence.length <= 2000 ? object.evidence.trim() : ''
-    if (object?.id === id && Object.keys(object).length === (evidence ? 4 : 3) &&
+    const resolved = Array.isArray(object?.resolved) && object.resolved.length <= 20 &&
+      object.resolved.every((x: {id?:unknown;evidence?:unknown}) => x && typeof x.id === 'string' && x.id.length <= 48 &&
+        typeof x.evidence === 'string' && x.evidence.length <= 600) ? object.resolved : undefined
+    if (object?.id === id && Object.keys(object).length === (evidence ? 4 : 3) + (resolved ? 1 : 0) &&
         allowed.includes(object.decision) &&
         typeof object.text === 'string' && object.text.trim() && object.text.length <= 8000) {
       const normalized = isCheckpoint && object.decision === 'approve' ? 'continue' : object.decision
-      return { decision: normalized, text: object.text.trim(), ...(evidence ? { evidence } : {}) }
+      return { decision: normalized, text: object.text.trim(), ...(resolved ? {resolved} : {}), ...(evidence ? { evidence } : {}) }
     }
   } catch { /* Prose, partial JSON and ordinary private messages are not decisions. */ }
 }
@@ -137,7 +148,13 @@ function reviewText(b: Binding, r: Request, delivery: string, answer?: string, g
     ...(b.stopCondition?.trim()
       ? [`人工升级/终止条件（触发以下情况时不要盲目返工，必须直接返回 ${r.checkpoint ? 'halt' : 'ask_user'} 请人类拍板）：${b.stopCondition.trim()}`]
       : []),
-    JSON.stringify({ target: b.target, steering: b.steering, delivery, ...(answer ? { question: b.question, answer } : {}) }),
+    ...(r.context?.changes.length ? ['changes 是上次审计以来的公开关键变化。保留失败与后续修复的先后关系，核对最终结论是否有对应证据。验收条件发生变化时，比较原条件与新条件、修改理由及等效或更强的验证。合理修订可以接受，证据不足先讨论。'] : []),
+    ...(r.context?.issues.length ? [
+      'openIssues 是仍需跟踪的问题。逐项复核。确有证据时才在 JSON 增加 resolved 数组，每项为 {"id":"问题编号","evidence":"从本轮公开进展、交付或用户答复原文逐字引用的具体证据（8 到 600 字符）"}。不要引用问题本身或用无关成功结果销项。验收变更须引用测试、断言或逐条验证等可核对的具体结果。没有证据的保留到下次，正常进展无需立即插话。未解决问题不允许最终通过。',
+    ] : []),
+    JSON.stringify({ target: b.target, steering: b.steering, delivery,
+      ...(r.context?.changes.length ? {changes:r.context.changes} : {}),
+      ...(r.context?.issues.length ? {openIssues:r.context.issues} : {}), ...(answer ? { question: b.question, answer } : {}) }),
     r.checkpoint
       ? '最终答复只能是一个 JSON 对象。原样保留 id，decision 从 continue、suggest、rework、halt、ask_user 中选一个，text 填入依据、纠偏建议或急刹原因（不超过 8000 字符）。'
       : '最终答复只能是一个 JSON 对象。原样保留 id，decision 从 approve、rework、ask_user 中选一个，text 填入依据、建议或问题（不超过 8000 字符）。',
@@ -205,7 +222,7 @@ export class FederationAudit {
       executor, auditor, prompt, focus, auto, maxReworks, unlimitedReworks,
       maxDurationMinutes, maxNoProgressRounds, checkpointEveryRounds, checkpointEveryMinutes,
       requireEvidence, reviewTimeoutMinutes, backupAuditor, askOnConflict, reviewingWith, evidence,
-      stopCondition, startedAt, phase, round, question, log, deliveryDigest, approvalText,
+      stopCondition, startedAt, phase, round, question, log, deliveryDigest, approvalText, openIssues,
     }) => ({
       executor,
       auditor,
@@ -232,6 +249,7 @@ export class FederationAudit {
       log,
       ...(deliveryDigest ? { deliveryDigest } : {}),
       ...(approvalText ? { approvalText } : {}),
+      ...(openIssues?.length ? {openIssues} : {}),
     }))
   }
 
@@ -339,8 +357,12 @@ export class FederationAudit {
         phase: shouldPause ? 'paused' : 'waiting',
         ...(pausedFrom ? { pausedFrom } : {}),
         log: previous?.log ?? [], round: sameTask ? previous.round : 0, target: sameTask ? previous.target : undefined,
-        owner: user?.seq ?? -1, observedSeq: lastSeq(main),
+        owner: user?.seq ?? -1, observedSeq: lastSeq(main), sequenceSpace: main.sequenceSpace,
         workBaseline: main.reviewWork,
+        lastCriteria: main.reviewCriteria,
+        ...(previous?.goal && autonomousTarget(main) && previous.goal.key === goalKey(main.goal!)
+          ? {openIssues:previous.openIssues, goal:previous.goal, lastCheckpointAt:previous.lastCheckpointAt,
+              lastCheckpointSeq:previous.lastCheckpointSeq, lastCheckpointRound:previous.lastCheckpointRound} : {}),
         autoAfter: Math.max(lastSeq(main), previous?.autoAfter ?? -1), submitted: -1,
       }, previous ? '已更新审计设置，旧审计已作废' : auto ? '已绑定，等待新的明确交付' : '已绑定，等待手动送审')
     })
@@ -448,8 +470,8 @@ export class FederationAudit {
     return this.serialize(async () => {
       const list = this.bindings()
       for (const old of list) {
-        // A prior iteration can revoke another review when it detects an urgent event.
-        const b = old.request?.checkpoint ? this.bindings().find(p => p.executor === old.executor && p.auditor === old.auditor) : old
+        // Earlier reviewers may have resolved a shared issue or revoked a stale review.
+        const b = this.bindings().find(p => p.executor === old.executor && p.auditor === old.auditor)
         if (!b) continue
         if (roster && b.managedBy) {
           const expected = roster(b.managedBy, b.executor)
@@ -470,8 +492,39 @@ export class FederationAudit {
     })
   }
 
+  // Old non-paged rollouts numbered each tail from 1. Never compare those local
+  // indexes to bytes. Re-anchor once using the persisted wall-clock boundaries.
+  private alignSequence(b: Binding, main: NativeView) {
+    const space = main.sequenceSpace
+    if (!space || (space === b.sequenceSpace && lastSeq(main) >= (b.observedSeq ?? -1))) return
+    if (!main.messages.length) return
+    const checkpoint = b.lastCheckpointAt
+    const until = checkpoint ?? b.log.at(-1)?.at ?? 0
+    const at = (time: number) => main.messages.findLast(m => m.at <= time)?.seq ?? -1
+    const baseline = at(until)
+    b.sequenceSpace = space
+    b.owner = main.messages.findLast(m => m.seq <= baseline && m.role === 'user' && !isRework(m))?.seq ?? -1
+    if (b.goal) b.goal.after = at(Math.min(b.goal.since, until) - 1)
+    if (checkpoint != null) b.lastCheckpointSeq = baseline
+    else delete b.lastCheckpointSeq
+    b.observedSeq = baseline
+    b.autoAfter = baseline
+    if (b.submitted >= 0) {
+      const submitted = main.messages.findLast(m => m.role === 'assistant' && b.deliveryDigest &&
+        deliveryDigest({seq:b.submitted, text:m.text}) === b.deliveryDigest)
+      b.submitted = submitted?.seq ?? baseline
+      if (submitted) {
+        b.deliveryDigest = deliveryDigest(submitted)
+        b.autoAfter = submitted.seq
+      }
+    }
+    if (b.request?.kind === 'rework') b.request.after = at((b.request.started ?? until) - 1)
+    this.persist(b)
+  }
+
   // Any new human input supersedes the decision, even while the executor is still busy.
   private refresh(b: Binding, main: NativeView) {
+    this.alignSequence(b, main)
     const request = b.request
     const native = autonomousTarget(main)
     const key = native && goalKey(native)
@@ -481,9 +534,14 @@ export class FederationAudit {
     const seq = lastSeq(main)
     const observed = b.observedSeq ?? Math.max(b.autoAfter, b.submitted)
     b.observedSeq = seq
+    if (changed && before) {
+      delete b.openIssues
+      b.lastCriteria = main.reviewCriteria
+    }
     if (native && key && (changed || phaseChanged)) {
       b.goal = {
         key, phase: native.phase, since: Date.now(),
+        ...(!changed && before?.changes ? {changes:before.changes} : {}),
         after: changed ? observed : before?.after ?? observed,
         // Only a target we actually watched finishing may replace a delivery marker.
         finished: !changed && before?.phase === 'active' && native.phase === 'completed',
@@ -575,12 +633,79 @@ export class FederationAudit {
     }
   }
 
+  private recordIssue(b: Binding, kind: ReviewIssue['kind'], text: string) {
+    const summary = text.trim().slice(0,600)
+    const id = findingDigest(kind + ':' + summary)
+    if (b.openIssues?.some(issue => issue.id === id)) return
+    b.openIssues ??= []
+    b.openIssues.push({id, kind, text:summary, at:Date.now()})
+  }
+
+  private issuePeers(b: Binding) {
+    return this.bindings().filter(p => p.executor === b.executor && p.managedBy === b.managedBy &&
+      p.auditor !== b.auditor && p.goal && p.goal.key === b.goal?.key && p.phase !== 'paused')
+  }
+
+  // Save high-signal public messages while a reviewer is busy, before they
+  // disappear from the native tail. A shared patrol consumes them only once.
+  private remember(b: Binding, main: NativeView) {
+    const watch = b.goal
+    if (!watch || (watch.phase !== 'active' && !watch.finished)) return
+    const peers = this.issuePeers(b).filter(p => p.owner === b.owner && p.sequenceSpace === b.sequenceSpace)
+    const after = Math.max(b.owner, watch.after, b.lastCheckpointSeq ?? -1, ...peers.map(p => p.lastCheckpointSeq ?? -1))
+    const previous = watch.changes ?? []
+    const changes = summarizeProgress(previous, publicProgress(main, after), after)
+    if (changes.length === previous.length && changes.every((v,i) => v === previous[i])) return
+    watch.changes = changes
+    this.persist(b)
+  }
+
+  private prepareContext(b: Binding, r: Request, delivery: string, answer?: string) {
+    if (!b.goal || r.context || (b.goal.phase !== 'active' && !b.goal.finished && !b.openIssues?.length)) return
+    const changes = b.goal.changes ?? []
+    const peers = this.issuePeers(b)
+    for (const change of changes) {
+      if (change.kind === 'criteria' || (change.kind === 'failure' &&
+          /(?:CONTROLLER_EXITED|(?:测试|构建|编译|验收|回归|验证).{0,24}(?:失败|未通过)|\b(?:tests?|build|validation) failed\b)/i.test(change.text)))
+        this.recordIssue(b, change.kind, change.text)
+    }
+    const outstanding = new Map([b,...peers].flatMap(p => p.openIssues ?? []).map(i=>[i.id,i]))
+    const issues = [...outstanding.values()].slice(0,20)
+    r.context = {changes: changes.filter(c => !delivery.endsWith(c.text)), issues,
+      quote:[delivery.slice(-10000),answer?.slice(-2000)].filter(Boolean).join('\n')}
+    delete b.goal.changes
+  }
+
+  private resolveIssues(b: Binding, r: Request, result: Decision) {
+    if (!r.context?.issues.length || !result.resolved?.length) return
+    const sources = [r.context.quote,...r.context.changes.map(c => c.text)]
+    const closed = new Map<string,string>()
+    for (const {id,evidence} of result.resolved) {
+      const quote = evidence.trim()
+      const issue = r.context.issues.find(i => i.id === id)
+      if (!issue || quote.length < 8 || quote.length > 600 || issue.text.includes(quote) ||
+          !sources.some(text => text.includes(quote)) ||
+          (issue.kind === 'criteria' && !/(?:测试|用例|断言|验收|阈值|门槛|容差|守恒|逐条|逐路径|逐项|等效|回归|tests?|assert|criteria|threshold|tolerance|equivalent)/i.test(quote)) ||
+          !/(?:已修|已恢复|已解决|已验证|通过|已复核|一致|成功|退出(?:码)?(?:为|是)?\s*0|\b(?:passed|verified|fixed|restored|resolved|exit 0)\b)/i.test(quote) ||
+          /(?:未通过|没有通过|无法验证|仍失败|未成功|无关|计划|准备|将会|\b(?:not (?:passed|fixed|resolved)|will|pending)\b)/i.test(quote)) continue
+      closed.set(id,quote)
+    }
+    if (!closed.size) return
+    for (const p of [b,...this.issuePeers(b)]) {
+      const done = p.openIssues?.filter(i=>closed.has(i.id))
+      if (!done?.length) continue
+      p.openIssues = p.openIssues!.filter(i=>!closed.has(i.id))
+      for (const issue of done) this.save(p,'已复核 [' + issue.id + '] ' + closed.get(issue.id))
+    }
+  }
+
   private async requestReview(b: Binding, r: Request, main: NativeView, reviewer: {id: string; view: NativeView},
     delivery: string, label: string, answer?: string) {
     r.recipient = reviewer.id
     r.started = Date.now()
     r.inspect = canInspect(main, reviewer.view)
     if (b.backupAuditor && r.recipient === b.auditor) r.retry = { delivery, answer, question: b.question }
+    this.prepareContext(b, r, delivery, answer)
     const text = reviewText(b, r, delivery, answer, r.checkpoint ? main.goal : undefined)
     delete b.question
     delete b.evidence
@@ -600,7 +725,7 @@ export class FederationAudit {
         if (b.request?.id !== r.id) return
         if (!r.checkpoint && (!idle(current) || lastSeq(current) !== b.submitted)) return
         const next: Request = {kind: 'audit', id: randomUUID(), after: lastSeq(backup.view),
-          checkpoint: r.checkpoint, goalRound: r.goalRound, watchdog: r.watchdog, urgent: r.urgent}
+          checkpoint: r.checkpoint, goalRound: r.goalRound, watchdog: r.watchdog, urgent: r.urgent, context:r.context}
         b.question = r.retry.question
         return this.requestReview(b, next, current, backup, r.retry.delivery, reason, r.retry.answer)
       }
@@ -616,7 +741,7 @@ export class FederationAudit {
       p.goal?.key === watch.key && p.goal.phase === 'active')
     // One available reviewer follows the live objective. Final sign-off still goes to the full roster.
     if (peers.some(p => p.phase === 'asked' || (p.request?.checkpoint && (p.request.urgent || p.request.kind === 'rework')))) return
-    const currentPeers = peers.filter(p => p.owner === b.owner)
+    const currentPeers = peers.filter(p => p.owner === b.owner && p.sequenceSpace === b.sequenceSpace)
     const last = currentPeers.filter(p => p.lastCheckpointSeq !== undefined)
       .sort((a, c) => (c.lastCheckpointAt ?? 0) - (a.lastCheckpointAt ?? 0) || c.lastCheckpointSeq! - a.lastCheckpointSeq!)[0]
     const after = Math.max(b.owner, watch.after, last?.lastCheckpointSeq ?? -1)
@@ -647,11 +772,15 @@ export class FederationAudit {
       : op ? [op.kind, op.eventId ?? op.count, b.owner].join(':') : undefined
     const triggered = signal && !currentPeers.some(p => p.lastSignal === signal)
     const danger = progress.findLast(m => riskNotice.test(m.text))
+    const criteria = watch.changes?.some(c => c.seq > after && c.kind === 'criteria')
+    const patch = !!main.reviewCriteria && !currentPeers.some(p => p.lastCriteria === main.reviewCriteria)
     const urgent = !!(danger || (triggered && (approval || op?.kind === 'checks')))
     // An available second reviewer may handle an urgent signal during a routine check.
     if (!urgent && peers.some(p => p.request?.checkpoint)) return
     const event = triggered && approval ? '原生操作正在等待人工批准（仅检查风险，不代为授权）'
       : danger ? '高风险操作预告'
+      : triggered && op?.kind === 'checks' ? '连续构建或测试失败'
+      : criteria || patch ? '验收条件可能变更，请优先复核修改理由与等效验证，先讨论，不默认判错'
       : triggered && op ? { checks:'连续构建或测试失败', files:'大范围文件变更', repeat:'连续重复同一操作' }[op.kind]
       : latest ? reviewEvent(progress) : undefined
     const milestone = progress.findLast(m => checkpointLine.test(m.text))
@@ -673,6 +802,10 @@ export class FederationAudit {
     if (b.goal?.key !== watch.key || b.goal.phase !== 'active' || b.owner !== owner || (latest && b.owner >= latest.seq)) return
     if (triggered && approval && !current.approvalRequests?.some(a => a.key === approval.key)) return
     if (triggered) b.lastSignal = signal
+    if (patch) {
+      b.lastCriteria = main.reviewCriteria
+      if (!criteria) this.recordIssue(b, 'criteria', '原生补丁可能移除或跳过测试、修改断言，请核实修改理由与等效验证。')
+    }
     b.target = goal.objective
     b.steering = goalSteering(current, goal, watch.after)
     b.lastCheckpointSeq = latest?.seq ?? after
@@ -704,6 +837,7 @@ export class FederationAudit {
   private async advance(b: Binding, action?: 'submit' | 'answer', answer?: string, busyAuditors?: Set<string>, allowRunning = false) {
     const main = await this.view(b.executor)
     this.refresh(b, main)
+    this.remember(b, main)
     if (b.request?.kind === 'audit' && b.request.checkpoint) {
       await this.collect(b, b.request)
       return
@@ -883,7 +1017,18 @@ export class FederationAudit {
     } else if (!await this.current(b, b.submitted)) {
       return
     }
+    if (b.request?.id !== r.id) return
     delete b.request
+    if (result && b.goal) {
+      if (result.decision === 'approve' || result.decision === 'continue' || result.decision === 'suggest')
+        this.resolveIssues(b, r, result)
+      if (result.decision === 'rework' || result.decision === 'halt') this.recordIssue(b, 'finding', result.text)
+      // Another final reviewer can still request rework on this delivery.
+      // That new dissent belongs to the existing sign-off arbitration.
+      if (result.decision === 'approve' && (b.openIssues?.length ||
+          this.issuePeers(b).some(p => p.openIssues?.length && !p.pendingFinding)))
+        result = {decision:'ask_user', text:'仍有待复核问题，请补充对应的修复或验证证据后再验收。'}
+    }
     if (result && result.evidence) b.evidence = result.evidence
     if (!result) {
       b.phase = 'error'
@@ -985,9 +1130,10 @@ export class FederationAudit {
         this.resetMeter(b, checkpointMain)
         b.lastCheckpointAt = Date.now()
         b.lastCheckpointRound = checkpointMain.goal?.round
-        // Keep unreviewed danger notices visible if they arrived while this reviewer was busy.
-        const danger = publicProgress(checkpointMain, b.lastCheckpointSeq ?? b.owner).find(m => riskNotice.test(m.text))
-        b.lastCheckpointSeq = danger ? danger.seq - 1 : lastSeq(checkpointMain)
+        // Do not swallow new events that arrived during the review.
+        const pending = publicProgress(checkpointMain, b.lastCheckpointSeq ?? b.owner)
+          .find(m => riskNotice.test(m.text) || acceptanceChange(m.text) || checkpointLine.test(m.text))
+        b.lastCheckpointSeq = pending ? pending.seq - 1 : lastSeq(checkpointMain)
       }
       b.round++
       const next: Request = {

@@ -65,6 +65,47 @@ export function findingKey(text: string) {
 export const riskNotice = /(?:准备|即将|计划|将要|下一步|about to|planning to|will )[^\n]{0,50}(?:删库|删表|删除生产|清空|强推|强制推送|覆盖生产|drop (?:table|database)|force[- ]push|delete production|wipe)/i
 const waiting = /^(?:正在)?(?:等待|等候|继续等待|还在等|仍在等|waiting\b|still waiting\b)|^(?:[\s\S]{0,35})(?:还在运行|仍在运行|还在编译|仍在编译|still running)/i
 
+// Keep this independent of the last progress message. A subsequent success must not
+// hide an earlier change of test or acceptance criteria.
+export function acceptanceChange(text: string): boolean {
+  const s = text.slice(0, 12000).replace(/(?:未|没有|不再|不会|并未|未曾|不)(?:改动|修改|更改|调整|放宽|降低|删除|跳过)[^，。；\n]{0,36}|\b(?:did not|do not|never|without|no)\s+(?:skip|remov|relax|chang|disabl|delet)[^.\n]{0,50}/gi, '')
+  return /(?:删(?:除|掉)?|移除|忽略|禁用|跳过|屏蔽|注释掉|绕过|排除)[^。；\n]{0,32}(?:单测|测试(?:用例)?|失败项|回归用例|断言|验收检查)|(?:放宽|降低|调低|修改|改动|调整|去掉|替换|重写|移除|取消)[^。；\n]{0,28}(?:验收(?:标准|条件|判据|门槛)|门槛|阈值|断言|下限|通过标准|容差)|(?:断言|验收标准|门槛|阈值|容差)[^\n]{0,80}(?:改成|修改为|改为|调低|放宽|删除|去掉|不再要求)|\b(?:skip(?:ped|ping)?|disabl(?:e|ed|ing)|delet(?:e|ed|ing)|remov(?:e|ed|ing)|relax(?:ed|ing)?|weaken(?:ed|ing)?|lower(?:ed|ing)?|chang(?:e|ed|ing))\b[^.\n]{0,55}\b(?:tests?|assertions?|thresholds?|acceptance criteria|tolerance)\b/i.test(s)
+}
+
+function criteriaDiff(diff: unknown) {
+  if (typeof diff !== 'string') return false
+  return /^-(?!-).*(?:\bassert(?:_\w+)?!?\s*\(|\bexpect\s*\(|\b(?:it|test)\s*\(|def test_\w+|#\[test\])|^\+(?!\+).*(?:\b(?:it|test|describe)\.(?:skip|only)\b|#\[ignore\b|@pytest\.mark\.(?:skip|xfail)|@Disabled\b|\bpytest\.skip\()/m.test(diff)
+}
+
+export type ReviewChange = {seq:number; at:number; kind:'criteria'|'risk'|'failure'|'result'|'milestone'; text:string}
+export function summarizeProgress(previous: ReviewChange[], progress: NativeMessage[], after: number): ReviewChange[] {
+  const changes = new Map(previous.filter(c => c.seq > after).map(c => [c.seq,c]))
+  for (const m of progress) {
+    if (changes.has(m.seq)) continue
+    const t = m.text.trim()
+    const status = t.replace(/(?:\b0|零)\s*(?:个)?(?:失败|failed|failures?)|(?:无|没有)失败/gi, '')
+    const kind = acceptanceChange(t) ? 'criteria' : riskNotice.test(t) ? 'risk'
+      : /(?:失败|\d+\s*过\s*[1-9]\d*\s*败|未通过|未能执行|未跑|未测|尚未验证|未取得硬件锁|退出(?:码)?\s*[1-9]\d*|CONTROLLER_EXITED|\b(?:failed|blocked|not run|not tested)\b)/i.test(status)
+        ? 'failure' : /\[RH:CHECKPOINT\]/.test(t) ? 'milestone' : progressIds([m]).length ? 'result' : undefined
+    if (!kind) continue
+    let text = t
+    if (t.length > 540) {
+      const key = kind === 'criteria' ? /断言|门槛|阈值|放宽|跳过|禁用|移除|assert|threshold|skip|disabled/i
+        : kind === 'failure' ? /失败|未通过|未测|未跑|未取得|退出|CONTROLLER_EXITED|failed/i : undefined
+      const at = key ? t.search(key) : -1
+      const from = at > 240 ? Math.min(at - 200, t.length - 530) : 0
+      text = from ? '… ' + t.slice(from, from + 530) + (from + 530 < t.length ? ' …' : '')
+        : t.slice(0,320) + ' … ' + t.slice(-200)
+    }
+    changes.set(m.seq, {seq:m.seq, at:m.at, kind, text})
+  }
+  const all = [...changes.values()].reverse()
+  const unique = all.filter((c,i) => all.findIndex(p => p.text === c.text) === i)
+  const priority = {criteria:3, risk:3, failure:2, milestone:1, result:0}
+  return unique.sort((a,b)=>priority[b.kind]-priority[a.kind] || b.seq-a.seq)
+    .slice(0,12).sort((a,b)=>a.seq-b.seq)
+}
+
 export function reviewEvent(messages: NativeMessage[]) {
   const text = messages.at(-1)?.text.slice(-3000) ?? ''
   if (riskNotice.test(text)) return '高风险操作预告'
@@ -106,6 +147,7 @@ export function operationSignals() {
   const files = new Set<string>()
   const work = new Set<string>()
   const checked = new Set<string>()
+  let criteria: string | undefined
   let failures = 0, repetitions = 0, total = 0, previous = '', lastFailure = 0
   let failedId: string | undefined, repeatId: string | undefined
   function record(id?: string) {
@@ -115,6 +157,7 @@ export function operationSignals() {
   }
   return {
     work: () => [...work],
+    criteria: () => criteria,
     add(value: unknown, fallbackId?: string) {
       if (!value || typeof value !== 'object') return
       const v = value as Record<string, unknown>
@@ -125,6 +168,12 @@ export function operationSignals() {
       const id = typeof key === 'string' && key ? fingerprint(key) : undefined
       if (type === 'filechange' || type === 'patch_apply_end') {
         if (v.success === false || v.status === 'failed') return
+        const changes = v.changes && typeof v.changes === 'object' ? Object.entries(v.changes) : []
+        if (changes.some(([path,item]) => item && !item.private && !item.hidden && !item.redacted &&
+          (criteriaDiff(item.diff ?? item.unified_diff) ||
+            (/^(?:delete|remove)$/i.test(String(item.kind?.type ?? item.type ?? item.kind)) &&
+              /(?:^|[\/\\])tests?[\/\\]|(?:\.spec|\.test|_test)\./i.test(String(item.path ?? path))))))
+          criteria = id ?? fingerprint(JSON.stringify(v.changes))
         if (Array.isArray(v.changes)) {
           for (const item of v.changes) if (typeof item?.path === 'string') files.add(item.path)
         } else if (v.changes && typeof v.changes === 'object') {

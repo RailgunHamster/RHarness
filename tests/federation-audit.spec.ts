@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { FederationAudit } from '../src/app/federation-audit.ts'
-import { haltNative, operationSignals } from '../src/app/federation-review.ts'
+import { acceptanceChange, haltNative, operationSignals, summarizeProgress } from '../src/app/federation-review.ts'
 import type { AuditConfig, NativeMessage, NativeView } from '../src/app/federation-types.ts'
 
 const cleanups: (() => void)[] = []
@@ -792,7 +792,7 @@ it('patrols completed Codex work before turn completion, then signs off with the
   expect(f.sent[1]).toMatchObject({ id: 'main', mode: 'steer' })
   f.restart()
   f.main.running = false
-  deliver(f.main, 'modules A + B')
+  deliver(f.main, 'modules A + B verified and passed')
   await f.tick()
   expect(f.sent).toHaveLength(2)
   f.main.goal.phase = 'completed'
@@ -801,12 +801,121 @@ it('patrols completed Codex work before turn completion, then signs off with the
   for (const r of f.sent.slice(2)) {
     expect(r.text).toContain('"target":"Ship a fix"')
     expect(r.text).not.toContain('巡检')
-    message(r.id === 'audit' ? f.audit : f.other, 'assistant', JSON.stringify({ id: r.requestId, decision: 'approve', text: 'ok' }))
+    const { openIssues } = reviewPayload(r.text)
+    expect(openIssues[0].text).toContain('include module B')
+    message(r.id === 'audit' ? f.audit : f.other, 'assistant', JSON.stringify({
+      id: r.requestId, decision: 'approve', text: 'ok',
+      resolved: [{ id: openIssues[0].id, evidence: 'modules A + B verified and passed' }],
+    }))
   }
   await f.tick()
   await f.tick()
   expect(f.sent).toHaveLength(4)
   expect(f.list().map(b => b.phase)).toEqual(['approved', 'approved'])
+})
+
+function reviewPayload(text: string) {
+  return JSON.parse(text.split('\n').find(s => s.startsWith('{"target"'))!)
+}
+
+it('retains public failures and criteria changes across rollover, a busy reviewer, restart and unrelated success', async () => {
+  const f = fixture()
+  await f.bind({ checkpointEveryRounds: 50 })
+  f.main.goal = { id: 'g', objective: '验证路径', phase: 'active', autonomous: true }
+  f.main.running = f.audit.running = true
+  message(f.main, 'user', 'go')
+  await f.tick()
+  message(f.main, 'assistant', '该模块测试第一轮编译成功，测试 5 过 1 败，4.13% 触发了断言。我会改成逐条核对路径。')
+  message(f.main, 'assistant', '调度进程 CONTROLLER_EXITED，退出码 78。')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  f.restart()
+  f.main.messages = []
+  message(f.main, 'assistant', '无关模块编译通过，0 失败。')
+  f.audit.running = false
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  const first = reviewPayload(f.sent[0]!.text)
+  expect(first.delivery).toContain('验收条件')
+  expect(first.changes.map((c:{kind:string}) => c.kind)).toEqual(['criteria','failure'])
+  expect(first.openIssues).toHaveLength(2)
+  expect(first.openIssues[0].text).toContain('4.13%')
+  message(f.audit, 'assistant', JSON.stringify({id:f.sent[0]!.requestId,decision:'continue',text:'继续',
+    resolved:[{id:first.openIssues[0].id,evidence:'不存在的证据，全部已验证通过'},
+      {id:first.openIssues[0].id,evidence:'该模块测试第一轮编译成功'},
+      {id:first.openIssues[1].id,evidence:'无关模块编译通过'}]}))
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.state().openIssues).toHaveLength(2)
+  expect(f.sent).toHaveLength(1)
+  message(f.main,'assistant','界面测试通过。\n[RH:CHECKPOINT]')
+  await f.tick()
+  expect(reviewPayload(f.sent.at(-1)!.text).openIssues).toEqual(first.openIssues)
+  f.verdict('continue','正常')
+  await f.tick()
+  f.main.running = false
+  f.main.goal.phase = 'completed'
+  deliver(f.main,'全部完成')
+  await f.tick()
+  f.verdict('approve','通过')
+  await f.tick()
+  expect(f.state().phase).toBe('asked')
+  const evidence = ['已逐条核对路径并验证通过','调度进程已恢复，退出码 0']
+  await f.action('answer',evidence.join('。'))
+  message(f.audit, 'assistant', JSON.stringify({id:f.sent.at(-1)!.requestId,decision:'approve',text:'验收通过',
+    resolved:first.openIssues.map(({id}:{id:string},i:number)=>({id,evidence:evidence[i]}))}))
+  await f.tick()
+  expect(f.state().phase).toBe('approved')
+  expect(f.state().openIssues).toBeUndefined()
+  expect(f.state().log.at(-2)?.text).toContain(evidence[1])
+})
+
+it('prioritizes a test patch once, without relaying native diffs, then scopes the finding to that objective', async () => {
+  const f = fixture()
+  await f.bind({checkpointEveryRounds:50})
+  f.main.goal = {id:'g',objective:'test',phase:'active',autonomous:true}
+  f.main.running = true
+  await f.tick()
+  const ops = operationSignals()
+  const changes = [{path:'a.rs', diff:'-assert!(PRIVATE_CHECK);'}]
+  for (const ignored of [{private:true},{status:'failed'},{hidden:true},{changes:[{...changes[0],redacted:true}]}])
+    ops.add({type:'FileChange',changes,...ignored})
+  expect(ops.criteria()).toBeUndefined()
+  ops.add({type:'FileChange',changes,id:'a'})
+  expect(ops.criteria()).toBeTruthy()
+  f.main.reviewCriteria = ops.criteria()
+  await f.tick()
+  expect(f.sent[0]!.text).toContain('验收条件')
+  expect(f.sent[0]!.text).not.toContain('PRIVATE')
+  f.verdict('suggest','确认替代验证即可')
+  await f.tick()
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.state().openIssues?.[0]?.kind).toBe('criteria')
+  f.main.goal.id = 'new'
+  const previous = f.main.reviewCriteria
+  await f.tick()
+  expect(f.state().openIssues).toBeUndefined()
+  ops.add({type:'patch_apply_end',changes:{a:{unified_diff:'+it.skip("x")'}},call_id:'b'})
+  expect(ops.criteria()).not.toBeUndefined()
+  expect(ops.criteria()).not.toEqual(previous)
+  const last = ops.criteria()
+  ops.add({type:'patch_apply_end',changes:{'tests/example.rs':{type:'delete'}},call_id:'c'})
+  expect(ops.criteria()).not.toEqual(last)
+})
+
+it('bounds the change digest and preserves the earlier exception ahead of routine successes', () => {
+  for (const s of ['移除这条失败的测试用例','放宽验收门槛','跳过回归用例','changed the assertion','disabled tests'])
+    expect(acceptanceChange(s)).toBe(true)
+  for (const s of ['未修改断言','没有跳过测试','did not skip tests','测试通过','继续等待']) expect(acceptanceChange(s)).toBe(false)
+  const f = fixture()
+  message(f.main,'assistant','测试失败，退出码 78')
+  for (let i=0; i<22; i++) message(f.main,'assistant','已完成模块 '+i+' 的验证。')
+  const digest = summarizeProgress([], f.main.messages, -1)
+  expect(digest).toHaveLength(12)
+  expect(digest[0]!.kind).toBe('failure')
+  expect(digest.at(-1)!.text).toContain('21')
 })
 
 it('allows a manual check of public commentary and does not consume the eventual final delivery', async () => {
@@ -911,6 +1020,37 @@ it('counts stable, successful native work, ignoring reads, polling, repeated che
   run('PRIVATE_4', 'pnpm test')
   expect(ops.work()).toHaveLength(3)
   expect(JSON.stringify(ops.work())).not.toContain('PRIVATE')
+})
+
+it('migrates legacy indexes through the last checkpoint time without replaying old messages or resetting the round', async () => {
+  const f = fixture()
+  vi.useFakeTimers({toFake:['Date']})
+  try {
+    await f.bind({checkpointEveryRounds:2})
+    f.main.goal={id:'x', objective:'active',phase:'active',autonomous:true}
+    f.main.running=true
+    message(f.main,'user','go')
+    message(f.main,'assistant','已完成编译')
+    message(f.main,'assistant','已通过验证')
+    await f.tick()
+    f.verdict('rework','missing proof')
+    await f.tick()
+    expect(f.state().round).toBe(1)
+    f.restart()
+    vi.advanceTimersByTime(1200)
+    f.main.sequenceSpace='codex-bytes-v1:42'
+    for(const m of f.main.messages) m.seq = 1000 + m.seq * 100
+    f.main.cursor=1500
+    message(f.main,'assistant','已完成新模块')
+    await f.tick()
+    expect(f.sent).toHaveLength(2)
+    expect(f.state().round).toBe(1)
+    f.restart()
+    message(f.main,'assistant','回归测试已通过')
+    await f.tick()
+    expect(f.sent).toHaveLength(3)
+    expect(f.sent[2]?.text).toContain('回归测试已通过')
+  } finally {vi.useRealTimers()}
 })
 
 it('does not charge for existing work, time, narration, raw tool output or duplicate windows', async () => {

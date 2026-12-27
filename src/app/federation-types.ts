@@ -119,9 +119,13 @@ export interface NativeSendReceipt {
 }
 
 export interface NativeView extends NativeSession {
+  /** Identifies the file generation and coordinate system used for message seq. */
+  sequenceSpace?: string
   reviewSignal?: {kind: 'checks' | 'repeat' | 'files'; count: number; eventId?: string}
   /** Opaque identities of completed changes and validation batches, never command contents. */
   reviewWork?: string[]
+  /** Opaque event key only. Raw patch content stays on the executor. */
+  reviewCriteria?: string
   liveProgress?: string
   goalEditSupported?: boolean
   approvalRequests?: CodexApproval[]
@@ -179,7 +183,15 @@ export interface AuditConfig extends ReviewOptions {
   stopCondition?: string
 }
 
+export interface ReviewIssue {
+  id: string
+  at: number
+  text: string
+  kind: 'criteria' | 'failure' | 'finding'
+}
+
 export interface AuditState extends AuditConfig {
+  openIssues?: ReviewIssue[]
   reviewingWith?: string
   evidence?: string
   deliveryDigest?: string
