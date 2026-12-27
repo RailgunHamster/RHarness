@@ -918,6 +918,37 @@ it('bounds the change digest and preserves the earlier exception ahead of routin
   expect(digest.at(-1)!.text).toContain('21')
 })
 
+it('keeps malformed checkpoint replies inert but continues at the next trigger, without treating failure categories as failures', async () => {
+  const f = fixture()
+  await f.bind({checkpointEveryRounds:5})
+  f.main.goal = {id:'g',objective:'validation',phase:'active',autonomous:true}
+  f.main.running = true
+  await f.tick()
+  message(f.main,'assistant','这样能分清等待超时、构建失败和预期拒绝。')
+  message(f.main,'assistant','完成阶段一。\n[RH:CHECKPOINT]')
+  await f.tick()
+  expect(f.state().openIssues).toBeUndefined()
+  const reply = f.verdict('continue','PRIVATE')
+  reply.text += '\nextra non-protocol text\n' + reply.text
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.state().phase).toBe('waiting')
+  expect(f.state().log.at(-1)?.text).toContain('未收到')
+  expect(JSON.stringify(f.state())).not.toContain('PRIVATE')
+  expect(f.sent).toHaveLength(1)
+  message(f.main,'assistant','可以区分多种构建失败。实际回归测试失败，退出码 1。\n[RH:CHECKPOINT]')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  expect(f.state().openIssues?.[0]?.kind).toBe('failure')
+  const conflict = f.verdict('continue','PRIVATE')
+  conflict.text += '\n' + JSON.stringify({id:f.sent[1]!.requestId,decision:'halt',text:'PRIVATE'})
+  await f.tick()
+  expect(f.halted).toHaveLength(0)
+  expect(f.state().openIssues).toHaveLength(1)
+  expect(f.sent).toHaveLength(2)
+})
+
 it('allows a manual check of public commentary and does not consume the eventual final delivery', async () => {
   const f = fixture()
   await f.bind()

@@ -77,13 +77,27 @@ function criteriaDiff(diff: unknown) {
   return /^-(?!-).*(?:\bassert(?:_\w+)?!?\s*\(|\bexpect\s*\(|\b(?:it|test)\s*\(|def test_\w+|#\[test\])|^\+(?!\+).*(?:\b(?:it|test|describe)\.(?:skip|only)\b|#\[ignore\b|@pytest\.mark\.(?:skip|xfail)|@Disabled\b|\bpytest\.skip\()/m.test(diff)
 }
 
+// Describing what a validator can distinguish is not reporting that it failed.
+export function describesFailureMode(text: string) {
+  if (/(?:实际|仍然|再次|确实|最终|本次|退出码?\s*[1-9]|CONTROLLER_EXITED|\bactually failed\b)/i.test(text)) return false
+  return /(?:能|可|用来|用于|可以)(?:够)?(?:分清|区分|辨别|识别|检测)[^。！？；\n]{0,60}(?:失败|未通过)|\b(?:distinguish|differentiate|detect)\b[^.\n]{0,70}\bfailures?\b/i.test(text)
+}
+
+export function confirmedFailure(text: string) {
+  return text.split(/[。！？；\n]|\.\s+/).some(sentence => {
+    if (describesFailureMode(sentence)) return false
+    const status = sentence.replace(/(?:\b0|零)\s*(?:个)?(?:失败|failed|failures?)|(?:无|没有)失败/gi, '')
+    return /(?:CONTROLLER_EXITED|(?:测试|构建|编译|验收|回归|验证).{0,24}(?:失败|未通过|\d+\s*过\s*[1-9]\d*\s*败)|\b(?:tests?|build|validation) failed\b)/i.test(status)
+  })
+}
+
 export type ReviewChange = {seq:number; at:number; kind:'criteria'|'risk'|'failure'|'result'|'milestone'; text:string}
 export function summarizeProgress(previous: ReviewChange[], progress: NativeMessage[], after: number): ReviewChange[] {
   const changes = new Map(previous.filter(c => c.seq > after).map(c => [c.seq,c]))
   for (const m of progress) {
     if (changes.has(m.seq)) continue
     const t = m.text.trim()
-    const status = t.replace(/(?:\b0|零)\s*(?:个)?(?:失败|failed|failures?)|(?:无|没有)失败/gi, '')
+    const status = t.split(/[。！？；\n]|\.\s+/).filter(s => !describesFailureMode(s)).join('。').replace(/(?:\b0|零)\s*(?:个)?(?:失败|failed|failures?)|(?:无|没有)失败/gi, '')
     const kind = acceptanceChange(t) ? 'criteria' : riskNotice.test(t) ? 'risk'
       : /(?:失败|\d+\s*过\s*[1-9]\d*\s*败|未通过|未能执行|未跑|未测|尚未验证|未取得硬件锁|退出(?:码)?\s*[1-9]\d*|CONTROLLER_EXITED|\b(?:failed|blocked|not run|not tested)\b)/i.test(status)
         ? 'failure' : /\[RH:CHECKPOINT\]/.test(t) ? 'milestone' : progressIds([m]).length ? 'result' : undefined

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { acceptanceChange, canInspect, findingKey, inspectPrompt, observedInspection, progressIds, quotaError, reviewEvent, riskNotice, summarizeProgress, type ReviewChange } from './federation-review.ts'
+import { acceptanceChange, canInspect, confirmedFailure, describesFailureMode, findingKey, inspectPrompt, observedInspection, progressIds, quotaError, reviewEvent, riskNotice, summarizeProgress, type ReviewChange } from './federation-review.ts'
 import { patrolTimeoutMinutes } from './federation-types.ts'
 import type { AuditConfig, AuditState, NativeGoalInfo, NativeMessage, NativeView, ReviewIssue } from './federation-types.ts'
 
@@ -66,6 +66,7 @@ const header = (r: Request) => `[RH:${r.kind.toUpperCase()}:${r.id}]`
 const echo = (m: NativeMessage, r: Request) => m.role === 'user' && m.seq > r.after &&
   (m.requestId === r.id || (!m.requestId && m.text.startsWith(header(r) + '\n')))
 const isRework = (m: NativeMessage) => /^\[RH:REWORK:[0-9a-f-]{36}\]/i.test(m.text)
+const invalidVerdict = '未收到本轮有效的正式审计结论，未转发任何内容'
 const checkpointLine = /(?:^|\n)\[RH:CHECKPOINT\]\s*$/i
 
 function autonomousTarget(view: NativeView): NativeGoalInfo | undefined {
@@ -156,7 +157,7 @@ function reviewText(b: Binding, r: Request, delivery: string, answer?: string, g
       ...(r.context?.changes.length ? {changes:r.context.changes} : {}),
       ...(r.context?.issues.length ? {openIssues:r.context.issues} : {}), ...(answer ? { question: b.question, answer } : {}) }),
     r.checkpoint
-      ? '最终答复只能是一个 JSON 对象。原样保留 id，decision 从 continue、suggest、rework、halt、ask_user 中选一个，text 填入依据、纠偏建议或急刹原因（不超过 8000 字符）。'
+      ? '仅输出一行 JSON，输出一次即结束，禁止追加说明或重复对象。原样保留 id，decision 从 continue、suggest、rework、halt、ask_user 中选一个，text 填入依据、纠偏建议或急刹原因（不超过 8000 字符）。'
       : '最终答复只能是一个 JSON 对象。原样保留 id，decision 从 approve、rework、ask_user 中选一个，text 填入依据、建议或问题（不超过 8000 字符）。',
     ...(r.inspect && b.requireEvidence ? ['本条请求必须重新调用原生只读工具，收到用户答复后也要重新读取证据，不能沿用上轮工具结果。系统会检查本轮工具记录。请在 evidence 写明亲自读取的文件位置、复现或测试结果（不超过 2000 字符，不粘贴日志）。无法核实时返回 ask_user。'] : []),
     JSON.stringify({ id: r.id, ...(r.inspect && b.requireEvidence ? { evidence: '...' } : {}), decision: r.checkpoint ? 'continue|suggest|rework|halt|ask_user' : 'approve|rework|ask_user', text: '...' }),
@@ -665,8 +666,7 @@ export class FederationAudit {
     const changes = b.goal.changes ?? []
     const peers = this.issuePeers(b)
     for (const change of changes) {
-      if (change.kind === 'criteria' || (change.kind === 'failure' &&
-          /(?:CONTROLLER_EXITED|(?:测试|构建|编译|验收|回归|验证).{0,24}(?:失败|未通过)|\b(?:tests?|build|validation) failed\b)/i.test(change.text)))
+      if (change.kind === 'criteria' || (change.kind === 'failure' && confirmedFailure(change.text)))
         this.recordIssue(b, change.kind, change.text)
     }
     const outstanding = new Map([b,...peers].flatMap(p => p.openIssues ?? []).map(i=>[i.id,i]))
@@ -837,6 +837,16 @@ export class FederationAudit {
   private async advance(b: Binding, action?: 'submit' | 'answer', answer?: string, busyAuditors?: Set<string>, allowRunning = false) {
     const main = await this.view(b.executor)
     this.refresh(b, main)
+    // Older releases left the whole patrol stuck after a malformed checkpoint.
+    // Keep its cursor and budget. Only a new trigger may start the next review.
+    if (!action && b.goal?.phase === 'active' && b.auto && b.phase === 'error' && !b.request && b.lastCheckpointSeq !== undefined &&
+        b.log.at(-1)?.text === invalidVerdict) {
+      // Only repair the old automatic classification, never a reviewer's finding.
+      const corrected = b.openIssues?.filter(i => i.kind === 'failure' && describesFailureMode(i.text) && !confirmedFailure(i.text))
+      if (corrected?.length) b.openIssues = b.openIssues!.filter(i => !corrected.includes(i))
+      b.phase = 'waiting'
+      this.save(b, '上一轮巡检结论格式无效，等待下一次触发' + (corrected?.length ? '。已更正误报，区分失败类型的说明不计为实际失败' : ''))
+    }
     this.remember(b, main)
     if (b.request?.kind === 'audit' && b.request.checkpoint) {
       await this.collect(b, b.request)
@@ -1031,8 +1041,9 @@ export class FederationAudit {
     }
     if (result && result.evidence) b.evidence = result.evidence
     if (!result) {
-      b.phase = 'error'
-      this.save(b, '未收到本轮有效的正式审计结论，未转发任何内容')
+      const patrol = r.checkpoint && b.auto && b.goal?.phase === 'active'
+      b.phase = patrol ? 'waiting' : 'error'
+      this.save(b, patrol ? invalidVerdict + '，等待下一次巡检' : invalidVerdict)
     } else if (result.decision === 'suggest') {
       b.phase = 'waiting'
       this.save(b, '建议（可讨论，不要求返工）：' + result.text)
