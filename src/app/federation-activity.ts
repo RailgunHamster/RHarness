@@ -30,6 +30,13 @@ export function visibleActivity(value: unknown): string {
   return ''
 }
 
+export function codexInput(text: string, images?: string[]) {
+  return [
+    ...(text ? [{ type: 'text', text }] : []),
+    ...(images ?? []).map(path => ({ type: 'localImage', path })),
+  ]
+}
+
 /** Normalize only the Codex attachment envelope, leaving the user's Markdown intact. */
 export function codexUserContent(raw: string, content: unknown) {
   let text = raw.trim()

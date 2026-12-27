@@ -291,9 +291,13 @@ export class LocalRuntimeRegistry {
     return { id: encodeSessionRef(dev.deviceId, runtime, created.id) }
   }
 
-  async send(runtime: RuntimeId, nativeId: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', allowNativeSettings?: boolean) {
+  async send(runtime: RuntimeId, nativeId: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', allowNativeSettings?: boolean, images?: string[]) {
     const adapter = this.adapter(runtime)
     const value = this.permissions.get(runtime, adapter.permissionKey?.(nativeId) ?? nativeId)
+    if (images?.length) {
+      if (runtime !== 'codex') throw new Error('仅支持 Codex 原生图片')
+      return this.codex.send(nativeId, text, requestId, mode, value, allowNativeSettings, undefined, images)
+    }
     if (allowNativeSettings) {
       if (runtime !== 'codex') throw new Error('仅支持 Codex 原生队列设置')
       return adapter.send(nativeId, text, requestId, mode, value, true)
@@ -337,11 +341,11 @@ export class LocalRuntimeRegistry {
   async controlCodex(id: string, turnId: string, action: CodexControlAction) {
     if (action.kind === 'interrupt') return this.codex.cancel(id, turnId)
     try {
-      return await this.codex.send(id, action.text, action.requestId, 'steer', undefined, false, turnId)
+      return await this.codex.send(id, action.text, action.requestId, 'steer', undefined, false, turnId, action.images)
     } catch (error) {
       // Only interactive sends opt in. Audit steers and interrupts stay bound to their original turn.
       if (!action.queueIfCompleted || !(error as {completedBeforeSteer?:boolean})?.completedBeforeSteer) throw error
-      return this.send('codex', id, action.text, action.requestId, 'queue')
+      return this.send('codex', id, action.text, action.requestId, 'queue', undefined, action.images)
     }
   }
 

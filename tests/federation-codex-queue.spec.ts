@@ -9,6 +9,10 @@ import { CodexConnector, projectCodexRolloutTail } from '../src/app/federation-c
 import { LocalRuntimeRegistry } from '../src/app/federation-registry.ts'
 import { CodexSharedControl } from '../src/app/federation-codex-shared.ts'
 import { desktopTransport } from '../src/app/codex-desktop.ts'
+import { Federation } from '../src/server/federation.ts'
+import { saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
+import { encodeSessionRef } from '../src/app/federation-types.ts'
+import { peerCommandSchema } from '../src/app/federation-peer.ts'
 
 const clients: CodexConnector[] = []
 const dirs: string[] = []
@@ -17,7 +21,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-type Entry = { id: string; clientUserMessageId: string; input: {type: string; text: string}[] }
+type Entry = { id: string; clientUserMessageId: string; input: {type: string; text?: string; url?: string}[] }
 it('accepts only a desktop upgrade on the private launch path and keeps native authorization local', async () => {
   const backend = createServer()
   const seen: string[] = []
@@ -89,6 +93,55 @@ function fixture() {
   }
   return {dir, state, open, client:open(), rpc, pending, methods:() => rpc.mock.calls.map(([method]) => method)}
 }
+
+it('sends uploaded screenshots natively to Codex in queue, shared steer and image-only turns', async () => {
+  const {dir, state, client, rpc, pending} = fixture()
+  const registry = new LocalRuntimeRegistry(dir, () => ({deviceId:'local',deviceName:'Test'}), {codex:client})
+  const fed = new Federation({stateDir:dir, registry})
+  try {
+    const id = encodeSessionRef('local', 'codex', 'x')
+    const {path, name} = saveUploadedDeviceFile(dir, 'screen shot.png', Buffer.from('image'))
+    const image = {type:'localImage', path}
+    const attachment = {kind:'image', path, name, deviceId:'local'}
+    const send = (extra: Record<string,unknown>) => fed.call('POST', 'send', {
+      id, text:'look', mode:'queue', attachments:[attachment], requestId:randomUUID(), ...extra,
+    })
+    await send({})
+    expect(pending[0]?.input).toEqual([{type:'text',text:'look'}, image])
+    await send({attachments:[attachment, {kind:'doc', path:'/manual.txt', name:'manual.txt'}]})
+    expect(pending[1]?.input).toEqual([{type:'text',text:expect.stringContaining('/manual.txt')}, image])
+    expect(pending[1]?.input[0]?.text).not.toContain(path)
+    await send({attachments:[{...attachment, deviceId:'other'}]})
+    expect(pending[2]?.input).toEqual([{type:'text',text:expect.stringContaining('[参考资源附件]')}])
+    await send({text:''})
+    expect(pending[3]?.input).toEqual([image])
+    pending[3]!.input = [{type:'image',url:'data:image/png;base64,AA=='}]
+    expect((await client.view('x')).codexQueue?.[3]?.preview).toBe('[图片]')
+    await expect(send({attachments:[{...attachment, path:join(dir, 'outside', 'federation-uploads', '2026-12-27', 'aaaaaaaa-x.png')}]}))
+      .rejects.toThrow('上传目录')
+    const turnId = randomUUID(), requestId = randomUUID()
+    const control = vi.fn(async () => {})
+    Object.assign(client,{shared:{control, close:vi.fn()}})
+    await send({text:'', requestId, mode:'steer', codexSharedTurnId:turnId})
+    expect(control).toHaveBeenCalledWith('x', turnId, {text:'', requestId, images:[path]})
+    const command = {kind:'send', runtime:'codex', id:'x', requestId, mode:'queue', text:'', images:[path]}
+    expect(peerCommandSchema.parse(command)).toEqual(command)
+    expect(peerCommandSchema.safeParse({...command, images:[]}).success).toBe(false)
+    expect(peerCommandSchema.safeParse({...command, runtime:'dsh'}).success).toBe(false)
+    state.locked = false
+    await send({text:''})
+    expect(rpc.mock.calls.find(([method]) => method === 'turn/start')?.[1].input).toEqual([image])
+  } finally { await fed.close() }
+})
+
+it('keeps image-only user messages when reading native Codex history', () => {
+  const {dir} = fixture()
+  const path = join(dir, 'rollout.jsonl')
+  writeFileSync(path, JSON.stringify({type:'event_msg',payload:{type:'user_message', message:'', local_images:['C:\\shots\\image.png']}}) + '\n')
+  expect(projectCodexRolloutTail({id:'x'}, path).messages).toMatchObject([
+    {role:'user', text:'', images:['C:/shots/image.png']},
+  ])
+})
 
 it('routes a desktop turn exactly once without a writer, and never queues a failed live command', async () => {
   const {client, state, methods} = fixture()
@@ -216,6 +269,8 @@ it('checks loaded, active, exact turn and native confirmation for each shared op
   expect(rpc.mock.calls.some(([m])=>m.startsWith('turn/'))).toBe(false)
   await shared.control('x',turnId,{text:'test',requestId})
   expect(rpc).toHaveBeenLastCalledWith('turn/steer',{threadId:'x',expectedTurnId:turnId,clientUserMessageId:requestId,input:[{type:'text',text:'test'}]})
+  await shared.control('x',turnId,{text:'', requestId, images:['/screen.png']})
+  expect(rpc).toHaveBeenLastCalledWith('turn/steer',{threadId:'x',expectedTurnId:turnId,clientUserMessageId:requestId,input:[{type:'localImage',path:'/screen.png'}]})
   state.ack = randomUUID()
   await expect(shared.control('x',turnId,{text:'test',requestId})).rejects.toThrow('未确认插话')
   await expect(shared.control('x',turnId)).rejects.toThrow('尚未确认')

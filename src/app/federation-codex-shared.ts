@@ -7,6 +7,7 @@ import { Duplex } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 import { z } from 'zod'
+import { codexInput } from './federation-activity.ts'
 
 // The desktop launcher owns this per-user file. Neither the endpoint nor its
 // credentials are part of a session, peer request, browser setting or backup.
@@ -209,7 +210,7 @@ export class CodexSharedControl {
     if (match) return {id:match.id, native:match.native}
   }
 
-  async control(threadId: string, turnId: string, input?: {text:string; requestId:string}) {
+  async control(threadId: string, turnId: string, input?: {text:string; requestId:string; images?:string[]}) {
     const checked: Rpc[] = []
     const current = await this.locate(threadId, checked)
     const changedTurn = async (owners: Rpc[]) => {
@@ -228,7 +229,7 @@ export class CodexSharedControl {
     const {rpc} = current
     if (input) {
       const accepted = await rpc<{turnId:string}>('turn/steer', {
-        threadId, expectedTurnId:turnId, input:[{type:'text',text:input.text}], clientUserMessageId:input.requestId,
+        threadId, expectedTurnId:turnId, input:codexInput(input.text, input.images), clientUserMessageId:input.requestId,
       }).catch(async error => {
         if (error?.inactiveTurn === true) throw await changedTurn([rpc])
         throw error

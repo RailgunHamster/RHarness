@@ -26,6 +26,7 @@ export const goalEditSchema = z.object({
   }).strict().optional(),
 }).strict()
 
+const uploadedImages = z.array(z.string().min(1).max(4096)).min(1).max(12).optional()
 export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('index') }),
   z.object({ kind: z.literal('diagnostic_report'), json: z.string().max(reportBytes), buildId: z.string().max(128).optional() }).strict(),
@@ -50,17 +51,18 @@ export const peerCommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('send'),
     runtime: runtimeSchema,
     id: nativeIdSchema,
-    text: z.string().trim().min(1).max(100000),
+    text: z.string().trim().max(100000),
+    images: uploadedImages,
     requestId: z.string().min(1).max(128),
     mode: z.enum(['steer', 'queue']).default('queue'),
     allowNativeSettings: z.literal(true).optional(),
-  }),
+  }).refine(m => m.images ? m.runtime === 'codex' : !!m.text),
   z.object({ kind: z.literal('cancel'), runtime: runtimeSchema, id: nativeIdSchema }),
   z.object({
     kind: z.literal('codex_control'), id: nativeIdSchema, turnId: z.uuid(),
     action: z.discriminatedUnion('kind', [
-      z.object({kind:z.literal('steer'), text:z.string().trim().min(1).max(100000), requestId:z.uuid(),
-        queueIfCompleted:z.literal(true).optional()}).strict(),
+      z.object({kind:z.literal('steer'), text:z.string().trim().max(100000), images:uploadedImages, requestId:z.uuid(),
+        queueIfCompleted:z.literal(true).optional()}).strict().refine(m => !!m.text || !!m.images),
       z.object({kind:z.literal('interrupt')}).strict(),
     ]),
   }).strict(),
@@ -150,7 +152,7 @@ export interface FederationPeerExecutor {
   search?(ids: string[], query: string): Promise<unknown>
   view(runtime: RuntimeId, id: string, page?: HistoryRequest): Promise<unknown>
   create(runtime: RuntimeId, options: NativeCreation): Promise<unknown>
-  send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue', allowNativeSettings?: boolean): Promise<void | NativeSendReceipt>
+  send(runtime: RuntimeId, id: string, text: string, requestId: string, mode: 'steer' | 'queue', allowNativeSettings?: boolean, images?: string[]): Promise<void | NativeSendReceipt>
   withdrawQueued?(id: string, queuedSubmissionId: string): Promise<unknown>
   cancel(runtime: RuntimeId, id: string): Promise<void>
   codexControl?(id: string, turnId: string, action: CodexControlAction): Promise<void | NativeSendReceipt>
@@ -223,7 +225,7 @@ export class FederationPeerReceiver {
           case 'view': result = { value: await executor.view(command.runtime, command.id, command.page) }; break
           case 'create': result = { value: await executor.create(command.runtime, command.options) }; break
           case 'send': {
-            const receipt = await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode, command.allowNativeSettings)
+            const receipt = await executor.send(command.runtime, command.id, command.text, command.requestId, command.mode, command.allowNativeSettings, command.images)
             result = {value: {ok:true, ...receipt}}
             break
           }

@@ -318,6 +318,20 @@ export function Inlines({
   })}</>
 }
 
+// Earlier RHarness versions encoded uploads as a Markdown list with repeated local paths.
+// Match only complete generated blocks, so examples in code and ordinary lists stay intact.
+function resourceList(token: Token | undefined) {
+  if (token?.type !== 'list' || token.ordered) return
+  const files = []
+  for (const item of token.items as Tokens.ListItem[]) {
+    const match = /^- (!?)\[([^\[\]\r\n]+)\]\(<((?:[a-z]:[\\/]|\/(?!\/))[^<>\r\n]+)>\)（(?:节点：(.+?)，)?路径：`\3`）$/i.exec(item.raw.trimEnd())
+    if (!match) return
+    const [, image, label, path, node] = match
+    files.push({image: !!image, label: label!, path: path!.replaceAll('\\', '/'), node})
+  }
+  return files
+}
+
 export function MarkdownText({
   text,
   images,
@@ -343,6 +357,15 @@ export function MarkdownText({
       const children = (nested: Token[]) => render(nested, depth + 1, inLink)
       const part = (item: Inline, label?: ReactNode) =>
         <Inlines key={index} parts={[item]} {...props} label={label} />
+      if (depth === 0 && resources.has(index)) {
+        return resources.get(index)?.map(({path, image, label, node}, i) => {
+          const fileProps = {...props, sourceNode: node || sourceNode}
+          if (image && images?.some(src => src.replaceAll('\\', '/') === path)) return null
+          return image
+            ? <MediaFigure key={i} src={path} alt="" {...fileProps} />
+            : <div key={i}><Inlines parts={[{kind:'link', text:label, url:path}]} {...fileProps} /></div>
+        })
+      }
       switch (token.type) {
         case 'space': case 'def': return null
         case 'br': return <br key={index} />
@@ -407,7 +430,19 @@ export function MarkdownText({
       }
     })
   }
-  const tokens = useMemo(() => markdownTokens(text),[text])
+  const {tokens, resources} = useMemo(() => {
+    const tokens = markdownTokens(text)
+    const resources = new Map<number, ReturnType<typeof resourceList>>()
+    if (text.includes('[参考资源附件]')) tokens.forEach((token, i) => {
+      if (token.type !== 'paragraph' || token.text !== '[参考资源附件]') return
+      const files = resourceList(tokens[i + 1])
+      if (files?.length) {
+        resources.set(i, files)
+        resources.set(i + 1, undefined)
+      }
+    })
+    return {tokens, resources}
+  }, [text])
   return (
     <div className="dt-md">
       {images?.map(src => <MediaFigure key={src} src={src} alt="" {...props} />)}

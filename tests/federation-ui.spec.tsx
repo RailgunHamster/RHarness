@@ -103,6 +103,26 @@ it('preserves native selection on touch and desktop context actions on mouse', a
   expect(document.querySelector('.dt-ctx-menu')).toBeTruthy()
 })
 
+it('renders historical RHarness screenshot blocks as zoomable media from the source node', async () => {
+  const path = 'D:\\repo name\\federation-uploads\\2026-12-27\\c25ed9a0-image.png'
+  const block = '[参考资源附件]\n- ![image.png](<' + path + '>)（节点：Studio，路径：`' + path + '`）'
+  const text = '看这里\n\n' + block + '\n- [备注](</docs/readme.md>)（路径：`/docs/readme.md`）\n\n其他正文'
+  await act(async () => root.render(<MarkdownText text={text} sourceNode="hub" />))
+  const img = host.querySelector<HTMLImageElement>('.dt-md-img')!
+  const url = new URL(img.src)
+  expect(url.searchParams.get('node')).toBe('Studio')
+  expect(url.searchParams.get('path')).toBe(path.replaceAll('\\', '/'))
+  expect(host.textContent).toBe('看这里备注其他正文')
+  await act(async () => img.click())
+  expect(document.querySelector<HTMLImageElement>('.dt-md-lightbox img')?.src).toBe(img.src)
+  await act(async () => document.querySelector<HTMLElement>('.dt-md-lightbox')!.click())
+  await act(async () => root.render(<MarkdownText text={block} images={[path]} />))
+  expect(host.querySelectorAll('.dt-md-img')).toHaveLength(1)
+  await act(async () => root.render(<MarkdownText text={'```\n' + block + '\n```'} />))
+  expect(host.querySelector('pre')?.textContent).toContain('[参考资源附件]')
+  expect(host.querySelector('.dt-md-img')).toBeNull()
+})
+
 it('renders nested GFM safely in chats including non-one ordinals, emphasis and tables', async () => {
   const text = ['### 标题 **加粗和 `代码`**', '', '3. *保留*', '   - [x] 已完成', '4. ~~结束~~', '',
     '项目 | 值','--- | ---:','x | y\\|z','', '[**参考**](https://example.org/test_(2))', '',
@@ -2360,7 +2380,91 @@ it('reuses the prompt directory across resume, appends and chat switches, and on
   expect(pages()).toEqual([{mode:'prompts'},{mode:'prompts',after:63}])
 })
 
-it('keeps long prompt lists bounded and can scroll to the last prompt', async () => {
+it('keeps stale runtime details out of the session list and groups them on demand', async () => {
+  index.runtimes = (['dsh', 'codex'] as const).map(runtime => ({
+    runtime, label: runtime, deviceId: 'hub', deviceName: 'hub', indexState: 'cached',
+    available: true, sessionCount: 2, capabilities: {
+      list: true, history: true, streaming: true, send: true, queue: true, steer: true,
+      cancel: true, create: true, nativeOpen: true, concurrentControl: true,
+    },
+  }))
+  await mount()
+  const list = host.querySelector('.rf-list')!
+  expect(list.textContent).not.toContain('部分列表未更新')
+  const status = host.querySelector<HTMLButtonElement>('.rf-index-notice')!
+  expect(status.title).toContain('正在重试')
+  await act(async () => { status.click() })
+  const dialog = document.querySelector('.rf-index-status')!
+  expect(dialog.querySelectorAll('strong')).toHaveLength(1)
+  expect(dialog.textContent).toContain('hub')
+  expect(dialog.textContent).toContain('dsh、codex')
+  index.runtimes = []
+  await tick(6500)
+  expect(host.querySelector('.rf-index-notice')).toBeNull()
+  expect(dialog.textContent).toContain('列表已更新')
+})
+
+it('opens at the visible question or its answer and re-reads the position after each close', async () => {
+  window.sessionStorage.clear()
+  const messages: NativeView['messages'] = Array.from({ length: 80 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user', seq: 10 + i * 3, text: 'message ' + i, turn: 1 + Math.floor(i / 2), at: i + 10,
+  }))
+  const prior = transport.getMockImplementation()!
+  transport.mockImplementation(async (url, req) => url.startsWith(server + 'view?')
+    ? Response.json({ ...view(), messages }) : prior(url, req))
+  await mount()
+  await selectSession(first.title)
+  const feed = host.querySelector<HTMLElement>('.rf-history')!
+  const rows = Array.from(feed.querySelectorAll<HTMLElement>('article'))
+  Object.defineProperties(feed, { scrollHeight: { value: 8000 }, clientHeight: { value: 300 } })
+  for (const [i, el] of rows.entries()) el.getBoundingClientRect = () =>
+    ({ top: i * 100 - feed.scrollTop, bottom: (i + 1) * 100 - feed.scrollTop } as DOMRect)
+  const toggle = () => act(async () => { host.querySelector<HTMLButtonElement>('.rf-prompt-list')!.click() })
+  for (const [top, expected] of [[7700, 40], [7400, 38], [7540, 38], [1920, 10], [0, 1]] as const) {
+    feed.scrollTop = top
+    await toggle()
+    const current = host.querySelectorAll<HTMLElement>('.rf-turn-item[aria-current="location"]')
+    expect(current).toHaveLength(1)
+    expect(current[0]!.dataset.index).toBe(String(expected - 1))
+    expect(feed.scrollTop).toBe(top)
+    await toggle()
+  }
+  expect(bodies('history')).toHaveLength(0)
+})
+
+it('preserves manual navigation while the complete prompt directory loads', async () => {
+  window.sessionStorage.clear()
+  const all: NativeView = { ...view(), messages: Array.from({length: 500}, (_,i) => ({
+    seq: i + 1, role: 'user', text: 'entry ' + (i + 1), at: 1000 + i, turn: i + 1,
+  })) }
+  const prior = transport.getMockImplementation()!
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  transport.mockImplementation(async (url, req) => {
+    if (url.startsWith(server + 'view?')) return Response.json(historyPage(all, { mode: 'latest' }))
+    if (url === server + 'history') {
+      await waiting
+      return Response.json(historyPage(all, JSON.parse(String(req.body)).page))
+    }
+    return prior(url, req)
+  })
+  await mount()
+  await selectSession(first.title)
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-prompt-list')!.click() })
+  const list = host.querySelector<HTMLElement>('.rf-turn-list')!
+  Object.defineProperty(list, 'clientHeight', { value: 160 })
+  expect(list.querySelector('[aria-current]')?.textContent).toContain('entry 500')
+  await act(async () => {
+    list.scrollTop = 85
+    list.dispatchEvent(new Event('scroll'))
+    release()
+  })
+  expect(list.scrollTop).toBe((500 - 12) * 40 + 85)
+  expect(list.querySelector('[data-index="490"]')?.textContent).toContain('entry 491')
+  expect(bodies('history')).toHaveLength(1)
+})
+
+it('opens long virtual directories at the last prompt after the full index arrives', async () => {
   const all: NativeView = {...view(), messages:Array.from({length:1000},(_,i)=>({
     seq:i+1,role:'user',text:'Q'+i,turn:i+1,at:i+1,
   }))}
@@ -2375,6 +2479,7 @@ it('keeps long prompt lists bounded and can scroll to the last prompt', async ()
   await act(async () => { host.querySelector<HTMLButtonElement>('.rf-prompt-list')!.click() })
   const list = host.querySelector<HTMLElement>('.rf-turn-list')!
   expect(list.querySelectorAll('button')).toHaveLength(24)
+  expect(list.querySelector('[aria-current="location"]')?.getAttribute('data-index')).toBe('999')
   await act(async () => {
     list.scrollTop = 995 * 40
     list.dispatchEvent(new Event('scroll'))
@@ -2418,6 +2523,7 @@ it('pages backward without moving the visible anchor and jumps directly to unloa
   expect(feed.scrollTop).toBe(16+32*120)
   await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="提问导航"]')!.click() })
   expect(host.querySelectorAll('.rf-turn-item')).toHaveLength(160)
+  expect(host.querySelector('.rf-turn-item[aria-current]')?.textContent).toContain('entry 308')
   await act(async () => { host.querySelector<HTMLButtonElement>('.rf-turn-item')!.click() })
   expect(rows()[0]?.dataset.seq).toBe('1')
   expect(rows()).toHaveLength(32)

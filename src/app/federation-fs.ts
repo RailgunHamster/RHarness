@@ -1,6 +1,6 @@
 /** Cross-platform local directory browser, file listing & upload store used by Federation for both local and remote devices. */
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, normalize, parse, resolve } from 'node:path'
 
@@ -290,6 +290,25 @@ export function createDeviceDirectory(parentPath: string, folderName: string): {
   const target = join(normalize(base), name)
   mkdirSync(target, { recursive: false })
   return { path: target }
+}
+
+// Native image parts are reserved for explicit uploads on the target node. An arbitrary
+// path in pasted Markdown or a resource link must not turn into a native file read.
+export function isUploadedImage(path: string) {
+  return /[\\/]federation-uploads[\\/]\d{4}-\d{2}-\d{2}[\\/][a-f0-9]{8}-[^\\/\r\n]+\.(png|jpe?g|webp|gif)$/i.test(path)
+}
+
+export function validateUploadedImages(stateDir: string | undefined, images: string[]) {
+  try {
+    if (!stateDir || images.length > 12) throw Error()
+    const root = realpathSync(join(stateDir, 'federation-uploads'))
+    for (const image of images) {
+      if (!isAbsolute(image) || !isUploadedImage(image) ||
+        dirname(dirname(resolve(image))) !== resolve(stateDir, 'federation-uploads')) throw Error()
+      const actual = realpathSync(image)
+      if (dirname(dirname(actual)) !== root || !isUploadedImage(actual) || !statSync(actual).isFile()) throw Error()
+    }
+  } catch { throw Error('截图已失效或不在当前会话节点的上传目录，请重新粘贴') }
 }
 
 /** Saves an uploaded desktop/mobile resource file safely into `targetDir` or `<stateDir>/federation-uploads/YYYY-MM-DD`. */

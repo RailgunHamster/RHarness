@@ -2319,26 +2319,74 @@ function captureTopAnchor(el: HTMLElement): SavedHistoryScroll {
   return { follow: false }
 }
 
-function PromptList({ rows, partial, lang, onJump }: {
-  rows: HistoryPrompt[]; partial: boolean; lang: Lang; onJump: (seq: number) => void
+// Snapshot the reading position only on open. A historical page can end before the conversation does.
+function readingSequence(feed: HTMLElement | null) {
+  if (!feed || (!feed.hasAttribute('data-has-newer') && feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 2)) {
+    return Infinity
+  }
+  const article = firstVisible(feed, feed.getBoundingClientRect().top + 4)
+  if (article) return Number(article.dataset.seq)
+  const rows = feed.querySelectorAll<HTMLElement>('article[data-seq]')
+  return Number(rows[rows.length - 1]?.dataset.seq ?? Infinity)
+}
+
+// An assistant message (including a long answer) belongs to the preceding prompt.
+function promptIndex(rows: HistoryPrompt[], seq: number) {
+  let lo = 0, hi = rows.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (rows[mid]!.seq <= seq) lo = mid + 1
+    else hi = mid
+  }
+  return lo - 1
+}
+
+function PromptList({ rows, partial, lang, readingSeq, onJump }: {
+  rows: HistoryPrompt[]; partial: boolean; lang: Lang; readingSeq: number; onJump: (seq: number) => void
 }) {
-  const [offset, setOffset] = useState(0)
+  const current = promptIndex(rows, readingSeq)
+  const [offset, setOffset] = useState(() => Math.max(0, current))
   const list = useRef<HTMLDivElement>(null)
   const height = 40
   const large = rows.length > 200
   const start = large ? Math.min(Math.max(0, offset - 6), rows.length - 24) : 0
   const end = large ? Math.min(rows.length, start + 24) : rows.length
+  const positioned = useRef<'recent' | 'full' | null>(null)
+  const initialTop = useRef(0)
+  const browsed = useRef<{ seq: number; inset: number } | null>(null)
+  useLayoutEffect(() => {
+    const el = list.current
+    if (!el || !rows.length || positioned.current === 'full' || (partial && positioned.current === 'recent')) return
+    // When earlier prompts arrive, prefer the reader's manual position over a second automatic jump.
+    const anchor = browsed.current
+    const manual = anchor ? promptIndex(rows, anchor.seq) : -1
+    if (anchor && manual >= 0) el.scrollTop = manual * height + anchor.inset
+    else if (readingSeq === Infinity) el.scrollTop = el.scrollHeight
+    else if (current >= 0) el.scrollTop = Math.max(0, (current + 0.5) * height + 4 - el.clientHeight / 2)
+    initialTop.current = el.scrollTop
+    positioned.current = partial ? 'recent' : 'full'
+    // Update the virtual window in the same frame, before the browser dispatches scroll.
+    if (large) setOffset(el.clientHeight ? Math.floor(el.scrollTop / height) : Math.max(0, current))
+  }, [partial, current, large, readingSeq, rows])
+
   // Preserve the native scroll range without mounting every button or formatting thousands of dates.
   return <div ref={list} className="rf-turn-list" onScroll={event => {
-    if (large) setOffset(Math.floor(event.currentTarget.scrollTop / height))
+    const top = event.currentTarget.scrollTop
+    const index = Math.max(0, Math.floor(top / height))
+    if (large) setOffset(index)
+    if (partial && rows[index] && top !== initialTop.current) {
+      browsed.current = { seq: rows[index].seq, inset: top - index * height }
+    }
   }}>
     {start > 0 && <div aria-hidden="true" style={{height:start * height}} />}
     {rows.slice(start, end).map((m, i) => {
       const index = start + i
       const isRh = Boolean(m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId))
-      const preview = m.text.replace(/\s+/g, ' ').trim().slice(0, 72)
-      return <button key={m.seq} type="button" className="rf-turn-item" title={m.text.slice(0, 240)}
-        data-index={index} onClick={() => onJump(m.seq)} onKeyDown={event => {
+      const body = m.text.split(/(?:^|\n)\[参考资源附件\]\r?\n- /, 1)[0]!.trim()
+      const preview = body.replace(/\s+/g, ' ').slice(0, 72) ||
+        (m.text.startsWith('[参考资源附件]\n- [') ? (lang === 'zh' ? '[附件]' : '[Attachment]') : (lang === 'zh' ? '[图片]' : '[Image]'))
+      return <button key={m.seq} type="button" className="rf-turn-item" title={body.slice(0, 240) || preview}
+        data-index={index} aria-current={index === current ? 'location' : undefined} onClick={() => onJump(m.seq)} onKeyDown={event => {
           const next = ({ArrowUp:index - 1, ArrowDown:index + 1, Home:0, End:rows.length - 1} as Record<string, number>)[event.key]
           if (next === undefined || next < 0 || next >= rows.length || !list.current) return
           event.preventDefault()
@@ -2358,6 +2406,7 @@ function PromptList({ rows, partial, lang, onJump }: {
 }
 
 function History({
+  feed,
   view,
   lang,
   searchOpen,
@@ -2370,6 +2419,7 @@ function History({
   closeSearch,
   jumpSignal,
 }: {
+  feed: React.RefObject<HTMLDivElement>
   view: NativeView
   lang: Lang
   searchOpen: boolean
@@ -2383,7 +2433,6 @@ function History({
   jumpSignal?: { seq: number; tick: number; action?: 'top' | 'latest' }
 }) {
   const zh = lang === 'zh'
-  const feed = useRef<HTMLDivElement>(null)
   const inner = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const [initialSaved] = useState(() => readSavedScroll(view.id))
@@ -2752,7 +2801,7 @@ function History({
     )}
     {pageError && <small role="alert">{pageError}</small>}
     {loading && loading !== 'before' && loading !== 'after' && <small role="status">{zh ? '定位消息…' : 'Locating message…'}</small>}
-    <div className="rf-history" ref={feed} aria-label={zh ? '会话历史' : 'Message history'} tabIndex={0}
+    <div className="rf-history" ref={feed} data-has-newer={range.newer || undefined} aria-label={zh ? '会话历史' : 'Message history'} tabIndex={0}
       onWheel={e => { cancelAutoScrollLocks(); if (e.deltaY < 0) { pauseFollow(); if (e.currentTarget.scrollTop < 90) earlier() } }}
       onPointerDown={cancelAutoScrollLocks}
       onTouchStart={cancelAutoScrollLocks}
@@ -4450,6 +4499,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const searchRequest = useRef<AbortController | null>(null)
   const [query, setQuery] = useState(persisted.query ?? '')
   const [showFilters, setShowFilters] = useState(false)
+  const [showIndexStatus, setShowIndexStatus] = useState(false)
   const [sortBy, setSortBy] = usePersistedState<SessionSort>('fed:session-sort', 'default')
   const sortOptions = sessionSortOptions(zh, true)
   const sort = sortOptions.find(item => item.value === sortBy) ?? sortOptions[0]!
@@ -4463,7 +4513,9 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const [searchText, setSearchText] = useState('')
   const [matchCursor, setMatchCursor] = useState(0)
   const [searchJumpTick, setSearchJumpTick] = useState(0)
-  const [navOpen, setNavOpen] = useState(false)
+  const historyFeed = useRef<HTMLDivElement>(null)
+  const [navSeq, setNavSeq] = useState<number | null>(null)
+  const navOpen = navSeq !== null
   const [promptCache] = useState(() => memory?.promptCache ?? new PromptCache())
   const [resourceSession, setResourceSession] = useState('')
   const [jumpSignal, setJumpSignal] = useState<{ seq: number; tick: number; action?: 'top' | 'latest' }>({ seq: 0, tick: 0 })
@@ -4523,10 +4575,10 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   useEffect(() => {
     if (!navOpen) return
     const dismiss = (e: PointerEvent) => {
-      if (!navRef.current?.contains(e.target as Node)) setNavOpen(false)
+      if (!navRef.current?.contains(e.target as Node)) setNavSeq(null)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setNavOpen(false)
+      if (e.key === 'Escape') setNavSeq(null)
     }
     document.addEventListener('pointerdown', dismiss)
     window.addEventListener('keydown', onKey)
@@ -4557,9 +4609,9 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   }, [])
   const backToList = () => {
     setSection('chats'); setId(''); setPane('sessions'); setSessionsOpen(true)
-    setAuditOpen(false); setSearchOpen(false); setNavOpen(false); setFailure('')
+    setAuditOpen(false); setSearchOpen(false); setNavSeq(null); setFailure('')
   }
-  useBackAction(navOpen || searchOpen, 40, () => navOpen ? setNavOpen(false) : setSearchOpen(false))
+  useBackAction(navOpen || searchOpen, 40, () => navOpen ? setNavSeq(null) : setSearchOpen(false))
   useBackAction(section === 'chats' && pane !== 'sessions' && (pane === 'audit' || auditOpen), 30, () => {
     setAuditOpen(false)
     setPane('chat')
@@ -4672,6 +4724,8 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const filtering = Boolean(term || deviceFilter || runtimeFilter)
   const incomplete = index?.runtimes?.filter(r => r.indexState && r.indexState !== 'loading' &&
     (!deviceFilter || r.deviceId === deviceFilter) && (!runtimeFilter || r.runtime === runtimeFilter)) ?? []
+  const indexNotice = paused ? (zh ? '部分列表未更新，已暂停同步' : 'Sync paused for some lists')
+    : (zh ? '部分列表未更新，正在重试' : 'Some lists are out of date. Retrying')
   const active = view ?? sessions.find(s => s.id === id)
   const activeRuntime = (active?.runtime ?? 'dsh') as RuntimeId
   const activeDeviceId = active?.deviceId ?? index?.localDeviceId ?? ''
@@ -4736,7 +4790,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
     setId(next); setSection('chats'); setPane('chat'); setFailure('')
     setResourceSession('')
     setJumpSignal({seq:0,tick:0}); setSearchJumpTick(0)
-    setSearchOpen(false); setSearchText(''); setMatchCursor(0); setNavOpen(false)
+    setSearchOpen(false); setSearchText(''); setMatchCursor(0); setNavSeq(null)
   }
   const openSpace = (nextSpaceId: string) => { setSpaceId(nextSpaceId); setSection('spaces'); setFailure('') }
   const setDraft = (text: string) => setDrafts(old => {
@@ -4789,7 +4843,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
         setPane('sessions')
         setSearchOpen(false)
         setSearchText('')
-        setNavOpen(false)
+        setNavSeq(null)
       }
       reload()
     } catch (e) { setFailure(errorText(e)) }
@@ -4985,7 +5039,13 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const sidebar = (onChoose?: () => void) => (
     <aside className="rf-sessions">
       <header className="rf-row">
-        <h2>{zh ? '对话' : 'Chats'} {index && <small>{filtering ? `${visible.length}/${sessions.length}` : sessions.length}</small>}</h2>
+        <h2>{zh ? '对话' : 'Chats'}
+          {index && <small>{filtering ? `${visible.length}/${sessions.length}` : sessions.length}</small>}
+          {!!incomplete.length && <button type="button" className="rf-index-notice" aria-haspopup="dialog"
+            title={indexNotice} aria-label={indexNotice} onClick={() => setShowIndexStatus(true)}>
+            <Icon name="clock" size={15} />
+          </button>}
+        </h2>
         <div className="rf-actions">
           <Button variant="ghost" size="sm" disabled={paused} onClick={() => setSelection(selection ? null : [])}>
             {selection ? (zh ? '取消' : 'Cancel') : (zh ? '多选' : 'Select')}
@@ -5062,8 +5122,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
       </div>}
       {skipped > 0 && <small role="status">{zh ? `有 ${skipped} 个会话未能完整搜索` : `${skipped} chats could not be fully searched`}</small>}
       <div className="rf-list" key={sort.value}>
-        {(!index || index.indexPending) && !error && <p role="status">{zh ? '正在加载会话列表…' : 'Loading chats…'}</p>}
-        {!!incomplete.length && <small role="status">{zh ? '部分列表未更新，正在重试' : 'Some lists are out of date. Retrying'} · {incomplete.map(r => r.deviceName + ' ' + r.label).join('、')}</small>}
+        {(!index || (index.indexPending && !visible.length)) && !error && <p role="status">{zh ? '正在加载会话列表…' : 'Loading chats…'}</p>}
         {index && !index.indexPending && !incomplete.length && !visible.length && !searchBusy && (searchScope !== 'content' || contentHits) && <p>{filtering ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
         {index && <SessionTree tree={tree} order={sort.value} matches={matches} zh={zh}
           filtering={filtering}
@@ -5180,7 +5239,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
               <div className="rf-header-tools">
                 <Button size="sm" variant="ghost" className="rf-media-open" icon={<Icon name="image" size={18} />}
                   disabled={!view} aria-label={zh ? '对话资源' : 'Conversation resources'} title={zh ? '对话资源' : 'Conversation resources'}
-                  onClick={() => { setNavOpen(false); setResourceSession(id) }}><span>{zh ? '资源' : 'Resources'}</span></Button>
+                  onClick={() => { setNavSeq(null); setResourceSession(id) }}><span>{zh ? '资源' : 'Resources'}</span></Button>
                 <Button
                   size="sm"
                   variant="ghost"
@@ -5200,7 +5259,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                       onPointerEnter={navMeta.read} onFocus={navMeta.read}
                       aria-expanded={navOpen}
                       title={zh ? `提问导航 (${navMeta.userTurns.length})` : `Prompts (${navMeta.userTurns.length})`}
-                      onClick={() => setNavOpen(v => !v)}
+                      onClick={() => setNavSeq(navOpen ? null : readingSequence(historyFeed.current))}
                     >
                       <Icon name="prompts" size={17} /><span>{navMeta.partial ? (zh ? '提问导航' : 'Prompts') : (zh ? '提问 ' : 'Prompts ') + navMeta.userTurns.length}</span>
                     </Button>
@@ -5210,16 +5269,16 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                           {navMeta.failed ? <Button size="sm" onClick={navMeta.read}>{navMeta.warning}</Button> :
                             <strong>{navMeta.warning || (navMeta.partial ? (zh ? '正在补充早期提问…' : 'Loading earlier prompts…') : zh ? `共 ${navMeta.userTurns.length} 条提问` : `${navMeta.userTurns.length} prompts`)}</strong>}
                           <div className="rf-actions">
-                            <Button size="sm" variant="ghost" onClick={() => { setNavOpen(false); setJumpSignal(s => ({ seq: 0, tick: s.tick + 1, action: 'top' })) }}>
+                            <Button size="sm" variant="ghost" onClick={() => { setNavSeq(null); setJumpSignal(s => ({ seq: 0, tick: s.tick + 1, action: 'top' })) }}>
                               {zh ? '顶部' : 'Top'}
                             </Button>
-                            <Button size="sm" variant="ghost" onClick={() => { setNavOpen(false); setJumpSignal(s => ({ seq: 0, tick: s.tick + 1, action: 'latest' })) }}>
+                            <Button size="sm" variant="ghost" onClick={() => { setNavSeq(null); setJumpSignal(s => ({ seq: 0, tick: s.tick + 1, action: 'latest' })) }}>
                               {zh ? '最新' : 'Bottom'}
                             </Button>
                           </div>
                         </div>
-                        <PromptList key={id} rows={navMeta.userTurns} partial={navMeta.partial} lang={lang}
-                          onJump={seq => { setNavOpen(false); setJumpSignal(s => ({ seq, tick: s.tick + 1 })) }} />
+                        <PromptList key={id} readingSeq={navSeq} rows={navMeta.userTurns} partial={navMeta.partial} lang={lang}
+                          onJump={seq => { setNavSeq(null); setJumpSignal(s => ({ seq, tick: s.tick + 1 })) }} />
                       </div>
                     )}
                   </div>
@@ -5287,6 +5346,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
             {view ? (
               <History
                 key={id}
+                feed={historyFeed}
                 view={view}
                 lang={lang}
                 searchOpen={searchOpen}
@@ -5533,6 +5593,17 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
 
     {index && groupDraft && <GroupDialog draft={groupDraft} index={index} lang={lang} close={() => setGroupDraft(undefined)} done={grouped}
       advanced={() => { setGroupDraft(undefined); setAdvancedSpace(true) }} createChat={newMember} />}
+    {showIndexStatus && <Modal open title={zh ? '对话列表同步' : 'Chat list sync'} className="rf-index-status"
+      closeLabel={zh ? '关闭' : 'Close'} onClose={() => setShowIndexStatus(false)}>
+      <p role="status">{incomplete.length ? indexNotice : (zh ? '列表已更新' : 'Lists are up to date')}</p>
+      {[...new Set(incomplete.map(r => r.deviceId))].map(device => {
+        const items = incomplete.filter(r => r.deviceId === device)
+        return <div key={device}>
+          <strong>{items[0]!.deviceName}</strong>
+          <p>{items.map(r => r.label).join(zh ? '、' : ', ')}</p>
+        </div>
+      })}
+    </Modal>}
     {advancedSpace && index && <CreateSpaceModal index={index} zh={zh} close={() => setAdvancedSpace(false)} created={grouped} reload={reload} onOpenAgents={() => setSection('agents')} />}
     {creating && <CreateSession index={index} zh={zh} initialCwd={index?.spaces?.find(s => s.id === createIn)?.cwd}
       close={() => { setCreating(false); setCreateIn('') }} onOpenAgents={() => setSection('agents')}

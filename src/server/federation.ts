@@ -22,6 +22,7 @@ import {
   createDeviceDirectory,
   listDeviceDirectories,
   saveUploadedDeviceFile,
+  isUploadedImage,
   type DirectoryListing,
   type SavedUploadedFile,
 } from '../app/federation-fs.ts'
@@ -592,17 +593,34 @@ export class Federation {
     })
   }
 
+  private delivery(ref: string, text: string, attachments: AttachmentInput[], block: string) {
+    // Only uploads on the receiving Codex node can be passed as native local images.
+    const target = attachments.length && !this.legacyConnector ? this.resolveTarget(ref) : undefined
+    const images: string[] = []
+    const links = attachments.filter(att => {
+      if (target?.runtime !== 'codex' || att.kind !== 'image' || !isUploadedImage(att.path) ||
+        (att.deviceId ? att.deviceId !== target.deviceId : !target.local)) return true
+      images.push(att.path)
+      return false
+    })
+    return {
+      text: [text, formatResourceAttachments(links), block].filter(Boolean).join('\n\n'),
+      ...(images.length ? { images } : {}),
+    }
+  }
+
   private async sendSession(ref: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue',
-    allowNativeSettings?: boolean): Promise<void | NativeSendReceipt> {
+    allowNativeSettings?: boolean, images?: string[]): Promise<void | NativeSendReceipt> {
     if (this.legacyConnector) return this.legacyConnector.send(ref, text, requestId, mode)
     const target = this.resolveTarget(ref)
     if (allowNativeSettings && target.runtime !== 'codex') throw new Error('仅支持 Codex 原生队列设置')
-    if (target.local) return this.registry!.send(target.runtime, target.nativeId, text, requestId, mode, allowNativeSettings)
+    if (target.local) return this.registry!.send(target.runtime, target.nativeId, text, requestId, mode, allowNativeSettings, images)
     const receipt = await callFederationPeer<Partial<NativeSendReceipt>>(
       this.peers!.identity(),
       target.peer!,
       this.endpointsFor(target.peer!),
       { kind: 'send', runtime: target.runtime, id: target.nativeId, text, requestId, mode,
+        ...(images?.length ? { images } : {}),
         ...(allowNativeSettings ? {allowNativeSettings: true} : {}) },
       undefined,
       ep => this.workingEndpoints.set(target.peer!.deviceId, ep),
@@ -854,7 +872,7 @@ export class Federation {
         this.localIndexCache = undefined
         return res
       },
-      send: (runtime, id, text, requestId, mode, allowNativeSettings) => this.registry!.send(runtime, id, text, requestId, mode, allowNativeSettings),
+      send: (runtime, id, text, requestId, mode, allowNativeSettings, images) => this.registry!.send(runtime, id, text, requestId, mode, allowNativeSettings, images),
       withdrawQueued: (id, queuedSubmissionId) => this.registry!.withdrawQueued(id, queuedSubmissionId),
       cancel: (runtime, id) => this.registry!.cancel(runtime, id),
       codexControl: (id, turnId, action) => this.registry!.controlCodex(id, turnId, action),
@@ -2164,16 +2182,15 @@ export class Federation {
         const { block } = m.references?.length
           ? await this.formatReferencedSessions(m.references, m.id)
           : { block: '' }
-        const attBlock = m.attachments?.length ? formatResourceAttachments(m.attachments) : ''
-        const parts = [m.text, attBlock, block].filter(Boolean)
+        const payload = this.delivery(m.id, m.text, m.attachments ?? [], block)
         if (m.codexSharedTurnId) {
           if (m.mode !== 'steer' || m.allowNativeSettings) throw new Error('共享插话只能用于当前轮次')
           const receipt = await this.controlCodex(m.id, m.codexSharedTurnId, {
-            kind:'steer', text:parts.join('\n\n'), requestId:m.requestId, queueIfCompleted:true,
+            kind:'steer', ...payload, requestId:m.requestId, queueIfCompleted:true,
           })
           return {ok:true, ...receipt}
         }
-        const receipt = await this.sendSession(m.id, parts.join('\n\n'), m.requestId, m.mode, m.allowNativeSettings)
+        const receipt = await this.sendSession(m.id, payload.text, m.requestId, m.mode, m.allowNativeSettings, payload.images)
         return {ok:true, ...receipt}
       }
       case 'rename': {
@@ -2708,15 +2725,15 @@ export class Federation {
             ? await this.formatReferencedSessions(a.references)
             : { block: '', titles: [] }
           const attBlock = attList.length ? formatResourceAttachments(attList) : ''
-          const delivered = [text, attBlock, block].filter(Boolean).join('\n\n')
           const eventSuffix = titles.length ? `（附参考对话：${titles.join('、')}）` : ''
           const timelineText = attBlock ? `${text}${eventSuffix}\n\n${attBlock}` : `${text}${eventSuffix}`
           this.spaces.recordMessage({ spaceId: space.id, from: '用户', fromRole: 'user', to: target, text: timelineText })
           this.spaces.addEvent(space.id, 'message_relayed', '用户', `@${displayTarget}：${timelineText}`, { role: 'user' })
           await Promise.all(
-            recipients.map(r =>
-              this.sendSession(r.sessionRef, delivered, randomUUID(), 'queue'),
-            ),
+            recipients.map(r => {
+              const payload = this.delivery(r.sessionRef, text, attList, block)
+              return this.sendSession(r.sessionRef, payload.text, randomUUID(), 'queue', undefined, payload.images)
+            }),
           )
           this.schedulePeerSync()
           return { ok: true, space: this.spaces.getSpace(a.spaceId) }

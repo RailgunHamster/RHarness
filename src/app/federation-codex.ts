@@ -10,7 +10,8 @@ import { createInterface } from 'node:readline'
 import { codexPermissionParams } from './federation-permissions.ts'
 import { CodexNativeQueue } from './federation-codex-queue.ts'
 import { CodexSharedControl, rejectedInactiveTurn } from './federation-codex-shared.ts'
-import { appendProgress, codexUserContent, visibleActivity } from './federation-activity.ts'
+import { validateUploadedImages } from './federation-fs.ts'
+import { appendProgress, codexInput, codexUserContent, visibleActivity } from './federation-activity.ts'
 import { operationSignals } from './federation-review.ts'
 import { boundary, codexSettings, projectCodexGoal, RolloutSettings, RolloutStatus, type CodexGoal } from './federation-codex-state.ts'
 import type {
@@ -355,11 +356,13 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
       }
     } else if (pType === 'user_message' || pType === 'agent_message') {
       const text = typeof payload.message === 'string' ? payload.message.trim() : ''
-      if (!text) return
+      if (!text && pType !== 'user_message') return
       if (pType === 'user_message') {
+        const user = codexUserContent(text, payload.local_images)
+        if (!user.text && !user.images?.length) return
         turnCounter++
         const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(text)?.[1]
-        legacyMsgs.push({ seq: offset ?? seqLegacy++, role: 'user', ...codexUserContent(text, payload.local_images), at, turn: turnCounter, requestId: rhId })
+        legacyMsgs.push({ seq: offset ?? seqLegacy++, role: 'user', ...user, at, turn: turnCounter, requestId: rhId })
         localLastEnd = undefined
         lastLegacyAssistant = undefined
         legacyDelivered = undefined
@@ -538,7 +541,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private lastIndexCache?: { at: number; sessions: NativeSession[] }
   private closed = false
 
-  constructor(private readonly findBinary: () => string | undefined = findCodexBinary, stateDir?: string) {
+  constructor(private readonly findBinary: () => string | undefined = findCodexBinary, private readonly stateDir?: string) {
     this.nativeQueue = new CodexNativeQueue((method, params, timeout) => this.rpc(method, params, timeout), stateDir)
   }
 
@@ -1056,20 +1059,21 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue',
-    permissions?: NativePermissions, allowNativeSettings = false, sharedTurnId?: string): Promise<void | NativeSendReceipt> {
+    permissions?: NativePermissions, allowNativeSettings = false, sharedTurnId?: string, images?: string[]): Promise<void | NativeSendReceipt> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return this.sent.get(dedup)
     const existing = this.sending.get(dedup)
     if (existing) return existing
     const request = this.exclusive<void | NativeSendReceipt>(id, () => {
+      if (images?.length) validateUploadedImages(this.stateDir, images)
       // A request bound to a desktop turn must never resume a thread, start a
       // new turn or fall back to the queue when that turn disappears.
       if (sharedTurnId !== undefined) {
         if (mode !== 'steer' || allowNativeSettings || permissions) throw new Error('桌面插话沿用本轮原生配置')
         const payload = this.watched.has(id) && !text.startsWith('[RH:') ? text + DELIVERY_HINT : text
-        return this.shared.control(id, sharedTurnId, {text:payload, requestId})
+        return this.shared.control(id, sharedTurnId, {text:payload, requestId, ...(images?.length ? {images} : {})})
       }
-      return this.sendOnce(id, text, requestId, mode, permissions, allowNativeSettings)
+      return this.sendOnce(id, text, requestId, mode, permissions, allowNativeSettings, images)
     })
     this.sending.set(dedup, request)
     try {
@@ -1144,7 +1148,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   }
 
   private async sendOnce(id: string, text: string, requestId: string, mode: 'steer' | 'queue',
-    permissions: NativePermissions | undefined, allowNativeSettings: boolean) {
+    permissions: NativePermissions | undefined, allowNativeSettings: boolean, images?: string[]) {
     const previous = await this.nativeQueue.previous(id, requestId, async client =>
       (await this.readView(id)).messages.some(m => m.role === 'user' && m.requestId === client))
     if (previous) return previous === true ? undefined : previous
@@ -1156,7 +1160,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
     if (externalWriter || (mode === 'queue' && this.live.get(id)?.running)) {
       const queued = await this.nativeQueue.add(id, requestId, payload, async () => {
         if (!allowNativeSettings) await this.checkQueueSettings(id, permissions)
-      })
+      }, images)
       if (queued) return queued
       if (allowNativeSettings) throw Object.assign(new Error('原生队列暂不可用，未按网页设置代发。请核对设置后重新发送。'), {notSent: true})
       // Only clients without the native queue reach the pre-send writer fallback.
@@ -1173,7 +1177,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
       throw Object.assign(new Error('原对话已切换到网页接管，请核对当前设置后重新发送。'), {notSent: true})
     }
     let isRunning = this.live.get(id)?.running === true
-    const input = [{ type: 'text', text: payload }]
+    const input = codexInput(payload, images)
     const clientId = /^[a-f\d-]{36}$/i.test(requestId) ? {clientUserMessageId: requestId} : {}
     try {
       if (isRunning && mode === 'steer') {

@@ -54,6 +54,10 @@
 .rf-sessions > :not(.rf-list) { flex: none; }
 .rf-sessions > header { flex-wrap: wrap; padding-top: 13px; padding-bottom: 3px; }
 .rf-sessions > header h2 small { color: var(--muted); font-size: 12px; font-weight: 500; }
+.rf-index-notice { display: inline-grid; place-items: center; width: 30px; height: 30px; margin: -4px -6px; padding: 0; cursor: pointer; color: var(--dsw-alias-state-warn-primary); border: 0; border-radius: 50%; background: transparent; }
+.rf-index-notice:hover, .rf-index-notice:focus-visible { background: var(--wash); }
+.rf-index-status .dt-modal-body { display: grid; gap: 14px; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.rf-index-status p { margin: 0; color: var(--dsw-alias-label-secondary); }
 .rf-sessions header .rf-actions { gap: 2px; }
 .rf-sessions header .dt-btn { padding-inline: 7px; min-height: 30px; font-size: 13px; }
 .rf-sessions header h2 { font-size: 17px; }
@@ -178,6 +182,8 @@
 .rf-turn-list { overflow-y: auto; padding: 4px; min-height: 0; overflow-anchor: none; overscroll-behavior: contain; }
 .rf-turn-item { display: grid; box-sizing: border-box; height: 40px; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; width: 100%; padding: 7px 9px; border: 0; border-radius: 8px; background: transparent; color: var(--ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .rf-turn-item:hover { background: var(--wash); color: var(--accent); }
+.rf-turn-item[aria-current="location"] { background: var(--wash); color: var(--accent); box-shadow: inset 3px 0 var(--accent); }
+.rf-turn-item[aria-current="location"] span { font-weight: 600; }
 .rf-turn-item strong { color: var(--accent); font-variant-numeric: tabular-nums; }
 .rf-turn-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-turn-item time { font-size: 11px; color: var(--muted); white-space: nowrap; }

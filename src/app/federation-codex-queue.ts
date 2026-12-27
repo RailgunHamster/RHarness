@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import { codexInput } from './federation-activity.ts'
 import type { CodexQueuedMessage, NativeSendReceipt } from './federation-types.ts'
 
 type Rpc = <T>(method: string, params: Record<string, unknown>, timeoutMs: number) => Promise<T>
@@ -64,7 +65,9 @@ export class CodexNativeQueue {
     if (!items.length) return []
     const owned = this.receipts().prepare('SELECT 1 FROM receipts WHERE thread = ? AND client = ? AND submission = ?')
     return items.map(item => {
-      const text = item.input?.find(part => part.type === 'text')?.text ?? ''
+      // Codex can inline a queued localImage as an image data URL.
+      const text = item.input?.find(part => part.type === 'text')?.text ||
+        (item.input?.some(part => part.type === 'localImage' || part.type === 'image') ? '[图片]' : '')
       return {
         id: item.id,
         preview: text.trim().slice(0, 160).replace(/\s+/g, ' '),
@@ -102,7 +105,7 @@ export class CodexNativeQueue {
   }
 
   /** Undefined means queueing was unavailable before a write. Never fall through after a possibly accepted write. */
-  async add(threadId: string, request: string, text: string, checkSettings: () => Promise<void>): Promise<NativeSendReceipt | undefined> {
+  async add(threadId: string, request: string, text: string, checkSettings: () => Promise<void>, images?: string[]): Promise<NativeSendReceipt | undefined> {
     const pending = await this.entries(threadId)
     if (!pending) return
     const client = z.uuid().safeParse(request).data ?? randomUUID()
@@ -117,7 +120,7 @@ export class CodexNativeQueue {
     if (!inserted.changes) throw unknownDelivery()
     try {
       const res = await this.rpc<{queuedSubmission: Submission}>('thread/queue/add', {
-        threadId, clientUserMessageId: client, input: [{type:'text', text}],
+        threadId, clientUserMessageId: client, input: codexInput(text, images),
       }, 8000)
       if (res?.queuedSubmission?.clientUserMessageId === client && res.queuedSubmission.id) {
         return this.acknowledge(threadId, request, res.queuedSubmission)
