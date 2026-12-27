@@ -90,13 +90,19 @@ export async function queryCursorCatalog(token = cursorEnvironmentToken()): Prom
   const bundle = findCursorAgentBundle()
   if (!bundle) return undefined
 
-  try {
-    const { stdout: out } = await promisify(execFile)(bundle.nodeExe, [bundle.indexJs, 'models'], {
+  // A cold Cursor worker can exit or return an empty catalog once after sign-in.
+  // Retry once within the original deadline and with the very same account.
+  const deadline = Date.now() + 20_000
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const timeout = deadline - Date.now()
+    if (timeout < 1_000) break
+    const out = await promisify(execFile)(bundle.nodeExe, [bundle.indexJs, 'models'], {
       windowsHide: true,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout,
       env: token ? { ...process.env, CURSOR_AUTH_TOKEN: token } : process.env,
-    })
+    }).then(result => result.stdout, () => '')
+    if (!out) continue
     const models: CatalogModel[] = []
     for (const rawLine of stripVTControlCharacters(out).split(/\r?\n/)) {
       const line = rawLine.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
@@ -109,13 +115,12 @@ export async function queryCursorCatalog(token = cursorEnvironmentToken()): Prom
         name: label.replace(/\s*\((?:current|default)(?:, (?:current|default))?\)$/i, '').trim(),
       })
     }
-    if (!models.length) return undefined
+    if (!models.length) continue
     return {
       id: 'cursor',
       name: `Cursor Agent (本地 CLI ${bundle.version})`,
       models,
     }
-  } catch {
-    return undefined
   }
+  return undefined
 }

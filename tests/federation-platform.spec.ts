@@ -16,6 +16,7 @@ import { ClaudeConnector, parseClaudeGoalFromTranscript, parseClaudeTranscript }
 import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../src/app/federation-codex.ts'
 import { RolloutStatus } from '../src/app/federation-codex-state.ts'
 import { agyPermissionArgs, cursorPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
+import { queryCursorCatalog } from '../src/app/native-catalog.ts'
 import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
 import { parseDshGoalFromJsonl, parseDshMetaFromJsonl, searchDshMessages } from '../src/app/federation-dsh.ts'
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
@@ -1042,6 +1043,22 @@ it('keeps the Codex pasted excerpt and link when the request is inside the file'
   expect(project(mixed + '\n3. A\n4. B')).toMatchObject({images:['C:/fig.png'],text:file + '\n\n3. A\n4. B'})
   const incomplete = pasted.replace('Pasted text', 'free text\nPasted text')
   expect(project(incomplete).text).toBe(incomplete)
+})
+
+it('retries a cold Cursor CLI once within the original query and strips terminal decoration', async () => {
+  const versions = makeDir()
+  const bundle = join(versions, 'mock-1')
+  mkdirSync(bundle)
+  writeFileSync(join(bundle, 'index.js'), [
+    "const fs = require('node:fs')",
+    "const path = __dirname + '/called'",
+    "if (fs.existsSync(path)) console.log('\\x1b[1mauto\\x1b[0m - Auto (current, default)\\ncomposer - Composer')",
+    "else { fs.writeFileSync(path, '1'); process.exitCode = 1 }",
+  ].join('\n'))
+  vi.stubEnv('RHARNESS_CURSOR_AGENT_DIR', versions)
+  try {
+    expect((await queryCursorCatalog('fixture'))?.models).toEqual([{id:'auto',name:'Auto'}, {id:'composer',name:'Composer'}])
+  } finally { vi.unstubAllEnvs() }
 })
 
 it('shares Cursor discovery, retries an empty result and tolerates a temporary outage', async () => {
