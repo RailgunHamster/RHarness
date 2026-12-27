@@ -1662,7 +1662,7 @@ function TrackEditorModal({
         })
         .filter((a, i, arr) => arr.findIndex(x => x.sessionRef === a.sessionRef) === i)
       const rules = {
-        autoReview,
+        autoReview: cleanAuditors.length > 0 && autoReview,
         ...reviewSettings(limits),
         maxReworks: limits.maxReworks,
         unlimitedReworks: limits.unlimitedReworks,
@@ -1895,9 +1895,11 @@ function TrackEditorModal({
           <strong>{zh ? '加入后发送待命协议卡（仅告知角色与红线，待命不自动开工）' : 'Send stand-by protocol card (no auto-start)'}</strong>
           <Switch label="inject-protocol" checked={injectProtocol} onChange={setInjectProtocol} />
         </div>}
-        <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Auto review & rework'}</strong><Switch label="track-auto" checked={autoReview} onChange={setAutoReview} /></div>
-        <ReviewSettings value={limits} onChange={setLimits} index={index} zh={zh} excluded={[executor,...auditors.map(a => a.sessionRef)]} />
-        {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
+        {auditors.some(a => a.sessionRef && a.sessionRef !== executor) && <>
+          <div className="rf-row"><strong>{zh ? '自动审计与返工控制' : 'Auto review & rework'}</strong><Switch label="track-auto" checked={autoReview} onChange={setAutoReview} /></div>
+          <ReviewSettings value={limits} onChange={setLimits} index={index} zh={zh} excluded={[executor,...auditors.map(a => a.sessionRef)]} />
+          {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
+        </>}
         {error && <p role="alert">{error}</p>}
         <Button type="submit" variant="primary" disabled={busy || !name.trim() || !executor}>
           {busy
@@ -2042,7 +2044,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
         tracks: validTracks,
         criteria,
         rules: {
-          autoReview,
+          autoReview: validTracks.some(t => t.auditors.length) && autoReview,
           maxReworks: limits.maxReworks,
           ...(limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
           ...(limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
@@ -2185,9 +2187,11 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
         <label>{zh ? '空间全局约束 / 共享验收标准（每行一条，所有任务线自动继承）' : 'Global space criteria (inherited by all tracks)'}
           <textarea rows={2} placeholder={zh ? '核对测试全部通过\n不破坏既有公开 ABI / 存档格式' : 'All tests pass\nPreserve existing APIs'} value={criteriaText} onChange={e => setCriteriaText(e.target.value)} />
         </label>
-        <div className="rf-row"><strong>{zh ? '默认自动审计与返工控制' : 'Default auto review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
-        <ReviewSettings value={{...limits, askOnConflict: limits.askOnConflict ?? true}} onChange={setLimits} index={index} zh={zh} excluded={tracks.flatMap(t => [t.executor, ...t.auditors.map(a => a.sessionRef)])} />
-        {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
+        {tracks.some(t => t.auditors.some(a => a.sessionRef && a.sessionRef !== t.executor)) && <>
+          <div className="rf-row"><strong>{zh ? '默认自动审计与返工控制' : 'Default auto review & rework control'}</strong><Switch label="auto" checked={autoReview} onChange={setAutoReview} /></div>
+          <ReviewSettings value={{...limits, askOnConflict: limits.askOnConflict ?? true}} onChange={setLimits} index={index} zh={zh} excluded={tracks.flatMap(t => [t.executor, ...t.auditors.map(a => a.sessionRef)])} />
+          {autoReview && <ReworkLimitsEditor value={limits} onChange={setLimits} zh={zh} />}
+        </>}
         {error && <p role="alert">{error}</p>}
         <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
           {busy ? (zh ? '创建中…' : 'Creating…') : (zh ? '创建协作空间' : 'Create space')}

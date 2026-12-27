@@ -357,6 +357,8 @@ export interface SpaceEvent {
 
 export interface CollaborationSpace {
   auditOwnerDeviceId?: string
+  /** Last explicit group action per native chat. Missing trackId records a removal. */
+  nativeMembership?: Array<{ sessionRef: string; trackId?: string; at: number; eventId: string; position: number }>
   /** Optional, on-demand coordination by an existing member. */
   leadRef?: string
   shareHistory?: boolean

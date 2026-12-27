@@ -112,6 +112,14 @@ function iterationConfig(patch: Partial<SpaceIterationConfig>, prev?: SpaceItera
 // A legacy space's settings describe its existing worktrees, never a default for later members.
 function readSpace(state: string): CollaborationSpace {
   const space = JSON.parse(state) as CollaborationSpace
+  // Old managed spaces predate audit ownership. Every replica must choose the same
+  // writer, even when the executor is offline. Never infer an owner from a loose chat.
+  if (!space.auditOwnerDeviceId) {
+    const exec = space.tracks?.find(t => !t.native && t.auditors.length)?.executor
+    if (exec?.deviceId && exec.deviceId !== 'local' && exec.sessionRef.startsWith(exec.deviceId + ':')) {
+      space.auditOwnerDeviceId = exec.deviceId
+    }
+  }
   if (space.iterationConfig) {
     const managed = (space.tracks ?? []).filter(t => !t.native)
     for (const track of managed) track.iterationConfig ??= iterationConfig(space.iterationConfig)
@@ -124,6 +132,49 @@ function readSpace(state: string): CollaborationSpace {
     }
   }
   return space
+}
+
+type Membership = NonNullable<CollaborationSpace['nativeMembership']>[number]
+
+function recordMembership(space: CollaborationSpace, track: SpaceTrack, event: SpaceEvent, position = 0) {
+  const sessionRef = track.executor.sessionRef
+  const changes = space.nativeMembership ??= []
+  const previous = changes.find(m => m.sessionRef === sessionRef)
+  const at = Math.max(event.at, (previous?.at ?? 0) + 1)
+  const change = { sessionRef, eventId: event.id, at, position, ...(event.kind === 'track_added' ? { trackId: track.id } : {}) }
+  if (previous) changes.splice(changes.indexOf(previous), 1)
+  changes.push(change)
+}
+
+// A later audit tick can advance the entire space without observing an earlier join.
+// Only merge explicit native membership edits. Missing tracks in legacy snapshots
+// carry no intent, and managed tracks and their audit state stay with the winner.
+function mergeMembership(base: CollaborationSpace, other: CollaborationSpace): CollaborationSpace {
+  if (!other.nativeMembership?.length) return base
+  const latest = new Map(base.nativeMembership?.map(m => [m.sessionRef, m]))
+  const imported = new Set<string>()
+  const newer = (a: Membership, b: Membership) => a.at !== b.at ? a.at > b.at :
+    Boolean(a.trackId) !== Boolean(b.trackId) ? !a.trackId : a.eventId > b.eventId
+  for (const m of other.nativeMembership) {
+    const current = latest.get(m.sessionRef)
+    if (current && !newer(m, current)) continue
+    latest.set(m.sessionRef, m)
+    imported.add(m.eventId)
+  }
+  if (!imported.size) return base
+  const changes = [...latest.values()].sort((a, b) => a.at - b.at || a.eventId.localeCompare(b.eventId) || a.position - b.position)
+  const tracks = (base.tracks ?? []).filter(t => !t.native || !latest.has(t.executor.sessionRef))
+  const candidates = [...(base.tracks ?? []), ...(other.tracks ?? [])]
+  for (const m of changes) {
+    if (!m.trackId) continue
+    const track = candidates.find(t => t.native && t.id === m.trackId && t.executor.sessionRef === m.sessionRef)
+    if (track && !tracks.some(t => t.executor.sessionRef === m.sessionRef)) tracks.push(track)
+  }
+  const events = base.events.concat(other.events.filter(e => imported.has(e.id) && !base.events.some(b => b.id === e.id)))
+    .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id)).slice(-120)
+  const merged = { ...base, tracks, nativeMembership: changes, events }
+  if (merged.leadRef && !tracks.some(t => t.executor.sessionRef === merged.leadRef)) delete merged.leadRef
+  return merged
 }
 
 /** The UI and MCP must send to exactly the same recipients for a given destination. */
@@ -350,7 +401,7 @@ export class FederationSpaces {
         criteria: (t.criteria ?? []).map(c => c.trim()).filter(Boolean).map(text => ({
           id: randomUUID().slice(0, 8), text, status: 'pending' as const, source: '用户创建', updatedAt: now,
         })),
-        rules: { ...spaceRules, ...(t.rules ?? {}) },
+        rules: { ...spaceRules, ...t.rules, autoReview: !!t.auditors.length && (t.rules?.autoReview ?? spaceRules.autoReview) },
         phase: 'waiting',
         round: 0,
         createdAt: now,
@@ -381,7 +432,7 @@ export class FederationSpaces {
           executor: exec,
           auditors,
           criteria: [],
-          rules: { ...spaceRules },
+          rules: { ...spaceRules, autoReview: auditors.length > 0 && spaceRules.autoReview },
           phase: 'waiting',
           round: 0,
           createdAt: now,
@@ -593,18 +644,21 @@ export class FederationSpaces {
     const tracks = space.tracks ??= []
     const now = Date.now()
     if (tracks.length + members.length > 32) throw new Error('每个空间最多 32 条任务线')
-    for (const executor of members) {
-      tracks.push({
-        id: `track-${randomUUID().slice(0, 8)}`, native: true, name: executor.name,
-        goal: '', executor, auditors: [], criteria: [], rules: { ...space.rules },
-        phase: 'waiting', round: 0, createdAt: now, updatedAt: now,
-      })
-    }
     if (!members.length) return space
-    space.events.push({
+    const event: SpaceEvent = {
       id: randomUUID().slice(0, 12), at: now, kind: 'track_added', actor: '用户', role: 'user',
       text: `加入对话：${members.map(p => p.name).join('、')}`,
-    })
+    }
+    for (const [position, executor] of members.entries()) {
+      const track: SpaceTrack = {
+        id: `track-${randomUUID().slice(0, 8)}`, native: true, name: executor.name,
+        goal: '', executor, auditors: [], criteria: [], rules: { ...space.rules, autoReview: false },
+        phase: 'waiting', round: 0, createdAt: now, updatedAt: now,
+      }
+      tracks.push(track)
+      recordMembership(space, track, event, position)
+    }
+    space.events.push(event)
     return this.saveSpace(space)
   }
 
@@ -636,7 +690,7 @@ export class FederationSpaces {
       criteria: (input.criteria ?? []).map(c => c.trim()).filter(Boolean).map(text => ({
         id: randomUUID().slice(0, 8), text, status: 'pending' as const, source: '用户创建', updatedAt: now,
       })),
-      rules: { ...space.rules, ...(input.rules ?? {}) },
+      rules: { ...space.rules, ...input.rules, autoReview: !!input.auditors.length && (input.rules?.autoReview ?? space.rules.autoReview) },
       phase: 'waiting',
       round: 0,
       createdAt: now,
@@ -700,6 +754,7 @@ export class FederationSpaces {
     if (patch.review) track.review = patch.review
     if (patch.auditors) track.auditors = patch.auditors
     if (patch.rules) track.rules = { ...track.rules, ...patch.rules }
+    if (!track.auditors.length) track.rules.autoReview = false
     if (patch.phase !== undefined) track.phase = patch.phase
     if (patch.round !== undefined) track.round = patch.round
     if (patch.cycleStartedAt === null) delete track.cycleStartedAt
@@ -730,14 +785,16 @@ export class FederationSpaces {
       delete space.question
     }
     this.recomputeSpaceFromTracks(space)
-    space.events.push({
+    const event: SpaceEvent = {
       id: randomUUID().slice(0, 12),
       at: Date.now(),
       kind: 'track_removed',
       actor: '用户',
       role: 'user',
       text: `移除任务线「${removed.name}」`,
-    })
+    }
+    if (removed.native) recordMembership(space, removed, event)
+    space.events.push(event)
     return { space: this.saveSpace(space), removed }
   }
 
@@ -1189,11 +1246,13 @@ export class FederationSpaces {
       const tomb = localTombstones.get(`space:${space.id}`) ?? 0
       if (space.updatedAt <= tomb) continue
       const existing = this.getSpace(space.id)
-      if (!existing || space.updatedAt > existing.updatedAt) {
-        this.db.prepare('INSERT INTO spaces VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, state=excluded.state')
-          .run(space.id, space.updatedAt, JSON.stringify(space))
-        updatedSpaceIds.push(space.id)
-      }
+      const merged = !existing ? space : space.updatedAt > existing.updatedAt
+        ? mergeMembership(space, existing) : mergeMembership(existing, space)
+      if (merged === existing) continue
+      // A merge is not a local edit. Keep the chosen revision to avoid a sync loop.
+      this.db.prepare('INSERT INTO spaces VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, state=excluded.state')
+        .run(merged.id, merged.updatedAt, JSON.stringify(merged))
+      updatedSpaceIds.push(merged.id)
     }
     return updatedSpaceIds
   }

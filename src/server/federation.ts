@@ -366,6 +366,7 @@ export class Federation {
   private renewal: Promise<void> = Promise.resolve()
   private pending?: Promise<void>
   private syncing?: Promise<void>
+  private syncAgain = false
   private watching = ''
   private refreshedAt = 0
   private closing = false
@@ -836,8 +837,12 @@ export class Federation {
       .finally(() => { this.pending = undefined })
   }
 
-  private schedulePeerSync() {
-    if (this.syncing || this.closing || !this.peers) return
+  private schedulePeerSync(membershipChanged = false) {
+    if (this.closing || !this.peers) return
+    if (this.syncing) {
+      if (membershipChanged) this.syncAgain = true
+      return
+    }
     this.syncing = (async () => {
       const snapshot = this.spaces.exportSnapshot()
       for (const peer of this.peers!.members()) {
@@ -857,7 +862,12 @@ export class Federation {
           }
         } catch {}
       }
-    })().finally(() => { this.syncing = undefined })
+    })().finally(() => {
+      this.syncing = undefined
+      if (!this.syncAgain) return
+      this.syncAgain = false
+      this.schedulePeerSync()
+    })
   }
 
   private peerExecutor(): FederationPeerExecutor {
@@ -1387,6 +1397,7 @@ export class Federation {
       const asked = pairs.find(b => b.phase === 'asked')
       return {
         ...t, name, executor: { ...t.executor, name }, cwd: session?.cwd ?? t.cwd,
+        rules: { ...t.rules, autoReview: pairs.some(b => b.auto) },
         auditors: pairs.map(b => this.buildTrackAuditor({ sessionRef: b.auditor, focus: b.focus })),
         phase: pairs.length ? reviewPhase(pairs, pairs.length) : t.phase,
         approvedDigest: reviewPhase(pairs, pairs.length) === 'approved' ? pairs[0]?.deliveryDigest : undefined,
@@ -1546,14 +1557,15 @@ export class Federation {
     const roster = this.spaceRoleRosterLine(space)
     const tracks = space.tracks
     if (tracks && tracks.length) {
-      for (const track of tracks) {
-        if (track.native) continue
+      // Loose chats do not change the managed review prompt or invalidate an in-flight binding.
+      const managed = tracks.filter(t => !t.native)
+      for (const track of managed) {
         const paused = space.phase === 'paused' || track.phase === 'paused'
         for (const auditor of track.auditors) {
           const promptLines = [
             `协作空间：${space.name}`,
             `空间总目标：${space.goal}`,
-            ...(tracks.length > 1 || track.name !== space.name ? [`当前任务线：${track.name}`] : []),
+            ...(managed.length > 1 || track.name !== space.name ? [`当前任务线：${track.name}`] : []),
             ...(track.goal && track.goal !== space.goal ? [`任务线子目标：${track.goal}`] : []),
             ...(roster ? [roster] : []),
             ...(space.criteria.length
@@ -2350,7 +2362,7 @@ export class Federation {
           }
           const members = this.groupMembers(input.sessionRefs)
           const space = this.spaces.createSpace({
-            name: input.name, goal: input.goal, participants: [], rules: { syncRequirements: false },
+            name: input.name, goal: input.goal, participants: [], rules: { autoReview: false, syncRequirements: false },
             tracks: members.map(executor => ({ native: true, executor, name: executor.name, auditors: [] })),
           })
           this.schedulePeerSync()
@@ -2414,7 +2426,7 @@ export class Federation {
         if (a.action === 'add_sessions') {
           if (!a.sessionRefs) throw new Error('请选择对话')
           const updated = this.spaces.addNativeSessions(a.spaceId, this.groupMembers(a.sessionRefs, stored))
-          this.schedulePeerSync()
+          this.schedulePeerSync(true)
           return { ok: true, space: this.projectNativeTracks(updated) }
         }
         if (a.action === 'set_lead' || a.action === 'edit_group') {
@@ -2651,7 +2663,7 @@ export class Federation {
         if (a.action === 'remove_track') {
           if (!a.trackId) throw new Error('缺少任务线标识')
           const { space: updated } = this.spaces.removeTrack(a.spaceId, a.trackId)
-          this.schedulePeerSync()
+          this.schedulePeerSync(true)
           return { ok: true, space: updated }
         }
         if (a.action === 'add_track_criterion') {

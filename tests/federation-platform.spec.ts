@@ -195,6 +195,102 @@ it('reads device identity and title overrides once per index, including hundreds
   } finally { await fed.close() }
 })
 
+it('accepts unaudited native chats without creating reviews, sending messages or requiring an auditor', async () => {
+  const {start, send} = groupFixture()
+  const fed = start()
+  try {
+    await fed.call('GET','index',{})
+    const {space} = await fed.call('POST','space-create',{name:'Engine',sessionRefs:['ecs']}) as {space:CollaborationSpace}
+    expect(space.rules.autoReview).toBe(false)
+    await fed.call('POST','space-action',{action:'add_sessions',spaceId:space.id,sessionRefs:['render','other']})
+    const index = await fed.call('GET','index',{}) as NativeIndex
+    expect(index.bindings).toEqual([])
+    const group = index.spaces!.find(s => s.id === space.id)!
+    expect(group.tracks).toHaveLength(3)
+    for (const t of group.tracks!) expect(t).toMatchObject({native:true,auditors:[],rules:{autoReview:false}})
+    expect(group.auditOwnerDeviceId).toBeUndefined()
+    expect(send).not.toHaveBeenCalled()
+  } finally { await fed.close() }
+})
+
+it('keeps two chat additions when a disconnected replica returns with a later audit update', () => {
+  const dir = makeDir()
+  let local = new FederationSpaces(dir, () => 'desk')
+  const peer = new FederationSpaces(makeDir(), () => 'server')
+  const member = (id: string) => ({sessionRef:'desk:codex:' + id, nativeSessionId:id, runtime:'codex' as const,
+    name:id, role:'executor' as const, deviceId:'desk', deviceName:'Desk'})
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100)
+  try {
+    const sp = local.createSpace({name:'Engine',goal:'',participants:[],
+      tracks:[{name:'work', executor:member('work'), auditors:[member('audit')]}]})
+    peer.mergeSnapshot(local.exportSnapshot())
+    clock.mockReturnValue(200)
+    local.addNativeSessions(sp.id,[member('one')])
+    clock.mockReturnValue(210)
+    local.addNativeSessions(sp.id,[member('two')])
+    const beforeSync = local.exportSnapshot()
+    clock.mockReturnValue(230)
+    peer.updateTrack(sp.id, sp.tracks![0]!.id, {phase:'reviewing'})
+    const stale = peer.exportSnapshot()
+    const names = (db: FederationSpaces) => db.getSpace(sp.id)!.tracks!.map(t => t.name)
+    local.mergeSnapshot(stale)
+    peer.mergeSnapshot(beforeSync)
+    for (const db of [local,peer]) {
+      expect(names(db)).toEqual(['work','one','two'])
+      expect(db.getSpace(sp.id)?.auditOwnerDeviceId).toBe('desk')
+      expect(db.getSpace(sp.id)?.tracks?.slice(1).every(t => !t.auditors.length && !t.rules.autoReview)).toBe(true)
+      expect(db.getSpace(sp.id)?.tracks?.[0]?.phase).toBe('reviewing')
+      expect(db.getSpace(sp.id)?.events.filter(e=>e.kind==='track_added')).toHaveLength(2)
+    }
+    expect(local.mergeSnapshot(peer.exportSnapshot())).toEqual([])
+    expect(peer.mergeSnapshot(local.exportSnapshot())).toEqual([])
+    clock.mockReturnValue(300)
+    local.removeTrack(sp.id,local.getSpace(sp.id)!.tracks![1]!.id)
+    clock.mockReturnValue(310)
+    peer.updateTrack(sp.id,sp.tracks![0]!.id,{phase:'waiting'})
+    local.mergeSnapshot(peer.exportSnapshot())
+    peer.mergeSnapshot(local.exportSnapshot())
+    peer.mergeSnapshot(beforeSync)
+    expect(names(peer)).toEqual(['work','two'])
+    local.close()
+    local = new FederationSpaces(dir)
+    local.mergeSnapshot(beforeSync)
+    expect(names(local)).toEqual(['work','two'])
+    const removed = local.exportSnapshot()
+    local.addNativeSessions(sp.id,[member('one')])
+    local.mergeSnapshot(removed)
+    peer.mergeSnapshot(local.exportSnapshot())
+    expect(names(peer)).toEqual(['work','two','one'])
+  } finally { clock.mockRestore(); peer.close(); local.close() }
+})
+
+it('merges concurrent joins once per chat and respects removal on a timestamp tie', () => {
+  const a = new FederationSpaces(makeDir()), b = new FederationSpaces(makeDir())
+  const clock = vi.spyOn(Date,'now').mockReturnValue(100)
+  const member = (id: string) => ({sessionRef:id, nativeSessionId:id, runtime:'dsh' as const,
+    name:id, role:'executor' as const, deviceId:'local', deviceName:'local'})
+  try {
+    const {id} = a.createSpace({name:'group',goal:'',participants:[]})
+    b.mergeSnapshot(a.exportSnapshot())
+    clock.mockReturnValue(150)
+    a.addNativeSessions(id,[member('left'),member('same')])
+    b.addNativeSessions(id,[member('right'),member('same')])
+    const old = b.exportSnapshot()
+    a.mergeSnapshot(old)
+    b.mergeSnapshot(a.exportSnapshot())
+    const tracks = (db: FederationSpaces) => db.getSpace(id)!.tracks!
+    expect(tracks(a).map(t=>t.name).sort()).toEqual(['left','right','same'])
+    expect(tracks(a)).toEqual(tracks(b))
+    clock.mockReturnValue(160)
+    a.removeTrack(id, tracks(a).find(t=>t.name==='same')!.id)
+    b.updateSpace(id,{name:'renamed'})
+    b.mergeSnapshot(a.exportSnapshot())
+    b.mergeSnapshot(old)
+    expect(tracks(b).map(t=>t.name).sort()).toEqual(['left','right'])
+    expect(b.getSpace(id)?.name).toBe('renamed')
+  } finally { clock.mockRestore(); a.close(); b.close() }
+})
+
 it('keeps native bindings, pause state and history across grouping, restarts, removal and deletion', async () => {
   const { start, send } = groupFixture()
   let fed = start()

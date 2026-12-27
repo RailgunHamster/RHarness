@@ -61,6 +61,21 @@ it('drops unrecognized keys, arbitrary body fields, secrets and opted-out draft 
   }
 })
 
+it('identifies the actual group and selected sessions even when another chat is open', async () => {
+  trace.setLevel('text')
+  vi.stubGlobal('fetch', async () => Response.json({ok:true}))
+  await standaloneFetch('federation/space-action', 'POST', {
+    action:'add_sessions', spaceId:'engine', sessionRefs:['a','b'], title:'SECRET', text:'SECRET',
+  })
+  const events = trace.snapshot()
+  const op = events[0]!.data.op
+  expect(events.filter(e=>e.kind==='workspace').map(e=>e.data)).toEqual([
+    {op, action:'add_sessions', target:'engine', session:'a'},
+    {op, action:'add_sessions', target:'engine', session:'b'},
+  ])
+  expect(JSON.stringify(events)).not.toContain('SECRET')
+})
+
 it('correlates a failed message with an identifier, without raw responses, query strings or attachments', async () => {
   trace.setLevel('text')
   vi.stubGlobal('fetch', async () => Response.json({ error: '状态变化 SECRET' }, { status: 409 }))

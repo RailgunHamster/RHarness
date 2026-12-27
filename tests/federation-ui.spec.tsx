@@ -953,6 +953,7 @@ it('shows exact per-Harness creation details (Codex approval/sandbox/instruction
   expect(document.querySelectorAll('[role=dialog] .rf-track-draft')).toHaveLength(0)
   await click('＋ 预添加任务线')
   expect(document.querySelectorAll('[role=dialog] .rf-track-draft')).toHaveLength(1)
+  expect(document.querySelector('[role=dialog]')?.textContent).not.toContain('默认自动审计与返工控制')
 
   // Click inline "+ 新建" beside Executor inside CreateSpaceModal
   const inlineNewBtn = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(b => b.textContent?.includes('＋ 新建'))!
@@ -1857,6 +1858,7 @@ it('resolves promoted Antigravity draft aliases and live DSH titles in track car
   await act(async () => { editItem.click() })
   const dlg = document.querySelector('.rf-dialog')!
   const audField = dlg.querySelector<HTMLButtonElement>('button[aria-label="auditor-session-0"]')!
+  expect(dlg.textContent).toContain('自动审计与返工控制')
   expect(audField.textContent).toContain('Antigravity')
   expect(audField.textContent).toContain('RHarness · 模块重构 · 审计员')
   expect(audField.textContent).not.toContain('agy-60b38ad1')
