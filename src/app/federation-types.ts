@@ -119,7 +119,9 @@ export interface NativeSendReceipt {
 }
 
 export interface NativeView extends NativeSession {
-  reviewSignal?: {kind: 'checks' | 'repeat' | 'files'; count: number}
+  reviewSignal?: {kind: 'checks' | 'repeat' | 'files'; count: number; eventId?: string}
+  /** Opaque identities of completed changes and validation batches, never command contents. */
+  reviewWork?: string[]
   liveProgress?: string
   goalEditSupported?: boolean
   approvalRequests?: CodexApproval[]
@@ -155,6 +157,11 @@ export interface ReviewOptions {
   reviewTimeoutMinutes?: number
   backupAuditor?: string
   askOnConflict?: boolean
+}
+
+/** Legacy bindings stored zero for the optional timer. Give volume-based patrols a slow-task check too. */
+export function patrolTimeoutMinutes(cfg: {checkpointEveryMinutes?: number; checkpointEveryRounds?: number}) {
+  return cfg.checkpointEveryMinutes || (cfg.checkpointEveryRounds ? 30 : 0)
 }
 
 export interface AuditConfig extends ReviewOptions {

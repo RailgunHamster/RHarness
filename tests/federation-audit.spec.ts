@@ -771,7 +771,7 @@ it('detects public events before cadence and ignores plain tasks and private act
   expect(f.sent).toHaveLength(4)
 })
 
-it('patrols Codex commentary before turn completion, then signs off with the whole roster only after goal completion', async () => {
+it('patrols completed Codex work before turn completion, then signs off with the whole roster only after goal completion', async () => {
   const f = fixture()
   await f.bind({ checkpointEveryRounds: 5 })
   await f.bind({ auditor: f.other.id, checkpointEveryRounds: 5 })
@@ -780,6 +780,9 @@ it('patrols Codex commentary before turn completion, then signs off with the who
   message(f.main, 'user', 'go')
   const progress = message(f.main, 'assistant', 'checking module A')
   Object.assign(progress, { final: false, progress: 'PRIVATE_PROGRESS' })
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  f.main.reviewWork = ['a', 'b', 'c', 'd', 'e']
   await f.tick()
   expect(f.sent).toHaveLength(1)
   expect(f.sent[0]!.text).toContain('checking module A')
@@ -830,22 +833,215 @@ it('counts distinct Codex progress across short history windows and a restart', 
   await f.bind({ checkpointEveryRounds: 4 })
   f.main.goal = { objective: 'long-running', phase: 'active', autonomous: true }
   f.main.running = true
-  message(f.main, 'assistant', 'first')
-  await f.tick()
-  f.verdict('continue', 'ok')
-  await f.tick()
   for (let i = 1; i <= 4; i++) {
-    message(f.main, 'assistant', 'step ' + i)
+    message(f.main, 'assistant', '已完成 step ' + i)
+    message(f.main, 'assistant', '已完成 step ' + i + '。')
     f.main.messages = f.main.messages.slice(-2)
     await f.tick()
     await f.tick()
     if (i === 2) f.restart()
-    expect(f.sent).toHaveLength(i < 4 ? 1 : 2)
+    expect(f.sent).toHaveLength(i < 4 ? 0 : 1)
   }
-  expect(f.sent[1]!.text).toContain('step 4')
+  expect(f.sent[0]!.text).toContain('step 4')
 })
 
-it('retains the patrol timer across polling and restart, without sending uncommitted streams or repeating a sample', async () => {
+it('records advice without steering, spending rework budget or treating it as a final vote', async () => {
+  const f = fixture()
+  await f.bind({checkpointEveryRounds: 1})
+  f.main.goal = { objective: 'finish a module', phase:'active', autonomous:true, round:1 }
+  f.main.running = true
+  message(f.main, 'assistant', 'working')
+  await f.tick()
+  expect(f.sent[0]!.text).toContain('suggest')
+  f.verdict('suggest', '可以再比较一下两种布局吗？')
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.state()).toMatchObject({phase:'waiting', round:0})
+  expect(f.state().log.at(-1)?.text).toContain('可讨论')
+  expect(f.sent).toHaveLength(1)
+  f.main.running = false
+  f.main.goal.phase = 'completed'
+  deliver(f.main, 'complete')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  f.verdict('suggest','not a final decision')
+  await f.tick()
+  expect(f.state().phase).toBe('error')
+  expect(f.sent).toHaveLength(2)
+})
+
+it('allows evidence-based disagreement to request another check without waiting for volume', async () => {
+  const f = fixture()
+  await f.bind({checkpointEveryRounds: 10})
+  f.main.goal = { objective:'release',phase:'active',autonomous:true }
+  f.main.running = true
+  message(f.main,'assistant','连续构建失败')
+  await f.tick()
+  f.verdict('rework','check the compiler')
+  await f.tick()
+  expect(f.sent[1]!.text).toContain('不同判断')
+  expect(f.sent[1]!.text).toContain('[RH:CHECKPOINT]')
+  message(f.main,'assistant','反证：源代码可编译，CI 缺少必要依赖。\n[RH:CHECKPOINT]')
+  await f.tick()
+  expect(f.sent[2]?.text).toContain('CI 缺少必要依赖')
+  f.verdict('continue','OK')
+  await f.tick()
+  await f.tick()
+  expect(f.sent.map(s => s.id)).toEqual(['audit','main','audit'])
+})
+
+it('counts stable, successful native work, ignoring reads, polling, repeated checks and hidden activity', () => {
+  const ops = operationSignals()
+  const run = (id: string, command: string, status = 'completed') =>
+    ops.add({ type: 'CommandExecution', id, command: ['pwsh', '-Command', command], status })
+  run('read1', 'rg test')
+  run('read2', 'rg test')
+  run('read3', 'rg test')
+  expect(ops.signal()).toBeUndefined()
+  run('failed', 'pnpm test', 'failed')
+  run('unfinished', 'pnpm test', 'inProgress')
+  ops.add({ type:'FileChange', id:'hidden', changes:[], hidden:true })
+  ops.add({ type:'FileChange', id:'error', status:'failed' })
+  expect(ops.work()).toEqual([])
+  run('PRIVATE_1', 'pnpm test')
+  run('PRIVATE_2', 'pnpm test')
+  expect(ops.work()).toHaveLength(1)
+  ops.add({ type:'FileChange', id:'PRIVATE_3', changes:[{path:'PRIVATE_PATH'}] })
+  run('PRIVATE_4', 'pnpm test')
+  expect(ops.work()).toHaveLength(3)
+  expect(JSON.stringify(ops.work())).not.toContain('PRIVATE')
+})
+
+it('does not charge for existing work, time, narration, raw tool output or duplicate windows', async () => {
+  const f = fixture()
+  f.main.reviewWork = ['old']
+  await f.bind({checkpointEveryRounds: 3})
+  f.main.goal = { objective: 'release', phase: 'active', autonomous: true }
+  f.main.running = true
+  for (const text of ['开始调查', '等待编译', '等待编译', '等待编译', '阅读文件', 'running tests']) {
+    message(f.main, 'assistant', text)
+    await f.tick()
+  }
+  f.main.reviewWork = ['old','a','b']
+  await f.tick()
+  f.restart()
+  f.main.reviewWork = ['b','a']
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  f.main.reviewWork = ['b','c']
+  await f.tick()
+  expect(f.sent[0]!.text).toContain('新增有效工作量 3 项')
+  f.main.reviewWork = ['b','c','d','e','f']
+  f.verdict('rework', 'fix a blocker')
+  await f.tick()
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.sent.map(s => s.id)).toEqual(['audit','main'])
+  f.main.reviewWork.push('g', 'h', 'i')
+  await f.tick()
+  expect(f.sent.map(s => s.id)).toEqual(['audit','main','audit'])
+})
+
+it('counts verified stage outcomes even with partial tool coverage, without adding their narrated copies twice',async () => {
+  const f=fixture()
+  await f.bind({checkpointEveryRounds:3})
+  f.main.goal={objective:'ship',phase:'active',autonomous:true}
+  f.main.running=true
+  f.main.reviewWork=['check']
+  for(const progress of ['等待测试完成','测试未通过','计划完成所有模块','已把接口问题修正','我复现了第二个问题']) {
+    message(f.main,'assistant',progress)
+    await f.tick()
+    expect(f.sent).toHaveLength(0)
+  }
+  message(f.main,'assistant','集成测试全部通过')
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]!.text).toContain('工作量 3 项')
+})
+
+it('shares progress across reviewers, gives native rounds priority and catches a risk between polls', async () => {
+  const f = fixture()
+  await f.bind({checkpointEveryRounds: 3})
+  await f.bind({auditor:f.other.id, checkpointEveryRounds: 3})
+  f.main.goal = { objective: 'release', phase: 'active', autonomous: true, round:1 }
+  f.main.running = true
+  f.main.reviewWork = ['one','two','three']
+  message(f.main, 'assistant', '已完成单元测试')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  message(f.main, 'assistant', '准备删除生产数据')
+  message(f.main, 'assistant', '继续工作')
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]!.text).toContain('准备删除生产数据')
+  f.verdict('halt','production data at risk')
+  await f.tick()
+  expect(f.halted).toHaveLength(1)
+})
+
+it('gives a free reviewer urgent work immediately while the original reviewer is busy and ignores a stale reply', async () => {
+  const f = fixture()
+  await f.bind({checkpointEveryRounds: 5})
+  await f.bind({auditor:f.other.id, checkpointEveryRounds: 5})
+  f.main.goal = {objective:'deploy',phase:'active',autonomous:true}
+  f.main.running = true
+  message(f.main, 'assistant', 'ready for preview\n[RH:CHECKPOINT]')
+  await f.tick()
+  expect(f.sent.map(r=>r.id)).toEqual(['audit'])
+  f.audit.running = true
+  message(f.main, 'assistant', '即将覆盖生产数据库')
+  await f.tick()
+  expect(f.sent.map(r=>r.id)).toEqual(['audit','other'])
+  expect(f.sent[1]?.text).toContain('高风险操作预告')
+  f.audit.running = false
+  f.verdict('rework','obsolete', f.sent[0]!.requestId)
+  message(f.other,'assistant', JSON.stringify({id:f.sent[1]!.requestId,decision:'halt',text:'stop'}))
+  await f.tick()
+  await f.tick()
+  expect(f.halted).toHaveLength(1)
+  expect(f.sent).toHaveLength(2)
+})
+
+it('checks silence without any assistant message, backs off after continue, and still escalates a new risk', async () => {
+  const f = fixture()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await f.bind({checkpointEveryRounds:5})
+    f.main.running = true
+    f.main.goal = { objective:'long build', phase:'active', autonomous:true }
+    f.main.live = 'PRIVATE_LIVE'
+    f.main.liveProgress = 'PRIVATE_OUTPUT'
+    await f.tick()
+    vi.advanceTimersByTime(29 * 60_000)
+    await f.tick()
+    expect(f.sent).toHaveLength(0)
+    f.restart()
+    vi.advanceTimersByTime(60_000)
+    await f.tick()
+    expect(f.sent[0]!.text).toContain('耗时检查')
+    expect(f.sent[0]!.text).toContain('禁止仅凭耗时')
+    expect(f.sent[0]!.text).not.toContain('PRIVATE')
+    f.verdict('continue','normal build')
+    await f.tick()
+    f.restart()
+    vi.advanceTimersByTime(59 * 60_000)
+    await f.tick()
+    expect(f.sent.map(s => s.id)).toEqual(['audit'])
+    expect(f.halted).toHaveLength(0)
+    vi.advanceTimersByTime(60_000)
+    await f.tick()
+    expect(f.sent).toHaveLength(2)
+    f.verdict('continue','normal')
+    await f.tick()
+    f.main.approvalRequests = [{key:'risk',kind:'command',details:'PRIVATE'}]
+    await f.tick()
+    expect(f.sent[2]!.text).toContain('等待人工批准')
+  } finally { vi.useRealTimers() }
+})
+
+it('keeps an explicit slow-task interval across restart and rechecks on new work without sending live streams', async () => {
   const f = fixture()
   vi.useFakeTimers({ toFake: ['Date'] })
   try {
@@ -865,10 +1061,10 @@ it('retains the patrol timer across polling and restart, without sending uncommi
     expect(f.sent).toHaveLength(1)
     f.verdict('continue', 'ok')
     await f.tick()
-    vi.advanceTimersByTime(120_000)
+    vi.advanceTimersByTime(60_000)
     await f.tick()
     expect(f.sent).toHaveLength(1)
-    message(f.main, 'assistant', 'second report')
+    message(f.main, 'assistant', '已完成第二次验证')
     await f.tick()
     expect(f.sent).toHaveLength(2)
   } finally { vi.useRealTimers() }

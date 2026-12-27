@@ -22,6 +22,7 @@ import type {
   SpaceIterationConfig,
   SpaceTrack,
 } from '../app/federation-types.ts'
+import { patrolTimeoutMinutes } from '../app/federation-types.ts'
 import type { CreationPermissions } from '../app/federation-permissions.ts'
 import { CodexApprovalControl, PermissionFields, permissionLabel, SessionPermissionControl } from './federation-permissions.tsx'
 import { buildSessionGroups, GroupDialog, SessionTree, type GroupDraft } from './federation-groups.tsx'
@@ -221,11 +222,10 @@ function formatReworkLimits(
     parts.push(zh ? `同错 ${cfg.maxNoProgressRounds} 轮熔断` : `Fuse after ${cfg.maxNoProgressRounds} repeats`)
   }
   if (cfg.checkpointEveryRounds && cfg.checkpointEveryRounds > 0) {
-    parts.push(zh ? `目标每 ${cfg.checkpointEveryRounds} 轮巡检` : `Patrol every ${cfg.checkpointEveryRounds}r`)
+    parts.push(zh ? '每 ' + cfg.checkpointEveryRounds + ' 项工作巡检' : 'Review every ' + cfg.checkpointEveryRounds + ' work units')
   }
-  if (cfg.checkpointEveryMinutes && cfg.checkpointEveryMinutes > 0) {
-    parts.push(zh ? `每 ${cfg.checkpointEveryMinutes} 分钟巡检` : `Patrol every ${cfg.checkpointEveryMinutes}m`)
-  }
+  const timeout = patrolTimeoutMinutes(cfg)
+  if (timeout) parts.push(zh ? timeout + ' 分钟耗时检查' : timeout + ' min slow-task check')
   if (cfg.stopCondition?.trim()) {
     parts.push(zh ? '含自定义终止条件' : 'Custom stop rule')
   }
@@ -340,16 +340,17 @@ function ReworkLimitsEditor({
       </div>
       <div className="rf-limits-grid">
         <label>
-          <span>{zh ? '目标每 N 轮巡检（仅运行中目标）' : 'Target patrol every N rounds'}</span>
+          <span>{zh ? '每完成几项工作巡检' : 'Work units per review'}</span>
           <Input
             type="number"
             min={0}
             max={100}
+            aria-label={zh ? '巡检工作量' : 'Work units per review'}
             value={value.checkpointEveryRounds}
             onChange={e => patch({ checkpointEveryRounds: Math.max(0, Math.min(100, Math.floor(Number(e.target.value) || 0))) })}
           />
           <div className="rf-preset-row">
-            {[0, 3, 5, 10].map(r => (
+            {[0, 10, 5, 3].map(r => (
               <button
                 key={r}
                 type="button"
@@ -357,17 +358,18 @@ function ReworkLimitsEditor({
                 data-active={value.checkpointEveryRounds === r}
                 onClick={() => patch({ checkpointEveryRounds: r })}
               >
-                {r === 0 ? (zh ? '关闭' : 'Off') : (zh ? `${r}轮` : `${r}r`)}
+                {r === 0 ? (zh ? '关闭' : 'Off') : (zh ? (r === 3 ? '严格' : r === 5 ? '均衡' : '宽松') : (r === 3 ? 'Strict' : r === 5 ? 'Balanced' : 'Relaxed')) + ' ' + r}
               </button>
             ))}
           </div>
         </label>
         <label>
-          <span>{zh ? '或每 M 分钟巡检（仅运行中目标）' : 'Or every M minutes (active target)'}</span>
+          <span>{zh ? '耗时检查（分钟）' : 'Slow-task check (minutes)'}</span>
           <Input
             type="number"
             min={0}
             max={240}
+            aria-label={zh ? '耗时检查分钟数' : 'Slow-task check in minutes'}
             value={value.checkpointEveryMinutes}
             onChange={e => patch({ checkpointEveryMinutes: Math.max(0, Math.min(240, Math.floor(Number(e.target.value) || 0))) })}
           />
@@ -380,13 +382,15 @@ function ReworkLimitsEditor({
                 data-active={value.checkpointEveryMinutes === m}
                 onClick={() => patch({ checkpointEveryMinutes: m })}
               >
-                {m === 0 ? (zh ? '关闭' : 'Off') : (zh ? `${m}分` : `${m}m`)}
+                {m === 0 ? (value.checkpointEveryRounds ? (zh ? '默认 30' : 'Auto 30') : (zh ? '关闭' : 'Off')) : (zh ? m + ' 分' : m + 'm')}
               </button>
             ))}
           </div>
         </label>
       </div>
-      <small>{zh ? '目标运行中由一位审计员跟进，完成后全体会审。开启按轮巡检时，Codex 等不提供轮次的平台从第一条新进展开始，之后每 N 条进展巡检一次。' : 'One reviewer follows an active goal. All review the final result. With round checks on, runtimes without round counts use the first progress message and then every N new messages.'}</small>
+      <small>{zh
+        ? '按原生轮次计数，无轮次时统计补丁、验证批次或阶段成果。建议只记入审计记录，可与审计员交流。严重风险立即送审。长时间未巡检时检查原因，正常等待不打扰，复查间隔逐步延长。两项均为 0 时仅保留事件、里程碑与最终会审。'
+        : 'Count native rounds, or changes, checks and completed results. Suggestions stay in review history. Urgent risks trigger review immediately. Slow tasks are checked silently with longer intervals for normal waits. Set both to 0 for events, milestones and final review only.'}</small>
       <label>
         <span>{zh ? '自定义终止 / 人工升级条件（可选）' : 'Custom stop / escalation rule (optional)'}</span>
         <input
@@ -2049,7 +2053,7 @@ function CreateSpaceModal({ index, zh, close, created, reload, onOpenAgents }: {
           ...(limits.unlimitedReworks ? { unlimitedReworks: true } : {}),
           ...(limits.maxDurationMinutes > 0 ? { maxDurationMinutes: limits.maxDurationMinutes } : {}),
           ...(limits.maxNoProgressRounds > 0 ? { maxNoProgressRounds: limits.maxNoProgressRounds } : {}),
-          ...(limits.checkpointEveryRounds > 0 ? { checkpointEveryRounds: limits.checkpointEveryRounds } : {}),
+          checkpointEveryRounds: limits.checkpointEveryRounds,
           ...(limits.checkpointEveryMinutes > 0 ? { checkpointEveryMinutes: limits.checkpointEveryMinutes } : {}),
           ...(limits.stopCondition.trim() ? { stopCondition: limits.stopCondition.trim() } : {}),
           syncRequirements: false,

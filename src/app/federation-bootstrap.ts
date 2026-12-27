@@ -462,14 +462,14 @@ export function buildBootstrapProtocolMessage(opts: {
       config?.enabled ? '1. 仅在指定工作目录（或独立 worktree）内修改代码与跑测试，绝不直接覆盖或重启正在协调本次任务的线上端口（如 4318）。' : '1. 在本任务线指定目录中修改并验证代码。',
       `2. 提交交付前必须完成构建与测试（如 pnpm check）${requireVisual ? `，并调用 MCP 工具 rh_verify_preview（隔离预览端口 ${previewPort}）确保真实浏览器视觉与布局回归全部通过` : ''}。`,
       '3. 确认满足所有标准后，调用 MCP rh_submit_delivery（带 space_id / track_id）或在最终回复末尾单独一行写 [RH:DELIVER] 触发独立验收；对于分批多轮长任务，每完成一个里程碑/批次也可调用 rh_submit_delivery 或写 [RH:DELIVER] 邀请审计员阶段抽检。',
-      '4. 遇到重大分歧、危险操作或需要拍板时，立即通过 rh_ask_user 请求人类决策。',
+      '4. 对审计意见可用证据提出不同判断。遇到重大分歧、危险操作或需要拍板时，立即通过 rh_ask_user 请求人类决策。',
     ].join('\n'))
   } else if (role === 'auditor') {
     lines.push([
       '审计员协作协议：',
       `1. 独立核对目标、代码/测试证据${requireVisual ? `及 rh_verify_preview（端口 ${previewPort}）生成的真实浏览器截图与几何检查结果` : ''}，不代为修改代码。`,
       ...(focus ? [`2. 重点把关你的专属职责维度：${focus}。`] : []),
-      '3. 结论必须通过 rh_submit_verdict 或按要求的 JSON 格式提交（approve / rework / ask_user）。',
+      '3. 区分证据、疑点和偏好，回应执行者的反证。验收结论用 rh_submit_verdict 或指定 JSON 格式提交（approve / rework / ask_user）。运行中按本次巡检请求的结论格式回复，可讨论的意见用 suggest。',
     ].join('\n'))
   } else {
     lines.push([

@@ -234,6 +234,7 @@ export function projectCodexThread(
     messages,
     cursor: seq,
     reviewSignal: activity.signal(),
+    reviewWork: activity.work(),
     live: running ? (liveState?.live ?? '') : '',
     liveProgress: running ? liveState?.progress || progress : undefined,
     pending: [],
@@ -287,7 +288,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
   }
 
   function push(line: string, offset?: number) {
-    if (!line || !/item_completed|user_message|agent_message|task_start|task_complete|turn_(started|aborted|complete|interrupted|failed)|update_plan|agent_reasoning|summary_text/.test(line)) {
+    if (!line || !/item_completed|exec_command_end|patch_apply_end|user_message|agent_message|task_start|task_complete|turn_(started|aborted|complete|interrupted|failed)|update_plan|agent_reasoning|summary_text/.test(line)) {
       return
     }
     let row: Record<string, unknown>
@@ -306,7 +307,8 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
       return
     }
     if (row.type !== 'event_msg') return
-    activity.add(payload)
+    const eventId = typeof row.ordinal === 'number' ? String(row.ordinal) : offset?.toString()
+    activity.add(payload, eventId)
     const state = boundary(pType)
     if (state) {
       openTurn = state.running
@@ -330,7 +332,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
 
     if (pType === 'item_completed' && payload.item && typeof payload.item === 'object') {
       const item = payload.item as Record<string, unknown>
-      activity.add(item)
+      if (!payload.hidden && !payload.private && !payload.redacted) activity.add(item, eventId)
       const iType = String(item.type ?? '')
       const turn = turnNoOf(typeof payload.turn_id === 'string' ? payload.turn_id : undefined)
       if (iType === 'UserMessage') {
@@ -397,7 +399,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
     const chosenLast = itemMsgs.length ? lastItemAssistant : lastLegacyAssistant
     if (chosenLast && localLastEnd === 'completed') chosenLast.final = true
     const delivered = localLastEnd === 'completed' ? itemMsgs.length ? itemDelivered : legacyDelivered : undefined
-    return {messages:chosen, lastEnd:localLastEnd, delivered, progress, plan, openTurn, reviewSignal: activity.signal()}
+    return {messages:chosen, lastEnd:localLastEnd, delivered, progress, plan, openTurn, reviewSignal: activity.signal(), reviewWork: activity.work()}
   }
   return {push, finish}
 }
@@ -442,6 +444,7 @@ export function projectCodexRolloutTail(
   let progress = ''
   let plan: NativeGoalInfo | undefined
   let reviewSignal: NativeView['reviewSignal']
+  let reviewWork: NativeView['reviewWork']
   for (const winBytes of windows) {
     progress = ''
     openTurn = undefined
@@ -471,6 +474,7 @@ export function projectCodexRolloutTail(
     plan = result.plan
     openTurn = result.openTurn
     reviewSignal = result.reviewSignal
+    reviewWork = result.reviewWork
     hasMore ||= result.messages.length > messages.length
     if (messages.length >= (paged === 'preview' ? 1 : paged ? 12 : 6) || !hasMore) break
   }
@@ -495,6 +499,7 @@ export function projectCodexRolloutTail(
     messages,
     cursor: lastSeq + 1,
     reviewSignal,
+    reviewWork,
     goal: plan,
     liveProgress: running ? liveState?.progress || progress : undefined,
     live: running ? (liveState?.live ?? '') : '',

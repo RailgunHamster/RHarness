@@ -1205,6 +1205,23 @@ it('keeps display summaries and tool names separate from final answers across pr
   }
 })
 
+it('projects anonymous completed work from native and legacy Codex records, including tool-only intervals', () => {
+  const file = join(makeDir(), 'ops.jsonl')
+  const rows = [
+    {type:'task_started'},
+    {type:'item_completed', item:{type:'FileChange', id:'privatePatch', changes:[{path:'privatePath'}], status:'completed'}},
+    {type:'item_completed', item:{type:'CommandExecution', id:'privateCall', command:['pwsh','-Command','pnpm check'], status:'completed'}},
+    {type:'item_completed', hidden:true, item:{type:'FileChange',id:'ignored'}},
+    {type:'patch_apply_end',call_id:'older',success:true,changes:{file:{}}},
+    {type:'exec_command_end',call_id:'olderCheck',command:'pnpm test',exit_code:0},
+  ]
+  writeFileSync(file, rows.map(payload=>JSON.stringify({type:'event_msg',payload})).join('\n')+'\n')
+  const view = projectCodexRolloutTail({id:'t'},file)
+  expect(view.reviewWork).toHaveLength(4)
+  expect(view.reviewWork).toEqual(projectCodexRolloutTail({id:'t'},file).reviewWork)
+  expect(view.reviewWork?.join()).not.toContain('private')
+})
+
 it('projects large Codex rollout jsonl tails rapidly with delivery detection', () => {
   const dir = makeDir()
   const rollout = join(dir, 'rollout-large.jsonl')

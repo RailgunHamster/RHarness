@@ -680,6 +680,13 @@ it('pairs distinct free main sessions, switches to the auditor and back, answers
   await fill('.rf-audit textarea', 'Check tests')
   await act(async () => host.querySelector<HTMLButtonElement>('[role=switch]')!.click())
   await fill('.rf-audit input[aria-label="max-reworks"]', '3')
+  const review = host.querySelector('.rf-audit')!
+  expect(review.textContent).toContain('耗时检查')
+  expect(review.textContent).toContain('默认 30')
+  expect(review.textContent).toContain('建议只记入审计记录')
+  await click('严格 3')
+  expect(review.querySelector<HTMLInputElement>('[aria-label="巡检工作量"]')?.value).toBe('3')
+  await click('均衡 5')
   expect(host.querySelector('.rf-audit')?.textContent).toContain('[RH:DELIVER]')
   index.bindings.push({ ...config, phase: 'waiting', round: 0, log: [{ at: 1000, text: 'Review linked' }] })
   await click('绑定审计员')

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { NativeMessage, NativeView } from './federation-types.ts'
 
 // A paused Codex objective may still have a live turn. Interrupt only that same
@@ -61,26 +62,67 @@ export function findingKey(text: string) {
     .replace(/[\s，。！？；、,;!]+/gu, '').slice(0, 2000)
 }
 
+export const riskNotice = /(?:准备|即将|计划|将要|下一步|about to|planning to|will )[^\n]{0,50}(?:删库|删表|删除生产|清空|强推|强制推送|覆盖生产|drop (?:table|database)|force[- ]push|delete production|wipe)/i
+const waiting = /^(?:正在)?(?:等待|等候|继续等待|还在等|仍在等|waiting\b|still waiting\b)|^(?:[\s\S]{0,35})(?:还在运行|仍在运行|还在编译|仍在编译|still running)/i
+
 export function reviewEvent(messages: NativeMessage[]) {
   const text = messages.at(-1)?.text.slice(-3000) ?? ''
-  if (/(?:准备|即将|计划|将要|下一步|about to|planning to|will )[^\n]{0,50}(?:删库|删除生产|清空|强推|强制推送|覆盖生产|drop table|force[- ]push|delete production|wipe)/i.test(text)) return '高风险操作预告'
+  if (riskNotice.test(text)) return '高风险操作预告'
   if (/(?:修改|变更|改动|涉及|更新|changed|modified)\D{0,12}(?:[1-9]\d+)\s*(?:个)?\s*(?:文件|files)/i.test(text)) return '大范围文件变更'
   if (/(?:连续|重复|反复|再次|still|again|repeated)[^\n]{0,40}(?:失败|报错|重试|fail|error|retry)/i.test(text)) return '重复尝试或连续失败'
   const last = messages.slice(-3).map(m => m.text.trim())
   if (last.length >= 2 && last.slice(-2).every(s => /(?:构建|编译|测试|build|test).{0,48}(?:失败|未通过|failed|error)/i.test(s))) return '连续构建或测试失败'
-  if (last.length === 3 && new Set(last).size === 1) return '连续重复相同进展'
+  if (last.length === 3 && !waiting.test(text) && new Set(last).size === 1) return '连续重复相同进展'
 }
 
-// Reduce native action events locally. The transport only carries a category and a counter.
+function fingerprint(s: string) {
+  return createHash('sha256').update(s).digest('hex').slice(0, 24)
+}
+
+// Count completed results only. In particular, commentary, token usage and wall time are not work.
+export function progressIds(messages: NativeMessage[]) {
+  const ids = new Set<string>()
+  for (const m of messages) {
+    const text = m.text.trim()
+    if (waiting.test(text)) continue
+    const completed = /已(?:经)?[^，。！？；\n]{0,24}?(?:完成|修复|修正|修改|实现|提交|合并|生成|验证|通过|更新|添加|移除|部署|定位|复现|查明|确认|找到)/
+    const verified = /(?:构建|编译|测试|验证|检查|验收|回归).{0,28}(?:通过|成功|完成)|(?:定位到|复现了|确认了|查明了|找到了|修复了|解决了|跑通了|提交了)/
+    const result = text.split(/[。！？；\n]/).some(sentence => {
+      if (/(?:尚未|还没|未能|未通过|无法完成|等待|计划|准备|接下来|将要|\b(?:not|never|waiting|will)\b)/i.test(sentence)) return false
+      return completed.test(sentence) || verified.test(sentence) ||
+        /\b(?:completed|implemented|fixed|committed|passed|merged|deployed|built|verified|reproduced)\b/i.test(sentence)
+    })
+    if (result) ids.add(fingerprint(text.toLowerCase().replace(/[\s。.!！]+/gu, '')))
+  }
+  return [...ids]
+}
+
+// Recognize runners at command boundaries, not "test" in paths, echoed strings or grep queries.
+const validation = /(?:^|[;&|\n]|\s-(?:command|c|lc)\s+)\s*["']?(?:(?:pnpm|yarn|npm|bun)(?:\.cmd)?\s+(?:(?:run|exec)\s+)?(?:test|build|check|lint|typecheck|vitest|jest|tsc)|(?:npx\s+)?(?:vitest|jest|tsc)|(?:python3?\s+-m\s+)?pytest|(?:go|cargo|dotnet)\s+(?:test|build|check))\b/i
+const readCommand = /(?:^|\s-(?:command|c|lc)\s+)\s*["']?(?:rg|cat|ls|dir|head|tail|grep|sleep|git\s+(?:status|diff|log|show)|Get-(?:Content|Item|ChildItem|Process)|Select-String|Start-Sleep)\b/i
+
+// Reduce native events locally. Keep only stable, opaque identities for short overlapping history windows.
 export function operationSignals() {
   const files = new Set<string>()
-  let failures = 0, repetitions = 0, total = 0, previous = ''
+  const work = new Set<string>()
+  const checked = new Set<string>()
+  let failures = 0, repetitions = 0, total = 0, previous = '', lastFailure = 0
+  let failedId: string | undefined, repeatId: string | undefined
+  function record(id?: string) {
+    if (!id) return
+    work.add(id)
+    if (work.size > 100) work.delete(work.values().next().value!)
+  }
   return {
-    add(value: unknown) {
+    work: () => [...work],
+    add(value: unknown, fallbackId?: string) {
       if (!value || typeof value !== 'object') return
       const v = value as Record<string, unknown>
       if (v.private || v.hidden || v.redacted) return
       const type = String(v.type).toLowerCase()
+      if (v.status === 'inProgress' || v.status === 'in_progress' || v.status === 'cancelled' || v.status === 'declined') return
+      const key = v.id ?? v.call_id ?? fallbackId
+      const id = typeof key === 'string' && key ? fingerprint(key) : undefined
       if (type === 'filechange' || type === 'patch_apply_end') {
         if (v.success === false || v.status === 'failed') return
         if (Array.isArray(v.changes)) {
@@ -89,20 +131,32 @@ export function operationSignals() {
           for (const path of Object.keys(v.changes)) files.add(path)
         }
         total++
+        record(id)
+        checked.clear()
       } else if (type === 'commandexecution' || type === 'exec_command_end') {
         const command = Array.isArray(v.command) ? v.command.join(' ') : typeof v.command === 'string' ? v.command : ''
         if (!command) return
         total++
-        repetitions = command === previous ? repetitions + 1 : 1
+        const check = validation.test(command)
+        repetitions = command === previous && !readCommand.test(command) ? repetitions + 1 : 1
         previous = command
-        if (/\b(?:test|check|build|tsc|vitest|pytest|jest|go test|cargo test)\b/i.test(command)) {
-          failures = (v.status === 'failed' || Number(v.exit_code ?? v.exitCode ?? 0) !== 0) ? failures + 1 : 0
+        repeatId = id
+        if (check) {
+          const failed = v.status === 'failed' || v.success === false || Number(v.exit_code ?? v.exitCode ?? 0) !== 0
+          failures = failed ? failures + 1 : 0
+          if (failed) {
+            lastFailure = total
+            failedId = id
+          } else if (!checked.has(command) && (v.status === 'completed' || v.success === true || v.exit_code === 0 || v.exitCode === 0)) {
+            record(id)
+            checked.add(command)
+          }
         }
       }
     },
     signal() {
-      if (failures >= 2 && failures % 2 === 0) return {kind:'checks' as const, count:total}
-      if (repetitions >= 3 && repetitions % 3 === 0) return {kind:'repeat' as const, count:total}
+      if (failures >= 2 && failures % 2 === 0) return {kind:'checks' as const, count:lastFailure, ...(failedId ? {eventId: failedId} : {})}
+      if (repetitions >= 3 && repetitions % 3 === 0) return {kind:'repeat' as const, count:total, ...(repeatId ? {eventId: repeatId} : {})}
       if (files.size >= 10) return {kind:'files' as const, count:Math.floor(files.size / 10)}
     },
   }

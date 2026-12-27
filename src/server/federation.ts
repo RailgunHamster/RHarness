@@ -1862,7 +1862,7 @@ export class Federation {
         executorRef,
         [
           `[RH:REWORK:${reqId}]`,
-          `协作空间「${space.name}」${track ? `任务线「${track.name}」` : ''}审计员（${actor}）要求第 ${nextRound} 次返工：`,
+          `协作空间「${space.name}」${track ? `任务线「${track.name}」` : ''}审计员（${actor}）提出第 ${nextRound} 次复核意见。请核实并修正确认的问题，有分歧可列出反证供复核。`,
           text,
           '完成后请通过 rh_submit_delivery 或在最终回复末尾单独一行写 [RH:DELIVER] 重新提交验收。',
         ].join('\n\n'),
