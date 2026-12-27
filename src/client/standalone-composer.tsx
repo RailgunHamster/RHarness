@@ -550,7 +550,7 @@ function ConversationForm({
     <div className="dt-image-drop" onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
       onDrop={event => { event.preventDefault(); void addImages(Array.from(event.dataTransfer.files)) }}>
       <label className="dt-field"><span className="dt-field-head">{lang === 'zh' ? '消息内容' : 'Message'}</span>
-        <textarea ref={textarea} className="dt-textarea" rows={3} value={text} disabled={busy} onChange={event => updateDraft({ text: event.target.value })}
+        <textarea data-trace-input="assistant" ref={textarea} className="dt-textarea" rows={3} value={text} disabled={busy} onChange={event => updateDraft({ text: event.target.value })}
           onKeyDown={event => {
             if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
               event.preventDefault(); void submit(event)

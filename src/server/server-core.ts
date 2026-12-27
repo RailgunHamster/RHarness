@@ -5,6 +5,7 @@ import { federationPlugin, type Federation, type FederationOptions } from './fed
 import { federationHttp, sendJson } from './federation-http.ts'
 import { serveTeamWeb } from './team-web.ts'
 import { dirname } from 'node:path'
+import { receiveReport, type ReportStore } from './diagnostics.ts'
 import { serveAndroidUpdate } from './client-updates.ts'
 import type { ModuleId, ServerProfile } from './server-profile.ts'
 
@@ -30,7 +31,7 @@ export class ServerCore {
   private bundle?: string
   private readonly plugins: Array<{ dispose(): Promise<unknown> }> = []
   private shutdown?: Promise<void>
-  constructor(readonly profile: ServerProfile) {}
+  constructor(readonly profile: ServerProfile, private readonly reports?: ReportStore) {}
   has(id: ModuleId) { return this.profile.modules.includes(id) }
   status() { return { preset: this.profile.preset, source: this.profile.source, modules: [...this.active] } }
 
@@ -90,6 +91,11 @@ export class ServerCore {
     }
     if (path.startsWith('/orchestrator/standalone/')) {
       const sub = path.slice('/orchestrator/standalone/'.length)
+      if (sub === 'federation/diagnostics/report' && this.reports) {
+        if (!sameSite || req.headers['x-orchestrator-request'] !== '1') sendJson(res, 403, { error: 'Same-origin request required' })
+        else await receiveReport(req, res, this.reports)
+        return true
+      }
       if (sub === 'server-profile' && req.method === 'GET') {
         sendJson(res, sameSite ? 200 : 403, sameSite ? this.status() : { error: 'Same-origin request required' })
         return true

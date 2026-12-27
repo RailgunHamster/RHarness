@@ -18,7 +18,7 @@ function put(folder, file, contents) {
   const path = join(folder, file)
   mkdirSync(dirname(path), { recursive: true })
   if (contents === undefined) copyFileSync(file, path)
-  else writeFileSync(path, typeof contents === 'string' ? contents : JSON.stringify(contents, null, 2) + '\n')
+  else writeFileSync(path, typeof contents === 'string' || Buffer.isBuffer(contents) ? contents : JSON.stringify(contents, null, 2) + '\n')
 }
 const files = new Set()
 function include(file) {
@@ -51,7 +51,12 @@ devDependencies:deps(['marked','typescript','tsdown','vitest','@types/node','@ty
 put(src,'tsconfig.json',{...JSON.parse(readFileSync('tsconfig.json','utf8')), include:['src','tests','rteam.config.ts']})
 put(node,'package.json',{...base, scripts:{start:'node rteam.js'}})
 if (existsSync('lib/client-updates/RTeam.json')) {
-  for (const name of ['RTeam.json','RTeam.apk']) put(node,'client-updates/'+name,readFileSync('lib/client-updates/'+name))
+  for (const name of ['RTeam.json','RTeam.apk']) {
+    const file = 'client-updates/' + name
+    const bytes = readFileSync(join('lib', file))
+    put(node, file, bytes)
+    if (!readFileSync(join(node, file)).equals(bytes)) throw Error('Corrupt update asset: ' + name)
+  }
 }
 for (const name of ['rteam.js','rteam-web.js']) {
   const contents = readFileSync(join('lib',name),'utf8')

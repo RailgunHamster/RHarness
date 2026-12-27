@@ -83,7 +83,7 @@ public final class MainActivity extends Activity {
         web.setVisibility(View.GONE);
         layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));
         WebSettings settings = web.getSettings();
-        settings.setUserAgentString(settings.getUserAgentString() + " CordisAndroid/2");
+        settings.setUserAgentString(settings.getUserAgentString() + " CordisAndroid/3");
         updateBar = new LinearLayout(this);
         updateBar.setGravity(Gravity.CENTER_VERTICAL);
         updateBar.setPadding(dp(16),0,dp(6),0);
@@ -106,6 +106,10 @@ public final class MainActivity extends Activity {
                 Uri u = req.getUrl();
                 if (origin != null && (origin + "/__cordis_client__/settings").equals(u.toString())) {
                     if (req.hasGesture()) configure();
+                    return true;
+                }
+                if (origin != null && (origin + "/__cordis_client__/update").equals(u.toString())) {
+                    if (req.hasGesture()) updates.prompt();
                     return true;
                 }
                 if (origin != null && origin.equals(u.getScheme() + "://" + u.getAuthority())) return false;
@@ -374,6 +378,7 @@ public final class MainActivity extends Activity {
             form.addView(cancel,params);
             form.addView(action("检查客户端更新",v -> updates.check(true)),new LinearLayout.LayoutParams(-1,-2));
         }
+        form.addView(action("从链接更新 APK",v -> updates.prompt()),new LinearLayout.LayoutParams(-1,-2));
         // Resize against the space above the IME, including split screen and landscape.
         settingsPage.addOnLayoutChangeListener((v,l,t,r,b,oldL,oldT,oldR,oldB) -> {
             if (b-t == oldB-oldT) return;

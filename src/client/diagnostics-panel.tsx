@@ -1,0 +1,176 @@
+import { useEffect, useMemo, useState } from 'react'
+import { cleanEvent, scrub, type DiagnosticReport } from '../app/diagnostic-report.ts'
+import { Button, Modal, Switch } from './controls.tsx'
+import { trace, watchActivity, type TraceLevel } from './diagnostics.ts'
+
+type Product = DiagnosticReport['product']
+const label = (zh: boolean) => zh ? '报告问题' : 'Report a problem'
+
+function preference(key: string): TraceLevel {
+  try {
+    const value = localStorage.getItem(key)
+    if (value === 'text' || value === 'activity') return value
+  } catch { /* Start without recording. */ }
+  return 'off'
+}
+
+function freeze(product: Product): DiagnosticReport {
+  const capturedAt = Date.now()
+  const revision = Array.from(document.scripts).map(script => script.src.match(/\.js\?v=([0-9a-f]{64})/)?.[1]).find(Boolean)
+  const client = [revision, navigator.userAgent, navigator.language, window.innerWidth + 'x' + window.innerHeight].join(' ')
+  return { schema: 1, product, client: scrub(client, 300), capturedAt, includeText: trace.level === 'text',
+    description: '', events: trace.snapshot(capturedAt) }
+}
+
+export function useDiagnostics(product: Product, zh: boolean, closeSettings: () => void) {
+  const key = product + '.diagnostics.level'
+  const [level, setLevel] = useState(() => preference(key))
+  const [frozen, setFrozen] = useState<DiagnosticReport>()
+  const [temporary, setTemporary] = useState(false)
+  const active = level !== 'off'
+
+  function change(next: TraceLevel) {
+    try { localStorage.setItem(key, next); setTemporary(false) } catch { setTemporary(true) }
+    setLevel(next)
+  }
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key !== key && event.key !== null) return
+      setFrozen(undefined)
+      setLevel(preference(key))
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [key])
+  useEffect(() => {
+    trace.setLevel(level)
+    if (level === 'off') return
+    trace.record('capture', { action: level })
+    const stop = watchActivity()
+    window.dispatchEvent(new Event('diagnostics-start'))
+    return stop
+  }, [level])
+  useEffect(() => () => trace.setLevel('off'), [])
+  useEffect(() => {
+    const open = () => setFrozen(old => old ?? freeze(product))
+    window.addEventListener('diagnostics-open', open)
+    return () => window.removeEventListener('diagnostics-open', open)
+  }, [product])
+
+  const tracking = zh ? '持续追踪' : 'Activity tracing'
+  const content = zh ? '记录对话输入正文' : 'Include typed chat text'
+  const settings = <div className="dt-trace-settings">
+    <div className="dt-client-setting">
+      <strong>{tracking}</strong>
+      <Switch checked={active} label={tracking} onChange={on => change(on ? 'activity' : 'off')} />
+    </div>
+    <p>{zh ? '仅在本页内存保留最近 15 分钟的操作、输入长度、请求和会话状态，最多 1,800 条或 512 KB。刷新或关闭追踪即清空。'
+      : 'Keep up to 15 minutes of actions, input lengths, requests and session state in this tab (1,800 events or 512 KB). Cleared on reload or when turned off.'}</p>
+    {active && <>
+      <div className="dt-client-setting">
+        <strong>{content}</strong>
+        <Switch checked={level === 'text'} label={content} onChange={on => change(on ? 'text' : 'activity')} />
+      </div>
+      <p>{zh ? '含未发送的草稿，每条最多 4,096 字符。关闭正文会清空已有记录。敏感信息可能漏过滤，请在提交前预览。'
+        : 'Includes unsent drafts up to 4,096 characters. Turning this off clears history. Review for sensitive text before submitting.'}</p>
+    </>}
+    {temporary && <p role="status">{zh ? '设置仅本页有效' : 'This setting applies to this tab only.'}</p>}
+    <div className="dt-client-setting">
+      <span role="status">{active ? zh ? '追踪中 · 仅手动上传' : 'Recording · manual upload' : zh ? '追踪已关闭' : 'Tracing off'}</span>
+      <Button variant="outline" onClick={() => { setFrozen(freeze(product)); closeSettings() }}>{label(zh)}</Button>
+    </div>
+  </div>
+  return { settings, dialog: frozen && <ReportDialog zh={zh} snapshot={frozen} close={() => setFrozen(undefined)} /> }
+}
+
+function ReportDialog({ zh, snapshot, close }: { zh: boolean; snapshot: DiagnosticReport; close: () => void }) {
+  const [description, describe] = useState('')
+  const [includeText, include] = useState(snapshot.includeText)
+  const [sending, send] = useState(false)
+  const [file, saved] = useState('')
+  const [error, fail] = useState('')
+  const [copied, show] = useState('')
+  const ready = description.trim().length > 0
+  const events = useMemo(() => includeText ? snapshot.events : snapshot.events.map(event => cleanEvent(event, false)),
+    [snapshot, includeText])
+  const report = { ...snapshot, description: scrub(description.trim(), 1000), includeText, events }
+  const [preview, expand] = useState(false)
+  const json = () => JSON.stringify(report, null, 2)
+  const receipt = location.host + ' / bug-reports/' + file
+  const disabled = sending || !!file
+
+  async function upload() {
+    if (disabled || !ready) return
+    send(true)
+    fail('')
+    try {
+      const response = await fetch('/orchestrator/standalone/federation/diagnostics/report', {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+        headers: { 'content-type': 'application/json', 'x-orchestrator-request': '1' },
+        body: JSON.stringify(report),
+      })
+      if (!response.ok) throw Error()
+      const result = await response.json()
+      if (!/^bug-[0-9a-f]{32}\.json$/.test(result?.file)) throw Error()
+      saved(result.file)
+    } catch {
+      fail(zh ? '上传未确认，请重试或复制 JSON。' : 'Upload unconfirmed. Retry or copy the JSON.')
+    } finally { send(false) }
+  }
+
+  async function copy(value: string) {
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(value)
+      else {
+        const field = document.createElement('textarea')
+        field.value = value
+        document.body.append(field)
+        try { field.select(); if (!document.execCommand('copy')) throw Error() } finally { field.remove() }
+      }
+      show(zh ? '已复制' : 'Copied')
+    } catch { show(zh ? '请长按手动复制' : 'Select the text to copy it manually') }
+  }
+
+  function download() {
+    const url = URL.createObjectURL(new Blob([json()], { type: 'application/json' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = file || 'report-' + snapshot.capturedAt + '.json'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 30000)
+  }
+
+  return <Modal open className="dt-report" title={label(zh)} closeLabel={zh ? '关闭' : 'Close'}
+    onClose={() => { if (!sending) close() }} footer={<>
+      <Button variant="ghost" onClick={() => void copy(json())}>{zh ? '复制 JSON' : 'Copy JSON'}</Button>
+      {!/CordisAndroid/.test(navigator.userAgent) && <Button variant="outline" onClick={download}>{zh ? '保存文件' : 'Save file'}</Button>}
+      {file ? <Button variant="primary" onClick={close}>{zh ? '完成' : 'Done'}</Button> :
+        <Button variant="primary" disabled={!ready || disabled} onClick={() => void upload()}>
+          {sending ? zh ? '上传中…' : 'Sending…' : zh ? '提交报告' : 'Submit'}
+        </Button>}
+    </>}>
+    {file ? <>
+      <strong>{zh ? '已保存到节点，复制下方信息发给我即可' : 'Saved. Share this reference with your developer.'}</strong>
+      <code>{receipt}</code>
+      <Button variant="outline" onClick={() => void copy(receipt)}>{zh ? '复制报告位置' : 'Copy reference'}</Button>
+    </> : <>
+      <label>{zh ? '刚才发生了什么？' : 'What happened?'}
+        <textarea data-no-draft rows={3} maxLength={1000} value={description} disabled={disabled}
+          placeholder={zh ? '例如：点击插话后，消息没有发出去' : 'Describe what went wrong'}
+          onChange={e => describe(e.target.value)} />
+      </label>
+      <p>{report.events.length
+        ? (zh ? '已冻结 ' : 'Captured ') + report.events.length + (zh ? ' 条记录 · ' : ' events · ') +
+          new Date(report.events[0]!.at).toLocaleTimeString() + ' – ' + new Date(report.capturedAt).toLocaleTimeString()
+        : zh ? '暂无追踪记录。可先提交说明，在客户端设置开启持续追踪后再复现。' : 'No events. Enable tracing in client settings before reproducing.'}</p>
+      {snapshot.includeText && <label className="dt-report-check">
+        <input type="checkbox" checked={includeText} disabled={disabled} onChange={e => include(e.target.checked)} />
+        {zh ? '附带对话输入正文（含草稿）' : 'Include typed text and drafts'}
+      </label>}
+      <p>{zh ? '仅提交到当前节点 ' : 'Send only to '}{location.host}{zh ? '。请先检查是否含敏感信息。' : '. Check for sensitive details first.'}</p>
+    </>}
+    <details onToggle={e => expand(e.currentTarget.open)}><summary>{zh ? '预览 JSON' : 'Preview JSON'}</summary>{preview && <pre>{json()}</pre>}</details>
+    {error && <p role="alert">{error}</p>}
+    {copied && <p role="status">{copied}</p>}
+  </Modal>
+}

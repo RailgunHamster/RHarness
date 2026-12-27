@@ -291,6 +291,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | Path | Responsibility |
 | --- | --- |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
+| `src/app/diagnostic-report.ts` | Diagnostic JSON schema, limits and field filtering shared by both clients and servers |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
@@ -451,6 +452,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/same-origin.ts` | Loopback origin and request header checks |
 | `src/server/federation-http.ts` | Shared coordinator API, streaming, uploads and MCP transport |
 | `src/server/team-web.ts` | RTeam page and web bundle served by both node hosts |
+| `src/server/diagnostics.ts` | Write-only, bounded diagnostic report storage in the node state directory |
 | `src/server/client-updates.ts` | Web bundle revisions, versioned caching and product-specific Android downloads |
 | `src/server/rteam.ts` | Minimal Cordis node, listener discovery, login and local document delivery |
 | `src/server/server-core.ts` | Shared Cordis plugin lifetimes, coordination, web routing and HTTP listener |
@@ -462,6 +464,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/node-api.ts` | Same-origin fetch, language and timestamp helpers |
 | `src/client/video-visibility.ts` | Pause on complete viewport exit, preserving playback position |
 | `src/client/app-back.ts` | Back action ordering and mobile edge gesture handling |
+| `src/client/diagnostics.ts` | Opt-in bounded activity history and request timelines |
+| `src/client/diagnostics-panel.tsx` | Trace settings, report preview, upload and offline export |
 | `src/client/client-updates.ts` | Checks for new web bundles and waits for a safe time to refresh the current view |
 | `src/client/client-settings.tsx` | Shared client settings for automatic web updates, manual refresh and Android node options |
 | `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
@@ -580,6 +584,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/markdown-assets.spec.ts` | Media route preference, range forwarding, stream cancellation and interrupted transfers |
 | `tests/federation-audit.spec.ts` | Review correlation, restarts, invalidated results and rework budget |
 | `tests/team.spec.ts` | RTeam Cordis composition, node reuse, access checks, document preview and isolation |
+| `tests/diagnostics.spec.ts` | Trace eviction, privacy controls, failed requests and report retention |
 | `tests/client-updates.spec.ts` | Update timing, input and media protection, failed downloads and watcher cleanup |
 | `tests/server-profile.spec.ts` | Signed role selection, hub protection, cluster/execution routes, isolation and restart |
 | `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |

@@ -216,7 +216,7 @@ export function PanelComposerModal({ open, lang, onClose, sendMessage }: PanelCo
         </div>
         <div className="dt-field">
           <label className="dt-field-head" htmlFor="panel-message-text">{lang === 'zh' ? '消息内容' : 'Message'}</label>
-          <textarea id="panel-message-text" className="dt-textarea" rows={4} value={text} disabled={disabled}
+          <textarea data-trace-input="message" id="panel-message-text" className="dt-textarea" rows={4} value={text} disabled={disabled}
             onChange={event => setText(event.target.value)}
             placeholder={lang === 'zh' ? '输入工作请求或对工单的回复，也可以仅发送图片…' : 'Describe the work request or follow-up, or send images only…'} />
         </div>

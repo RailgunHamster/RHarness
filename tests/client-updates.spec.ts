@@ -35,6 +35,25 @@ function settingsFixture() {
   }
 }
 
+it('only offers direct APK links in capable shells and enables text capture separately', async () => {
+  const ua = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('CordisAndroid/2')
+  const { show } = settingsFixture()
+  await show(true)
+  const link = () => document.querySelector('a[href="/__cordis_client__/update"]')
+  expect(link()).toBeNull()
+  ua.mockReturnValue('CordisAndroid/3')
+  await show(true)
+  expect(link()).toBeTruthy()
+  const switches = () => document.querySelectorAll<HTMLButtonElement>('.dt-trace-settings [role=switch]')
+  expect(switches()).toHaveLength(1)
+  await act(() => switches()[0]!.click())
+  expect(switches()[1]!.getAttribute('aria-checked')).toBe('false')
+  await act(() => switches()[1]!.click())
+  expect(localStorage.getItem('RHarness.diagnostics.level')).toBe('text')
+  await act(() => switches()[0]!.click())
+  expect(localStorage.getItem('RHarness.diagnostics.level')).toBe('off')
+})
+
 it('persists the web update switch by product and starts a single watcher when enabled', async () => {
   const fetcher = vi.fn(async () => current(old))
   vi.stubGlobal('fetch', fetcher)

@@ -104,7 +104,7 @@ function teamGateway(core: ServerCore, options: Options, portOf: () => number) {
 
 export async function startTeam(options: Options) {
   mkdirSync(options.stateDir, { recursive: true, mode: 0o700 })
-  const core = new ServerCore(teamProfile())
+  const core = new ServerCore(teamProfile(), { stateDir: options.stateDir })
   let port = options.port ?? 4328
   const baseUrl = () => options.origin || 'http://127.0.0.1:' + port
   try {

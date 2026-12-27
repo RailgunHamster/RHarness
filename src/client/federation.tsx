@@ -40,6 +40,7 @@ import {
 import { SelectMenu, type SelectMenuOption } from './select-menu.tsx'
 import { projectName, sessionSortOptions, type SessionSort } from './session-sort.ts'
 import { SessionPathButton, SessionPickerField, SessionPickerModal } from './session-picker.tsx'
+import { trace } from './diagnostics.ts'
 import { formatSmartTimestamp, standaloneFetch, type Lang } from './node-api.ts'
 import styles from './federation.css?raw'
 
@@ -1140,6 +1141,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           headers: { 'x-orchestrator-request': '1', accept: 'text/event-stream' },
           signal: controller.signal,
         })
+        trace.record('stream', { action: 'open', status: res.status })
         if (!res.ok || !res.body) {
           if (!controller.signal.aborted) timer = setTimeout(() => {
             if (res.status === 404 || res.status === 405) void load(true)
@@ -1192,10 +1194,14 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           }
         }
         if (!controller.signal.aborted) {
+          trace.record('stream', { action: 'closed' })
           timer = setTimeout(() => { void streamViewLoop() }, 1500)
         }
       } catch {
-        if (!controller.signal.aborted) timer = setTimeout(() => { void reconnect() }, 850)
+        if (!controller.signal.aborted) {
+          trace.record('stream', { action: 'fallback' })
+          timer = setTimeout(() => { void reconnect() }, 850)
+        }
       }
     }
 
@@ -3983,6 +3989,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
             zh={zh}
           />
           <textarea
+            data-trace-input="space"
             ref={spaceMention.textareaRef}
             rows={1}
             placeholder={zh ? '发送协作消息，输入 @ 引用对话' : 'Send a message, type @ to reference a chat'}
@@ -4866,6 +4873,32 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
     finally { setBusy(false) }
   }
 
+  useEffect(() => {
+    const capture = () => {
+      if (trace.level === 'off') return
+      const last = view?.messages.at(-1)
+      trace.record('session', {
+        section, pane, session: id, device: activeDeviceId, runtime: activeRuntime, model: active?.model,
+        mode, running: active?.running, busy, waiting: !!waiting, stale: viewStale || indexStale,
+        reason: failure ? 'action-failed' : error ? 'read-failed' : undefined,
+        pending: view?.pending?.length, queued: view?.codexQueue?.length, approval: view?.approvalRequests?.length,
+        turnId: view?.codexSharedTurnId, goal: view?.goal?.phase, messages: view?.messages.length,
+        cursor: view?.cursor, seq: last?.seq, role: last?.role, final: last?.final, length: last?.text.length,
+        live: view?.live?.length, references: chatRefs.length, attachments: chatAttachments.length,
+      })
+    }
+    capture()
+    window.addEventListener('diagnostics-start', capture)
+    return () => window.removeEventListener('diagnostics-start', capture)
+  }, [section, pane, id, activeDeviceId, activeRuntime, active?.model, active?.running, mode, busy, waiting,
+    viewStale, indexStale, failure, error, view, chatRefs.length, chatAttachments.length])
+
+  useEffect(() => {
+    if (!index || trace.level === 'off') return
+    trace.record('workspace', { sessions: index.sessions.length, online: index.devices?.filter(d => d.online).length,
+      spaces: index.spaces?.length, reviews: index.bindings.length })
+  }, [index])
+
   async function send(retryId?: string, allowNativeSettings = false) {
     if (disabled || (waiting && !retryId) || (!draft.trim() && !chatAttachments.length)) return
     if (retryId && (!waiting || writerWait.requestId !== retryId || writerWait.until <= Date.now())) {
@@ -5192,6 +5225,11 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                   </div>
                 )}
                 <SessionActions key={id} zh={zh}>
+                  <Button size="sm" variant="ghost" className="rf-report-btn" icon={<Icon name="alert" size={16} />}
+                    aria-label={zh ? '报告问题' : 'Report a problem'} title={zh ? '报告问题' : 'Report a problem'}
+                    onClick={() => window.dispatchEvent(new Event('diagnostics-open'))}>
+                    <span>{zh ? '报告问题' : 'Report a problem'}</span>
+                  </Button>
                   <Button
                     size="sm"
                     variant="ghost"
@@ -5307,6 +5345,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                 zh={zh}
               />
               <textarea
+                data-trace-input="chat"
                 ref={chatMention.textareaRef}
                 rows={1}
                 aria-label={zh ? '回复' : 'Reply'}

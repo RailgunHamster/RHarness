@@ -1,4 +1,5 @@
 import { ClientSettings, appearancePreference, saveAppearance, palettes, useLightPalette, type PaletteId } from './client-settings.tsx'
+import { trace } from './diagnostics.ts'
 import { useAppNavigation, useBackAction } from './app-back.ts'
 import { HtmlPreview } from './html-preview.tsx'
 /** Standalone workspace: 3-column coordinated workbench, RHFiles/RHRemote-style multi-address device group, per-role N-segment time-window model profiles, 4-stage pipeline audit, and session console. */
@@ -2976,6 +2977,15 @@ export function StandaloneRoot() {
   )
 
   const [clientSettingsOpen, setClientSettingsOpen] = useState(false)
+
+  useEffect(() => {
+    trace.record('workspace', {
+      section: viewMode, pane: layout, mode: palette.selected, busy: hasActiveAssistantOrHandoffRun,
+      messages: assistantMessages.length, length: assistantMessages.at(-1)?.text.length,
+      running: workerLoad?.running, status: snapshotError ? 'error' : hasSnapshot ? 'ready' : 'loading',
+    })
+  }, [viewMode, layout, palette.selected, hasActiveAssistantOrHandoffRun, assistantMessages.length,
+    assistantMessages.at(-1)?.text.length, workerLoad?.running, snapshotError, hasSnapshot])
 
   useEffect(() => {
     if (viewMode !== 'assistant' || !hasActiveAssistantOrHandoffRun) return

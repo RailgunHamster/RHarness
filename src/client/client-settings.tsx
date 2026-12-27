@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useDiagnostics } from './diagnostics-panel.tsx'
 import { clientSettingsLink } from './app-back.ts'
 import { useClientUpdates } from './client-updates.ts'
 import { Button, Modal, Switch } from './controls.tsx'
@@ -47,6 +48,7 @@ export function ClientSettings({ product, open, close, busy, zh, palette }: {
 }) {
   // Keep the watcher mounted when the settings dialog and mobile menu are closed.
   const { automatic, temporary, toggle, state, check, bootstrap } = useClientUpdates(product, open, busy)
+  const diagnostics = useDiagnostics(product, zh, close)
   const nodeSettings = clientSettingsLink()
   const title = zh ? '自动热更' : 'Automatic web updates'
   const message = {
@@ -57,7 +59,7 @@ export function ClientSettings({ product, open, close, busy, zh, palette }: {
     busy: zh ? '当前操作结束后可重试' : 'Try again after the current activity finishes',
     error: zh ? '更新失败，请稍后重试' : 'Update failed. Try again later.',
   }[state]
-  return <Modal open={open} onClose={close} title={zh ? '客户端设置' : 'Client settings'}
+  return <>{diagnostics.dialog}<Modal open={open} onClose={close} title={zh ? '客户端设置' : 'Client settings'}
     className="dt-client-settings" closeLabel={zh ? '关闭' : 'Close'}>
     {palette && <>
       <strong>{zh ? '浅色配色' : 'Light palettes'}</strong>
@@ -83,7 +85,13 @@ export function ClientSettings({ product, open, close, busy, zh, palette }: {
     </div>
     {nodeSettings && <div className="dt-client-native">
       <a href={nodeSettings}>{zh ? '节点与安卓客户端设置' : 'Node and Android settings'}</a>
+      {/\bCordisAndroid\/3\b/.test(navigator.userAgent) && <a href="/__cordis_client__/update">
+        {zh ? '从链接更新 APK' : 'Update APK from link'}</a>}
+      {/\bCordisAndroid\/2\b/.test(navigator.userAgent) && <p>{zh
+        ? '在节点设置中点「检查客户端更新」，升级后即可手填 APK 地址。'
+        : 'Check for an app update in node settings to enable direct APK links.'}</p>}
       {bootstrap && <a href={bootstrap}>{zh ? '升级安卓客户端' : 'Update Android app'}</a>}
     </div>}
-  </Modal>
+    {diagnostics.settings}
+  </Modal></>
 }

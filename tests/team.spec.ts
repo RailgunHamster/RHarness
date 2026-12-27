@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -48,6 +48,36 @@ it('serves versioned UI bundles and only the companion APK for the active produc
   } finally {
     await core.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('accepts explicit diagnostic reports only, safely retries and never serves the saved JSON', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'team-bug-'))
+  const app = await startTeam({ stateDir, port: 0 })
+  try {
+    const url = app.url + '/orchestrator/standalone/federation/diagnostics/report'
+    const payload = { schema: 1, capturedAt: 42, product: 'RTeam', description: 'test', includeText: false,
+      client: 'browser', events: [{ at: 40, kind: 'input', data: { length: 7, text: 'private', html: 'private' } }] }
+    const request = { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(payload) }
+    expect((await fetch(url, { ...request, headers: { 'content-type': 'application/json' } })).status).toBe(403)
+    expect((await fetch(url, { ...request, headers: { ...request.headers, origin: 'https://other.invalid' } })).status).toBe(403)
+    expect((await fetch(url, { ...request, body: '{}' })).status).toBe(400)
+    expect((await fetch(url, { ...request, body: 'x'.repeat(800000) })).status).toBe(413)
+    const response = await fetch(url, request)
+    expect(response.status).toBe(200)
+    const { file } = await response.json() as { file: string }
+    expect(file).toMatch(/^bug-[0-9a-f]{32}\.json$/)
+    expect(await (await fetch(url, request)).json()).toEqual({ file })
+    const dir = join(stateDir, 'bug-reports')
+    expect(readdirSync(dir)).toEqual([file])
+    const stored = readFileSync(join(dir, file), 'utf8')
+    expect(stored).not.toContain('private')
+    expect(JSON.parse(stored)).toMatchObject({ description: 'test', events: [{ data: { length: 7 } }] })
+    expect((await fetch(url, { headers })).status).toBe(405)
+    expect((await fetch(app.url + '/bug-reports/' + file)).ok).toBe(false)
+  } finally {
+    await app.close()
+    rmSync(stateDir, { recursive: true, force: true })
   }
 })
 

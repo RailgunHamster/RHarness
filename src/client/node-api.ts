@@ -1,13 +1,24 @@
+import { traceRequest } from './diagnostics.ts'
+
 export type Lang = 'zh' | 'en'
 export async function standaloneFetch<R>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<R> {
-  const res = await fetch(`/orchestrator/standalone/${path}`, {
-    method, signal, cache: 'no-store',
-    headers: { 'x-orchestrator-request': '1', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  })
-  const data = await res.json() as R & { error?: string }
-  if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`)
-  return data
+  const finish = traceRequest(path, method, body)
+  let status = 0
+  try {
+    const res = await fetch(`/orchestrator/standalone/${path}`, {
+      method, signal, cache: 'no-store',
+      headers: { 'x-orchestrator-request': '1', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+    status = res.status
+    const data = await res.json() as R & { error?: string }
+    if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`)
+    finish?.(status)
+    return data
+  } catch (error) {
+    finish?.(status, error)
+    throw error
+  }
 }
 export function formatSmartTimestamp(at: string | undefined, lang: Lang = 'zh', now = new Date()): string {
   if (!at) return ''

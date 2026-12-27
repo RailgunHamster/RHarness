@@ -152,7 +152,7 @@
 .rf-header-tools .dt-btn[aria-expanded=true], .rf-header-tools .dt-btn[aria-pressed=true] { background: var(--wash); color: var(--accent); }
 .rf-session-actions { position: relative; }
 .rf-session-options { display: flex; gap: 4px; align-items: center; }
-.rf-session-options .rf-rename-btn > span:not(.dt-btn-icon), .rf-more { display: none; }
+.rf-session-options :is(.rf-rename-btn,.rf-report-btn) > span:not(.dt-btn-icon), .rf-more { display: none; }
 .rf-more { border: none; border-radius: 6px; background: transparent; font: inherit; font-size: 18px; color: var(--ink); cursor: pointer; }
 .rf-more[aria-expanded='true'], .rf-more:hover { background: var(--rf-hover); }
 .dt-btn.rf-back-btn { display: none; padding-inline: 5px !important; }
@@ -594,8 +594,8 @@
   .rf-session-actions { order: 1; }
   .rf-session-options { display: none; }
   .rf-session-options[data-open='true'] { display: grid; position: absolute; z-index: 55; top: calc(100% + 3px); right: 0; border: 1px solid var(--line); background: var(--dsw-alias-bg-layer-1); box-shadow: 0 5px 20px #11182718; border-radius: 10px; padding: 5px; min-width: 178px; max-height: 55dvh; overflow: auto; }
-  .rf-header-tools .rf-session-options :is(.rf-native-link,.rf-rename-btn) span { display: inline; }
-  .rf-chat .rf-session-options[data-open] :is(.rf-rename-btn,.rf-native-link) { width: 100%; min-height: 38px; padding-inline: 8px; justify-content: flex-start; gap: 8px; }
+  .rf-header-tools .rf-session-options :is(.rf-rename-btn,.rf-native-link,.rf-report-btn) span { display: inline; }
+  .rf-chat .rf-session-options[data-open] :is(.rf-rename-btn,.rf-native-link,.rf-report-btn) { width: 100%; min-height: 38px; padding-inline: 8px; justify-content: flex-start; gap: 8px; }
   .rf-goal-banner-title .rf-badge { display: none; }
   .rf-goal-details { display: block; }
   .rf-goal-banner-title { min-width: 0; max-width: 80%; flex-shrink: 1; }

@@ -588,7 +588,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     } finally { settings.close() }
   }
   const profile = serverProfile(stateDir, tags, options.profile, hub)
-  const core = new ServerCore(profile)
+  const core = new ServerCore(profile, { stateDir, buildId: () => currentBuild.buildId })
   const workspaceEnabled = core.has('workspace')
   const excluded = unavailablePlugins(profile)
   const privateToolkitMod = core.has('toolkit') ? await loadRHToolkitDynamicModule() : undefined
