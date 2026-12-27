@@ -14,7 +14,7 @@ export const historyRequest = z.discriminatedUnion('mode', [
   z.object({mode: z.literal('first')}),
   z.object({mode: z.literal('resources'), offset: seq.optional()}),
   z.object({mode: z.literal('resource'), seq, index: seq}),
-  z.object({mode: z.literal('prompts')}),
+  z.object({mode: z.literal('prompts'), after: seq.optional()}),
   z.object({mode: z.literal('matches'), query: z.string().trim().min(1).max(4096)}),
 ])
 export type HistoryRequest = z.infer<typeof historyRequest>
@@ -26,6 +26,7 @@ export interface HistoryPage {
   nextOffset?: number
   source?: string
   prompts?: HistoryPrompt[]
+  promptsAfter?: number
   matches?: number[]
 }
 export function needsArchive(request?: HistoryRequest) {
@@ -50,7 +51,9 @@ export function historyPage(view: NativeView, request?: HistoryRequest): NativeV
     } else if (request.mode === 'resource') {
       page.source = embeddedResource(rows, request.seq, request.index)
     } else if (request.mode === 'prompts') {
-      page.prompts = rows.filter(m => m.role === 'user').map(({seq,text,at,requestId}) => ({seq,text:text.slice(0,240),at,requestId}))
+      const after = request.after
+      if (after !== undefined) page.promptsAfter = after
+      page.prompts = rows.filter(m => m.role === 'user' && (after === undefined || m.seq > after)).map(({seq,text,at,requestId}) => ({seq,text:text.slice(0,240),at,requestId}))
     } else {
       const needle = request.query.toLowerCase()
       page.matches = rows.filter(m => m.text.toLowerCase().includes(needle)).map(m => m.seq)

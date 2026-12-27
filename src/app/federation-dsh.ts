@@ -182,16 +182,35 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
   }
 }
 
+function dshMessageText(event: {type?:string; data?:{source?:{kind?:string}; message?:{content?:unknown}; content?:unknown}} | null) {
+  const data = event?.data
+  const content = event?.type === 'assistant/message' ? data?.message?.content
+    : event?.type === 'user/message' && data?.source?.kind === 'user' ? data.content : undefined
+  if (!Array.isArray(content)) return ''
+  return content.flatMap(part => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n')
+}
+
+export async function readDshArchive(path: string, prompts: boolean) {
+  const rows: NativeView['messages'] = []
+  await scanRecords(path, AbortSignal.timeout(26000), prompts ? /user\/message/ : /user\/message|assistant\/message/, line => {
+    let ev
+    try { ev = JSON.parse(line) } catch { return }
+    if (prompts && ev?.type !== 'user/message') return
+    const text = dshMessageText(ev)
+    if (text && Number.isSafeInteger(ev.seq)) rows.push({seq:ev.seq, text:prompts ? text.slice(0,240) : text, role:ev.type === 'user/message' ? 'user' : 'assistant',
+      turn:ev.data.turn ?? 0, at:ev.time, requestId:ev.data.source?.rpcId})
+  })
+  return rows
+}
+
 export function searchDshMessages(jsonl: string, match: (text: string) => string | undefined) {
   for (const line of jsonl.split('\n').reverse()) {
     if (!line.includes('user/message') && !line.includes('assistant/message')) continue
     let event
     try { event = JSON.parse(line) } catch { continue }
-    const data = event?.data
-    const content = event?.type === 'assistant/message' ? data?.message?.content
-      : event?.type === 'user/message' && data?.source?.kind === 'user' ? data.content : undefined
-    if (!Array.isArray(content)) continue
-    const hit = match(content.flatMap(part => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n'))
+    const text = dshMessageText(event)
+    if (!text) continue
+    const hit = match(text)
     if (hit) return hit
   }
 }
@@ -370,22 +389,14 @@ export class DshConnector implements NativeRuntimeAdapter {
   }
 
   private archive = new ArchiveCache()
+  private promptArchive = new ArchiveCache()
   async view(id:string, page?: HistoryRequest) {
     const view = await this.call<NativeView>('view',{id})
     if (view.hasMore && needsArchive(page)) {
       const path = (await this.scanLocalSessionTimestamps()).get(view.nativeSessionId ?? id)?.logFile
       if (path) {
-        const messages = await this.archive.get(path, async () => {
-          const rows: NativeView['messages'] = []
-          await scanRecords(path, AbortSignal.timeout(26000), /user\/message|assistant\/message/, line => {
-            let ev
-            try { ev = JSON.parse(line) } catch { return }
-            const text = searchDshMessages(line, text => text)
-            if (text && Number.isSafeInteger(ev.seq)) rows.push({seq:ev.seq, text, role:ev.type === 'user/message' ? 'user' : 'assistant',
-              turn:ev.data.turn ?? 0, at:ev.time, requestId:ev.data.source?.rpcId})
-          })
-          return rows
-        })
+        const prompts = page?.mode === 'prompts'
+        const messages = await (prompts ? this.promptArchive : this.archive).get(path, () => readDshArchive(path, prompts))
         const combined = new Map([...messages, ...view.messages].map(m => [m.seq,m]))
         view.hasMore = combined.size <= view.messages.length
         view.messages = [...combined.values()].sort((a,b) => a.seq - b.seq)

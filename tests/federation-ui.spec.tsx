@@ -2040,6 +2040,7 @@ it('clears search, displays attached images and original numbering, and edits a 
   expect(host.querySelector<HTMLOListElement>('article ol')?.start).toBe(3)
   expect(host.querySelector('article img')?.getAttribute('src')).toContain('node=Peer')
   expect(host.querySelector('article .rf-progress')?.textContent).toContain('Visible summary')
+  expect(host.querySelector('.rf-goal-banner .rf-goal-edit')?.textContent).toBe('修改目标')
   await click('修改目标')
   await fill('.rf-dialog textarea', 'New')
   await click('保存目标')
@@ -2200,6 +2201,89 @@ it('starts the live stream without waiting for an initial preview and ignores a 
   await act(async () => { finish(Response.json(page('stale preview'))) })
   expect(feed.textContent).toContain('full view')
   expect(feed.textContent).not.toContain('stale preview')
+})
+
+it('reuses the prompt directory across resume, appends and chat switches, and only asks for missed prompts after a gap', async () => {
+  const all: NativeView = {...view(), messages:[]}
+  function append(n:number) {
+    for (let i=0;i<n;i++) {
+      const seq = all.messages.length + 1
+      all.messages.push({seq,role:seq%2?'user':'assistant',text:'entry '+seq,at:1000+seq,turn:Math.ceil(seq/2)})
+    }
+  }
+  append(59)
+  const prior = transport.getMockImplementation()!
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  transport.mockImplementation(async (url,req) => {
+    if (url.startsWith(server+'view?') && new URL(url,location.href).searchParams.get('id')===first.id)
+      return Response.json(historyPage(all,{mode:'latest'}))
+    if (url === server+'history') {
+      await waiting
+      return Response.json(historyPage(all, JSON.parse(String(req.body)).page))
+    }
+    return prior(url,req)
+  })
+  const toggle = () => act(async () => { host.querySelector<HTMLButtonElement>('.rf-prompt-list')!.click() })
+  const count = () => host.querySelectorAll('.rf-turn-item').length
+  const pages = () => bodies('history').map(r=>r.page)
+  await mount()
+  await selectSession(first.title)
+  await toggle()
+  expect(count()).toBe(6)
+  await toggle()
+  await toggle()
+  await act(async () => { window.dispatchEvent(new Event('cordis-resume')) })
+  await tick(200)
+  expect(pages()).toEqual([{mode:'prompts'}])
+  append(2) // Archive response has already seen the next prompt before the live page.
+  await act(async () => { release() })
+  expect(count()).toBe(31)
+  await tick(2100)
+  expect(count()).toBe(31)
+  append(1)
+  await tick(2100)
+  expect(count()).toBe(31)
+  append(1)
+  await tick(2100)
+  expect(count()).toBe(32)
+  await selectSession(second.title)
+  await toggle()
+  expect(count()).toBe(1)
+  await selectSession(first.title)
+  await toggle()
+  expect(count()).toBe(32)
+  expect(pages()).toEqual([{mode:'prompts'}])
+  append(20)
+  await tick(2100)
+  expect(count()).toBe(42)
+  expect(pages()).toEqual([{mode:'prompts'},{mode:'prompts',after:63}])
+})
+
+it('keeps long prompt lists bounded and can scroll to the last prompt', async () => {
+  const all: NativeView = {...view(), messages:Array.from({length:1000},(_,i)=>({
+    seq:i+1,role:'user',text:'Q'+i,turn:i+1,at:i+1,
+  }))}
+  const prior = transport.getMockImplementation()!
+  transport.mockImplementation(async (url, req) => {
+    if (url.startsWith(server+'view?')) return Response.json(historyPage(all,{mode:'latest'}))
+    if (url === server+'history') return Response.json(historyPage(all, JSON.parse(String(req.body)).page))
+    return prior(url,req)
+  })
+  await mount()
+  await selectSession(first.title)
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-prompt-list')!.click() })
+  const list = host.querySelector<HTMLElement>('.rf-turn-list')!
+  expect(list.querySelectorAll('button')).toHaveLength(24)
+  await act(async () => {
+    list.scrollTop = 995 * 40
+    list.dispatchEvent(new Event('scroll'))
+  })
+  const last = list.querySelector<HTMLButtonElement>('[data-index="999"]')!
+  expect(last.textContent).toContain('#1000')
+  await act(async () => { last.click() })
+  expect(host.querySelector('.rf-turn-list')).toBeNull()
+  expect(bodies('history')).toHaveLength(1)
 })
 
 it('pages backward without moving the visible anchor and jumps directly to unloaded prompts and search hits', async () => {

@@ -163,8 +163,8 @@
 .rf-history-nav-wrap { position: static; display: inline-flex; align-items: center; gap: 6px; }
 .rf-turn-popover { position: absolute; top: 100%; right: 6px; z-index: 40; width: min(380px, 100% - 12px); max-height: min(54dvh, 420px); display: flex; flex-direction: column; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-layer-1); box-shadow: 0 12px 32px rgba(15, 23, 42, 0.2); overflow: hidden; }
 .rf-turn-popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--rail); font-size: 12px; }
-.rf-turn-list { overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; }
-.rf-turn-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; width: 100%; padding: 7px 9px; border: 0; border-radius: 8px; background: transparent; color: var(--ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.rf-turn-list { overflow-y: auto; padding: 4px; min-height: 0; overflow-anchor: none; overscroll-behavior: contain; }
+.rf-turn-item { display: grid; box-sizing: border-box; height: 40px; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; width: 100%; padding: 7px 9px; border: 0; border-radius: 8px; background: transparent; color: var(--ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .rf-turn-item:hover { background: var(--wash); color: var(--accent); }
 .rf-turn-item strong { color: var(--accent); font-variant-numeric: tabular-nums; }
 .rf-turn-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -391,7 +391,20 @@
 .rf-goal-banner-head { display: flex; align-items: center; gap: 8px; flex: 1; padding: 6px 8px 6px 14px; border: 0; background: transparent; color: var(--ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; min-width: 0; }
 .rf-goal-banner-head:hover { background: color-mix(in srgb, var(--ink) 4%, transparent); }
 .rf-goal-banner-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.rf-goal-banner-actions .dt-btn { height: 24px; padding: 0 8px; font-size: 11.5px; }
+.rf-goal-banner-actions .dt-btn, .rf-goal-banner .rf-goal-edit { min-height: 30px; padding: 0 8px; font-size: 12px; }
+.rf-goal-banner .rf-goal-edit { color: var(--accent); background: transparent; border: none; }
+.rf-goal-banner .rf-goal-edit:hover { background: var(--wash); }
+@media (pointer: coarse) {
+  .rf-goal-banner :is(.rf-goal-edit,.dt-btn) { min-height: 38px; }
+}
+@container conversation (max-width: 480px) {
+  .rf-goal-banner .rf-goal-banner-head { display: grid; grid-template-columns: minmax(0,1fr) 10px; gap: 1px 4px; }
+  .rf-goal-banner .rf-goal-banner-title { max-width: 100%; gap: 4px; }
+  .rf-goal-banner-toggle { grid-column: 2; grid-row: 1 / 3; }
+  .rf-goal-banner-summary { grid-column: 1; }
+  .rf-goal-banner .rf-goal-edit svg { display: none; }
+  .rf-goal-banner :is(.rf-goal-edit,.dt-btn) { padding-inline: 6px; }
+}
 .rf-goal-banner-title { display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0; white-space: nowrap; }
 .rf-goal-banner-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .rf-goal-banner-title :is(.dt-tag,.rf-badge) { border: none; background: none; padding: 0; font-size: 12px; font-weight: 500; }
@@ -525,8 +538,8 @@
   .rf-compose-controls .rf-select-trigger { font-size: 12px; }
   .rf-compose-controls :is(.rf-team-toggle, .rf-goal-edit, .rf-select-trigger) { padding-inline: 5px; }
   .rf-model-select { max-width: min(164px, 36cqi); }
-  .rf-goal-edit { width: 33px; justify-content: center; }
-  .rf-goal-edit > span { display: none; }
+  .rf-compose-controls .rf-goal-edit { justify-content: center; font-size: 12px; white-space: nowrap; color: var(--accent); }
+  .rf-compose-controls .rf-goal-edit svg { display: none; }
   .rf-source .rf-actions { gap: 0; }
   .rf-source .rf-actions .dt-btn { padding-inline: 5px; }
   .rf-compose textarea { min-height: 39px; }
@@ -580,7 +593,8 @@
   .rf-compose .rf-owner-mode, .rf-compose .rf-row > small { flex: 1 0 100%; }
 }
 @container conversation (max-width: 360px) {
-  .rf-compose-controls :is(.rf-team-mode,.rf-goal-edit) { width: 27px; padding-inline: 2px; }
+  .rf-compose-controls .rf-team-mode { width: 27px; padding-inline: 2px; }
+  .rf-compose-controls .rf-goal-edit { padding-inline: 3px; }
   .rf-compose-controls .rf-permission-toggle { flex-basis: 58px; }
   .rf-chat .rf-header-tools :is(.dt-btn,.rf-more), .rf-chat .rf-back-btn, .rf-chat .rf-sessions-toggle { width: 32px; }
   .rf-compose .dt-segment { padding-inline: 5px; }

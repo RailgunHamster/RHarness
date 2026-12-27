@@ -473,6 +473,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/federation-groups.tsx` | Shared chat tree with nested auditors, multi-selection, group creation and history sharing settings |
 | `src/client/federation-composer.tsx` | Configurable send and newline shortcuts for conversations and space messages |
 | `src/client/federation-resources.tsx` | Responsive resource library, filters, previews and message navigation |
+| `src/client/federation-prompts.ts` | Bounded in-memory prompt directories shared across workspace navigation, with incremental updates |
 | `src/client/federation-permissions.tsx` | Shared native permission controls for creation and active conversations |
 | `src/client/select-menu.tsx` | Shared custom themed dropdown (`SelectMenu`) replacing native `<select>` elements across broker modals/filters with reliable re-click toggle, outside/Escape dismissal, viewport-clamped `fixed` positioning, and auto-flip |
 | `src/client/session-picker.tsx` | Dedicated searchable, filterable, timestamp-rich conversation picker modal & form field (single/multi-select with created/updated timestamps, device/runtime/folder/time filters and sorting) |

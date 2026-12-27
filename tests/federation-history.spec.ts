@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { historyPage, historyRequest, ArchiveCache, readTranscript, transcriptMessages } from '../src/app/federation-history.ts'
-import { projectCodexRolloutTail, readCodexArchive } from '../src/app/federation-codex.ts'
+import { readDshArchive } from '../src/app/federation-dsh.ts'
+import { projectCodexRolloutTail, readCodexArchive, readCodexPrompts } from '../src/app/federation-codex.ts'
 import { parseClaudeTranscript } from '../src/app/federation-claude.ts'
 import { parseCursorTranscript } from '../src/app/federation-cursor.ts'
 import { parseAgyTranscript } from '../src/app/federation-antigravity.ts'
@@ -72,6 +73,13 @@ it('keeps byte cursors stable for UTF-8 and CRLF across tail shifts, compressed 
   const prompts = historyPage(snapshot,{mode:'prompts'})
   expect(prompts.messages).toHaveLength(0)
   expect(prompts.history!.prompts).toHaveLength(201)
+  const compressed = await readCodexPrompts(thread,path+'.zst')
+  expect(compressed.map(m=>m.seq)).toEqual(prompts.history!.prompts!.slice(0,200).map(m=>m.seq))
+  const after = all.at(-1)!.seq
+  const delta = historyPage(snapshot,historyRequest.parse({mode:'prompts',after})).history!
+  expect(delta.promptsAfter).toBe(after)
+  expect(delta.prompts).toEqual(prompts.history!.prompts!.slice(-1))
+  expect(historyRequest.safeParse({mode:'prompts',after:-1}).success).toBe(false)
   const matches = historyPage(snapshot,{mode:'matches',query:'RARE'})
   expect(matches.history!.matches).toEqual([all[2]!.seq])
   expect(historyPage(snapshot,{mode:'around',seq:all[2]!.seq}).messages[2]?.text).toContain('Rare')
@@ -109,6 +117,24 @@ it('searches beyond the last 180 messages and preserves source offsets across ta
   expect(parseAgyTranscript(text,{},0)).toHaveLength(215)
 })
 
+it('indexes DSH user prompts without replies, tool events or internal goal reminders', async () => {
+  const path = fixture()+'.zst'
+  const content = [{type:'text',text:'提问'.repeat(200)}]
+  const raw = [
+    {type:'user/message',seq:5,data:{source:{kind:'user',rpcId:'r'},content}},
+    {type:'user/message',seq:6,data:{source:{kind:'system'},content}},
+    {type:'assistant/message',seq:7,data:{message:{content}}},
+    {type:'tool/result',seq:8,data:{content}},
+  ].map(x=>JSON.stringify(x)).join('\n')
+  writeFileSync(path,zstdCompressSync(Buffer.from(raw)))
+  const prompts = await readDshArchive(path,true)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatchObject({seq:5,requestId:'r',text:'提问'.repeat(120)})
+  const full = await readDshArchive(path,false)
+  expect(full.map(m=>m.seq)).toEqual([5,7])
+  expect(full[0]?.text).toHaveLength(400)
+})
+
 it('keeps early legacy messages when the same Codex log switches to item events', async () => {
   const path = fixture()
   const item = JSON.stringify({type:'event_msg',payload:{type:'item_completed',item:{type:'UserMessage', id:'n',text:'中文 4'}}})
@@ -116,4 +142,5 @@ it('keeps early legacy messages when the same Codex log switches to item events'
   const rows = await readCodexArchive(thread,path)
   expect(rows.map(m=>m.text)).toEqual(['中文 0','中文 1','中文 4'])
   expect(rows.at(-1)?.nativeItemId).toBe('n')
+  expect((await readCodexPrompts(thread,path)).map(m=>m.seq)).toEqual([rows[0]!.seq, rows[2]!.seq])
 })

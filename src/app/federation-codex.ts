@@ -407,6 +407,17 @@ export async function readCodexArchive(thread: CodexThreadRow, file: string) {
   return projector.finish(true).messages
 }
 
+// Keep assistant messages as separators for cross-format echo detection, but skip
+// the tool, plan and reasoning events that dominate long rollouts.
+export async function readCodexPrompts(thread: CodexThreadRow, file: string) {
+  const projector = rolloutProjector(thread)
+  await scanRecords(file, AbortSignal.timeout(26000), /user_message|agent_message|item_completed/, (line, offset) => {
+    if (/user_message|agent_message|UserMessage|AgentMessage/.test(line)) projector.push(line, offset + 1)
+  })
+  return projector.finish(true).messages.filter(m => m.role === 'user')
+    .map(({seq, role, at, text, requestId, turn}) => ({seq, role, at, text:text.slice(0,240), requestId, turn}))
+}
+
 /**
  * Fast tail reader for large Codex rollout `.jsonl` files (tens to hundreds of MB).
  * Avoids asking `codex app-server` to serialize hundreds of MB over a single stdio JSON-RPC line.
@@ -514,6 +525,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
   private settings = new RolloutSettings()
   private sessionSettings = new Map<string, ReturnType<typeof codexSettings>>()
   private archives = new ArchiveCache()
+  private promptArchives = new ArchiveCache()
   private rolloutPaths = new Map<string, string>()
   private writes = new Map<string, Promise<unknown>>()
   private idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -935,10 +947,12 @@ export class CodexConnector implements NativeRuntimeAdapter {
     const session = this.lastIndexCache?.sessions.find(s => s.id === id)
     if (path && page && (page.mode === 'preview' || needsArchive(page))) {
       const thread = {id, path, name:session?.title, cwd: session?.cwd, updatedAt:session?.updatedAt ? session.updatedAt / 1000 : undefined}
-      const fast = this.readFromRolloutCached(thread, 'preview')
+      const fast = page.mode === 'prompts' ? undefined : this.readFromRolloutCached(thread, 'preview')
       if (needsArchive(page) || (!fast && existsSync(path + '.zst'))) {
         const log = existsSync(path) ? path : path + '.zst'
-        const messages = await this.archives.get(log, () => readCodexArchive(thread, log))
+        const messages = page.mode === 'prompts'
+          ? await this.promptArchives.get(log, () => readCodexPrompts(thread, log))
+          : await this.archives.get(log, () => readCodexArchive(thread, log))
         return { ...session, ...fast, id, title: session?.title ?? id, running: false, messages,
           cursor: messages.at(-1)?.seq ?? 0, hasMore: false, live: '', pending: [] }
       }

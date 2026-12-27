@@ -1,3 +1,4 @@
+import { PromptCache, usePromptDirectory } from './federation-prompts.ts'
 import type { HistoryPrompt, HistoryRequest } from '../app/federation-history.ts'
 import { ResourceLibrary } from './federation-resources.tsx'
 import { useBackAction } from './app-back.ts'
@@ -564,7 +565,8 @@ function SessionGoalEditor({ goal, native, zh, disabled, busy, failure, apply, c
 }) {
   const [edit, setEdit] = useState<{text: string; original?: NativeGoalInfo; native: boolean} | null>(null)
   const [failed, setFailed] = useState(false)
-  const title = goal?.autonomous ? (zh ? '修改目标' : 'Edit goal') : (zh ? '设置目标' : 'Set goal')
+  const existing = goal && goal.autonomous !== false ? goal : undefined
+  const title = existing ? (zh ? '修改目标' : 'Edit goal') : (zh ? '设置目标' : 'Set goal')
   const save = async () => {
     if (!edit || disabled || busy || !edit.text.trim()) return
     const objective = edit.text.trim()
@@ -580,8 +582,8 @@ function SessionGoalEditor({ goal, native, zh, disabled, busy, failure, apply, c
   return <>
     <button type="button" className="rf-goal-edit" title={title} aria-label={title} disabled={disabled || busy} onClick={() => {
       setFailed(false)
-      setEdit({text: goal?.objective ?? '', original: goal?.autonomous ? goal : undefined, native})
-    }}><Icon name="target" size={16} /><span>{title}</span></button>
+      setEdit({text: goal?.objective ?? '', original: existing, native})
+    }}><Icon name={existing ? 'edit' : 'target'} size={16} /><span>{title}</span></button>
     {edit && <Modal open title={title} closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog" onClose={() => { if (!busy) setEdit(null) }}>
       <form className="rf-form" onSubmit={event => { event.preventDefault(); event.stopPropagation(); void save() }}>
         <label className="rf-field"><span>{zh ? '任务目标' : 'Task goal'}</span>
@@ -621,6 +623,7 @@ const GOAL_PHASE_LABELS: Record<NativeGoalInfo['phase'], [string, string, 'info'
 
 function NativeGoalBanner({
   goal,
+  editor,
   zh,
   basePath,
   canControl = false,
@@ -628,6 +631,7 @@ function NativeGoalBanner({
   onGoalAction,
 }: {
   goal: NativeGoalInfo
+  editor?: React.ReactNode
   zh: boolean
   basePath?: string
   canControl?: boolean
@@ -654,6 +658,7 @@ function NativeGoalBanner({
           <span className="rf-goal-banner-summary">{goal.objective}</span>
           <span className="rf-goal-banner-toggle" aria-hidden="true">{expanded ? '▴' : '▾'}</span>
         </button>
+        {editor}
         {canControl && onGoalAction && !['completed', 'cancelled'].includes(goal.phase) && (
           <div className="rf-goal-banner-actions">
             {goal.phase === 'active' ? (
@@ -2272,12 +2277,42 @@ function captureTopAnchor(el: HTMLElement): SavedHistoryScroll {
   return { follow: false }
 }
 
-interface HistoryMeta {
-  matchedCount: number
-  activeMatchIdx: number
-  userTurns: HistoryPrompt[]
-  partial?: boolean
-  warning?: string
+function PromptList({ rows, partial, lang, onJump }: {
+  rows: HistoryPrompt[]; partial: boolean; lang: Lang; onJump: (seq: number) => void
+}) {
+  const [offset, setOffset] = useState(0)
+  const list = useRef<HTMLDivElement>(null)
+  const height = 40
+  const large = rows.length > 200
+  const start = large ? Math.min(Math.max(0, offset - 6), rows.length - 24) : 0
+  const end = large ? Math.min(rows.length, start + 24) : rows.length
+  // Preserve the native scroll range without mounting every button or formatting thousands of dates.
+  return <div ref={list} className="rf-turn-list" onScroll={event => {
+    if (large) setOffset(Math.floor(event.currentTarget.scrollTop / height))
+  }}>
+    {start > 0 && <div aria-hidden="true" style={{height:start * height}} />}
+    {rows.slice(start, end).map((m, i) => {
+      const index = start + i
+      const isRh = Boolean(m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId))
+      const preview = m.text.replace(/\s+/g, ' ').trim().slice(0, 72)
+      return <button key={m.seq} type="button" className="rf-turn-item" title={m.text.slice(0, 240)}
+        data-index={index} onClick={() => onJump(m.seq)} onKeyDown={event => {
+          const next = ({ArrowUp:index - 1, ArrowDown:index + 1, Home:0, End:rows.length - 1} as Record<string, number>)[event.key]
+          if (next === undefined || next < 0 || next >= rows.length || !list.current) return
+          event.preventDefault()
+          if (next < start || next >= end) {
+            list.current.scrollTop = next * height
+            setOffset(Math.floor(list.current.scrollTop / height))
+          }
+          requestAnimationFrame(() => list.current?.querySelector<HTMLButtonElement>('[data-index="' + next + '"]')?.focus())
+        }}>
+        <strong>{partial ? '·' : '#' + (index + 1)}</strong>
+        <span>{isRh ? `[RH] ${preview}` : preview}</span>
+        <time>{timestamp(m.at, lang)}</time>
+      </button>
+    })}
+    {end < rows.length && <div aria-hidden="true" style={{height:(rows.length - end) * height}} />}
+  </div>
 }
 
 function History({
@@ -2291,11 +2326,8 @@ function History({
   searchJumpTick,
   setSearchJumpTick,
   closeSearch,
-  onMeta,
   jumpSignal,
-  navOpen,
 }: {
-  navOpen: boolean
   view: NativeView
   lang: Lang
   searchOpen: boolean
@@ -2306,7 +2338,6 @@ function History({
   searchJumpTick: number
   setSearchJumpTick: (fn: (t: number) => number) => void
   closeSearch: () => void
-  onMeta?: (meta: HistoryMeta) => void
   jumpSignal?: { seq: number; tick: number; action?: 'top' | 'latest' }
 }) {
   const zh = lang === 'zh'
@@ -2429,21 +2460,10 @@ function History({
 
   const trimmedSearch = searchText.trim().toLowerCase()
   const needIndex = paged && !!view.hasMore
-  const [prompts, setPrompts] = useState<{key:number; rows:HistoryPrompt[]; incomplete?:boolean}>()
   const [hits, setHits] = useState<{query:string; rows:number[]; incomplete?:boolean}>()
   const [searching, setSearching] = useState(false)
-  const [indexError, setIndexError] = useState('')
   const [searchError, setSearchError] = useState('')
   const revision = view.messages.at(-1)?.seq ?? view.cursor
-  useEffect(() => {
-    if (!needIndex || !navOpen || prompts?.key === revision) return
-    const controller = new AbortController()
-    setIndexError('')
-    void fetchPage({mode:'prompts'},controller).then(data => {
-      if (!controller.signal.aborted) setPrompts({key:revision, rows:data.history!.prompts ?? [], incomplete:data.history!.incomplete})
-    }).catch(error => { if (!controller.signal.aborted) setIndexError(errorText(error)) })
-    return () => controller.abort()
-  }, [needIndex,navOpen,revision,view.id])
   useEffect(() => {
     setSearchError('')
     if (!needIndex || !trimmedSearch) { setSearching(false); setHits(undefined); return }
@@ -2463,9 +2483,6 @@ function History({
   const matched = new Set(matchedSeqs)
   const activeMatchIdx = matchedSeqs.length ? ((matchCursor % matchedSeqs.length) + matchedSeqs.length) % matchedSeqs.length : -1
   const activeMatchSeq = activeMatchIdx >= 0 ? matchedSeqs[activeMatchIdx] : undefined
-  const indexed = needIndex && prompts?.key === revision
-  const userTurns = indexed ? prompts.rows : view.messages.filter(m => m.role === 'user')
-  const partial = needIndex && !indexed
   const lastMsg = view.messages.at(-1)
   const lastMsgLen = lastMsg?.text.length ?? 0
 
@@ -2624,12 +2641,6 @@ function History({
   useEffect(() => {
     if (searchOpen) searchInputRef.current?.focus()
   }, [searchOpen])
-
-  useEffect(() => {
-    onMeta?.({ matchedCount: matchedSeqs.length, activeMatchIdx, userTurns, partial,
-      warning: indexError || (prompts?.incomplete ? (zh ? '原生记录不完整' : 'Partial history') : '') })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchedSeqs.length, activeMatchIdx, userTurns.length, view.id, view.cursor, partial, prompts, indexError])
 
   useEffect(() => {
     if (!jumpSignal || jumpSignal.tick === 0) return
@@ -4375,7 +4386,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
   </div>
 }
 
-export type FederationMemory = { id?: string; paused?: boolean; drafts?: Map<string, string>; section?: Section; spaceId?: string }
+export type FederationMemory = { promptCache?: PromptCache; id?: string; paused?: boolean; drafts?: Map<string, string>; section?: Section; spaceId?: string }
 export function FederationView({ lang, memory, onClientSettings, navHost }: { lang: Lang; navHost?: HTMLElement | null; memory?: FederationMemory; onClientSettings?: () => void }) {
   const zh = lang === 'zh'
   const persisted = useRef<PersistedFederationNav>(readPersistedNav()).current
@@ -4404,7 +4415,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const [matchCursor, setMatchCursor] = useState(0)
   const [searchJumpTick, setSearchJumpTick] = useState(0)
   const [navOpen, setNavOpen] = useState(false)
-  const [navMeta, setNavMeta] = useState<HistoryMeta>({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
+  const [promptCache] = useState(() => memory?.promptCache ?? new PromptCache())
   const [resourceSession, setResourceSession] = useState('')
   const [jumpSignal, setJumpSignal] = useState<{ seq: number; tick: number; action?: 'top' | 'latest' }>({ seq: 0, tick: 0 })
   const navRef = useRef<HTMLDivElement>(null)
@@ -4441,7 +4452,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const [chatAttachmentsById, setChatAttachmentsById] = usePersistedState<Record<string, ResourceAttachment[]>>('fed:chat-attachments-v1', {})
   const [chatModesById, setChatModesById] = usePersistedState<Record<string, Mode>>('fed:chat-modes-v1', {})
   useEffect(() => {
-    if (memory) Object.assign(memory, { id, paused, drafts, section, spaceId })
+    if (memory) Object.assign(memory, { promptCache, id, paused, drafts, section, spaceId })
     writePersistedNav({ section, id, spaceId, pane, query: searchScope === 'content' ? '' : query, searchScope, deviceFilter, runtimeFilter, auditOpen, spaceSidebarOpen, sessionsOpen })
     const nonEmpty: Array<[string, string]> = []
     for (const [k, v] of drafts.entries()) {
@@ -4529,6 +4540,8 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const { data: index, error: indexError, stale: indexStale } = useSnapshot<NativeIndex>('index', refresh, paused)
   const { data: view, error: viewError, stale: viewStale } = useSnapshot<NativeView>(section === 'chats' && id && !index?.pairing ? `view?id=${encodeURIComponent(id)}` : '', refresh, paused)
 
+  const navMeta = usePromptDirectory(promptCache, view, navOpen, viewStale, zh)
+  useEffect(() => { if (index?.pairing) promptCache.clear() }, [index?.pairing, promptCache])
   const uniqueSessions = (() => {
     const map = new Map<string, NativeSession>()
     for (const s of index?.sessions ?? []) if (!map.has(s.id)) map.set(s.id, s)
@@ -4673,7 +4686,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
     setId(next); setSection('chats'); setPane('chat'); setFailure('')
     setResourceSession('')
     setJumpSignal({seq:0,tick:0}); setSearchJumpTick(0)
-    setSearchOpen(false); setSearchText(''); setMatchCursor(0); setNavOpen(false); setNavMeta({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
+    setSearchOpen(false); setSearchText(''); setMatchCursor(0); setNavOpen(false)
   }
   const openSpace = (nextSpaceId: string) => { setSpaceId(nextSpaceId); setSection('spaces'); setFailure('') }
   const setDraft = (text: string) => setDrafts(old => {
@@ -4733,6 +4746,12 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
     finally { setBusy(false) }
   }
   deleteEmptyRef.current = deleteEmptySession
+  const goalEditor = view && (view.id === id || view.aliases?.includes(id)) &&
+    (view.goalEditSupported || view.capabilities?.send !== false) &&
+    <SessionGoalEditor key={'goal:' + id} goal={view.goal} native={!!view.goalEditSupported} zh={zh}
+      busy={sessionControlBusy} disabled={disabled} failure={failure}
+      apply={edit => runSessionControl('set-goal', { id, edit })}
+      compose={text => setDraft([draft, text].filter(Boolean).join('\n\n'))} />
   const chatMention = useMentionComposer({
     sessions,
     excludeId: id,
@@ -5003,7 +5022,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
           <Button size="sm" aria-label={zh ? '刷新' : 'Refresh'} title={zh ? '刷新' : 'Refresh'} icon={<Icon name="refresh" />} disabled={busy} onClick={reload} />
           <Button size="sm" disabled={busy} onClick={() => setPaused(true)}>{zh ? '断开' : 'Disconnect'}</Button>
           {index.url && <Button size="sm" disabled={busy} onClick={async () => {
-            try { await standaloneFetch(api + 'unpair', 'POST', {}); setDrafts(new Map()); setChatRefsById({}); setChatModesById({}); setId(''); setPane('sessions'); reload() }
+            try { await standaloneFetch(api + 'unpair', 'POST', {}); promptCache.clear(); setDrafts(new Map()); setChatRefsById({}); setChatModesById({}); setId(''); setPane('sessions'); reload() }
             catch (e) { setFailure(errorText(e)) }
           }}>{zh ? '取消配对' : 'Unpair'}</Button>}
         </div>}
@@ -5097,6 +5116,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                       variant="ghost"
                       aria-label={zh ? '提问导航' : 'Prompt navigator'}
                       className="rf-prompt-list"
+                      onPointerEnter={navMeta.read} onFocus={navMeta.read}
                       aria-expanded={navOpen}
                       title={zh ? `提问导航 (${navMeta.userTurns.length})` : `Prompts (${navMeta.userTurns.length})`}
                       onClick={() => setNavOpen(v => !v)}
@@ -5106,7 +5126,8 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                     {navOpen && (
                       <div className="rf-turn-popover" role="region" aria-label={zh ? '提问导航目录' : 'Prompt navigator'}>
                         <div className="rf-turn-popover-head">
-                          <strong>{navMeta.warning || (navMeta.partial ? (zh ? '正在读取全部提问…' : 'Loading prompts…') : zh ? `共 ${navMeta.userTurns.length} 条提问` : `${navMeta.userTurns.length} prompts`)}</strong>
+                          {navMeta.failed ? <Button size="sm" onClick={navMeta.read}>{navMeta.warning}</Button> :
+                            <strong>{navMeta.warning || (navMeta.partial ? (zh ? '正在补充早期提问…' : 'Loading earlier prompts…') : zh ? `共 ${navMeta.userTurns.length} 条提问` : `${navMeta.userTurns.length} prompts`)}</strong>}
                           <div className="rf-actions">
                             <Button size="sm" variant="ghost" onClick={() => { setNavOpen(false); setJumpSignal(s => ({ seq: 0, tick: s.tick + 1, action: 'top' })) }}>
                               {zh ? '顶部' : 'Top'}
@@ -5116,19 +5137,8 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                             </Button>
                           </div>
                         </div>
-                        <div className="rf-turn-list">
-                          {!navMeta.partial && navMeta.userTurns.map((m, idx) => {
-                            const isRh = Boolean(m.requestId && m.text.startsWith('[RH:') && m.text.split('\n', 1)[0]?.includes(m.requestId))
-                            const preview = m.text.replace(/\s+/g, ' ').trim().slice(0, 72)
-                            return (
-                              <button key={m.seq} type="button" className="rf-turn-item" title={m.text.slice(0, 240)} onClick={() => { setNavOpen(false); setJumpSignal(s => ({ seq: m.seq, tick: s.tick + 1 })) }}>
-                                <strong>#{idx + 1}</strong>
-                                <span>{isRh ? `[RH] ${preview}` : preview}</span>
-                                <time>{timestamp(m.at, lang)}</time>
-                              </button>
-                            )
-                          })}
-                        </div>
+                        <PromptList key={id} rows={navMeta.userTurns} partial={navMeta.partial} lang={lang}
+                          onJump={seq => { setNavOpen(false); setJumpSignal(s => ({ seq, tick: s.tick + 1 })) }} />
                       </div>
                     )}
                   </div>
@@ -5179,6 +5189,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
             </header>
             {view?.goal && (
               <NativeGoalBanner
+                editor={goalEditor}
                 goal={view.goal}
                 zh={zh}
                 basePath={view.cwd}
@@ -5200,9 +5211,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                 searchJumpTick={searchJumpTick}
                 setSearchJumpTick={setSearchJumpTick}
                 closeSearch={() => { setSearchOpen(false); setSearchText(''); setMatchCursor(0) }}
-                onMeta={setNavMeta}
                 jumpSignal={jumpSignal}
-                navOpen={navOpen}
               />
             ) : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
             <form ref={chatMention.wrapRef} className="rf-compose" data-update-busy={busy || chatUploading || sessionControlBusy || !!waiting || !!view?.running} onSubmit={e => { e.preventDefault(); void send() }}>
@@ -5349,11 +5358,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                     <SessionPermissionControl key={id} supportsCursorSandbox={view.capabilities?.supportsCursorSandbox} current={view.permissions} unreported={view.permissionsUnreported} next={view.nextPermissions} presets={view.permissionPresets} zh={zh}
                       disabled={sessionControlBusy || disabled} failure={failure}
                       apply={permissions => runSessionControl('set-permissions', { id, permissions })} />}
-                  {view && (view.id === id || view.aliases?.includes(id)) && view.capabilities?.send !== false &&
-                    <SessionGoalEditor key={'goal:' + id} goal={view.goal} native={!!view.goalEditSupported} zh={zh}
-                      busy={sessionControlBusy} disabled={disabled} failure={failure}
-                      apply={edit => runSessionControl('set-goal', { id, edit })}
-                      compose={text => setDraft([draft, text].filter(Boolean).join('\n\n'))} />}
+                  {!view?.goal && goalEditor}
                   {activeRuntime === 'dsh' && (
                     <button
                       type="button"
