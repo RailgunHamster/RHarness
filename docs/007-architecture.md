@@ -349,6 +349,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |
 | `src/app/federation-search.ts` | Streaming local search over plain and compressed native session records with a bounded text cache |
 | `src/app/federation-history.ts` | Native transcript windows, prompt and match lookup, bounded archive caching |
+| `src/app/federation-resources.ts` | Extract public attachment references and on-demand embedded resources from transcripts |
 | `src/app/federation-codex.ts` | Pages through the native Codex thread index. Steering and interruption require the app server running the turn. Other clients can add and withdraw their own queued messages. |
 | `src/app/federation-codex-queue.ts` | Native Codex submission receipts, pending message previews, ownership checks and withdrawal |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
@@ -471,6 +472,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/federation.tsx` | Coordination broker UI for direct native chats, audit bindings, group overviews, advanced task tracks, runtimes and MCP |
 | `src/client/federation-groups.tsx` | Shared chat tree with nested auditors, multi-selection, group creation and history sharing settings |
 | `src/client/federation-composer.tsx` | Configurable send and newline shortcuts for conversations and space messages |
+| `src/client/federation-resources.tsx` | Responsive resource library, filters, previews and message navigation |
 | `src/client/federation-permissions.tsx` | Shared native permission controls for creation and active conversations |
 | `src/client/select-menu.tsx` | Shared custom themed dropdown (`SelectMenu`) replacing native `<select>` elements across broker modals/filters with reliable re-click toggle, outside/Escape dismissal, viewport-clamped `fixed` positioning, and auto-flip |
 | `src/client/session-picker.tsx` | Dedicated searchable, filterable, timestamp-rich conversation picker modal & form field (single/multi-select with created/updated timestamps, device/runtime/folder/time filters and sorting) |

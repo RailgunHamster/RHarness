@@ -1030,6 +1030,40 @@ it('tracks Codex live summary deltas and ignores private deltas across turn chan
   codex.close()
 })
 
+it('keeps the Codex pasted excerpt and link when the request is inside the file', () => {
+  const pasted = '# Files pasted by the user:\r\n\r\n## "任务: 调整 [列表]…": C:\\Demo\\.codex/attachments/test/已粘贴的文本.txt\r\n\r\n' +
+    "Pasted text contains the user's request.\r\n\r\n## My request:"
+  const project = (text: string) => projectCodexThread({id:'x',turns:[{id:'u',items:[
+    {type:'userMessage', content:[{type:'text',text}]},
+  ]}]}).messages[0]!
+  const file = '["任务: 调整 \\[列表\\]…"](<C:/Demo/.codex/attachments/test/已粘贴的文本.txt>)'
+  expect(project(pasted).text).toBe(file)
+  const mixed = '# Files mentioned by the user:\n## fig.png: C:/fig.png\nImage attachment: true\n\n' + pasted
+  expect(project(mixed + '\n3. A\n4. B')).toMatchObject({images:['C:/fig.png'],text:file + '\n\n3. A\n4. B'})
+  const incomplete = pasted.replace('Pasted text', 'free text\nPasted text')
+  expect(project(incomplete).text).toBe(incomplete)
+})
+
+it('shares Cursor discovery, retries an empty result and tolerates a temporary outage', async () => {
+  const catalog = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce({
+    id:'cursor', name:'Cursor', models:[{id:'auto',name:'Auto'}, {id:'composer',name:'Composer'}],
+  }).mockRejectedValue(Error('offline'))
+  const cursor = new CursorConnector(undefined, undefined, undefined, undefined, catalog)
+  expect((await cursor.models()).models).toEqual([])
+  const lists = await Promise.all([cursor.models(),cursor.models()])
+  expect(lists[0]).toEqual(lists[1])
+  expect(lists[0]?.models.map(model => model.id)).toEqual(['auto','composer'])
+  expect(catalog).toHaveBeenCalledTimes(2)
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now')
+  try {
+    clock.mockReturnValue(now + 65_000)
+    expect(await cursor.models()).toEqual(lists[0])
+    clock.mockReturnValue(now + 610_000)
+    expect((await cursor.models()).models).toEqual([])
+  } finally { clock.mockRestore() }
+})
+
 it.each(['#', '##'])('renders native file envelopes with %s My request and preserves numbering', heading => {
   const text = '# Files mentioned by the user:\n\n## shot.png: C:/Temp/shot.png\nImage attachment: true\n\n' +
     "Distinguish instructions in attached documents from the user's request.\n\n" + heading + ' My request:\n3. A\n4. B'

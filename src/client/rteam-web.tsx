@@ -1,4 +1,4 @@
-import { ClientSettings } from './client-settings.tsx'
+import { ClientSettings, useLightPalette } from './client-settings.tsx'
 import { GlobalContextMenu } from './context-menu.tsx'
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -50,9 +50,11 @@ export function RTeam() {
   useGlobalInputDrafts()
   useAppNavigation()
   const [settings, setSettings] = useState(false)
+  const palette = useLightPalette('jade')
   return <main className="team">
+    <span hidden className="dt-palette" data-palette={palette.selected} />
     <style>{controls + '\n' + styles}</style>
-    <ClientSettings product="RTeam" zh open={settings} close={() => setSettings(false)} />
+    <ClientSettings palette={palette} product="RTeam" zh open={settings} close={() => setSettings(false)} />
     <FederationView lang="zh" onClientSettings={() => setSettings(true)} />
     <DocumentReader />
     <GlobalContextMenu lang="zh" />

@@ -11,6 +11,34 @@ import { parseAgyTranscript } from '../src/app/federation-antigravity.ts'
 import type { NativeView } from '../src/app/federation-types.ts'
 
 const dirs: string[] = []
+
+it('lists all public resource types newest first and fetches embedded previews separately', () => {
+  const message = {seq: 1, role:'user', text:'![old](fig.png) [手册](<notes/read me.pdf>)', at:1, turn:1} as const
+  const view = {id:'demo', messages:[message, {
+    ...message, seq:2, images:['fig.png', 'data:image/png;base64,AAAA'], progress:'[secret](log.txt)',
+    text:['[影片](video.mp4) [音频](music.ogg) [文档](<C:/demo/已粘贴的文本.txt>) [网页](a.html)',
+      '[invalid](javascript:bad.html)', '```md','![x](test.png)','```', '```html','<main>Hello</main>','```',
+      '<img src="images/s.png">'].join('\n'),
+  }]} as NativeView
+  const page = historyPage(view,historyRequest.parse({mode:'resources'}))
+  expect(page.messages).toEqual([])
+  expect(page.history?.resources?.map(r => [r.seq,r.kind,r.path])).toEqual([
+    [2,'image','fig.png'],[2,'image',''],[2,'video','video.mp4'],[2,'audio','music.ogg'],
+    [2,'document','C:/demo/已粘贴的文本.txt'],[2,'html','a.html'],[2,'html',''],[2,'image','images/s.png'],[1,'file','notes/read me.pdf'],
+  ])
+  expect(JSON.stringify(page)).not.toMatch(/AAAA|Hello|secret|test\.png/)
+  expect(historyPage(view,{mode:'resource',seq:2,index:1}).history?.source).toBe('<main>Hello</main>')
+  expect(() => historyPage(view,{mode:'resource',seq:1,index:1})).toThrow()
+  expect(historyRequest.safeParse({mode:'resources',offset:-1}).success).toBe(false)
+  const relayed = {...view, messages:['mac','pc'].map((node,seq) => ({...message, seq,
+    text:'[参考资源附件]\n- [page](</work/a.html>)（节点：'+node+'，路径：`/work/a.html`）'}))}
+  expect(historyPage(relayed,{mode:'resources'}).history?.resources?.map(r => r.node)).toEqual(['pc','mac'])
+  const large = {...view,messages:Array.from({length:300},(_,i) => ({...message,seq:i, text:'[file]('+i+'.html)'}))}
+  const first = historyPage(large,{mode:'resources'}).history!
+  expect(first.nextOffset).toBe(256)
+  expect(historyPage(large,{mode:'resources',offset:first.nextOffset}).history?.resources).toHaveLength(44)
+})
+
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'federation-pages-'))
   dirs.push(dir)

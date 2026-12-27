@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent } from 'react'
-import { Button, Modal, SegmentedControl } from './controls.tsx'
+import { Button, Icon, Modal, SegmentedControl } from './controls.tsx'
 import { usePersistedState } from './panel-draft.ts'
 
 const keys = ['Enter', 'Shift+Enter', 'Ctrl+Enter', 'Alt+Enter', 'Ctrl+Shift+Enter'] as const
@@ -32,9 +32,9 @@ export function useComposerKeys(zh: boolean) {
     }
   }
   const control = <>
-    <Button type="button" size="sm" variant="ghost" aria-label={label}
+    <Button type="button" size="sm" variant="ghost" aria-label={label} className="rf-mention-btn rf-keys-btn"
       title={[label, sendKeys].filter(Boolean).join(' · ')} onClick={() => setOpen(true)}>
-      <span aria-hidden="true">⌨</span> {zh ? '快捷键' : 'Keys'}
+      <Icon name="keyboard" size={18} /><span>{zh ? '快捷键' : 'Keys'}</span>
     </Button>
     {open && <Modal open title={label} className="rf-dialog" onClose={() => setOpen(false)} closeLabel={zh ? '关闭' : 'Close'}
       description={zh ? '对话与协作消息共用，修改后立即保存。Mac 上也可以用 ⌘ 代替 Ctrl。'

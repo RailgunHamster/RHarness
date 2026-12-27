@@ -1,8 +1,48 @@
+import { useState } from 'react'
 import { clientSettingsLink } from './app-back.ts'
 import { useClientUpdates } from './client-updates.ts'
 import { Button, Modal, Switch } from './controls.tsx'
 
-export function ClientSettings({ product, open, close, busy, zh }: {
+const paletteKey = 'rharness.web.palette'
+export const palettes = {
+  jade: { zh: '青瓷', en: 'Jade' },
+  blue: { zh: '海盐蓝', en: 'Marine' },
+  apricot: { zh: '杏茶', en: 'Apricot' },
+  iris: { zh: '鸢尾紫', en: 'Iris' },
+  rose: { zh: '蔷薇', en: 'Rose' },
+  graphite: { zh: '石墨灰', en: 'Graphite' },
+}
+export type PaletteId = keyof typeof palettes
+
+export function appearancePreference<T extends string>(key: string, param: string, valid: (value: string) => value is T) {
+  const preview = new URLSearchParams(window.location.search).get(param)
+  if (preview && valid(preview)) return preview
+  try {
+    const stored = localStorage.getItem(key)
+    if (stored && valid(stored)) return stored
+  } catch { /* Storage can be disabled. */ }
+}
+
+export function saveAppearance(key: string, param: string, value: string) {
+  try { localStorage.setItem(key, value) } catch { /* The choice still works in this tab. */ }
+  const url = new URL(window.location.href)
+  if (url.searchParams.has(param)) {
+    url.searchParams.set(param, value)
+    window.history.replaceState(window.history.state, '', url)
+  }
+}
+
+export function useLightPalette(fallback: PaletteId) {
+  const [choice, setChoice] = useState(() => appearancePreference(paletteKey, 'palette',
+    (id): id is PaletteId => Object.hasOwn(palettes, id)))
+  return {selected: choice ?? fallback, choose(id: PaletteId) {
+    setChoice(id)
+    saveAppearance(paletteKey, 'palette', id)
+  }}
+}
+
+export function ClientSettings({ product, open, close, busy, zh, palette }: {
+  palette?: ReturnType<typeof useLightPalette>
   product: 'RHarness' | 'RTeam'; open: boolean; close: () => void; busy?: boolean; zh: boolean
 }) {
   // Keep the watcher mounted when the settings dialog and mobile menu are closed.
@@ -19,6 +59,14 @@ export function ClientSettings({ product, open, close, busy, zh }: {
   }[state]
   return <Modal open={open} onClose={close} title={zh ? '客户端设置' : 'Client settings'}
     className="dt-client-settings" closeLabel={zh ? '关闭' : 'Close'}>
+    {palette && <>
+      <strong>{zh ? '浅色配色' : 'Light palettes'}</strong>
+      <div className="dt-settings-colors" role="group" aria-label={zh ? '配色' : 'Colors'}>
+        {(Object.keys(palettes) as PaletteId[]).map(id => <button type="button" key={id}
+          className="dt-palette-choice" data-palette={id} aria-pressed={id === palette.selected}
+          onClick={() => palette.choose(id)}>{palettes[id][zh ? 'zh' : 'en']}</button>)}
+      </div>
+    </>}
     <div className="dt-client-setting">
       <strong>{title}</strong>
       <Switch checked={automatic} onChange={toggle} label={title} />

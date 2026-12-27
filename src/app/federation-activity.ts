@@ -45,15 +45,22 @@ export function codexUserContent(raw: string, content: unknown) {
     if (part?.type === 'image' && typeof part.url === 'string' && part.url.length <= 1000000 &&
       /^data:image\/(?:png|webp|jpeg|gif);base64,[a-z0-9+/=]+$/i.test(part.url)) paths.add(part.url)
   }
-  const envelope = /^# Files mentioned by the user:\s*\n([\s\S]*?)\n(?:Distinguish instructions in attached documents from the user's request\.\s*)?#{1,2} My request:\s*\n?([\s\S]*)$/i.exec(text)
+  const envelope = /^# Files (?:mentioned|pasted) by the user:\s*\n([\s\S]*?)\n#{1,2} My request:[ \t]*\r?\n?([\s\S]*)$/i.exec(text)
   if (envelope) {
     const files: string[] = []
-    for (const match of envelope[1]!.matchAll(/^## (.+?): ([^\r\n]+)(?:\r?\nImage attachment: (true|false))?/gmi)) {
-      const path = match[2]!.trim()
-      if (match[3]?.toLowerCase() === 'true') addPath(path)
-      if (!paths.has(path.replaceAll('\\', '/'))) files.push(path)
-    }
-    if (paths.size || files.length) text = [...files, envelope[2]!.trim()].join('\n\n')
+    // A pasted excerpt may itself contain colons. Consume only recognized wrapper lines.
+    const leftover = envelope[1]!.replace(/^## ([^\r\n]+): ((?:[a-z]:[\\/]|\/(?!\/))[^<>\r\n]+)(?:\r?\nImage attachment: (true|false))?/gmi,
+      (_, title: string, rawPath: string, image: string | undefined) => {
+        const path = rawPath.trim().replaceAll('\\', '/')
+        if (image?.toLowerCase() === 'true') addPath(path)
+        if (!paths.has(path)) {
+          const label = title.trim().replace(/([\\\[\]*_`<>])/g, '\\$1')
+          files.push('[' + label + '](<' + path + '>)')
+        }
+        return ''
+      })
+      .replace(/^(?:# Files (?:mentioned|pasted) by the user:|Distinguish instructions in attached documents from the user's request\.|Pasted text contains the user's request\.)\r?$/gmi, '').trim()
+    if (!leftover && (paths.size || files.length)) text = [...files, envelope[2]!.trim()].filter(Boolean).join('\n\n')
   }
   return { text, ...(paths.size ? { images: [...paths] } : {}) }
 }

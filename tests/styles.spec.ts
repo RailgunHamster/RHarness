@@ -22,7 +22,7 @@ it('keeps text, accents and selection labels readable across the six light palet
     }
     return 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5)
   }
-  const palettes = [...css.matchAll(/\.dt-palette-choice\[data-palette='(\w+)'\] \{([^}]+)\}/g)]
+  const palettes = [...readFileSync(join(dir,'shared-controls.css'), 'utf8').matchAll(/\.dt-palette-choice\[data-palette='(\w+)'\] \{([^}]+)\}/g)]
   expect(palettes).toHaveLength(6)
   for (const [, name, rule] of palettes) {
     const tokens = new Map([...rule!.matchAll(/--([\w-]+): ([^;]+)/g)].map(match => [match[1]!, match[2]!]))

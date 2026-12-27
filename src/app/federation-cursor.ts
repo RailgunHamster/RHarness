@@ -383,6 +383,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
   private knownPathsCache?: { at: number; paths: string[] }
   private metaCache?: { at: number; map: Map<string, ComposerMeta> }
   private cachedIndex?: { at: number; sessions: NativeSession[] }
+  private modelRequest?: Promise<NativeModel[]>
   private cachedModels?: { at: number; models: NativeModel[] }
 
   constructor(
@@ -516,19 +517,24 @@ export class CursorConnector implements NativeRuntimeAdapter {
   }
 
   async models(): Promise<{ models: NativeModel[] }> {
-    if (this.cachedModels && Date.now() - this.cachedModels.at < 60_000) {
-      return { models: this.cachedModels.models }
-    }
+    const cached = this.cachedModels
+    if (cached && Date.now() - cached.at < 60_000) return { models: cached.models }
+    // One CLI per device, including when creation and an existing session open together.
+    this.modelRequest ??= this.refreshModels().finally(() => { this.modelRequest = undefined })
+    return { models: await this.modelRequest }
+  }
+
+  private async refreshModels(): Promise<NativeModel[]> {
     const group = await this.discoverCatalog().catch(() => undefined)
     const models: NativeModel[] = (group?.models ?? []).map(m => ({
-      provider: 'cursor',
-      runtime: 'cursor',
-      id: m.id,
-      name: m.name,
-      efforts: [],
+      provider: 'cursor', runtime: 'cursor', id: m.id, name: m.name, efforts: [],
     }))
+    if (!models.length) {
+      const cached = this.cachedModels
+      return cached && Date.now() - cached.at < 10 * 60_000 ? cached.models : []
+    }
     this.cachedModels = { at: Date.now(), models }
-    return { models }
+    return models
   }
 
   private archive = new ArchiveCache()

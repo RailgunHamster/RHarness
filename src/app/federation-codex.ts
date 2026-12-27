@@ -868,6 +868,12 @@ export class CodexConnector implements NativeRuntimeAdapter {
     const key = paged ? String(paged) + ':' + thread.id : thread.id
     const cached = this.rolloutCache.get(key)
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.view
+    // Preview and live requests can arrive together. They share byte offsets and parser.
+    if (paged) {
+      const other = this.rolloutCache.get((paged === 'preview' ? 'true:' : 'preview:') + thread.id)
+      if (other && other.mtimeMs === st.mtimeMs && other.size === st.size &&
+        (paged === 'preview' || !other.view.hasMore || other.view.messages.length >= 12)) return other.view
+    }
     const view = projectCodexRolloutTail({ ...thread, status: null }, filePath, undefined, paged)
     if (this.rolloutCache.size >= 64) this.rolloutCache.delete(this.rolloutCache.keys().next().value!)
     this.rolloutCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, view })
@@ -921,7 +927,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
 
   async view(id: string, page?: HistoryRequest): Promise<NativeView> {
     let path = this.rolloutPaths.get(id)
-    if (!path && needsArchive(page)) {
+    if (!path && (page?.mode === 'preview' || needsArchive(page))) {
       const meta = await this.rpc<{ thread: CodexThreadRow }>('thread/read', { threadId: id, includeTurns: false }, 5000).catch(() => undefined)
       path = meta?.thread?.path?.trim()
       if (path) this.rolloutPaths.set(id,path)

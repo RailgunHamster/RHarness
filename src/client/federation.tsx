@@ -1,5 +1,7 @@
 import type { HistoryPrompt, HistoryRequest } from '../app/federation-history.ts'
+import { ResourceLibrary } from './federation-resources.tsx'
 import { useBackAction } from './app-back.ts'
+import { createPortal } from 'react-dom'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
   AgentRole,
@@ -450,6 +452,34 @@ function writePersistedNav(nav: PersistedFederationNav): void {
   try { window.localStorage.setItem(FED_NAV_STORAGE_KEY, JSON.stringify(nav)) } catch {}
 }
 
+// Keep one set of actions when the chat pane narrows or the audit panel opens.
+function SessionActions({ zh, children }: { zh: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const wrap = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const close = () => { setOpen(false); trigger.current?.focus() }
+  useBackAction(open, 120, close)
+  useEffect(() => {
+    if (!open) return
+    const dismiss = (e: Event) => {
+      if (!wrap.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('focusin', dismiss)
+    }
+  }, [open])
+  return <div ref={wrap} className="rf-session-actions" onKeyDown={e => {
+    if (open && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close() }
+  }}>
+    <button ref={trigger} type="button" className="rf-more" aria-label={zh ? '更多对话操作' : 'More chat actions'}
+      aria-expanded={open} onClick={() => setOpen(!open)}>⋯</button>
+    <div className="rf-session-options" data-open={open} onClick={() => { if (open) setOpen(false) }}>{children}</div>
+  </div>
+}
+
 type ActionMenuItem = {
   label: string
   onClick: () => void
@@ -548,10 +578,10 @@ function SessionGoalEditor({ goal, native, zh, disabled, busy, failure, apply, c
     setEdit(null)
   }
   return <>
-    <button type="button" className="rf-goal-edit" disabled={disabled || busy} onClick={() => {
+    <button type="button" className="rf-goal-edit" title={title} aria-label={title} disabled={disabled || busy} onClick={() => {
       setFailed(false)
       setEdit({text: goal?.objective ?? '', original: goal?.autonomous ? goal : undefined, native})
-    }}>{title}</button>
+    }}><Icon name="target" size={16} /><span>{title}</span></button>
     {edit && <Modal open title={title} closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog" onClose={() => { if (!busy) setEdit(null) }}>
       <form className="rf-form" onSubmit={event => { event.preventDefault(); event.stopPropagation(); void save() }}>
         <label className="rf-field"><span>{zh ? '任务目标' : 'Task goal'}</span>
@@ -616,7 +646,7 @@ function NativeGoalBanner({
       <div className="rf-goal-banner-bar">
         <button type="button" className="rf-goal-banner-head" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
           <span className="rf-goal-banner-title">
-            <strong>🎯 {goal.source ? `${goal.source} ` : ''}{goal.autonomous === false ? (zh ? '任务计划' : 'Plan') : (zh ? '任务目标' : 'Goal')}</strong>
+            <Icon name="target" size={16} /><strong>{goal.source ? `${goal.source} ` : ''}{goal.autonomous === false ? (zh ? '任务计划' : 'Plan') : (zh ? '任务目标' : 'Goal')}</strong>
             <Tag tone={meta[2]}>{meta[zh ? 0 : 1]}</Tag>
             {roundLabel && <span className="rf-badge">{roundLabel}</span>}
             {totalSteps > 0 && <span className="rf-badge">{doneSteps}/{totalSteps}</span>}
@@ -1021,6 +1051,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     let consecutiveErrors = 0
+    let receivedFull = false
     const isView = path.startsWith('view?id=')
     const canStreamView = isView && typeof EventSource !== 'undefined' && typeof ReadableStream !== 'undefined'
 
@@ -1030,7 +1061,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)])
         const preview = canStreamView && !scheduleNext && !recent.current.has(path)
         const data = await standaloneFetch<T>(api + path + (preview ? '&preview=1' : ''), 'GET', undefined, signal)
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || (preview && receivedFull)) return
         if (path === 'index' && 'indexPending' in data && data.indexPending) delay = 1200
         if ('running' in data) {
           const matchesId = path === `view?id=${encodeURIComponent(data.id)}`
@@ -1039,9 +1070,10 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
           if (data.running) delay = 850
         }
         consecutiveErrors = 0
+        if (!preview) receivedFull = true
         setResult({ path, data, epoch: preview ? undefined : refresh })
       } catch (error) {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && !(canStreamView && !scheduleNext && receivedFull)) {
           consecutiveErrors++
           const msg = errorText(error)
           setResult(old => {
@@ -1101,6 +1133,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
                 if ('running' in data && path !== `view?id=${encodeURIComponent(data.id)}` &&
                   !data.aliases?.some(a => path === `view?id=${encodeURIComponent(a)}`)) continue
                 consecutiveErrors = 0
+                receivedFull = true
                 setResult({ path, data, epoch: refresh })
               } catch {}
             } else if (evName === 'err') {
@@ -1127,7 +1160,7 @@ function useSnapshot<T extends NativeIndex | NativeView | Models>(path: string, 
 
     async function reconnect() {
       // A transient network failure should not downgrade the session to polling forever.
-      await load(false)
+      void load(false)
       if (!controller.signal.aborted) void streamViewLoop()
     }
 
@@ -1184,7 +1217,8 @@ function CreateSession({
   const modelQuery = deviceId || runtime !== 'dsh'
     ? `models?${new URLSearchParams({ ...(deviceId ? { deviceId } : {}), runtime }).toString()}`
     : 'models'
-  const { data, error: modelError } = useSnapshot<Models>(modelQuery)
+  const [modelRetry, setModelRetry] = useState(0)
+  const { data, error: modelError, stale: modelsStale } = useSnapshot<Models>(modelQuery, modelRetry)
   const [title, setTitle] = useState(initialTitle ?? savedDraft?.title ?? '')
   const [cwd, setCwd] = useState(initialCwd ?? savedDraft?.cwd ?? '')
   const [choice, setChoice] = useState(savedDraft?.choice ?? ''), [effort, setEffort] = useState(savedDraft?.effort ?? '')
@@ -1265,12 +1299,13 @@ function CreateSession({
           onChange={v => { setRuntime(v as RuntimeId); setPermissions(undefined); setChoice(''); setEffort('') }}
         />
       </div>}
-      <div className="rf-role-hint">
+      <details className="rf-role-hint" open={!spec.canCreate || (runtimeStatus && !runtimeStatus.available)}>
+        <summary>{zh ? '连接方式与默认设置' : 'Connection and defaults'}</summary>
         <strong>{spec.protocol}</strong>
         <div>{zh ? spec.zhSummary : spec.enSummary}</div>
         <div>{zh ? spec.zhDefaults : spec.enDefaults}</div>
         {runtimeStatus && !runtimeStatus.available && <div style={{ color: 'var(--dsw-alias-state-error-primary)' }}>{zh ? `当前状态：未连接（${runtimeStatus.detail ?? '不可用'}）` : `Offline: ${runtimeStatus.detail ?? 'unavailable'}`}</div>}
-      </div>
+      </details>
       {!spec.canCreate ? (
         <div className="rf-row">
           {onOpenAgents && <Button variant="primary" onClick={() => { close(); onOpenAgents() }}>{zh ? '前往「智能体与连接」登记 ChatGPT 代理' : 'Go to Agents & Runtimes'}</Button>}
@@ -1294,12 +1329,14 @@ function CreateSession({
             ariaLabel={zh ? '模型' : 'Model'}
             value={choice}
             options={[
-              { value: '', label: defaults },
+              { value: '', label: runtime === 'cursor' && modelsStale && !modelError ? (zh ? '读取模型中…' : 'Loading models…') : defaults },
               ...(data?.models ?? []).map((model, i) => ({ value: String(i), label: `${model.name || model.id} · ${model.provider}` })),
             ]}
             onChange={v => { setChoice(v); setEffort('') }}
           />
         </div>
+        {runtime === 'cursor' && (modelError || (!modelsStale && !data?.models.length)) &&
+          <Button size="sm" onClick={() => setModelRetry(i => i + 1)}>{zh ? '重新读取 Cursor 模型' : 'Retry Cursor models'}</Button>}
         {!!selected?.efforts.length && <div className="rf-field"><span>{zh ? '推理强度' : 'Reasoning effort'}</span>
           <SelectMenu
             ariaLabel={zh ? '推理强度' : 'Reasoning effort'}
@@ -1330,8 +1367,8 @@ function CreateSession({
           </label>
         )}
 
-        <div className="rf-create-spec">
-          <strong>{zh ? '创建参数透明确认' : 'Exact creation parameters'}</strong>
+        <details className="rf-create-spec">
+          <summary>{zh ? '创建参数透明确认' : 'Exact creation parameters'}</summary>
           <dl className="rf-create-spec-grid">
             <dt>{zh ? '目标节点 / 平台' : 'Target'}</dt>
             <dd>{`${currentDevice?.deviceName || (zh ? '本机' : 'Local')} · ${RUNTIME_LABELS[runtime]} (${spec.protocol})`}</dd>
@@ -1348,7 +1385,7 @@ function CreateSession({
               <dd>{systemPrompt.trim().slice(0, 120)}{systemPrompt.trim().length > 120 ? '…' : ''}</dd>
             </>}
           </dl>
-        </div>
+        </details>
 
         {modelError && <p role="alert">{zh ? '模型列表不可用，可使用默认设置。' : 'Model list unavailable. Defaults are still available.'} {modelError}</p>}
         {error && <p role="alert">{error}</p>}
@@ -3431,7 +3468,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
       </div> : <>
         <header className="rf-row" data-ctx-space-id={space.id}>
           <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={backToList} />
-          <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="queue" size={15} />} onClick={() => setSessionsOpen(!sessionsOpen)} />
+          <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="panel" size={17} />} onClick={() => setSessionsOpen(!sessionsOpen)} />
           <div className="rf-heading">
             <h2>{space.name}</h2>
             <small>{[
@@ -3898,7 +3935,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
           />
           <textarea
             ref={spaceMention.textareaRef}
-            rows={2}
+            rows={1}
             placeholder={zh ? '发送协作消息，输入 @ 引用对话' : 'Send a message, type @ to reference a chat'}
             value={relayText}
             onChange={e => { setRelayText(e.target.value); spaceMention.syncInline(e.target.value, e.target.selectionStart) }}
@@ -3962,7 +3999,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
               title={zh ? '打开对话选择器并引用为参考上下文（也可在输入框键入 @）' : 'Pick conversations to reference'}
               onClick={() => { spaceMention.closeAll(); setSpaceRefPickerOpen(v => !v) }}
             >
-              {zh ? '@ 引用' : '@ Ref'}
+              <Icon name="mention" size={17} /><span>{zh ? '引用' : 'Reference'}</span>
             </Button>
             <Button
               type="button"
@@ -3975,11 +4012,11 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
               disabled={spaceUploading}
               onClick={() => { spaceMention.closeAll(); setSpaceResPickerOpen(v => !v) }}
             >
-              {spaceUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
+              <Icon name="attachment" size={17} /><span>{spaceUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '附件' : 'Files')}</span>
             </Button>
             {composerKeys.control}
             <div className="rf-actions">
-              <Button type="submit" variant="primary" disabled={busy || !effectiveRelayTarget || spaceUploading || (!relayText.trim() && !relayAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送协作消息' : 'Send'}</Button>
+              <Button type="submit" variant="primary" disabled={busy || !effectiveRelayTarget || spaceUploading || (!relayText.trim() && !relayAttachments.length)} aria-label={zh ? '发送协作消息' : 'Send'} icon={<Icon name="send" />}><span>{zh ? '发送协作消息' : 'Send'}</span></Button>
             </div>
           </div>
         </form>
@@ -4339,7 +4376,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
 }
 
 export type FederationMemory = { id?: string; paused?: boolean; drafts?: Map<string, string>; section?: Section; spaceId?: string }
-export function FederationView({ lang, memory, onClientSettings }: { lang: Lang; memory?: FederationMemory; onClientSettings?: () => void }) {
+export function FederationView({ lang, memory, onClientSettings, navHost }: { lang: Lang; navHost?: HTMLElement | null; memory?: FederationMemory; onClientSettings?: () => void }) {
   const zh = lang === 'zh'
   const persisted = useRef<PersistedFederationNav>(readPersistedNav()).current
   const [route] = useState(federationRoute)
@@ -4355,6 +4392,7 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
   const [skipped, setSkipped] = useState(0)
   const searchRequest = useRef<AbortController | null>(null)
   const [query, setQuery] = useState(persisted.query ?? '')
+  const [showFilters, setShowFilters] = useState(false)
   const [deviceFilter, setDeviceFilter] = useState(persisted.deviceFilter ?? '')
   const [runtimeFilter, setRuntimeFilter] = useState(persisted.runtimeFilter ?? '')
   const [auditOpen, setAuditOpen] = useState(route.pane === 'audit' || (persisted.auditOpen ?? false))
@@ -4367,6 +4405,7 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
   const [searchJumpTick, setSearchJumpTick] = useState(0)
   const [navOpen, setNavOpen] = useState(false)
   const [navMeta, setNavMeta] = useState<HistoryMeta>({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
+  const [resourceSession, setResourceSession] = useState('')
   const [jumpSignal, setJumpSignal] = useState<{ seq: number; tick: number; action?: 'top' | 'latest' }>({ seq: 0, tick: 0 })
   const navRef = useRef<HTMLDivElement>(null)
   const [creating, setCreating] = useState(false)
@@ -4574,14 +4613,17 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
   const activeRuntime = (active?.runtime ?? 'dsh') as RuntimeId
   const activeDeviceId = active?.deviceId ?? index?.localDeviceId ?? ''
   const hasModelMeta = Boolean(active?.model || view?.provider || active?.capabilities?.create)
-  const modelsQuery = section === 'chats' && id && !index?.pairing && activeRuntime !== 'chatgpt' && hasModelMeta
+  const modelsQuery = section === 'chats' && id && !index?.pairing && activeRuntime !== 'chatgpt' && (hasModelMeta || activeRuntime === 'cursor')
     ? `models?${new URLSearchParams({ ...(activeDeviceId ? { deviceId: activeDeviceId } : {}), runtime: activeRuntime }).toString()}`
     : ''
-  const { data: runtimeModels } = useSnapshot<Models>(modelsQuery, 0, paused)
+  const [modelRetry, setModelRetry] = useState(0)
+  const { data: runtimeModels, error: modelsError, stale: modelsStale } = useSnapshot<Models>(modelsQuery, modelRetry, paused)
   const availableModels = runtimeModels?.models ?? []
   const currentModelEntry = availableModels.find(m =>
     m.id === active?.model && (!view?.provider || m.provider === view.provider),
-  ) ?? availableModels.find(m => m.id === active?.model)
+  ) ?? availableModels.find(m => m.id === active?.model) ?? (activeRuntime === 'cursor'
+    ? availableModels.find(m => m.id.toLowerCase() === active?.model?.toLowerCase() || m.name === active?.model)
+    : undefined)
   const currentModelKey = currentModelEntry
     ? `${currentModelEntry.provider}\0${currentModelEntry.id}`
     : (active?.model ? `${view?.provider ?? ''}\0${active.model}` : '')
@@ -4591,6 +4633,10 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
     if (!active?.model && availableModels.length) opts.push({value: '', label: zh ? '平台未返回模型' : 'Model unavailable'})
     if (active?.model && !currentModelEntry) {
       opts.push({ value: currentModelKey, label: active.model })
+    }
+    if (activeRuntime === 'cursor' && !availableModels.length) {
+      const loading = modelsStale && !modelsError
+      opts.push({ value: 'retry', label: loading ? (zh ? '读取模型中…' : 'Loading models…') : (zh ? '重新读取模型' : 'Retry models') })
     }
     for (const m of availableModels) {
       opts.push({
@@ -4625,6 +4671,7 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
   const reload = () => setRefresh(n => n + 1)
   const open = (next: string) => {
     setId(next); setSection('chats'); setPane('chat'); setFailure('')
+    setResourceSession('')
     setJumpSignal({seq:0,tick:0}); setSearchJumpTick(0)
     setSearchOpen(false); setSearchText(''); setMatchCursor(0); setNavOpen(false); setNavMeta({ matchedCount: 0, activeMatchIdx: -1, userTurns: [] })
   }
@@ -4821,29 +4868,74 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
     setQuery(''); setDeviceFilter(''); setRuntimeFilter('')
     openSpace(next); reload()
   }
+  const navigation = (
+    <div className="rf-topbar">
+      <SegmentedControl<'chats' | 'agents'>
+        label={zh ? '协调中介视图' : 'Broker view'}
+        value={section === 'agents' ? 'agents' : 'chats'}
+        onChange={setSection}
+        options={[
+          { value: 'chats', label: zh ? '对话与空间' : 'Chats & spaces' },
+          { value: 'agents', label: zh ? `智能体与连接 (${onlineRuntimes})` : `Agents & Runtimes (${onlineRuntimes})` },
+        ]}
+      />
+      {onClientSettings && <button type="button" onClick={onClientSettings} className="rf-settings" data-testid="client-settings"
+        aria-label={zh ? '客户端设置' : 'Client settings'}><Icon name="settings" size={18} /></button>}
+      {!navHost && <div className="rf-topbar-meta">
+        {index?.devices && <small>{zh ? `设备组 ${index.devices.filter(d => d.online).length}/${index.devices.length} 在线` : `${index.devices.filter(d => d.online).length}/${index.devices.length} devices online`}</small>}
+        {index?.mcp?.enabled && <Button size="sm" variant="ghost" onClick={() => setSection('agents')}>MCP ✓</Button>}
+      </div>}
+    </div>
+  )
   const sidebar = (onChoose?: () => void) => (
     <aside className="rf-sessions">
       <header className="rf-row">
         <h2>{zh ? '对话' : 'Chats'} {index && <small>{filtering ? `${visible.length}/${sessions.length}` : sessions.length}</small>}</h2>
         <div className="rf-actions">
-          {filtering && <Button variant="ghost" size="sm" onClick={() => { setQuery(''); setDeviceFilter(''); setRuntimeFilter('') }}>
-            {zh ? '清除筛选' : 'Reset filters'}
-          </Button>}
           <Button variant="ghost" size="sm" disabled={paused} onClick={() => setSelection(selection ? null : [])}>
             {selection ? (zh ? '取消' : 'Cancel') : (zh ? '多选' : 'Select')}
           </Button>
-          <Button variant="ghost" size="sm" aria-label={zh ? '刷新' : 'Refresh'} icon={<Icon name="refresh" />} disabled={paused} onClick={reload} />
+          {!selection && <>
+            <Button size="sm" title={zh ? '新建协作空间' : 'New space'} aria-label={zh ? '新建协作空间' : 'New space'}
+              disabled={!index || paused || busy} onClick={() => setGroupDraft({ refs: [] })}>
+              <Icon name="folder-plus" size={18} /><span className="rf-sr">{zh ? '新建协作空间' : 'New space'}</span>
+            </Button>
+            <Button size="sm" variant="primary" title={zh ? '新建会话' : 'New chat'} aria-label={zh ? '新建会话' : 'New chat'}
+              disabled={!index || !!indexError || paused || busy} onClick={() => newMember('')}>
+              <Icon name="plus" size={18} /><span>{zh ? '新建会话' : 'New chat'}</span>
+            </Button>
+          </>}
         </div>
       </header>
-      <div className="rf-group-buttons">
-        {selection ? <Button size="sm" variant="primary" disabled={!selection.length || busy || paused} onClick={() => setGroupDraft({ refs: selection })}>
-          {zh ? `加入或创建空间 (${selection.length})` : `Group (${selection.length})`}
-        </Button> : <>
-          <Button size="sm" variant="primary" disabled={!index || !!indexError || paused || busy} icon={<Icon name="plus" />} onClick={() => newMember('')}>{zh ? '新建会话' : 'New chat'}</Button>
-          <Button size="sm" disabled={!index || paused || busy} onClick={() => setGroupDraft({ refs: [] })}>{zh ? '新建协作空间' : 'New space'}</Button>
-        </>}
+      {selection && <Button size="sm" variant="primary" disabled={!selection.length || busy || paused} onClick={() => setGroupDraft({ refs: selection })}>
+        {zh ? `加入或创建空间 (${selection.length})` : `Group (${selection.length})`}
+      </Button>}
+      <div className="rf-search-row">
+        <div className="rf-session-search">
+          <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query}
+            maxLength={searchScope === 'content' ? 180 : undefined}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) void searchContent() }}
+            onChange={e => setQuery(e.target.value)} />
+          {query && <button type="button" aria-label={zh ? '清空搜索' : 'Clear search'}
+            onClick={e => { setQuery(''); e.currentTarget.parentElement?.querySelector('input')?.focus() }}>
+            <Icon name="close" size={14} />
+          </button>}
+        </div>
+        {searchScope === 'content' && <Button size="sm" disabled={!term || searchBusy || paused} onClick={() => void searchContent()}>
+          {searchBusy ? (zh ? '搜索中' : 'Searching') : (zh ? '搜索' : 'Search')}
+        </Button>}
       </div>
-      {(!!index?.devices?.length || !!index?.runtimes?.length) && <div className="rf-filters">
+      <div className="rf-search-tools">
+        <SegmentedControl<'metadata' | 'project' | 'content'> label={zh ? '搜索范围' : 'Search in'} value={searchScope} onChange={setSearchScope}
+          options={[{value: 'metadata', label: zh ? '会话' : 'Chats'}, {value: 'project', label: zh ? '项目' : 'Project'},
+            {value: 'content', label: zh ? '内容' : 'Content'}]} />
+        {(!!index?.devices?.length || !!index?.runtimes?.length) && <Button size="sm" aria-expanded={showFilters}
+          data-active={!!(runtimeFilter || deviceFilter)} title={zh ? '按设备和平台筛选' : 'Filter by device and runtime'}
+          aria-label={zh ? '筛选设备和平台' : 'Filter devices and runtimes'} onClick={() => setShowFilters(open => !open)}>
+          <Icon name="filter" size={16} />
+        </Button>}
+      </div>
+      {(!!index?.devices?.length || !!index?.runtimes?.length) && <div className="rf-filters" hidden={!showFilters}>
         <SelectMenu
           ariaLabel="device"
           value={deviceFilter}
@@ -4863,24 +4955,12 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
           ]}
         />
       </div>}
-      <SegmentedControl<'metadata' | 'project' | 'content'> label={zh ? '搜索范围' : 'Search in'} value={searchScope} onChange={setSearchScope}
-        options={[{value: 'metadata', label: zh ? '会话' : 'Chats'}, {value: 'project', label: zh ? '项目' : 'Project'},
-          {value: 'content', label: zh ? '内容' : 'Content'}]} />
-      <div className="rf-search-row">
-        <div className="rf-session-search">
-          <Input type="search" icon={<Icon name="search" />} placeholder={search} aria-label={search} value={query}
-            maxLength={searchScope === 'content' ? 180 : undefined}
-            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) void searchContent() }}
-            onChange={e => setQuery(e.target.value)} />
-          {query && <button type="button" aria-label={zh ? '清空搜索' : 'Clear search'}
-            onClick={e => { setQuery(''); e.currentTarget.parentElement?.querySelector('input')?.focus() }}>
-            <Icon name="close" size={14} />
-          </button>}
-        </div>
-        {searchScope === 'content' && <Button size="sm" disabled={!term || searchBusy || paused} onClick={() => void searchContent()}>
-          {searchBusy ? (zh ? '搜索中' : 'Searching') : (zh ? '搜索' : 'Search')}
-        </Button>}
-      </div>
+      {(runtimeFilter || deviceFilter) && <div className="rf-applied-filter">
+        <span>{[index?.devices?.find(d => d.deviceId === deviceFilter)?.deviceName ?? deviceFilter, runtimeFilter].filter(Boolean).join(' · ')}</span>
+        <button className="rf-clear-filter" type="button" onClick={() => { setQuery(''); setDeviceFilter(''); setRuntimeFilter('') }}>
+          <Icon name="close" size={14} />{zh ? '清除筛选' : 'Reset filters'}
+        </button>
+      </div>}
       {skipped > 0 && <small role="status">{zh ? `有 ${skipped} 个会话未能完整搜索` : `${skipped} chats could not be fully searched`}</small>}
       <div className="rf-list">
         {(!index || index.indexPending) && !error && <p role="status">{zh ? '正在加载会话列表…' : 'Loading chats…'}</p>}
@@ -4908,16 +4988,19 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
               className="rf-session" title={nameOf(s) + ' · ' + (s.cwd || s.id)}
               aria-pressed={selected} onClick={toggle} disabled={!!selection && !selected && selection.length >= 32}
               {...sessionCtxAttrs({ ...s, empty: running ? false : (s.id === view?.id ? isActiveEmpty : s.empty) }, index.url)}>
-              {selection ? <span className="rf-pick-mark" aria-hidden>{selected ? '✓' : ''}</span> : <StateDot state={running ? 'ongoing' : 'idle'} />}
+              {selection ? <span className="rf-pick-mark" aria-hidden>{selected ? '✓' : ''}</span> : running
+                ? <span className="rf-running" role="img" aria-label={zh ? '运行中' : 'Running'}><StateDot state="ongoing" /></span>
+                : <Icon name={label === (zh ? '审计员' : 'Auditor') ? 'shield' : 'message'} size={15} />}
               <span>{nameOf(s)}</span>
-              <small>{[label, RUNTIME_LABELS[s.runtime ?? 'dsh'], s.deviceName, s.model || s.cwd].filter(Boolean).join(' · ')}</small>
+              <small title={[s.deviceName, s.model, s.cwd].filter(Boolean).join(' · ')}>{[label, RUNTIME_LABELS[s.runtime ?? 'dsh'], s.deviceName, s.model || s.cwd].filter(Boolean).join(' · ')}</small>
               {contentHits?.has(s.id) && <small className="rf-hit-snippet">{contentHits.get(s.id)}</small>}
             </button>
           }} />}
       </div>
       <div className="rf-row rf-source">
-        <small><StateDot state={paused ? 'idle' : indexError ? 'error' : index ? 'done' : 'ongoing'} /> {sessions.length} {zh ? '个会话' : 'sessions'}</small>
+        <small><StateDot state={paused ? 'idle' : indexError ? 'error' : index ? 'done' : 'ongoing'} /> {paused ? (zh ? '离线' : 'Offline') : indexError ? (zh ? '连接失败' : 'Disconnected') : index ? (zh ? '已连接' : 'Connected') : (zh ? '连接中' : 'Connecting')}</small>
         {!paused && index && <div className="rf-actions">
+          <Button size="sm" aria-label={zh ? '刷新' : 'Refresh'} title={zh ? '刷新' : 'Refresh'} icon={<Icon name="refresh" />} disabled={busy} onClick={reload} />
           <Button size="sm" disabled={busy} onClick={() => setPaused(true)}>{zh ? '断开' : 'Disconnect'}</Button>
           {index.url && <Button size="sm" disabled={busy} onClick={async () => {
             try { await standaloneFetch(api + 'unpair', 'POST', {}); setDrafts(new Map()); setChatRefsById({}); setChatModesById({}); setId(''); setPane('sessions'); reload() }
@@ -4930,23 +5013,7 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
 
   return <section className="rh-federation" aria-label={zh ? '智能体协调中介' : 'Agent coordination broker'}>
     <style>{styles}</style>
-    <div className="rf-topbar">
-      <SegmentedControl<'chats' | 'agents'>
-        label={zh ? '协调中介视图' : 'Broker view'}
-        value={section === 'agents' ? 'agents' : 'chats'}
-        onChange={setSection}
-        options={[
-          { value: 'chats', label: zh ? '对话与空间' : 'Chats & spaces' },
-          { value: 'agents', label: zh ? `智能体与连接 (${onlineRuntimes})` : `Agents & Runtimes (${onlineRuntimes})` },
-        ]}
-      />
-      {onClientSettings && <button type="button" onClick={onClientSettings} className="rf-settings" data-testid="client-settings"
-        aria-label={zh ? '客户端设置' : 'Client settings'}><Icon name="settings" size={18} /></button>}
-      <div className="rf-topbar-meta">
-        {index?.devices && <small>{zh ? `设备组 ${index.devices.filter(d => d.online).length}/${index.devices.length} 在线` : `${index.devices.filter(d => d.online).length}/${index.devices.length} devices online`}</small>}
-        {index?.mcp?.enabled && <Button size="sm" variant="ghost" onClick={() => setSection('agents')}>MCP ✓</Button>}
-      </div>
-    </div>
+    {navHost ? createPortal(navigation, navHost) : navigation}
 
     {(error || paused) && <div className="rf-banner" role="alert">
       <div><strong>{paused ? (zh ? '已断开同步，各原生平台中的任务仍继续运行。' : 'Sync disconnected. Native tasks keep running.')
@@ -4985,6 +5052,8 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
     {section === 'agents' && index && <AgentsAndRuntimesView index={index} lang={lang} openChat={open} reload={reload} post={post} />}
 
     {section === 'chats' && <>
+      {id && resourceSession === id && view && <ResourceLibrary key={id} view={view} zh={zh} close={() => setResourceSession('')}
+        jump={seq => { setResourceSession(''); setJumpSignal(s => ({seq, tick:s.tick+1})) }} />}
       <div className="rf-grid" data-pane={pane} data-sessions-open={sessionsOpen ? 'true' : 'false'} data-audit-open={auditOpen ? 'true' : 'false'}>
         {sidebar()}
 
@@ -4996,48 +5065,29 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
         }}>
           {!id ? <div className="rf-empty"><Icon name="session" size={32} /><h2>{zh ? '跨平台原生会话' : 'Native AI Sessions'}</h2>
             <p>{zh ? '选择任意设备上的 DSH、Codex、Antigravity、Cursor、Claude 或 ChatGPT 会话，在这里双向聊天，或将其编入协作空间。' : 'Select any native session across your devices to chat or form a collaboration space.'}</p></div> : <>
-            <header className="rf-row">
+            <header className="rf-row rf-conversation-head">
               <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={backToList} />
-              <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="queue" size={15} />} onClick={() => setSessionsOpen(v => !v)} />
+              <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="panel" size={17} />} onClick={() => setSessionsOpen(v => !v)} />
               <div className="rf-heading">
                 <h2 title={active ? nameOf(active) : id} onDoubleClick={() => openRename(id, active ? nameOf(active) : '')}>
-                  {active?.runtime && <span className="rf-badge" data-rt={active.runtime}>{RUNTIME_LABELS[active.runtime]}</span>}
                   {active ? nameOf(active) : id}
                 </h2>
-                <small title={active?.cwd}>{[active?.deviceName, active?.model, active?.cwd].filter(Boolean).join(' · ')}</small>
+                <small title={active?.cwd}>{[active?.runtime && RUNTIME_LABELS[active.runtime], active?.deviceName, active?.model, active?.cwd].filter(Boolean).join(' · ')}</small>
               </div>
               {view && (viewStale || error || view.running || view.pending.length > 0 || (view.lastEnd && view.lastEnd !== 'completed')) && (
                 <Tag tone={view.running ? 'info' : 'neutral'}>{viewStale || error ? (zh ? '历史快照' : 'Snapshot') : view.running ? (zh ? '运行中' : 'Running') : view.codexQueue?.length ? (zh ? '待发送' : 'Queued') : view.pending.length ? (zh ? '有待办' : 'Pending') : (zh ? '未完成' : 'Incomplete')}</Tag>
               )}
               <div className="rf-header-tools">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="rf-rename-btn"
-                  aria-label={zh ? '重命名对话' : 'Rename conversation'}
-                  title={zh ? '重命名对话（也可右键会话或双击标题）' : 'Rename conversation'}
-                  icon={<Icon name="edit" size={13} />}
-                  onClick={() => openRename(id, active ? nameOf(active) : '')}
-                />
-                {isActiveEmpty && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="rf-rename-btn"
-                    aria-label={zh ? '删除空草稿' : 'Delete empty draft'}
-                    title={zh ? '删除此尚未发过消息的空草稿 / 空会话' : 'Delete this empty draft'}
-                    disabled={busy}
-                    icon={<Icon name="trash" size={13} />}
-                    onClick={() => void deleteEmptySession(id)}
-                  />
-                )}
+                <Button size="sm" variant="ghost" className="rf-media-open" icon={<Icon name="image" size={18} />}
+                  disabled={!view} aria-label={zh ? '对话资源' : 'Conversation resources'} title={zh ? '对话资源' : 'Conversation resources'}
+                  onClick={() => { setNavOpen(false); setResourceSession(id) }}><span>{zh ? '资源' : 'Resources'}</span></Button>
                 <Button
                   size="sm"
                   variant="ghost"
                   aria-label={zh ? '搜索对话内容' : 'Search conversation'}
                   aria-pressed={searchOpen}
                   title={zh ? '搜索当前对话 (Ctrl+F)' : 'Search conversation (Ctrl+F)'}
-                  icon={<Icon name="search" size={14} />}
+                  icon={<Icon name="search" size={17} />}
                   onClick={() => setSearchOpen(v => !v)}
                 />
                 {(navMeta.userTurns.length > 0 || navMeta.partial || navOpen) && (
@@ -5046,11 +5096,12 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                       size="sm"
                       variant="ghost"
                       aria-label={zh ? '提问导航' : 'Prompt navigator'}
+                      className="rf-prompt-list"
                       aria-expanded={navOpen}
                       title={zh ? `提问导航 (${navMeta.userTurns.length})` : `Prompts (${navMeta.userTurns.length})`}
                       onClick={() => setNavOpen(v => !v)}
                     >
-                      {navMeta.partial ? (zh ? '提问导航' : 'Prompts') : (zh ? '提问 ' : 'Prompts ') + navMeta.userTurns.length}
+                      <Icon name="prompts" size={17} /><span>{navMeta.partial ? (zh ? '提问导航' : 'Prompts') : (zh ? '提问 ' : 'Prompts ') + navMeta.userTurns.length}</span>
                     </Button>
                     {navOpen && (
                       <div className="rf-turn-popover" role="region" aria-label={zh ? '提问导航目录' : 'Prompt navigator'}>
@@ -5082,9 +5133,32 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                     )}
                   </div>
                 )}
-                {url && /^(?:https?:\/\/|codex:\/\/)/i.test(url)
-                  ? <a className="rf-native-link" href={url} target="_blank" rel="noopener noreferrer" title={zh ? `打开 ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}` : `Open ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}`}><Icon name="external" size={14} /><span>{zh ? `打开 ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}` : `Open ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}`}</span></a>
-                  : null}
+                <SessionActions key={id} zh={zh}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="rf-rename-btn"
+                    aria-label={zh ? '重命名对话' : 'Rename conversation'}
+                    title={zh ? '重命名对话（也可右键会话或双击标题）' : 'Rename conversation'}
+                    icon={<Icon name="edit" size={16} />}
+                    onClick={() => openRename(id, active ? nameOf(active) : '')}
+                  ><span>{zh ? '重命名对话' : 'Rename conversation'}</span></Button>
+                  {isActiveEmpty && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="rf-rename-btn"
+                      aria-label={zh ? '删除空草稿' : 'Delete empty draft'}
+                      title={zh ? '删除此尚未发过消息的空草稿 / 空会话' : 'Delete this empty draft'}
+                      disabled={busy}
+                      icon={<Icon name="trash" size={16} />}
+                      onClick={() => void deleteEmptySession(id)}
+                    ><span>{zh ? '删除空草稿' : 'Delete empty draft'}</span></Button>
+                  )}
+                  {url && /^(?:https?:\/\/|codex:\/\/)/i.test(url)
+                    ? <a className="rf-native-link" href={url} target="_blank" rel="noopener noreferrer" title={zh ? `打开 ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}` : `Open ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}`}><Icon name="external" size={14} /><span>{zh ? `打开 ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}` : `Open ${RUNTIME_LABELS[active?.runtime ?? 'dsh']}`}</span></a>
+                    : null}
+                </SessionActions>
                 <Button
                   size="sm"
                   variant={decision ? 'primary' : 'ghost'}
@@ -5096,10 +5170,10 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                     setPane(next ? 'audit' : 'chat')
                   }}
                 >
-                  <Icon name="shield" size={14} />
-                  {auditOpen
+                  <Icon name="shield" size={17} />
+                  <span>{auditOpen
                     ? (zh ? '收起 ▸' : 'Hide ▸')
-                    : (zh ? `协作${decision ? ' •' : index?.bindings.some(b => b.executor === id || b.auditor === id) ? ' · 已绑' : ''}` : `Review${decision ? ' •' : ''}`)}
+                    : (zh ? `协作${decision ? ' •' : index?.bindings.some(b => b.executor === id || b.auditor === id) ? ' · 已绑' : ''}` : `Review${decision ? ' •' : ''}`)}</span>
                 </Button>
               </div>
             </header>
@@ -5175,9 +5249,9 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
               />
               <textarea
                 ref={chatMention.textareaRef}
-                rows={2}
+                rows={1}
                 aria-label={zh ? '回复' : 'Reply'}
-                placeholder={zh ? '发送消息（输入 @ 可引用对话，可粘贴或拖入图片/视频/文件）' : 'Message · type @ to reference · paste/drop files'}
+                placeholder={zh ? '输入消息，@ 引用对话' : 'Message or @ a chat'}
                 value={draft}
                 readOnly={busy}
                 onChange={e => { setDraft(e.target.value); chatMention.syncInline(e.target.value, e.target.selectionStart) }}
@@ -5231,6 +5305,10 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                       value={currentModelKey}
                       options={modelOptions}
                       onChange={nextKey => {
+                        if (nextKey === 'retry') {
+                          if (!modelsStale || modelsError) setModelRetry(i => i + 1)
+                          return
+                        }
                         const [provider, model] = nextKey.split('\0')
                         if (!model) return
                         const entry = availableModels.find(m => m.id === model && (!provider || m.provider === provider))
@@ -5279,7 +5357,8 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                   {activeRuntime === 'dsh' && (
                     <button
                       type="button"
-                      className="rf-team-toggle"
+                      className="rf-team-toggle rf-team-mode"
+                      aria-label={zh ? '智能体团队协作' : 'Agent Teams'}
                       data-active={view?.teamMode ? 'true' : 'false'}
                       aria-pressed={Boolean(view?.teamMode)}
                       disabled={sessionControlBusy || disabled}
@@ -5291,14 +5370,14 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                         else void runSessionControl('set-team-mode', { id, enabled: true })
                       }}
                     >
-                      <span aria-hidden="true">🤝</span>
+                      <Icon name="team" size={15} />
                       <span>{zh ? '智能体团队协作' : 'Agent Teams'}</span>
                       <span className="rf-team-state">{view?.teamMode ? (zh ? '已开启' : 'On') : (zh ? '关闭' : 'Off')}</span>
                     </button>
                   )}
                 </div>
               )}
-              <div className="rf-row">
+              <div className="rf-row rf-send-tools">
                 {view?.codexSharedTurnId && <span className="rf-owner-mode" title={zh ? '插话和停止只作用于当前轮次，沿用原客户端的模型与权限' : 'Steer or stop only the current turn with its native settings'}>
                   <Icon name="running" size={14} />{view.codexNativeSocket ? (zh ? '原生服务已连接' : 'Native server connected') : (zh ? '桌面已连接' : 'Desktop connected')}
                 </span>}
@@ -5319,7 +5398,7 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                   title={zh ? '打开对话选择器并引用为参考上下文（也可在输入框键入 @）' : 'Pick conversations to reference'}
                   onClick={() => { chatMention.closeAll(); setChatRefPickerOpen(v => !v) }}
                 >
-                  {zh ? '@ 引用' : '@ Ref'}
+                  <Icon name="mention" size={17} /><span>{zh ? '引用' : 'Reference'}</span>
                 </Button>
                 <Button
                   type="button"
@@ -5332,13 +5411,13 @@ export function FederationView({ lang, memory, onClientSettings }: { lang: Lang;
                   disabled={chatUploading}
                   onClick={() => { chatMention.closeAll(); setChatResPickerOpen(v => !v) }}
                 >
-                  {chatUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '📎 资源' : '📎 Files')}
+                  <Icon name="attachment" size={17} /><span>{chatUploading ? (zh ? '上传中…' : 'Uploading…') : (zh ? '附件' : 'Files')}</span>
                 </Button>
                 {composerKeys.control}
                 {!!view?.pending.length && !view.codexQueue?.length && <small><a href={url} target="_blank" rel="noopener noreferrer">{zh ? `待办 ${view.pending.length} · 去官方端处理` : `${view.pending.length} pending · Open native`}</a></small>}
                 <div className="rf-actions">
-                  {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} icon={<Icon name="stop" />} onClick={() => void post('cancel', { id, ...(view.codexSharedTurnId ? {codexSharedTurnId:view.codexSharedTurnId} : {}) })}>{zh ? '停止' : 'Stop'}</Button>}
-                  <Button type="submit" size="sm" variant="primary" disabled={disabled || !!waiting || chatUploading || (!draft.trim() && !chatAttachments.length)} icon={<Icon name="send" />}>{zh ? '发送' : 'Send'}</Button>
+                  {view?.running && active?.capabilities?.cancel !== false && <Button size="sm" disabled={disabled} aria-label={zh ? '停止' : 'Stop'} title={zh ? '停止' : 'Stop'} icon={<Icon name="stop" size={18} />} onClick={() => void post('cancel', { id, ...(view.codexSharedTurnId ? {codexSharedTurnId:view.codexSharedTurnId} : {}) })}><span>{zh ? '停止' : 'Stop'}</span></Button>}
+                  <Button type="submit" size="sm" variant="primary" disabled={disabled || !!waiting || chatUploading || (!draft.trim() && !chatAttachments.length)} aria-label={zh ? '发送' : 'Send'} title={zh ? '发送' : 'Send'} icon={<Icon name="send" size={19} />}><span>{zh ? '发送' : 'Send'}</span></Button>
                 </div>
               </div>
             </form>

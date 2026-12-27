@@ -1,3 +1,4 @@
+import { collectResources, embeddedResource, type ConversationResource } from './federation-resources.ts'
 import { scanRecords } from './federation-search.ts'
 import { z } from 'zod'
 import { open, stat } from 'node:fs/promises'
@@ -11,6 +12,8 @@ export const historyRequest = z.discriminatedUnion('mode', [
   z.object({mode: z.literal('after'), seq}),
   z.object({mode: z.literal('around'), seq}),
   z.object({mode: z.literal('first')}),
+  z.object({mode: z.literal('resources'), offset: seq.optional()}),
+  z.object({mode: z.literal('resource'), seq, index: seq}),
   z.object({mode: z.literal('prompts')}),
   z.object({mode: z.literal('matches'), query: z.string().trim().min(1).max(4096)}),
 ])
@@ -19,6 +22,9 @@ export type HistoryPrompt = Pick<NativeMessage, 'seq' | 'text' | 'at' | 'request
 export interface HistoryPage {
   newer: boolean
   incomplete?: boolean
+  resources?: ConversationResource[]
+  nextOffset?: number
+  source?: string
   prompts?: HistoryPrompt[]
   matches?: number[]
 }
@@ -33,8 +39,17 @@ export function historyPage(view: NativeView, request?: HistoryRequest): NativeV
   const archive = needsArchive(request)
   const size = archive ? 32 : 12
   const page: HistoryPage = { newer: false, ...(archive && view.hasMore ? {incomplete:true} : {}) }
-  if (request.mode === 'matches' || request.mode === 'prompts') {
-    if (request.mode === 'prompts') {
+  if (request.mode === 'matches' || request.mode === 'prompts' || request.mode === 'resources' || request.mode === 'resource') {
+    if (request.mode === 'resources') {
+      const offset = request.offset ?? 0
+      page.resources = collectResources(rows, offset, 257)
+      if (page.resources.length > 256) {
+        page.resources.pop()
+        page.nextOffset = offset + 256
+      }
+    } else if (request.mode === 'resource') {
+      page.source = embeddedResource(rows, request.seq, request.index)
+    } else if (request.mode === 'prompts') {
       page.prompts = rows.filter(m => m.role === 'user').map(({seq,text,at,requestId}) => ({seq,text:text.slice(0,240),at,requestId}))
     } else {
       const needle = request.query.toLowerCase()

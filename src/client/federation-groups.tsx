@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import type { CollaborationSpace, NativeIndex, NativeSession, SpaceParticipant, SpaceTrackAuditor } from '../app/federation-types.ts'
-import { Button, Input, Modal, Switch } from './controls.tsx'
+import { Button, Icon, Input, Modal, Switch } from './controls.tsx'
 import { SelectMenu } from './select-menu.tsx'
 import { SessionPickerModal } from './session-picker.tsx'
 import { standaloneFetch, type Lang } from './node-api.ts'
@@ -74,14 +74,14 @@ export function SessionTree({ spaces, sessions, matches, filtering, activeSpace,
       return <div key={space.id} className="rf-folder">
         <div className="rf-folder-head">
           <button type="button" aria-label={space.name + (zh ? ' 展开或收起' : ' toggle')} aria-expanded={expanded}
-            disabled={filtering} onClick={() => toggle(space.id)}>{expanded ? '▾' : '▸'}</button>
+            disabled={filtering} onClick={() => toggle(space.id)}><Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={14} /></button>
           <button type="button" className="rf-session rf-folder-title" data-ctx-space-id={space.id}
             aria-current={activeSpace === space.id} title={space.name} onClick={() => openSpace(space.id)}>
-            <span>{space.name}</span>
+            <Icon name="folder" size={16} /><span>{space.name}</span>
             <small>{visible.length}</small>
           </button>
           <button type="button" aria-label={(zh ? '添加对话到 ' : 'Add chats to ') + space.name}
-            onClick={() => addTo(space)}>＋</button>
+            onClick={() => addTo(space)}><Icon name="plus" size={16} /></button>
         </div>
         {expanded && <div className="rf-folder-children">
           {visible.map(({ session, lead, auditors }) => <div key={session.id}>
@@ -95,7 +95,8 @@ export function SessionTree({ spaces, sessions, matches, filtering, activeSpace,
     })}
     {!!spaces.length && !!rest.length && <button type="button" className="rf-ungrouped" aria-expanded={filtering || !collapsed.includes('_')}
       disabled={filtering} onClick={() => toggle('_')}>
-      {filtering || !collapsed.includes('_') ? '▾' : '▸'}　{zh ? '未分组' : 'Ungrouped'} · {rest.length}
+      <Icon name={filtering || !collapsed.includes('_') ? 'chevron-down' : 'chevron-right'} size={14} />
+      {zh ? '未分组' : 'Ungrouped'} <small>{rest.length}</small>
     </button>}
     {(!spaces.length || filtering || !collapsed.includes('_')) && rest.map(s => render(s))}
   </>

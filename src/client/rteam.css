@@ -16,12 +16,12 @@ body {
 }
 button,input,textarea,select {font:inherit;color:inherit}
 button {cursor:pointer}
-.team {display:flex; flex-direction:column; height:100vh; height:100dvh; padding:12px; box-sizing:border-box}
+.team {display:flex; flex-direction:column; height:100vh; height:100dvh; padding:0; box-sizing:border-box}
 .team .rf-topbar {justify-content:flex-start}
-.team .rf-topbar::before {content:'RTeam'; font-weight:700; font-size:18px; margin-inline:5px 14px}
+.team .rf-topbar::before {content:'RTeam'; font-weight:700; font-size:18px; margin-inline:0 18px}
 .team .rf-topbar-meta {margin-left:auto}
 .dt-modal.team-reader {width:min(1100px,100%);overflow-wrap:anywhere}
 .team-reader pre {white-space:pre-wrap}
 .dt-inline-link {color:var(--accent);text-decoration:underline;cursor:pointer}
 .dt-mode-tab {border:none;background:var(--rail);padding:5px 9px;border-radius:5px}
-@media(max-width:680px){.team{padding:6px}.dt-modal-root{padding:8px}.team .rf-topbar::before{display:none}.team .dt-segment{padding-inline:8px}}
+@media(max-width:680px){.team .rf-settings{margin-left:auto}.dt-modal-root{padding:8px}.team .rf-topbar::before{display:none}.team .rf-topbar .dt-segment{padding-inline:1px}}

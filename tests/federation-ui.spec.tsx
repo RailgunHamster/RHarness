@@ -2128,6 +2128,80 @@ it('renders model/effort SelectMenus, DSH 智能体团队协作 toggle with disa
   expect(posted.at(-1)).toEqual({ url: 'set-team-mode', body: { id: 'dsh-ctl', enabled: false } })
 })
 
+it('opens the archive on demand, previews embedded HTML and jumps back to the original prompt', async () => {
+  window.sessionStorage.clear()
+  const all: NativeView = {...view(), messages:Array.from({length:80},(_, i) => ({
+    role:'user', seq:i+1, at:1000+i, turn:i+1, text:i === 0 ? '```html\n<h1>Result</h1><script>bad()</script>\n```' : 'message '+i,
+  }))}
+  const prior = transport.getMockImplementation()!
+  transport.mockImplementation(async (url, req) => {
+    if (url.startsWith(server+'view?')) return Response.json(historyPage(all,{mode:'latest'}))
+    if (url === server+'history') return Response.json(historyPage(all, JSON.parse(String(req.body)).page))
+    return prior(url,req)
+  })
+  await mount()
+  await selectSession(first.title)
+  expect(bodies('history')).toHaveLength(0)
+  await act(async () => { host.querySelector<HTMLButtonElement>('.rf-media-open')!.click() })
+  await act(async () => { document.querySelector<HTMLButtonElement>('.rf-resource-open')!.click() })
+  const frame = document.querySelector<HTMLIFrameElement>('.rf-library iframe')!
+  expect(frame.getAttribute('sandbox')).toBe('')
+  expect(frame.srcdoc).toContain('Result')
+  expect(frame.srcdoc).not.toContain('bad()')
+  await act(async () => { document.querySelector<HTMLButtonElement>('.rf-resource-nav button:last-child')!.click() })
+  expect(document.querySelector('.rf-library')).toBeNull()
+  expect(host.querySelector<HTMLElement>('.rf-history article')?.dataset.seq).toBe('1')
+  expect(bodies('history').map(r=>r.page.mode)).toEqual(['resources','resource','around'])
+})
+
+it('allows recovery from an empty Cursor catalog and resolves native Auto by display name', async () => {
+  window.sessionStorage.clear()
+  const prior = transport.getMockImplementation()!
+  let calls = 0
+  const cursor = { ...view(),runtime: 'cursor',model: 'Auto',provider:'cursor', deviceId:'remote' }
+  index.sessions[0] = {...first,runtime:'cursor',deviceId:'remote',model:'Auto'}
+  transport.mockImplementation(async (url, req) => {
+    if (url.startsWith(server+'view?')) return Response.json(cursor)
+    if (url.includes('runtime=cursor')) {
+      calls++
+      return Response.json({models: calls === 1 ? [] : ['Auto','Composer'].map(name => ({
+        name,id:name.toLowerCase(),provider:'cursor',efforts:[],
+      }))})
+    }
+    return prior(url,req)
+  })
+  await mount()
+  await selectSession(first.title)
+  const menu = () => host.querySelector<HTMLButtonElement>('.rf-model-select button')!
+  await act(async () => { menu().click() })
+  await click('重新读取模型')
+  await act(async () => { menu().click() })
+  expect(document.querySelector('.rf-model-select')?.textContent).toContain('Composer')
+  expect(document.querySelectorAll('.rf-model-select [role="option"]')).toHaveLength(2)
+  expect(calls).toBe(2)
+})
+
+it('starts the live stream without waiting for an initial preview and ignores a late preview', async () => {
+  window.sessionStorage.clear()
+  vi.stubGlobal('EventSource', class {})
+  const prior = transport.getMockImplementation()!
+  let finish!: (response: Response) => void
+  const slow = new Promise<Response>(resolve => { finish = resolve })
+  const page = (text: string) => ({...view(),messages:[{...view().messages[0],text}]})
+  transport.mockImplementation(async (url, req) => {
+    if (url.includes('preview=1')) return slow
+    if (url.startsWith(server+'stream?')) return new Response('event: view\ndata: '+JSON.stringify(page('full view'))+'\n\n')
+    return prior(url,req)
+  })
+  await mount()
+  await selectSession(first.title)
+  const feed = host.querySelector('.rf-history')!
+  expect(feed.textContent).toContain('full view')
+  await act(async () => { finish(Response.json(page('stale preview'))) })
+  expect(feed.textContent).toContain('full view')
+  expect(feed.textContent).not.toContain('stale preview')
+})
+
 it('pages backward without moving the visible anchor and jumps directly to unloaded prompts and search hits', async () => {
   window.sessionStorage.clear()
   const all: NativeView = {...view(),messages:Array.from({length:320},(_,i)=>({

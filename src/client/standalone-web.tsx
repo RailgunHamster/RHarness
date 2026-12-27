@@ -1,4 +1,4 @@
-import { ClientSettings } from './client-settings.tsx'
+import { ClientSettings, appearancePreference, saveAppearance, palettes, useLightPalette, type PaletteId } from './client-settings.tsx'
 import { useAppNavigation, useBackAction } from './app-back.ts'
 import { HtmlPreview } from './html-preview.tsx'
 /** Standalone workspace: 3-column coordinated workbench, RHFiles/RHRemote-style multi-address device group, per-role N-segment time-window model profiles, 4-stage pipeline audit, and session console. */
@@ -86,49 +86,19 @@ const workspaceIcons: Record<string, IconName> = {
 
 type WorkspaceLayout = 'focus' | 'studio'
 const layoutKey = 'rharness.web.layout'
-const paletteKey = 'rharness.web.palette'
-const palettes = {
-  jade: { zh: '青瓷', en: 'Jade' },
-  blue: { zh: '海盐蓝', en: 'Marine' },
-  apricot: { zh: '杏茶', en: 'Apricot' },
-  iris: { zh: '鸢尾紫', en: 'Iris' },
-  rose: { zh: '蔷薇', en: 'Rose' },
-  graphite: { zh: '石墨灰', en: 'Graphite' },
-}
-type PaletteId = keyof typeof palettes
 const primaryViews = new Set(['assistant', 'workbench', 'federation'])
-
-function appearancePreference<T extends string>(key: string, param: string, valid: (value: string) => value is T) {
-  const preview = new URLSearchParams(window.location.search).get(param)
-  if (preview && valid(preview)) return preview
-  try {
-    const stored = localStorage.getItem(key)
-    if (stored && valid(stored)) return stored
-  } catch { /* Storage can be disabled. */ }
-}
-
-function saveAppearance(key: string, param: string, value: string) {
-  try { localStorage.setItem(key, value) } catch { /* The choice still works in this tab. */ }
-  const url = new URL(window.location.href)
-  if (url.searchParams.has(param)) {
-    url.searchParams.set(param, value)
-    window.history.replaceState(window.history.state, '', url)
-  }
-}
 
 function initialLayout(): WorkspaceLayout {
   return appearancePreference(layoutKey, 'layout', (id): id is WorkspaceLayout => id === 'focus' || id === 'studio') ?? 'studio'
 }
 
 // Keep hover previews local. Repainting the palette must not re-render a long transcript.
-function PalettePicker({ layout, lang }: { layout: WorkspaceLayout; lang: 'zh' | 'en' }) {
-  const [choice, setChoice] = useState(() => appearancePreference(paletteKey, 'palette',
-    (id): id is PaletteId => Object.hasOwn(palettes, id)))
+function PalettePicker({ palette, lang }: { palette: ReturnType<typeof useLightPalette>; lang: 'zh' | 'en' }) {
   const [preview, setPreview] = useState<PaletteId>()
   const [open, setOpen] = useState(false)
   const picker = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
-  const selected = choice ?? (layout === 'studio' ? 'apricot' : 'blue')
+  const {selected} = palette
   const title = lang === 'zh' ? '配色' : 'Colors'
   const close = useCallback(() => { setOpen(false); setPreview(undefined) }, [])
   useEffect(() => {
@@ -170,8 +140,7 @@ function PalettePicker({ layout, lang }: { layout: WorkspaceLayout; lang: 'zh' |
           onPointerEnter={event => { if (event.pointerType === 'mouse') setPreview(id) }}
           onFocus={() => setPreview(id)} onBlur={() => setPreview(undefined)}
           onClick={() => {
-            setChoice(id)
-            saveAppearance(paletteKey, 'palette', id)
+            palette.choose(id)
             close()
             trigger.current?.focus()
           }}>
@@ -2918,6 +2887,8 @@ export function StandaloneRoot() {
     }
   }, [viewMode])
   const { layout, chooseLayout, mobile, moreOpen, setMoreOpen } = useWorkspaceLayout()
+  const palette = useLightPalette(layout === 'studio' ? 'apricot' : 'blue')
+  const [brokerNav, setBrokerNav] = useState<HTMLDivElement | null>(null)
   useBackAction(moreOpen, 50, () => setMoreOpen(false))
   const [hasSnapshot, setHasSnapshot] = useState(false)
   const [snapshotError, setSnapshotError] = useState('')
@@ -3146,7 +3117,7 @@ export function StandaloneRoot() {
   }
 
   return <WorkspaceApprovals.Provider value={approvals}><div className="dt-standalone-root" data-view-mode={viewMode} data-layout={layout}>
-    <ClientSettings product="RHarness" zh={lang === 'zh'} open={clientSettingsOpen}
+    <ClientSettings palette={palette} product="RHarness" zh={lang === 'zh'} open={clientSettingsOpen}
       close={() => setClientSettingsOpen(false)} busy={hasActiveAssistantOrHandoffRun || nodesModalOpen} />
     <div className="dt-standalone-bar">
       <div className="dt-standalone-brand">
@@ -3168,9 +3139,10 @@ export function StandaloneRoot() {
         </div>
       </Modal>
       <div className="dt-standalone-actions">
+        {viewMode === 'federation' && !mobile && <div className="dt-broker-nav" ref={setBrokerNav} />}
         <div className="dt-layout-switch" role="group" aria-label={lang === 'zh' ? '页面布局' : 'Page layout'}>
           {(['focus', 'studio'] as const).map(value => <button key={value} type="button" aria-pressed={layout === value}
-            data-testid={`layout-${value}`} onClick={() => chooseLayout(value)}>
+            title={value === 'focus' ? (lang === 'zh' ? '简洁' : 'Focus') : (lang === 'zh' ? '工作台' : 'Studio')} data-testid={`layout-${value}`} onClick={() => chooseLayout(value)}>
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
               <rect x="1.5" y="2" width="13" height="12" rx="2" />
               <path d={value === 'focus' ? 'M5 2v12' : 'M5 2v12M11 2v12M5 6h6'} />
@@ -3178,7 +3150,7 @@ export function StandaloneRoot() {
             {value === 'focus' ? (lang === 'zh' ? '简洁' : 'Focus') : (lang === 'zh' ? '工作台' : 'Studio')}
           </button>)}
         </div>
-        <PalettePicker layout={layout} lang={lang} />
+        <PalettePicker palette={palette} lang={lang} />
         <details ref={runtimeMenuRef} className="dt-runtime-menu">
           <summary aria-label={lang === 'zh' ? '运行配置' : 'Runtime'}><Icon name="settings" />{!mobile && (lang === 'zh' ? '运行配置' : 'Runtime')}</summary>
           <div className="dt-model-pills" aria-label={lang === 'zh' ? '当前模型与并发状态' : 'Active models and concurrency'}>
@@ -3363,7 +3335,7 @@ export function StandaloneRoot() {
           </div>
           <PipelineAuditSection rows={pipelineRows} lang={lang} onInspectSession={id => { handleInspectSession(id) }} />
         </section>}
-        {viewMode === 'federation' && <FederationView lang={lang} memory={federationMemory.current} />}
+        {viewMode === 'federation' && <FederationView lang={lang} memory={federationMemory.current} navHost={brokerNav} />}
         <div className="dt-management-suite" hidden={viewMode === 'federation' || viewMode === 'pipeline' || viewMode === 'memory-library' || viewMode === 'siyuan-kb' || viewMode === 'persona-ambient' || viewMode === 'plugin-center' || viewMode === 'live-inspector' || viewMode === 'assistant' || viewMode === 'clawfeed' || viewMode === 'rhtoolkit'}>
           <App t={t} openSession={async id => setActiveSession(id)} deploymentForm={undefined}
             renderSessionActivity={id => <TicketActivity key={id} sessionId={id} lang={lang} />} />

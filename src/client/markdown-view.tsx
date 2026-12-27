@@ -287,11 +287,12 @@ export function Inlines({
           )
         }
         if (READABLE_DOC_EXT.test(cleaned)) {
+          const pasted = /[\\/]\.codex[\\/]attachments[\\/].+\.txt$/i.test(cleaned)
           return (
             <button
               key={index}
               type="button"
-              className="dt-textlink"
+              className={pasted ? 'dt-textlink rf-pasted' : 'dt-textlink'}
               data-ctx-file-path={cleaned}
               title={`点击在网页阅读器中打开 ${cleaned}`}
               onClick={e => {
@@ -300,7 +301,7 @@ export function Inlines({
                 openMarkdownViewer(cleaned, { basePath, sourceNode })
               }}
             >
-              {content}
+              {pasted ? <><strong>{fileBasename(cleaned)}</strong><span>{content}</span></> : content}
             </button>
           )
         }
@@ -362,7 +363,7 @@ export function MarkdownText({
         case 'codespan': return inLink ? <code key={index} className="dt-code">{token.text}</code> : part({kind:'code',text:token.text})
         case 'code': {
           const language = token.lang?.split(/\s+/)[0]
-          if (/^html?$/i.test(language ?? '')) return <HtmlSnippet key={index} source={token.text} />
+          if (/^(?:html?|svg)$/i.test(language ?? '')) return <HtmlSnippet key={index} source={token.text} />
           return <pre key={index} className="dt-md-pre">
             {language && <span className="dt-md-code-lang">{language}</span>}
             <code>{token.text}</code>

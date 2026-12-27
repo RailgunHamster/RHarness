@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -88,17 +88,17 @@ export function cursorEnvironmentToken() {
 /** Query the local Cursor Agent CLI (`cursor-agent models`) for the account's live model list. */
 export async function queryCursorCatalog(token = cursorEnvironmentToken()): Promise<CatalogGroup | undefined> {
   const bundle = findCursorAgentBundle()
-  if (!bundle || !token) return undefined
+  if (!bundle) return undefined
 
   try {
-    const out = execFileSync(bundle.nodeExe, [bundle.indexJs, 'models'], {
+    const { stdout: out } = await promisify(execFile)(bundle.nodeExe, [bundle.indexJs, 'models'], {
       windowsHide: true,
       encoding: 'utf8',
       timeout: 20_000,
-      env: { ...process.env, CURSOR_AUTH_TOKEN: token },
+      env: token ? { ...process.env, CURSOR_AUTH_TOKEN: token } : process.env,
     })
     const models: CatalogModel[] = []
-    for (const rawLine of out.split(/\r?\n/)) {
+    for (const rawLine of stripVTControlCharacters(out).split(/\r?\n/)) {
       const line = rawLine.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
       const match = /^([a-z0-9._-]+)\s+-\s+(.+)$/i.exec(line)
       if (!match) continue
@@ -106,7 +106,7 @@ export async function queryCursorCatalog(token = cursorEnvironmentToken()): Prom
       if (!id || !label) continue
       models.push({
         id,
-        name: label.trim(),
+        name: label.replace(/\s*\((?:current|default)(?:, (?:current|default))?\)$/i, '').trim(),
       })
     }
     if (!models.length) return undefined
