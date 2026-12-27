@@ -335,6 +335,7 @@ export interface FederationPeerContext {
 
 export interface FederationOptions {
   stateDir: string
+  report?: FederationPeerExecutor['report']
   connector?: SessionConnector
   baseUrl?: () => string
   registry?: LocalRuntimeRegistry
@@ -360,6 +361,7 @@ export class Federation {
   private readonly syncTimer?: ReturnType<typeof setInterval>
   private readonly legacyConnector?: SessionConnector
   private readonly peers?: FederationPeerContext
+  private readonly report?: FederationPeerExecutor['report']
   private renewal: Promise<void> = Promise.resolve()
   private pending?: Promise<void>
   private syncing?: Promise<void>
@@ -379,6 +381,7 @@ export class Federation {
       : dirOrOptions
     this.baseUrl = opts.baseUrl ?? (() => opts.peers?.baseUrl() ?? "http://127.0.0.1:4318")
     this.peers = opts.peers
+    this.report = opts.report
     this.stateDir = opts.stateDir
     this.legacyConnector = opts.connector
     this.registry = opts.registry ?? (opts.connector ? undefined : new LocalRuntimeRegistry(opts.stateDir, () => this.localDevice(), { cursor: opts.cursor }))
@@ -841,6 +844,7 @@ export class Federation {
 
   private peerExecutor(): FederationPeerExecutor {
     return {
+      report: this.report,
       index: () => this.fetchLocalIndex(),
       models: runtime => this.registry!.models(runtime),
       search: (ids, query) => this.registry!.search(ids, query),

@@ -133,19 +133,42 @@ function ReportDialog({ zh, snapshot, close }: { zh: boolean; snapshot: Diagnost
   const report = { ...snapshot, description: scrub(description.trim(), 1000), includeText, events }
   const [preview, expand] = useState(false)
   const json = () => JSON.stringify(report, null, 2)
-  const receipt = location.host + ' / bug-reports/' + file
+  const [target, setTarget] = useState<{ id: string; name: string }>()
+  const [retry, refresh] = useState(0)
+  const [unavailable, setUnavailable] = useState(false)
+  const address = '/orchestrator/standalone/federation/diagnostics/'
+  useEffect(() => {
+    const controller = new AbortController()
+    setUnavailable(false)
+    void fetch(address + 'target', {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
+      headers: { 'x-orchestrator-request': '1' },
+    }).then(async response => {
+      if (!response.ok) throw Error()
+      const value = await response.json()
+      if (!value?.id || typeof value.id !== 'string' || typeof value.name !== 'string') throw Error()
+      if (!controller.signal.aborted) setTarget({ id: value.id, name: value.name || location.host })
+    }).catch(() => { if (!controller.signal.aborted) setUnavailable(true) })
+    return () => controller.abort()
+  }, [retry])
   const disabled = sending || !!file
 
   async function upload() {
-    if (disabled || !ready) return
+    if (disabled || !ready || !target) return
     send(true)
     fail('')
     try {
-      const response = await fetch('/orchestrator/standalone/federation/diagnostics/report', {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
-        headers: { 'content-type': 'application/json', 'x-orchestrator-request': '1' },
+      const response = await fetch(address + 'report', {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(35000),
+        headers: { 'content-type': 'application/json', 'x-orchestrator-request': '1', 'x-report-target': target.id },
         body: JSON.stringify(report),
       })
+      if (response.status === 409) {
+        setTarget(undefined)
+        refresh(v => v + 1)
+        fail(zh ? '接收节点已变更，请核对后再提交。' : 'Destination changed. Check it before submitting again.')
+        return
+      }
       if (!response.ok) throw Error()
       const result = await response.json()
       if (!/^bug-[0-9a-f]{32}\.json$/.test(result?.file)) throw Error()
@@ -182,14 +205,17 @@ function ReportDialog({ zh, snapshot, close }: { zh: boolean; snapshot: Diagnost
       <Button variant="ghost" onClick={() => void copy(json())}>{zh ? '复制 JSON' : 'Copy JSON'}</Button>
       {!/CordisAndroid/.test(navigator.userAgent) && <Button variant="outline" onClick={download}>{zh ? '保存文件' : 'Save file'}</Button>}
       {file ? <Button variant="primary" onClick={close}>{zh ? '完成' : 'Done'}</Button> :
-        <Button variant="primary" disabled={!ready || disabled} onClick={() => void upload()}>
+        <Button variant="primary" disabled={!ready || disabled || !target} onClick={() => void upload()}>
           {sending ? zh ? '上传中…' : 'Sending…' : zh ? '提交报告' : 'Submit'}
         </Button>}
     </>}>
     {file ? <>
-      <strong>{zh ? '已保存到节点，复制下方信息发给我即可' : 'Saved. Share this reference with your developer.'}</strong>
-      <code>{receipt}</code>
-      <Button variant="outline" onClick={() => void copy(receipt)}>{zh ? '复制报告位置' : 'Copy reference'}</Button>
+      <strong>{zh ? '报告已保存到 ' : 'Report saved to '}{target?.name}</strong>
+      <p>{zh ? '直接说「看一下最新的报告」即可，无需复制路径。' : 'Ask your maintainer to check the latest report.'}</p>
+      <details><summary>{zh ? '报告编号' : 'Report ID'}</summary>
+        <code>{file}</code>
+        <Button variant="outline" onClick={() => void copy(file)}>{zh ? '复制编号' : 'Copy ID'}</Button>
+      </details>
     </> : <>
       <label>{zh ? '刚才发生了什么？' : 'What happened?'}
         <textarea data-no-draft rows={3} maxLength={1000} value={description} disabled={disabled}
@@ -204,7 +230,10 @@ function ReportDialog({ zh, snapshot, close }: { zh: boolean; snapshot: Diagnost
         <input type="checkbox" checked={includeText} disabled={disabled} onChange={e => include(e.target.checked)} />
         {zh ? '附带对话输入正文（含草稿）' : 'Include typed text and drafts'}
       </label>}
-      <p>{zh ? '仅提交到当前节点 ' : 'Send only to '}{location.host}{zh ? '。请先检查是否含敏感信息。' : '. Check for sensitive details first.'}</p>
+      {target ? <p>{zh ? '接收节点为 ' : 'Send to '}{target.name}{zh ? '。请先检查是否含敏感信息。' : '. Check for sensitive details first.'}</p>
+        : unavailable ? <Button variant="outline" onClick={() => refresh(v => v + 1)}>
+          {zh ? '接收节点不可用，重新检查' : 'Destination unavailable. Retry'}
+        </Button> : <p>{zh ? '正在确认接收节点…' : 'Checking destination…'}</p>}
     </>}
     <details onToggle={e => expand(e.currentTarget.open)}><summary>{zh ? '预览 JSON' : 'Preview JSON'}</summary>{preview && <pre>{json()}</pre>}</details>
     {error && <p role="alert">{error}</p>}

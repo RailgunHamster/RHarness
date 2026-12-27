@@ -5,7 +5,7 @@ import { federationPlugin, type Federation, type FederationOptions } from './fed
 import { federationHttp, sendJson } from './federation-http.ts'
 import { serveTeamWeb } from './team-web.ts'
 import { dirname } from 'node:path'
-import { receiveReport, type ReportStore } from './diagnostics.ts'
+import { receiveForwardedReport, receiveReport, reportTarget, type ReportStore } from './diagnostics.ts'
 import { serveAndroidUpdate } from './client-updates.ts'
 import type { ModuleId, ServerProfile } from './server-profile.ts'
 
@@ -68,7 +68,12 @@ export class ServerCore {
   }
 
   async coordination(bundle: string, options?: FederationOptions) {
+    const reports = this.reports
+    if (reports) reports.peers = options?.peers
     if (options && this.has('coordinator')) {
+      if (reports) options = { ...options,
+        report: (source, json, buildId) => receiveForwardedReport(reports, source, json, buildId),
+      }
       this.plugins.push(await this.ctx.plugin(federationPlugin, options))
       this.coordinator = (this.ctx as unknown as { get(key: string): Federation }).get('federation')
       if (!this.coordinator) throw Error('Coordinator startup failed')
@@ -91,9 +96,15 @@ export class ServerCore {
     }
     if (path.startsWith('/orchestrator/standalone/')) {
       const sub = path.slice('/orchestrator/standalone/'.length)
-      if (sub === 'federation/diagnostics/report' && this.reports) {
+      if ((sub === 'federation/diagnostics/report' || sub === 'federation/diagnostics/target') && this.reports) {
         if (!sameSite || req.headers['x-orchestrator-request'] !== '1') sendJson(res, 403, { error: 'Same-origin request required' })
-        else await receiveReport(req, res, this.reports)
+        else if (sub.endsWith('/target')) {
+          if (req.method !== 'GET') sendJson(res, 405, { error: 'GET required' })
+          else {
+            try { sendJson(res, 200, reportTarget(this.reports)) }
+            catch { sendJson(res, 503, { error: 'Report destination unavailable' }) }
+          }
+        } else await receiveReport(req, res, this.reports)
         return true
       }
       if (sub === 'server-profile' && req.method === 'GET') {

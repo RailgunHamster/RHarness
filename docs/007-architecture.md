@@ -452,7 +452,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/same-origin.ts` | Loopback origin and request header checks |
 | `src/server/federation-http.ts` | Shared coordinator API, streaming, uploads and MCP transport |
 | `src/server/team-web.ts` | RTeam page and web bundle served by both node hosts |
-| `src/server/diagnostics.ts` | Write-only, bounded diagnostic report storage in the node state directory |
+| `src/server/diagnostics.ts` | Signed report delivery to the configured paired receiver and bounded, write-only storage |
 | `src/server/client-updates.ts` | Web bundle revisions, versioned caching and product-specific Android downloads |
 | `src/server/rteam.ts` | Minimal Cordis node, listener discovery, login and local document delivery |
 | `src/server/server-core.ts` | Shared Cordis plugin lifetimes, coordination, web routing and HTTP listener |

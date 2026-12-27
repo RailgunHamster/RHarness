@@ -1,3 +1,4 @@
+import { reportBytes } from './diagnostic-report.ts'
 import { historyRequest, type HistoryRequest } from './federation-history.ts'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
@@ -27,6 +28,7 @@ export const goalEditSchema = z.object({
 
 export const peerCommandSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('index') }),
+  z.object({ kind: z.literal('diagnostic_report'), json: z.string().max(reportBytes), buildId: z.string().max(128).optional() }).strict(),
   z.object({ kind: z.literal('models'), runtime: runtimeSchema.optional() }),
   z.object({ kind: z.literal('search'), ids: z.array(z.string().min(1).max(260)).min(1).max(512), query: z.string().trim().min(1).max(180) }).strict(),
   z.object({ kind: z.literal('view'), runtime: runtimeSchema, id: nativeIdSchema, page: historyRequest.optional() }),
@@ -120,6 +122,7 @@ type Reply = { value: unknown } | { error: string }
 const DOMAIN = 'federation-peer-v1'
 const RECEIPT = 'federation-peer-receipt-v1'
 const isWrite = (cmd: FederationPeerCommand) =>
+  cmd.kind === 'diagnostic_report' ||
   cmd.kind === 'create' ||
   cmd.kind === 'send' ||
   cmd.kind === 'cancel' ||
@@ -141,6 +144,7 @@ const isWrite = (cmd: FederationPeerCommand) =>
 const digestOf = (cmd: FederationPeerCommand) => sha256Hex(JSON.stringify(cmd))
 
 export interface FederationPeerExecutor {
+  report?(source: GroupClaim, json: string, buildId?: string): Promise<{ file: string }>
   index(): Promise<unknown>
   models(runtime?: RuntimeId): Promise<unknown>
   search?(ids: string[], query: string): Promise<unknown>
@@ -204,6 +208,12 @@ export class FederationPeerReceiver {
           this.challenges.delete(nonce)
         }
         switch (command.kind) {
+          case 'diagnostic_report': {
+            const source = members.find(member => member.publicKeyB64 === proof.issuer)
+            if (!source || !executor.report) throw Error('Report receiver unavailable')
+            result = { value: await executor.report(source, command.json, command.buildId) }
+            break
+          }
           case 'index': result = { value: await executor.index() }; break
           case 'models': result = { value: await executor.models(command.runtime) }; break
           case 'search':
