@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
 import { canSwitchClient, watchClient } from '../src/client/client-updates.ts'
+import { ClientSettings } from '../src/client/client-settings.tsx'
 
 const old = '0'.repeat(64), next = 'a'.repeat(64)
 const current = (hash = next) => new Response('/* bundle */', {
@@ -11,6 +14,84 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   sessionStorage.clear()
+  localStorage.clear()
+})
+
+function settingsFixture() {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  for (const name of ['standalone', 'rteam']) {
+    const entry = document.createElement('script')
+    entry.src = '/' + name + '-web.js?v=' + old
+    document.body.appendChild(entry)
+  }
+  const root = createRoot(document.body.appendChild(document.createElement('div')))
+  cleanup = () => act(() => root.unmount())
+  return {
+    show: (open: boolean, product: 'RHarness' | 'RTeam' = 'RHarness', busy = false) => act(() => {
+      root.render(createElement(ClientSettings, { key: product, product, zh: true, open, busy, close: () => {} }))
+    }),
+    toggle: () => document.querySelector<HTMLButtonElement>('button[role="switch"]')!,
+    check: () => document.querySelector<HTMLButtonElement>('.dt-client-setting .dt-btn')!,
+  }
+}
+
+it('persists the web update switch by product and starts a single watcher when enabled', async () => {
+  const fetcher = vi.fn(async () => current(old))
+  vi.stubGlobal('fetch', fetcher)
+  const { show, toggle } = settingsFixture()
+  await show(true)
+  expect(toggle().getAttribute('aria-checked')).toBe('true')
+  await act(() => toggle().click())
+  await show(false)
+  window.dispatchEvent(new Event('cordis-resume'))
+  window.dispatchEvent(new Event('online'))
+  await vi.advanceTimersByTimeAsync(95000)
+  expect(fetcher).not.toHaveBeenCalled()
+  await show(true, 'RTeam')
+  expect(toggle().getAttribute('aria-checked')).toBe('true')
+  await show(true)
+  expect(toggle().getAttribute('aria-checked')).toBe('false')
+  await act(() => toggle().click())
+  await show(false)
+  await vi.advanceTimersByTimeAsync(46000)
+  expect(fetcher).toHaveBeenCalledTimes(2)
+})
+
+it('cancels an in-flight update when a different tab disables automatic updates', async () => {
+  const late = Promise.withResolvers<Response>()
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(current()).mockResolvedValueOnce(current())
+    .mockReturnValueOnce(late.promise)
+  vi.stubGlobal('fetch', fetcher)
+  const { show } = settingsFixture()
+  await show(false)
+  await vi.advanceTimersByTimeAsync(10000)
+  const signal = fetcher.mock.calls[2]![1]!.signal!
+  const key = 'cordis:auto-web-update:RHarness'
+  localStorage.setItem(key, 'off')
+  await act(() => { window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'off' })) })
+  expect(signal.aborted).toBe(true)
+  late.resolve(current())
+  await vi.advanceTimersByTimeAsync(90000)
+  expect(fetcher).toHaveBeenCalledTimes(3)
+  expect(sessionStorage.length).toBe(0)
+})
+
+it('allows manual checks with automatic updates off and refuses to interrupt an active operation', async () => {
+  const fetcher = vi.fn(async () => current()).mockResolvedValueOnce(current(old))
+  vi.stubGlobal('fetch', fetcher)
+  const { show, toggle, check } = settingsFixture()
+  await show(true, 'RHarness', true)
+  await act(() => toggle().click())
+  await act(() => check().click())
+  expect(document.body.textContent).toContain('页面已是最新版本')
+  await act(() => check().click())
+  expect(check().textContent).toContain('立即更新')
+  await act(() => check().click())
+  expect(document.body.textContent).toContain('当前操作结束后可重试')
+  expect(toggle().getAttribute('aria-checked')).toBe('false')
+  await show(false)
+  await vi.advanceTimersByTimeAsync(50000)
+  expect(fetcher).toHaveBeenCalledTimes(4)
 })
 afterEach(() => {
   cleanup?.()

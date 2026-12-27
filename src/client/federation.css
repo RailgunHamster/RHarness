@@ -15,7 +15,8 @@
 .dt-modal.rf-dialog { width: min(620px, calc(100vw - 32px)); }
 .dt-modal.rf-dir-modal { width: min(740px, calc(100vw - 32px)); }
 .rf-dialog [role='alert'] { color: var(--dsw-alias-state-error-primary); }
-.rf-settings { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; color: var(--accent); }
+.rf-settings { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 8px; background: transparent; color: var(--accent); }
+.rf-settings:hover { background: var(--rail); }
 .rf-topbar > .dt-segmented { min-width: 0; flex: 1 1 0; }
 .rf-topbar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .rf-topbar-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

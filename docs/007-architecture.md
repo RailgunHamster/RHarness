@@ -461,6 +461,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/video-visibility.ts` | Pause on complete viewport exit, preserving playback position |
 | `src/client/app-back.ts` | Back action ordering and mobile edge gesture handling |
 | `src/client/client-updates.ts` | Checks for new web bundles and waits for a safe time to refresh the current view |
+| `src/client/client-settings.tsx` | Shared client settings for automatic web updates, manual refresh and Android node options |
 | `src/server/federation.ts` | First-class `dsh-federation` Cordis plugin implementing the lightweight Coordination Broker (协调中介) across local runtimes, peer routing, Spaces, SSE streaming and reviews |
 | `src/server/federation-mcp.ts` | Streamable HTTP JSON-RPC 2.0 MCP server for collaboration, opt-in member history via `rh_read_session`, preview verification and backlog management |
 | `src/server/conversations.ts` | Scoped, read-only discovery, search and transcripts across chat stores and execution sessions |

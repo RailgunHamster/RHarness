@@ -1,5 +1,5 @@
 import type { HistoryPrompt, HistoryRequest } from '../app/federation-history.ts'
-import { clientSettingsLink, useBackAction } from './app-back.ts'
+import { useBackAction } from './app-back.ts'
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
   AgentRole,
@@ -4290,7 +4290,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
 }
 
 export type FederationMemory = { id?: string; paused?: boolean; drafts?: Map<string, string>; section?: Section; spaceId?: string }
-export function FederationView({ lang, memory }: { lang: Lang; memory?: FederationMemory }) {
+export function FederationView({ lang, memory, onClientSettings }: { lang: Lang; memory?: FederationMemory; onClientSettings?: () => void }) {
   const zh = lang === 'zh'
   const persisted = useRef<PersistedFederationNav>(readPersistedNav()).current
   const [route] = useState(federationRoute)
@@ -4891,8 +4891,8 @@ export function FederationView({ lang, memory }: { lang: Lang; memory?: Federati
           { value: 'agents', label: zh ? `智能体与连接 (${onlineRuntimes})` : `Agents & Runtimes (${onlineRuntimes})` },
         ]}
       />
-      {clientSettingsLink() && location.pathname.startsWith('/rteam') && <a href={clientSettingsLink()} className="rf-settings"
-        aria-label={zh ? '客户端设置' : 'Client settings'}><Icon name="settings" size={18} /></a>}
+      {onClientSettings && <button type="button" onClick={onClientSettings} className="rf-settings" data-testid="client-settings"
+        aria-label={zh ? '客户端设置' : 'Client settings'}><Icon name="settings" size={18} /></button>}
       <div className="rf-topbar-meta">
         {index?.devices && <small>{zh ? `设备组 ${index.devices.filter(d => d.online).length}/${index.devices.length} 在线` : `${index.devices.filter(d => d.online).length}/${index.devices.length} devices online`}</small>}
         {index?.mcp?.enabled && <Button size="sm" variant="ghost" onClick={() => setSection('agents')}>MCP ✓</Button>}

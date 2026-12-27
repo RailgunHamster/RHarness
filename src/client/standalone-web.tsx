@@ -1,5 +1,5 @@
-import { useClientUpdates } from './client-updates.ts'
-import { clientSettingsLink, useAppNavigation, useBackAction } from './app-back.ts'
+import { ClientSettings } from './client-settings.tsx'
+import { useAppNavigation, useBackAction } from './app-back.ts'
 import { HtmlPreview } from './html-preview.tsx'
 /** Standalone workspace: 3-column coordinated workbench, RHFiles/RHRemote-style multi-address device group, per-role N-segment time-window model profiles, 4-stage pipeline audit, and session console. */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
@@ -3004,7 +3004,7 @@ export function StandaloneRoot() {
       ),
   )
 
-  const androidUpgrade = useClientUpdates('RHarness', hasActiveAssistantOrHandoffRun || nodesModalOpen)
+  const [clientSettingsOpen, setClientSettingsOpen] = useState(false)
 
   useEffect(() => {
     if (viewMode !== 'assistant' || !hasActiveAssistantOrHandoffRun) return
@@ -3112,8 +3112,9 @@ export function StandaloneRoot() {
     ? `${onlineNodes}/${nodeHealth.nodes.length} ${lang === 'zh' ? '在线' : 'online'}`
     : healthFailed ? (lang === 'zh' ? '状态未知' : 'Unknown') : (lang === 'zh' ? '检测中' : 'Checking')
   const utilities = <>
-    {androidUpgrade && <a href={androidUpgrade} className="dt-btn dt-btn-outline dt-btn-sm">{lang === 'zh' ? '升级安卓客户端' : 'Update Android app'}</a>}
-    {clientSettingsLink() && <a className="dt-btn dt-btn-outline dt-btn-sm" href={clientSettingsLink()}>{lang === 'zh' ? '客户端设置' : 'Client settings'}</a>}
+    <Button variant="outline" size="sm" onClick={() => { setMoreOpen(false); setClientSettingsOpen(true) }} data-testid="client-settings">
+      {lang === 'zh' ? '客户端设置' : 'Client settings'}
+    </Button>
     <Button variant="outline" size="sm" onClick={() => { setMoreOpen(false); setMdReaderOpen(true) }} data-testid="open-markdown-reader-btn">
       {lang === 'zh' ? '文档' : 'Documents'}
     </Button>
@@ -3145,6 +3146,8 @@ export function StandaloneRoot() {
   }
 
   return <WorkspaceApprovals.Provider value={approvals}><div className="dt-standalone-root" data-view-mode={viewMode} data-layout={layout}>
+    <ClientSettings product="RHarness" zh={lang === 'zh'} open={clientSettingsOpen}
+      close={() => setClientSettingsOpen(false)} busy={hasActiveAssistantOrHandoffRun || nodesModalOpen} />
     <div className="dt-standalone-bar">
       <div className="dt-standalone-brand">
         <div className="dt-brand-lockup"><RHarnessLogo size={32} />
