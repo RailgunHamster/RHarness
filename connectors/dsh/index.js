@@ -305,7 +305,8 @@ export async function apply(ctx) {
         updated = await goals[op](result.agent, { id: current.id, revision: current.revision })
       }
       if (op === 'pause') {
-        await controller.cancel({ sessionId: b.id }).catch(() => {})
+        // DSH versions may return a synchronous cancellation receipt.
+        await controller.cancel({ sessionId: b.id })
       }
       if (op === 'clear' || !updated?.objective) {
         return { ok: true }

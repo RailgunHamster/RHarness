@@ -443,6 +443,15 @@ export class DshConnector implements NativeRuntimeAdapter {
       return res
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      // Older installed bridges tried .catch() on the synchronous cancel receipt after pausing.
+      // Never retry a mutating command or report a pause without checking the native session.
+      if (action === 'pause' && msg.includes('controller.cancel(...).catch is not a function')) {
+        this.goalCache.delete(id)
+        const current = await this.view(id)
+        if (!current.running && current.goal?.phase === 'paused') {
+          return { ok: true as const, goal: current.goal }
+        }
+      }
       if (msg.includes('无效的会话操作')) {
         if (action === 'pause') await this.cancel(id).catch(() => {})
         throw new Error('本机 DSH 插件尚未重载最新桥接版本：请在 DSH (3080) 插件中心重载「RHarness 原生会话桥」或重启 DSH 后即可直接控制目标状态')

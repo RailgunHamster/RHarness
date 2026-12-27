@@ -349,7 +349,7 @@ function ReworkLimitsEditor({
           </div>
         </label>
       </div>
-      <small>{zh ? '仅当执行者 Harness 存在运行中的自主目标（如 DSH Goal）时自动巡检；单纯一次性任务仍等结束后正式验收。' : 'Only patrols active autonomous goals; plain single tasks wait for completion.'}</small>
+      <small>{zh ? '目标运行中由一位审计员跟进，完成后全体会审。开启按轮巡检时，Codex 等不提供轮次的平台从第一条新进展开始，之后每 N 条进展巡检一次。' : 'One reviewer follows an active goal. All review the final result. With round checks on, runtimes without round counts use the first progress message and then every N new messages.'}</small>
       <label>
         <span>{zh ? '自定义终止 / 人工升级条件（可选）' : 'Custom stop / escalation rule (optional)'}</span>
         <input

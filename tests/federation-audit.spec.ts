@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { FederationAudit } from '../src/app/federation-audit.ts'
 import type { AuditConfig, NativeMessage, NativeView } from '../src/app/federation-types.ts'
 
@@ -583,4 +583,140 @@ it('only auto-patrols active autonomous targets and applies graded continue/rewo
   expect(f.halted[0]!.id).toBe('main')
   expect(f.state().phase).toBe('asked')
   expect(f.state().question).toContain('巡检急刹')
+})
+
+it('patrols Codex commentary before turn completion, then signs off with the whole roster only after goal completion', async () => {
+  const f = fixture()
+  await f.bind({ checkpointEveryRounds: 5 })
+  await f.bind({ auditor: f.other.id, checkpointEveryRounds: 5 })
+  f.main.goal = { id: 'c', objective: 'Ship a fix', phase: 'active', autonomous: true }
+  f.main.running = true
+  message(f.main, 'user', 'go')
+  const progress = message(f.main, 'assistant', 'checking module A')
+  Object.assign(progress, { final: false, progress: 'PRIVATE_PROGRESS' })
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  expect(f.sent[0]!.text).toContain('checking module A')
+  expect(f.sent[0]!.text).not.toContain('PRIVATE')
+  f.verdict('rework', 'include module B')
+  await f.tick()
+  expect(f.sent[1]).toMatchObject({ id: 'main', mode: 'steer' })
+  f.restart()
+  f.main.running = false
+  deliver(f.main, 'modules A + B')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  f.main.goal.phase = 'completed'
+  await f.tick()
+  expect(f.sent).toHaveLength(4)
+  for (const r of f.sent.slice(2)) {
+    expect(r.text).toContain('"target":"Ship a fix"')
+    expect(r.text).not.toContain('巡检')
+    message(r.id === 'audit' ? f.audit : f.other, 'assistant', JSON.stringify({ id: r.requestId, decision: 'approve', text: 'ok' }))
+  }
+  await f.tick()
+  await f.tick()
+  expect(f.sent).toHaveLength(4)
+  expect(f.list().map(b => b.phase)).toEqual(['approved', 'approved'])
+})
+
+it('allows a manual check of public commentary and does not consume the eventual final delivery', async () => {
+  const f = fixture()
+  await f.bind()
+  f.main.goal = { objective: 'native goal', phase: 'active', autonomous: true }
+  f.main.running = true
+  const m = message(f.main, 'assistant', 'published commentary')
+  Object.assign(m, { final: false })
+  await f.action('submit')
+  expect(f.sent[0]!.text).toContain('published commentary')
+  f.verdict('continue', 'ok')
+  await f.tick()
+  await expect(f.action('submit')).rejects.toThrow('已抽检')
+  f.main.running = false
+  f.main.goal.phase = 'completed'
+  Object.assign(m, { final: true, text: 'completed work' })
+  await f.tick()
+  expect(f.sent[1]!.text).toContain('completed work')
+})
+
+it('counts distinct Codex progress across short history windows and a restart', async () => {
+  const f = fixture()
+  await f.bind({ checkpointEveryRounds: 4 })
+  f.main.goal = { objective: 'long-running', phase: 'active', autonomous: true }
+  f.main.running = true
+  message(f.main, 'assistant', 'first')
+  await f.tick()
+  f.verdict('continue', 'ok')
+  await f.tick()
+  for (let i = 1; i <= 4; i++) {
+    message(f.main, 'assistant', 'step ' + i)
+    f.main.messages = f.main.messages.slice(-2)
+    await f.tick()
+    await f.tick()
+    if (i === 2) f.restart()
+    expect(f.sent).toHaveLength(i < 4 ? 1 : 2)
+  }
+  expect(f.sent[1]!.text).toContain('step 4')
+})
+
+it('retains the patrol timer across polling and restart, without sending uncommitted streams or repeating a sample', async () => {
+  const f = fixture()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await f.bind({ checkpointEveryMinutes: 1 })
+    f.main.goal = { id: 'g', objective: 'target', phase: 'active', autonomous: true }
+    f.main.running = true
+    f.main.live = 'PRIVATE_LIVE'
+    await f.tick()
+    vi.advanceTimersByTime(55_000)
+    f.restart()
+    await f.tick()
+    message(f.main, 'assistant', 'report')
+    await f.tick()
+    expect(f.sent).toHaveLength(0)
+    vi.advanceTimersByTime(5_000)
+    await f.tick()
+    expect(f.sent).toHaveLength(1)
+    f.verdict('continue', 'ok')
+    await f.tick()
+    vi.advanceTimersByTime(120_000)
+    await f.tick()
+    expect(f.sent).toHaveLength(1)
+    message(f.main, 'assistant', 'second report')
+    await f.tick()
+    expect(f.sent).toHaveLength(2)
+  } finally { vi.useRealTimers() }
+})
+
+it.each(['pause', 'edit', 'clear', 'finish'] as const)('revokes stale patrol on %s without requiring a new user message', async change => {
+  const f = fixture()
+  await f.bind({ checkpointEveryRounds: 1 })
+  f.main.goal = { id: 'd', objective: 'old', phase: 'active', autonomous: true, round: 1 }
+  message(f.main, 'assistant', 'draft')
+  await f.tick()
+  expect(f.sent).toHaveLength(1)
+  f.verdict('halt', 'too late')
+  if (change === 'edit') f.main.goal.objective = 'next'
+  else if (change === 'clear') delete f.main.goal
+  else if (change === 'pause') f.main.goal.phase = 'paused'
+  else {
+    f.main.goal.phase = 'completed'
+    message(f.main, 'assistant', 'final without user echo or delivery marker')
+  }
+  await f.tick()
+  await f.tick()
+  expect(f.halted).toEqual([])
+  if (change === 'finish') {
+    expect(f.sent).toHaveLength(2)
+    expect(f.sent[1]!.text).toContain('final without user echo')
+    expect(f.sent[1]!.text).not.toContain('巡检')
+  } else {
+    expect(f.sent).toHaveLength(1)
+    if (change === 'clear') return
+    f.main.goal!.phase = 'active'
+    message(f.main, 'assistant', 'fresh')
+    await f.tick()
+    expect(f.sent).toHaveLength(2)
+    expect(f.sent[1]!.text).toContain(change === 'edit' ? '"target":"next"' : '"target":"old"')
+  }
 })

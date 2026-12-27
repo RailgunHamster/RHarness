@@ -27,7 +27,15 @@ interface Binding extends AuditState {
   lastCheckpointRound?: number
   lastCheckpointAt?: number
   lastCheckpointSeq?: number
-  goalActiveSince?: number
+  observedSeq?: number
+  goal?: {
+    key: string
+    phase: NativeGoalInfo['phase']
+    after: number
+    since: number
+    finished?: boolean
+    progress?: { after: number; through: number; count: number }
+  }
 }
 interface Decision { decision: 'approve' | 'continue' | 'rework' | 'halt' | 'ask_user'; text: string }
 
@@ -39,13 +47,25 @@ const echo = (m: NativeMessage, r: Request) => m.role === 'user' && m.seq > r.af
 const isRework = (m: NativeMessage) => /^\[RH:REWORK:[0-9a-f-]{36}\]/i.test(m.text)
 const checkpointLine = /(?:^|\n)\[RH:CHECKPOINT\]\s*$/i
 
-function hasAutonomousTarget(view: NativeView): NativeGoalInfo | undefined {
+function autonomousTarget(view: NativeView): NativeGoalInfo | undefined {
   const g = view.goal
-  if (!g || g.phase !== 'active') return undefined
+  if (!g) return undefined
   if (g.autonomous === true) return g
   if (g.autonomous === false) return undefined
   if (g.id && (typeof g.maxRounds === 'number' || typeof g.round === 'number')) return g
   return undefined
+}
+
+// Native usage counters, revision and timestamps advance during the same objective.
+function goalKey(goal: NativeGoalInfo) {
+  return createHash('sha256').update(JSON.stringify([goal.id, goal.objective])).digest('hex')
+}
+
+function publicProgress(main: NativeView, after: number) {
+  // Codex commentary and DSH intermediate assistant messages have final=false until turn end.
+  // Never relay live deltas, reasoning, tool activity or diagnostics to another session.
+  return main.messages.filter(m => m.seq > after && m.role === 'assistant' && !m.cliEnd &&
+    (m.final !== false || main.running) && m.text.trim())
 }
 
 function decision(text: string, id: string, isCheckpoint = false): Decision | undefined {
@@ -186,6 +206,10 @@ export class FederationAudit {
 
   private save(b: Binding, text: string) {
     b.log = [...b.log.slice(-39), { at: Date.now(), text }]
+    this.persist(b)
+  }
+
+  private persist(b: Binding) {
     this.db.prepare(`INSERT INTO bindings (executor, auditor, state) VALUES (?,?,?) ON CONFLICT(executor, auditor) DO UPDATE SET state=excluded.state`)
       .run(b.executor, b.auditor, JSON.stringify(b))
   }
@@ -271,7 +295,8 @@ export class FederationAudit {
         phase: shouldPause ? 'paused' : 'waiting',
         ...(pausedFrom ? { pausedFrom } : {}),
         log: previous?.log ?? [], round: sameTask ? previous.round : 0, target: sameTask ? previous.target : undefined,
-        owner: user?.seq ?? -1, autoAfter: Math.max(lastSeq(main), previous?.autoAfter ?? -1), submitted: -1,
+        owner: user?.seq ?? -1, observedSeq: lastSeq(main),
+        autoAfter: Math.max(lastSeq(main), previous?.autoAfter ?? -1), submitted: -1,
       }, previous ? '已更新审计设置，旧审计已作废' : auto ? '已绑定，等待新的明确交付' : '已绑定，等待手动送审')
     })
   }
@@ -398,15 +423,37 @@ export class FederationAudit {
   // Any new human input supersedes the decision, even while the executor is still busy.
   private refresh(b: Binding, main: NativeView) {
     const request = b.request
+    const native = autonomousTarget(main)
+    const key = native && goalKey(native)
+    const before = b.goal
+    const changed = key !== before?.key
+    const phaseChanged = !changed && !!before && !!native && before.phase !== native.phase
+    const seq = lastSeq(main)
+    const observed = b.observedSeq ?? Math.max(b.autoAfter, b.submitted)
+    b.observedSeq = seq
+    if (native && key && (changed || phaseChanged)) {
+      b.goal = {
+        key, phase: native.phase, since: Date.now(),
+        after: changed ? observed : before?.after ?? observed,
+        // Only a target we actually watched finishing may replace a delivery marker.
+        finished: !changed && before?.phase === 'active' && native.phase === 'completed',
+      }
+    } else if (!native) delete b.goal
     const user = main.messages.findLast(m => m.role === 'user' && m.seq > b.owner && !isRework(m) &&
       !(request?.kind === 'rework' && echo(m, request)))
     const latest = main.messages.at(-1)
     const replaced = latest && latest.seq === b.submitted && b.deliveryDigest && deliveryDigest(latest) !== b.deliveryDigest
     const superseded = !request?.checkpoint && request?.kind !== 'rework' && b.submitted >= 0 &&
       (lastSeq(main) > b.submitted || replaced) && b.phase !== 'waiting'
-    if (!user && !superseded) return
-    if (user) {
-      b.owner = user.seq
+    // Invalidate outstanding decisions even if editing/pausing the native goal wrote no chat message.
+    const resetGoal = changed && (!!before || native?.phase !== 'completed')
+    const stale = resetGoal || (phaseChanged && (request?.checkpoint || b.phase !== 'asked'))
+    if (!user && !superseded && !stale) {
+      if (changed || phaseChanged || observed !== seq) this.persist(b)
+      return
+    }
+    if (user || resetGoal) {
+      if (user) b.owner = user.seq
       b.round = 0
       delete b.startedAt
       delete b.lastFindingDigest
@@ -414,8 +461,16 @@ export class FederationAudit {
       delete b.lastCheckpointRound
       delete b.lastCheckpointAt
       delete b.lastCheckpointSeq
-      delete b.goalActiveSince
       delete b.target
+      if (b.goal && user && !phaseChanged && !changed && b.goal.phase === 'completed') b.goal.finished = false
+    }
+    if (resetGoal) {
+      b.autoAfter = Math.max(b.autoAfter, observed)
+      b.submitted = -1
+    }
+    if (phaseChanged && native?.phase === 'active') {
+      delete b.lastCheckpointRound
+      delete b.lastCheckpointAt
     }
     delete b.request
     delete b.question
@@ -424,7 +479,57 @@ export class FederationAudit {
     delete b.approvalText
     if (replaced) b.submitted = -1
     b.phase = 'waiting'
+    if (stale) {
+      this.save(b, native?.phase === 'active' ? '开始跟进当前自主目标' : '自主目标已更新，旧巡检已作废')
+      return
+    }
     this.save(b, b.submitted < 0 ? '已收到新的主会话目标' : user ? '主会话有新要求，旧审计已作废' : '主会话答案已更新，旧审计已作废')
+  }
+
+  private async patrol(b: Binding, main: NativeView, goal: NativeGoalInfo) {
+    const watch = b.goal!
+    const peers = this.bindings().filter(p => p.executor === b.executor && p.auto && p.phase !== 'paused' &&
+      p.goal?.key === watch.key && p.goal.phase === 'active')
+    // One available reviewer follows the live objective. Final sign-off still goes to the full roster.
+    if (peers.some(p => p.request?.checkpoint || p.phase === 'asked')) return
+    const last = peers.filter(p => p.lastCheckpointSeq !== undefined)
+      .sort((a, c) => c.lastCheckpointSeq! - a.lastCheckpointSeq!)[0]
+    const after = Math.max(b.owner, watch.after, last?.lastCheckpointSeq ?? -1)
+    const progress = publicProgress(main, after)
+    const latest = progress.at(-1)
+    if (!latest || (idle(main) && main.lastEnd && main.lastEnd !== 'completed')) return
+    const now = Date.now()
+    const every = b.checkpointEveryRounds
+    const milestone = checkpointLine.test(latest.text)
+    // A native view may only expose the last few messages, even when N is much larger.
+    if (every && goal.round == null && last) {
+      const previous = watch.progress?.after === after ? watch.progress : undefined
+      const added = progress.filter(m => m.seq > (previous?.through ?? after)).length
+      if (added) {
+        watch.progress = { after, through: latest.seq, count: (previous?.count ?? 0) + added }
+        this.persist(b)
+      }
+    }
+    const roundDue = every && (goal.round == null
+      ? !last || (watch.progress?.count ?? 0) >= every
+      : goal.round - (last?.lastCheckpointRound ?? 0) >= every)
+    const timeDue = b.checkpointEveryMinutes && now - (last?.lastCheckpointAt ?? watch.since) >= b.checkpointEveryMinutes * 60_000
+    if (!milestone && !roundDue && !timeDue) return
+    const audit = await this.view(b.auditor)
+    if (!idle(audit)) return
+    const current = await this.view(b.executor)
+    this.refresh(b, current)
+    if (b.goal?.key !== watch.key || b.goal.phase !== 'active' || b.owner >= latest.seq) return
+    b.target = goal.objective
+    b.lastCheckpointSeq = latest.seq
+    b.lastCheckpointAt = now
+    b.lastCheckpointRound = goal.round
+    delete watch.progress
+    b.startedAt ??= now
+    const r: Request = { kind: 'audit', id: randomUUID(), after: lastSeq(audit), checkpoint: true, goalRound: goal.round }
+    const label = milestone ? '阶段里程碑自动抽检' : !roundDue ? '运行中目标定时巡检'
+      : goal.round == null ? '根据新进展巡检目标' : `第 ${goal.round} 轮目标自动巡检`
+    await this.dispatch(b, r, reviewText(b, r, latest.text, undefined, goal), label)
   }
 
   private async advance(b: Binding, action?: 'submit' | 'answer', answer?: string, busyAuditors?: Set<string>, allowRunning = false) {
@@ -437,64 +542,24 @@ export class FederationAudit {
     if (b.request?.kind === 'rework' && b.request.checkpoint && main.messages.some(m => echo(m, b.request!))) {
       delete b.request
       if (b.phase === 'reworking') b.phase = 'waiting'
+      this.persist(b)
     }
-    // Auto-patrol ONLY when the harness reports a real active autonomous target (e.g. DSH Goal).
-    // Plain single tasks (including simple todo checklists) wait for normal turn completion.
-    if (!action && b.auto && b.phase !== 'paused' && b.phase !== 'asked' && !b.request) {
-      const activeTarget = hasAutonomousTarget(main)
-      if (!activeTarget) {
-        if (b.goalActiveSince !== undefined) {
-          delete b.goalActiveSince
-        }
-      } else {
-        const now = Date.now()
-        if (!b.goalActiveSince) b.goalActiveSince = now
-        const latestProgress = main.messages.findLast(m => m.role === 'assistant' && m.final !== false && Boolean(m.text.trim()))
-        if (latestProgress && latestProgress.seq > Math.max(b.owner, b.submitted, b.lastCheckpointSeq ?? -1)) {
-          const milestone = checkpointLine.test(latestProgress.text)
-          const roundDue = Boolean(
-            b.checkpointEveryRounds && b.checkpointEveryRounds > 0 &&
-            typeof activeTarget.round === 'number' &&
-            activeTarget.round >= b.checkpointEveryRounds &&
-            activeTarget.round - (b.lastCheckpointRound ?? 0) >= b.checkpointEveryRounds,
-          )
-          const timeDue = Boolean(
-            b.checkpointEveryMinutes && b.checkpointEveryMinutes > 0 &&
-            (now - (b.lastCheckpointAt ?? b.goalActiveSince)) >= b.checkpointEveryMinutes * 60_000,
-          )
-          if (milestone || roundDue || timeDue) {
-            if (!busyAuditors?.has(b.auditor)) {
-              const audit = await this.view(b.auditor)
-              if (idle(audit)) {
-                b.target ??= activeTarget.objective || main.messages.findLast(m => m.role === 'user' && !isRework(m))?.text
-                b.lastCheckpointSeq = latestProgress.seq
-                b.lastCheckpointAt = now
-                if (typeof activeTarget.round === 'number') b.lastCheckpointRound = activeTarget.round
-                if (!b.startedAt) b.startedAt = now
-                const r: Request = {
-                  kind: 'audit',
-                  id: randomUUID(),
-                  after: lastSeq(audit),
-                  checkpoint: true,
-                  ...(typeof activeTarget.round === 'number' ? { goalRound: activeTarget.round } : {}),
-                }
-                const label = milestone
-                  ? '阶段里程碑自动抽检'
-                  : roundDue && typeof activeTarget.round === 'number'
-                    ? `第 ${activeTarget.round} 轮目标自动巡检`
-                    : '运行中目标定时巡检'
-                delete b.question
-                await this.dispatch(b, r, reviewText(b, r, latestProgress.text, undefined, activeTarget), label)
-                return
-              }
-            }
-          }
-        }
+    const goal = autonomousTarget(main)
+    const activeTarget = goal?.phase === 'active' ? goal : undefined
+    if (activeTarget && !action) {
+      if (b.auto && b.phase === 'waiting' && !b.request && !busyAuditors?.has(b.auditor)) {
+        await this.patrol(b, main, activeTarget)
       }
+      // An idle gap between autonomous turns is never a final delivery.
+      return
     }
-    const isCheckpoint = action === 'submit' && allowRunning && !idle(main)
+    if (goal && goal.phase !== 'completed' && !activeTarget) {
+      if (action) throw new Error('请先恢复或结束当前自主目标')
+      return
+    }
+    const isCheckpoint = Boolean(activeTarget || (action === 'submit' && allowRunning && !idle(main)))
     const latest = isCheckpoint
-      ? main.messages.findLast(m => m.role === 'assistant' && m.final !== false && Boolean(m.text.trim()))
+      ? publicProgress(main, Math.max(b.owner, b.goal?.after ?? -1)).at(-1)
       : main.messages.at(-1)
     if (main.lastEnd && main.lastEnd !== 'completed' && idle(main)) {
       if (action) throw new Error('本轮未正常完成，不能提交验收')
@@ -506,9 +571,9 @@ export class FederationAudit {
         (!retryInvalid && lastSeq(main) <= b.submitted)))
       throw new Error('正在协作或当前答案已送审')
     if (isCheckpoint) {
-      if (b.phase === 'asked' || b.request?.kind === 'audit') throw new Error('正在审计中，请稍候')
+      if ((b.phase === 'asked' && action !== 'answer') || b.request) throw new Error('正在审计中，请稍候')
       if (!latest) throw new Error('执行者尚未产出可抽检的阶段回复')
-      if (!retryInvalid && latest.seq <= b.submitted) throw new Error('当前阶段汇报已抽检过，请等待执行者产出新进展')
+      if (!retryInvalid && action !== 'answer' && latest.seq <= Math.max(b.submitted, b.lastCheckpointSeq ?? -1)) throw new Error('当前阶段汇报已抽检过，请等待执行者产出新进展')
     }
     if (!idle(main) && !isCheckpoint && !b.request?.checkpoint) {
       if (action) throw new Error('请等待主会话结束并处理待办')
@@ -518,18 +583,19 @@ export class FederationAudit {
       await this.collect(b, b.request)
       return
     }
-    if (!latest || latest.role !== 'assistant' || latest.final === false || !latest.text.trim() || (!isCheckpoint && latest.seq <= b.owner)) {
+    if (!latest || latest.role !== 'assistant' || !latest.text.trim() || (!isCheckpoint && (latest.final === false || latest.seq <= b.owner))) {
       if (action) throw new Error(isCheckpoint ? '执行者尚未产出可抽检的阶段回复' : '没有可送审的最新答案')
       return
     }
-    if (action === 'answer' && latest.seq !== b.submitted) throw new Error('交付已变更，无法答复旧问题')
-    if (!action && (!b.auto || main.delivered !== latest.seq || latest.seq <= b.autoAfter)) return
+    if (action === 'answer' && !isCheckpoint && latest.seq !== b.submitted) throw new Error('交付已变更，无法答复旧问题')
+    const nativeFinal = Boolean(b.goal?.finished && latest.seq > b.goal.after && !isCheckpoint)
+    if (!action && (!b.auto || (!nativeFinal && main.delivered !== latest.seq) || latest.seq <= b.autoAfter)) return
     const user = main.messages.findLast(m => m.role === 'user' && (!isCheckpoint || !isRework(m)))
-    if (!user || (!isCheckpoint && user.turn !== latest.turn) || !user.text.trim() || (!isCheckpoint && isRework(user) && !b.target)) {
+    if (!nativeFinal && !activeTarget && (!user || (!isCheckpoint && user.turn !== latest.turn) || !user.text.trim() || (!isCheckpoint && isRework(user) && !b.target))) {
       if (action) throw new Error('无法确认当前答案对应的目标')
       return
     }
-    if (!isCheckpoint && b.request?.kind === 'rework' && !echo(user, b.request)) {
+    if (!isCheckpoint && b.request?.kind === 'rework' && (!user || !echo(user, b.request))) {
       if (action) throw new Error('无法确认返工消息')
       return
     }
@@ -543,19 +609,33 @@ export class FederationAudit {
       return
     }
     // Re-check the source after awaiting a remote session: never submit an outdated delivery.
-    if (!isCheckpoint && !await this.current(b, latest.seq, !action, deliveryDigest(latest))) {
+    if (isCheckpoint && activeTarget) {
+      const current = await this.view(b.executor)
+      this.refresh(b, current)
+      if (b.goal?.key !== goalKey(activeTarget) || b.goal?.phase !== 'active' || b.owner >= latest.seq) {
+        throw new Error('主会话目标已更新，请重新确认')
+      }
+    }
+    if (!isCheckpoint && !await this.current(b, latest.seq, !action && !nativeFinal, deliveryDigest(latest))) {
       if (action) throw new Error('主会话已更新，请重新确认')
       return
     }
     // Include same-turn steering requirements, never earlier conversations or our own relays.
-    b.target ??= main.messages.filter(m => m.role === 'user' && m.turn === user.turn && !isRework(m))
+    if (nativeFinal || activeTarget) b.target = goal!.objective
+    else if (user) b.target ??= main.messages.filter(m => m.role === 'user' && m.turn === user.turn && !isRework(m))
       .map(m => m.text).join('\n') || user.text
-    if (!isCheckpoint) b.owner = user.seq
+    if (!isCheckpoint && user) b.owner = user.seq
     delete b.pendingFinding
     delete b.approvalText
     b.deliveryDigest = isCheckpoint ? undefined : deliveryDigest(latest)
-    b.submitted = latest.seq
-    b.autoAfter = Math.max(b.autoAfter, latest.seq)
+    if (isCheckpoint) {
+      b.lastCheckpointSeq = latest.seq
+      b.lastCheckpointAt = Date.now()
+      b.lastCheckpointRound = goal?.round
+    } else {
+      b.submitted = latest.seq
+      b.autoAfter = Math.max(b.autoAfter, latest.seq)
+    }
     if (!b.startedAt) b.startedAt = Date.now()
     const r: Request = {
       kind: 'audit',
@@ -563,15 +643,17 @@ export class FederationAudit {
       after: lastSeq(audit),
       ...(isCheckpoint ? { checkpoint: true, ...(typeof main.goal?.round === 'number' ? { goalRound: main.goal.round } : {}) } : {}),
     }
-    const body = reviewText(b, r, latest.text, answer, isCheckpoint ? hasAutonomousTarget(main) ?? main.goal : undefined)
+    const body = reviewText(b, r, latest.text, answer, isCheckpoint ? main.goal : undefined)
     delete b.question
     await this.dispatch(b, r, body, answer ? '已提交用户答复' : isCheckpoint ? '已发起运行中阶段抽检' : '已提交最新交付审计')
   }
 
   private async current(b: Binding, seq: number, requireDelivery = false, digest = b.deliveryDigest) {
+    const goal = b.goal
     const main = await this.view(b.executor)
     this.refresh(b, main)
-    return idle(main) && lastSeq(main) === seq && (!digest || deliveryDigest(main.messages.at(-1)!) === digest) &&
+    return b.goal?.key === goal?.key && b.goal?.phase === goal?.phase &&
+      idle(main) && lastSeq(main) === seq && (!digest || deliveryDigest(main.messages.at(-1)!) === digest) &&
       (!requireDelivery || main.delivered === seq)
   }
 
@@ -629,10 +711,11 @@ export class FederationAudit {
       const prefix = r.goalRound ? `第 ${r.goalRound} 轮巡检正常，继续执行` : '阶段巡检正常，继续执行'
       this.save(b, `${prefix}：${result.text}`)
     } else if (result.decision === 'halt') {
-      await this.io.halt?.(b.executor, result.text).catch(() => {})
+      const stopped = await this.io.halt?.(b.executor, result.text).then(() => true, () => false)
+      const status = stopped ? '已暂停执行者' : '未能确认暂停，请立即检查执行者'
       b.phase = 'asked'
-      b.question = `[巡检急刹] 审计员发现严重偏差，已自动暂停执行者目标，请人工拍板下一步：\n\n${result.text}`
-      this.save(b, `巡检发现严重偏差，已暂停执行者目标并请用户确认：${result.text}`)
+      b.question = `[巡检急刹] 审计员发现严重偏差，${status}，请人工拍板下一步：\n\n${result.text}`
+      this.save(b, `巡检发现严重偏差，${status}：${result.text}`)
     } else if (result.decision === 'approve') {
       b.phase = 'approved'
       b.approvalText = result.text

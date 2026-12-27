@@ -105,6 +105,22 @@ it('uses the DSH native catalog and refuses unavailable creation presets before 
   expect(call).toHaveBeenLastCalledWith('set_permissions', { id: 's', dshPreset: 'team' })
 })
 
+it('confirms a paused native DSH target on old bridges with synchronous cancel receipts', async () => {
+  const dsh = new DshConnector()
+  const invoke = vi.fn(async () => { throw new Error('controller.cancel(...).catch is not a function') })
+  const goal = {phase: 'paused', objective: 'qa'}
+  const read = vi.fn().mockResolvedValueOnce({ running: false, goal })
+    .mockResolvedValueOnce({ running: true, goal })
+    .mockResolvedValueOnce({ running: false, goal: { phase: 'active' } })
+  Object.assign(dsh, { call: invoke, view: read })
+  await expect(dsh.goalAction('s', 'pause')).resolves.toEqual({ ok: true, goal })
+  await expect(dsh.goalAction('s', 'pause')).rejects.toThrow('controller.cancel')
+  await expect(dsh.goalAction('s', 'pause')).rejects.toThrow('controller.cancel')
+  await expect(dsh.goalAction('s', 'resume')).rejects.toThrow('controller.cancel')
+  expect(invoke).toHaveBeenCalledTimes(4)
+  expect(read).toHaveBeenCalledTimes(3)
+})
+
 it('declares Cordis inject as a plain array of required services without optional pseudo-keys',async()=>{
   const mod = await import(pathToFileURL(join(process.cwd(),'connectors/dsh/index.js')).href)
   expect(Array.isArray(mod.inject)).toBe(true)
