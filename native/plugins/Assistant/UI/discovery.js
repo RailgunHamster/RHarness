@@ -42,6 +42,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const sites = {bilibili:t('B 站','Bilibili'),xiaohongshu:t('小红书','RedNote')}
       const statuses = {
         guestUnavailable:t('无法启动独立访客浏览器。请在执行节点安装 Chrome 或 Edge，或切换为手动连接。','Could not start the guest browser. Install Chrome or Edge on the owner, or connect manually.'),
+        playerUnavailable:t('未加载可读取的播放器','No readable video player loaded'),
+        guestLogin:t('平台要求登录。访客模式无法继续，请在执行节点连接已登录的专用浏览器。','Sign-in required. Connect a dedicated signed-in browser on the owner.'),
         noMatch:t('未满足观察条件','No match'),noEvidence:t('正文或视听证据不足','Insufficient evidence'),
         needsDetails:t('请先允许该平台打开详情','Enable details for this platform'),
         needsQuery:t('未生成安全的检索词，可手动指定','No safe search phrase. Supply one below.'),
@@ -99,7 +101,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
-          statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
+          r.status==='login'&&r.guest?statuses.guestLogin:statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
         r.queries?.length>1&&t('其他检索词 ','Alternatives ')+r.queries.filter(q=>q!==r.query).join(' / '),
         t('候选 ','Candidates ')+r.count,t('已读 ','Reviewed ')+r.reviewed,
         r.withText!=null&&t('有正文或摘要 ','With text ')+r.withText,

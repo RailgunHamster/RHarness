@@ -100,6 +100,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         try {
             var status=await Assess(task,cfg,state,context,budget,at,report,timeout.Token);
             report["status"]=status;
+            if(status=="login")report["guest"]=(bool)cfg["social"]![(string)task["platform"]!]!["guest"]!;
             if(status=="offline")report["browserPort"]=(int)cfg["social"]![(string)task["platform"]!]!["port"]!;
         }
         catch (BrowserPaused) { report["status"]="paused"; }

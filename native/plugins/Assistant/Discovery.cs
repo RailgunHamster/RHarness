@@ -311,8 +311,10 @@ internal sealed class Discovery(string dir)
             long interval=(int)due["intervalHours"]!*3600000L;
             // A readable post without usable evidence isn't a transport failure. Don't poll
             // every 30 minutes for missing captions or turn an inconclusive one-off into a match.
-            bool insufficient=(string?)report["status"]=="noEvidence" && report["detail"]==null && report["mediaError"]==null;
-            var nextCheck=ms+(success || insufficient ? interval : Math.Min(interval,NewsScan.Retry));
+            bool insufficient=(string?)report["status"]=="noEvidence" && report["detail"]==null &&
+                (string?)report["mediaError"] is null or "playerUnavailable";
+            bool needsUser=(string?)report["status"] is "login" or "guest" or "verify" or "needsDetails" or "paused";
+            var nextCheck=ms+(success || insufficient || needsUser ? interval : Math.Min(interval,NewsScan.Retry));
             report["checkedAt"]=ms;
             if (report["completed"] == null) report["nextAt"]=nextCheck;
             var clock=new JsonObject { ["round"]=((int?)clocks[key]?["round"]??0)+1,

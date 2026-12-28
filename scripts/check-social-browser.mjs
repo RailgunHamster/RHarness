@@ -104,7 +104,8 @@ try {
       const body=malformed==='missingText'?'<div class="video-container"></div>':matched?
         '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
         '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
-      const player=video&&matched?'<script>setTimeout(()=>{const v=document.createElement("video");v.muted=true;v.src="/test.webm";v.preload="auto";document.body.append(v)},1250)</script>':''
+      const player=malformed==='lateLogin'&&matched&&phases.at(-1)?.phase==='Select'?'<script>setTimeout(()=>document.body.append("登录后继续"),900)</script>':
+        video&&matched?'<script>setTimeout(()=>{const v=document.createElement("video");v.muted=true;v.src="/test.webm";v.preload="auto";document.body.append(v)},1250)</script>':''
       const html=challenge?'<title>验证码_哔哩哔哩</title>':single?body+player:list
       return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
     }
@@ -321,6 +322,14 @@ try {
     assert.equal(deep.cards[0].second,evidence.find(e=>e.type==='frame').second)
     console.log('Verified direct multimodal judgement with caption, transcript and 3 frames in one request')
     video=false
+    malformed='lateLogin'
+    const gated=await trial({...task,depth:'av'})
+    assert.equal(gated.report.status,'login')
+    assert.equal(gated.report.stage,'media')
+    assert.equal(gated.cards.length,0)
+    assert.equal(audioCalls,1)
+    malformed=false
+    console.log('Verified delayed login stops sampling without publishing a pick')
   }
   const one=await call('configure',{revision:baseline.revision,sources:{...baseline.sources,enabled:true,web:false,notify:true,sharePicks:true,
     social:{bilibili:{port,track:true,details:true}},tasks:[task]}})

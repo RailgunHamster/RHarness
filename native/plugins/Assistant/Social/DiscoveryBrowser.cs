@@ -68,7 +68,8 @@ internal sealed class DiscoveryBrowser : IDisposable
         var port = await Port(settings,ct);
         if (port == 0) return new("guestUnavailable", []);
         using var reader = new BrowserReader();
-        var page = await reader.Read(site, mode, url, port, !automatic && (bool)settings["guest"]!, ct, audio);
+        var page = await reader.Read(site, mode, url, port, !automatic && (bool)settings["guest"]!, ct, audio,
+            ownedHeadless: automatic);
         return automatic && page.State == "offline" ? new("guestUnavailable", []) : page;
     }
 

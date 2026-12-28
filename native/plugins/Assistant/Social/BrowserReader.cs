@@ -77,7 +77,8 @@ internal sealed class BrowserReader : IDisposable
         await browser.Call("Browser.close", new { }, end.Token);
     }
 
-    internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel, bool audio = false)
+    internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel,
+        bool audio = false, bool ownedHeadless = false)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
@@ -95,7 +96,9 @@ internal sealed class BrowserReader : IDisposable
             await socket.ConnectAsync(ws, token);
             error = "browser";
             if (guest) context = (await Call("Target.createBrowserContext", new { disposeOnDetach = true }, token)).GetProperty("browserContextId").GetString()!;
-            var options = new JsonObject { ["url"] = "about:blank", ["background"] = true };
+            // A background-only player can remain uninitialized indefinitely. Only bring
+            // media forward inside our own windowless profile, never a user's browser.
+            var options = new JsonObject { ["url"] = "about:blank", ["background"] = !(ownedHeadless && mode=="media") };
             if (context != null) options["browserContextId"] = context;
             target = (await Call("Target.createTarget", options, token)).GetProperty("targetId").GetString()!;
             var session = (await Call("Target.attachToTarget", new { targetId = target, flatten = true }, token)).GetProperty("sessionId").GetString()!;
@@ -105,7 +108,7 @@ internal sealed class BrowserReader : IDisposable
             var cards = new Dictionary<string, SocialCard>();
             error = "unknown";
             int guestPrompts = 0;
-            for (int attempt = 0; attempt < 12; attempt++)
+            for (int attempt = 0; attempt < (mode=="media" ? 20 : 12); attempt++)
             {
                 await Task.Delay(cards.Count > 0 ? 850 : 550, token);
                 try
@@ -117,6 +120,13 @@ internal sealed class BrowserReader : IDisposable
                     var page = eval.Field("result").Field("value");
                     var state = page.Text("state") ?? "unknown";
                     if (state is "verify" or "login" or "redirect" or "empty") return new(state, []);
+                    if (mode=="media" && state=="waitingForPlayer")
+                    {
+                        // Re-read the access state while the player loads. Browser-side
+                        // timers may be throttled, and sign-in prompts can arrive late.
+                        error = "playerUnavailable";
+                        continue;
+                    }
                     // A guest banner can coexist with a loading public feed. Wait for cards before suggesting sign-in.
                     guestPrompts = state == "guest" ? guestPrompts + 1 : 0;
                     if (guestPrompts >= 5 && cards.Count == 0) return new("guest", []);

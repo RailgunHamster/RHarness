@@ -22,6 +22,8 @@
       : '#detail-desc,.note-content .desc,.note-detail-mask .note-text'
     const parts = [...document.querySelectorAll(sections)].slice(0, 40).map(s => clean(s.innerText, 900)).filter(Boolean)
     const video=document.querySelector('video')
+    if(mode==='media' && (!video || video.mediaKeys || video.readyState<2 || !Number.isFinite(video.duration) || video.duration<=0))
+      return {state:'waitingForPlayer'}
     if(mode==='inspect' && video)video.pause()
     if (!parts.length && (mode==='detail'||(!video&&!document.querySelector('.video-container,.note-content')))) return {state:'unknown'}
     const cues=[]

@@ -1,17 +1,11 @@
 // Only sample the video in the task's temporary, validated tab. Never request microphone or screen access.
 async (expected, audio) => {
-  let v
+  const v=document.querySelector('video')
   const frames=[]
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))
   const canonical=url=>url.origin+url.pathname.replace(/\/+$/,'')
   const samePage=()=>canonical(location)===canonical(new URL(expected))
   const valid=()=>samePage() && v?.isConnected && !v.mediaKeys && v.readyState>=2 && Number.isFinite(v.duration) && v.duration>0
-  // The detail text may be ready well before the site's player attaches and buffers.
-  for(let i=0;i<40 && samePage();i++){
-    v=document.querySelector('video')
-    if(valid() || v?.mediaKeys)break
-    await wait(125)
-  }
   if(!valid())return {frames}
   v.muted=true
   let speech
