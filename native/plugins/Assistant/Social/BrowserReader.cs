@@ -8,7 +8,8 @@ internal record SocialCard(string url, string title, string author, string excer
 internal record VideoFrame(string image,int second);
 internal record AudioSample(string webm,int second);
 internal record VideoSample(VideoFrame[] frames,AudioSample? speech);
-internal record PageResult(string State, List<SocialCard> Cards, VideoSample? Sample = null);
+internal record CoverSheet(string image,int[] indices);
+internal record PageResult(string State, List<SocialCard> Cards, VideoSample? Sample = null, CoverSheet[]? Sheets = null);
 
 // A short-lived connection to a user-selected, local Chromium debug port. Never enumerate other tabs or cookies.
 internal sealed class BrowserReader : IDisposable
@@ -21,6 +22,11 @@ internal sealed class BrowserReader : IDisposable
         return reader.ReadToEnd();
     });
     private readonly ClientWebSocket socket = new();
+    private static readonly Lazy<string> Covers = new(() =>
+    {
+        using var reader = new StreamReader(typeof(BrowserReader).Assembly.GetManifestResourceStream("Social.covers.js")!);
+        return reader.ReadToEnd();
+    });
     private static readonly Lazy<string> Sample = new(() =>
     {
         using var reader = new StreamReader(typeof(BrowserReader).Assembly.GetManifestResourceStream("Social.sample.js")!);
@@ -78,7 +84,7 @@ internal sealed class BrowserReader : IDisposable
     }
 
     internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel,
-        bool audio = false, Uri? ownedEndpoint = null)
+        bool audio = false, Uri? ownedEndpoint = null, SocialCard[]? covers = null)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
@@ -102,6 +108,16 @@ internal sealed class BrowserReader : IDisposable
             if (context != null) options["browserContextId"] = context;
             target = (await Call("Target.createTarget", options, token)).GetProperty("targetId").GetString()!;
             var session = (await Call("Target.attachToTarget", new { targetId = target, flatten = true }, token)).GetProperty("sessionId").GetString()!;
+            // Compose only the already filtered candidates. The blank target has no site script,
+            // no model prompt and no account data. Never navigate to a supplied image URL.
+            if (covers != null)
+            {
+                var inputs=covers.Take(30).Select((c,index)=>new {index,c.thumbnail,c.cover});
+                var expression="("+Covers.Value+")("+JsonSerializer.Serialize(inputs)+")";
+                var eval=await Call("Runtime.evaluate",new {expression,awaitPromise=true,returnByValue=true},token,session);
+                var sheets=eval.Field("result").Field("value").Deserialize<CoverSheet[]>();
+                return new("ok", [], Sheets:sheets);
+            }
             var nav = await Call("Page.navigate", new { url }, token, session);
             if (nav.Text("errorText") != null) return new("network", []);
             var frameId = nav.GetProperty("frameId").GetString();
@@ -145,7 +161,10 @@ internal sealed class BrowserReader : IDisposable
                     foreach (var item in page.GetProperty("items").EnumerateArray().Take(30))
                     {
                         var card = item.Deserialize<SocialCard>();
-                        if (card != null && (mode == "inspect" || !cards.ContainsKey(card.url))) cards[card.url] = card;
+                        if (card == null) continue;
+                        if (mode == "inspect" || !cards.TryGetValue(card.url,out var previous)) cards[card.url] = card;
+                        else if(previous.thumbnail==null && card.thumbnail!=null || previous.cover==null && card.cover!=null)
+                            cards[card.url]=previous with {thumbnail=previous.thumbnail??card.thumbnail,cover=previous.cover??card.cover};
                     }
                     if (mode == "detail" || second || cards.Count >= 30) return new("ok", cards.Values.Take(30).ToList());
                 }

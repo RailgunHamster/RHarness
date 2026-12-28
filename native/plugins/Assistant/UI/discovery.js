@@ -111,17 +111,18 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         observation:t('画面描述缺失或不符合要求','Missing or invalid frame description'),
         quote:t('文字引文无效或与原文不符','Invalid or unmatched quotation'),
         reason:t('推荐理由缺失或不符合要求','Missing or invalid reason'),duplicate:t('同一内容重复入选','Duplicate pick')}
+      const formatRetry=r=>r.formatRetry&&t('格式重试 · ','Format retry · ')+stages[r.formatRetry]
       const reportText=r=>[
         r.feed&&t('首页推荐','Home feed'),r.accountBrowser&&t('B 站专用浏览器','Dedicated Bilibili browser'),stages[r.stage],r.modelUsed,
         r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
           r.status==='login'&&r.accountBrowser?statuses.accountLogin:r.status==='login'&&r.guest?statuses.guestLogin:statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
-        r.rejection&&rejections[r.rejection],
+        r.rejection&&rejections[r.rejection],formatRetry(r),
         r.queries?.length>1&&t('其他检索词 ','Alternatives ')+r.queries.filter(q=>q!==r.query).join(' / '),
         t('候选 ','Candidates ')+r.count,t('已读 ','Reviewed ')+r.reviewed,
         r.withText!=null&&t('有正文或摘要 ','With text ')+r.withText,
-        r.captions!=null&&t('字幕 ','Captions ')+r.captions,r.covers!=null&&t('封面 ','Covers ')+r.covers,
+        r.captions!=null&&t('字幕 ','Captions ')+r.captions,r.covers!=null&&t('带图初筛 ','Screened with covers ')+r.covers,
         r.plausible!=null&&t('通过初筛 ','Shortlisted ')+r.plausible,
         r.contextTopics>0&&t('背景主题 ','Background topics ')+r.contextTopics,
         r.sampledFrames!=null&&t('取得画面 ','Sampled frames ')+r.sampledFrames,
@@ -223,7 +224,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         status.className='disc-run-info'
         const title=run.label||sites[run.platform]||t('综合发现','Feeds')
         status.append(el('strong',title),el('small',[run.legacy?t('上一版记录','Legacy'):run.manual?t('手动','Manual'):t('自动','Scheduled'),
-          ownerName,run.modelUsed||run.legacy?.modelUsed,run.endedAt&&Math.ceil((run.endedAt-run.startedAt)/1000)+t(' 秒','s')].filter(Boolean).join(' · ')))
+          ownerName,run.modelUsed||run.legacy?.modelUsed,formatRetry(run),run.endedAt&&Math.ceil((run.endedAt-run.startedAt)/1000)+t(' 秒','s')].filter(Boolean).join(' · ')))
         rail.append(status)
         const walk=(part,depth)=>{
           const group=el('div'), row=el('div'), kids=el('div')
@@ -276,6 +277,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const hero=art(x,rows.indexOf(x))
           const trail=[x.read&&t('已读','Read'),x.passed&&t('初筛通过','Shortlisted')]
           if(run.feed)trail.reverse()
+          if(x.withCover!=null)trail.splice(run.feed?0:1,0,x.withCover?t('带图初筛','Screened with cover'):t('仅文字初筛','Text-only screening'))
           if(x.outcome)trail.push(describe(x))
           if(x.matched)trail.push(t('命中','Matched'))
           if(x.stored)trail.push(t('已入库','Saved'))
@@ -291,7 +293,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           for(const {btn} of buttons.values())btn.setAttribute('aria-pressed',String(btn===target.btn))
           const list=target.part.items
           headline.textContent=target.part.name+' · '+list.length
-          summary.textContent=[run.query,run.seen&&numSeen(run.seen),run.filtered&&run.filtered+t(' 条已过滤',' excluded'),
+          summary.textContent=[run.query,run.covers!=null&&t('带图初筛 ','Screened with covers ')+run.covers,run.seen&&numSeen(run.seen),run.filtered&&run.filtered+t(' 条已过滤',' excluded'),
             run.feed&&run.limit&&t('最多深入查看 ','Inspect up to ')+run.limit].filter(Boolean).join(' · ')
           grid.replaceChildren();side.replaceChildren()
           root.classList.remove('show-detail')

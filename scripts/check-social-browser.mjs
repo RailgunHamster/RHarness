@@ -56,7 +56,9 @@ const model=createHttpServer(async(req,res)=>{
     }
     if(malformed==='offline' && phase==='Select'){res.writeHead(503).end();return}
     if(phase==='Judge' && malformed==='feedBatch')answer={picks:[]}
-    const content=malformed===true && phase==='Select'?'Here is a general summary.':JSON.stringify(answer)
+    const broken=malformed===true && phase==='Select' || malformed==='retryFrame' && phase==='Judge' &&
+      !packet.messages[0].content.includes('previous reply was not valid JSON')
+    const content=broken?'Here is a general summary.':JSON.stringify(answer)
     res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content}}))
     return
   }
@@ -90,13 +92,30 @@ await once(portProbe,'listening')
 const {port} = portProbe.address()
 await new Promise(resolve=>portProbe.close(resolve))
 const visits=[]
+const coverLoads=[]
 let profile, challenge = false
 try {
   profile = await chromium.launchPersistentContext(join(temp,'browser'),{
     channel:process.env.CHROME_CHANNEL || 'chrome', headless:true,
     serviceWorkers:'block',args:['--remote-debugging-port='+port,'--disable-background-networking']})
-  await profile.route('**/*',route=>{
+  const fixtureImage=await profile.pages()[0].evaluate(()=>{
+    const canvas=document.createElement('canvas')
+    canvas.width=320;canvas.height=180
+    const ctx=canvas.getContext('2d')
+    ctx.fillStyle='#047458';ctx.fillRect(0,0,320,180)
+    return canvas.toDataURL('image/png').split(',')[1]
+  })
+  await profile.addCookies([{name:'dummy',value:'test-only',url:'https://i1.hdslb.com',sameSite:'None',secure:true}])
+  await profile.route('**/*',async route=>{
     const url=new URL(route.request().url())
+    if(route.request().resourceType()==='fetch' && url.hostname==='i1.hdslb.com'){
+      coverLoads.push({url:url.href,headers:await route.request().allHeaders()})
+      if(url.pathname.endsWith('/redirect.jpg'))return route.fulfill({status:302,headers:{location:'https://i1.hdslb.com/bfs/archive/wrong.jpg'}})
+      // Playwright supplies permissive CORS on fulfill() when the header is absent.
+      const headers=url.pathname.endsWith('/blocked.jpg')?{'access-control-allow-origin':'https://other.invalid'}:{'access-control-allow-origin':'*'}
+      const body=Buffer.from(fixtureImage,'base64')
+      return route.fulfill({headers,contentType:'image/png',body:url.pathname.endsWith('/large.jpg')?Buffer.concat([body,Buffer.alloc(1048576)]):body})
+    }
     if(video && url.pathname==='/test.webm')return route.fulfill({path:clip,contentType:'video/webm'})
     if (route.request().resourceType()!=='document') return route.abort()
     visits.push(url)
@@ -105,9 +124,10 @@ try {
       const single=url.pathname.startsWith('/video/')||url.pathname.startsWith('/explore/')
       const matched=url.pathname.endsWith('2')
       const base=bili?'https://www.bilibili.com/video/BV':'https://www.xiaohongshu.com/explore/'
-      const cover='<img data-src="https://i1.hdslb.com/bfs/archive/example.jpg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
-      const list=['掌机续航实测（广告）','我最近折腾的小工具','额外候选'].map((title,i)=>
-        '<article>'+cover+'<a href="'+base+String(i+1).padStart(bili?10:24,malformed==='feedBatch'?'8':'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
+      const photos=malformed==='mosaic'?['a','blocked','b','redirect','large','c','d','e','f','g','h']:null
+      const cover=i=>'<img data-src="https://i1.hdslb.com/bfs/archive/'+(photos?.[i]||'example')+'.jpg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
+      const list=(photos||['掌机续航实测（广告）','我最近折腾的小工具','额外候选']).map((title,i)=>
+        '<article>'+cover(i)+'<a href="'+base+String(i+1).padStart(bili?10:24,malformed==='feedBatch'?'8':'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
       const body=framesOnly()?'<div id="v_desc"><div class="desc-info-text">无字幕的测试片段。</div></div>':malformed==='missingText'?'<div class="video-container"></div>':matched?
         '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
         '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
@@ -298,6 +318,13 @@ try {
   assert.deepEqual(phases.map(p=>p.model),['test-vision','test-vision','test-vision'])
   console.log('One independent multimodal model verified, unchanged profiles, no fallback on missing model')
   assert.equal(phases[1].images,2)
+  assert.equal(judged.report.covers,2)
+  assert.deepEqual(phases[1].input.coverIndices,[0,1])
+  assert.equal(coverLoads.length,2)
+  for(const {headers} of coverLoads){
+    assert.ok(!headers.cookie && !headers.referer && !headers.authorization)
+    assert.equal(headers.origin,'null')
+  }
   assert.equal(phases[2].input.cards.length,1)
   assert.ok(!JSON.stringify(judged).includes('xsec_token'))
   assert.deepEqual(await call('settings'),baseline)
@@ -321,14 +348,34 @@ try {
   assert.equal(feed.report.count,3)
   assert.deepEqual(phases.slice(feedPhase).map(x=>x.phase),['Select','Judge'])
   assert.equal(phases[feedPhase].input.cards.length,3)
+  assert.equal(feed.report.covers,3)
   assert.deepEqual(visits.slice(feedStart).map(u=>u.hostname),['www.bilibili.com','www.bilibili.com'])
   assert.equal(visits[feedStart].pathname,'/')
   assert.ok(visits[feedStart+1].pathname.endsWith('2'))
   assert.equal(feed.cards[0].channel,'recommend')
   console.log('Verified home-only discovery screens all three cards without generating a query and opens one detail')
+  malformed='mosaic'
+  const mosaic=await trial({...task,channels:['recommend']})
+  assert.equal(mosaic.report.status,'noMatch')
+  assert.equal(mosaic.report.covers,8)
+  assert.equal(mosaic.report.coverImages,4)
+  assert.equal(phases.at(-1).images,4)
+  assert.deepEqual(phases.at(-1).input.coverGroups,[[0,2],[5,6],[7,8],[9,10]])
+  assert.deepEqual(phases.at(-1).input.coverIndices,[0,2,5,6,7,8,9,10])
+  assert.ok(!coverLoads.some(r=>r.url.endsWith('/wrong.jpg')))
+  const countLoads=coverLoads.length
+  const noCover=await trial({...task,channels:['recommend'],cover:false})
+  assert.equal(noCover.report.covers,undefined)
+  assert.equal(coverLoads.length,countLoads)
+  assert.equal(phases.at(-1).images,0)
+  assert.deepEqual(phases.at(-1).input.coverIndices,[])
+  console.log('Verified anonymous CORS, disabled covers, failed images, redirect and size limits, 8 covers across 4 indexed sheets')
   malformed=true
+  const invalidStart=phases.length
   const invalid=await trial({...task,depth:'quick',queries:['设备'],channels:['search']})
   assert.equal(invalid.report.status,'invalidResponse')
+  assert.equal(invalid.report.formatRetry,'screen')
+  assert.equal(phases.length-invalidStart,2)
   assert.equal(invalid.cards.length,0)
   assert.equal(invalid.report.visionUnavailable,undefined)
   malformed='offline'
@@ -370,6 +417,17 @@ try {
     malformed=false
     console.log('Verified delayed login stops sampling without publishing a pick')
     video=true
+    malformed='retryFrame'
+    const beforeRetry=visits.length
+    const retried=await trial({...task,depth:'av'})
+    assert.equal(retried.report.status,'ok')
+    assert.equal(retried.report.formatRetry,'judge')
+    assert.equal(retried.report.frames,3)
+    assert.equal(visits.length-beforeRetry,4)
+    assert.deepEqual(phases.slice(-2).map(p=>[p.phase,p.images]),[['Judge',3],['Judge',3]])
+    assert.deepEqual(phases.at(-2).input,phases.at(-1).input)
+    assert.ok(!JSON.stringify(retried).includes('general summary'))
+    console.log('Verified a single format retry with the same video evidence and no repeated media access')
     malformed='frameQuote'
     const wrong=await trial({...task,depth:'av'})
     assert.equal(wrong.report.status,'unverified')
@@ -401,6 +459,8 @@ try {
   assert.equal(trace.items.filter(x=>x.outcome==='screenedOut').length,1)
   assert.equal(trace.items.filter(x=>x.passed&&x.matched&&x.stored&&x.notice&&x.second===83).length,1)
   assert.equal(trace.stored,1)
+  assert.equal(trace.covers,2)
+  assert.equal(trace.items.filter(x=>x.withCover).length,2)
   assert.equal(trace.notices,1)
   assert.deepEqual(trace.steps.map(x=>x.key),['plan','collect','read','screen','judge','store','notify'])
   assert.ok(trace.steps.every(x=>x.until>=x.at))
@@ -409,6 +469,7 @@ try {
   const historyView=page.locator('.disc-history')
   await historyView.locator('.disc-mosaic button').first().waitFor({timeout:5000})
   assert.equal(await historyView.locator('.disc-mosaic button').count(),3)
+  assert.match(await historyView.locator('.disc-inspector').innerText(),/带图初筛/)
   assert.ok(trace.items.every(x=>x.thumbnail==='https://i1.hdslb.com/bfs/archive/example.jpg'))
   await historyView.locator('.disc-tree').getByRole('button',{name:/初筛未通过/}).first().click()
   assert.equal(await historyView.locator('.disc-mosaic button').count(),1)

@@ -77,7 +77,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
         if(report["status"]?.GetValue<string>()=="unverified")
             foreach(var row in rows.OfType<JsonObject>().Where(r=>r["judged"]!=null && r["outcome"]==null && r["matched"]==null))
                 row["outcome"]="unverified";
-        foreach(var k in new[]{"status","query","modelUsed","rejection","sampledFrames","frames","nextAt","stage","visionUnavailable","mediaError"})
+        foreach(var k in new[]{"status","query","modelUsed","rejection","sampledFrames","frames","covers","formatRetry","nextAt","stage","visionUnavailable","mediaError"})
             if(report[k]!=null)Data[k]=report[k]!.DeepClone();
     }
 

@@ -105,9 +105,11 @@
       }
       if(thumbnail)break
     }
-    if(mode==='observe' && items.size<8){
+    // For CDN images, a DOM <img> can be visible but not origin-clean. Load the
+    // approved URL anonymously after filtering instead of exporting a placeholder.
+    if(mode==='observe' && !thumbnail && items.size<8){
       const image=card.querySelector('img')
-      if(image?.naturalWidth && image.naturalHeight){
+      if(image?.naturalWidth>=48 && image.naturalHeight>=32){
         try {
           const canvas=document.createElement('canvas')
           canvas.width=256;canvas.height=Math.min(360,Math.max(1,Math.round(256*image.naturalHeight/image.naturalWidth)))

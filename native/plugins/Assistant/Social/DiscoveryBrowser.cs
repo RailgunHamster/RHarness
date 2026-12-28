@@ -112,7 +112,7 @@ internal sealed class DiscoveryBrowser : IDisposable
         Managed(settings)?.Open(ct) ?? Task.FromResult((int)settings["port"]!);
 
     internal async Task<PageResult> Read(SocialSite site,string mode,string url,JsonNode settings,
-        CancellationToken ct,bool audio=false)
+        CancellationToken ct,bool audio=false,SocialCard[]? covers=null)
     {
         var session=Managed(settings);
         if (session == account && site.Id != "bilibili") return new("accountUnavailable", []);
@@ -121,7 +121,7 @@ internal sealed class DiscoveryBrowser : IDisposable
         if (port == 0) return new(Unavailable(settings), []);
         using var reader = new BrowserReader();
         var page = await reader.Read(site, mode, url, port, session == null && (bool)settings["guest"]!, ct, audio,
-            ownedEndpoint: session?.Endpoint);
+            ownedEndpoint: session?.Endpoint,covers:covers);
         return page.State == "offline" ? new(Unavailable(settings), []) : page;
     }
 
