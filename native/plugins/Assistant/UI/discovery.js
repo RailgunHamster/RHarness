@@ -99,12 +99,17 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       }
       const stages={plan:t('生成检索词','Planning'),collect:t('读取列表','Fetching results'),read:t('读取详情','Reading details'),
         screen:t('模型初筛','Screening'),media:t('采样视听','Sampling media'),judge:t('核对证据','Checking evidence')}
+      const rejections={reference:t('引用编号无效','Invalid reference'),list:t('返回的列表格式或数量不符','Invalid list or item count'),
+        observation:t('画面描述缺失或不符合要求','Missing or invalid frame description'),
+        quote:t('文字引文无效或与原文不符','Invalid or unmatched quotation'),
+        reason:t('推荐理由缺失或不符合要求','Missing or invalid reason'),duplicate:t('同一内容重复入选','Duplicate pick')}
       const reportText=r=>[
         r.accountBrowser&&t('B 站专用浏览器','Dedicated Bilibili browser'),stages[r.stage],r.modelUsed,
         r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
           r.status==='login'&&r.accountBrowser?statuses.accountLogin:r.status==='login'&&r.guest?statuses.guestLogin:statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
+        r.rejection&&rejections[r.rejection],
         r.queries?.length>1&&t('其他检索词 ','Alternatives ')+r.queries.filter(q=>q!==r.query).join(' / '),
         t('候选 ','Candidates ')+r.count,t('已读 ','Reviewed ')+r.reviewed,
         r.withText!=null&&t('有正文或摘要 ','With text ')+r.withText,

@@ -22,6 +22,7 @@ const media=process.argv.includes('--media')
 const clip=join(temp,'test.webm')
 if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=6','-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
 const phases=[]
+const framesOnly=()=>malformed==='frameQuote'||malformed==='frameOnly'
 const model=createHttpServer(async(req,res)=>{
   const chunks=[]
   for await (const chunk of req)chunks.push(chunk)
@@ -29,7 +30,7 @@ const model=createHttpServer(async(req,res)=>{
     const bytes=Buffer.concat(chunks)
     assert.ok(bytes.length>500 && bytes.includes('audio/webm'))
     audioCalls++
-    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({text:'语音实测续航六小时'}))
+    res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({text:framesOnly()?'':'语音实测续航六小时'}))
     return
   }
   const packet=JSON.parse(Buffer.concat(chunks).toString())
@@ -46,7 +47,11 @@ const model=createHttpServer(async(req,res)=>{
     }
     if(phase==='Judge' && video){
       const ev=input.cards[0].evidence.find(e=>e.type==='frame')
+      const prompt=packet.messages[0].content
+      assert.ok(prompt.includes('"observation":'))
+      assert.equal(prompt.includes('"quote":'),!framesOnly())
       answer={picks:[{index:0,evidence:ev?.index,observation:'纯蓝色的测试画面',reason:'模拟采样判断'}]}
+      if(malformed==='frameQuote')answer={picks:[{index:0,evidence:ev.index,quote:'这是文字引用',reason:'不能把引文当作画面'}]}
     }
     if(malformed==='offline' && phase==='Select'){res.writeHead(503).end();return}
     const content=malformed===true && phase==='Select'?'Here is a general summary.':JSON.stringify(answer)
@@ -101,7 +106,7 @@ try {
       const cover='<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
       const list=['掌机续航实测（广告）','我最近折腾的小工具','额外候选'].map((title,i)=>
         '<article>'+cover+'<a href="'+base+String(i+1).padStart(bili?10:24,'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
-      const body=malformed==='missingText'?'<div class="video-container"></div>':matched?
+      const body=framesOnly()?'<div id="v_desc"><div class="desc-info-text">无字幕的测试片段。</div></div>':malformed==='missingText'?'<div class="video-container"></div>':matched?
         '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
         '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
       const player=malformed==='lateLogin'&&matched&&phases.at(-1)?.phase==='Select'?'<script>setTimeout(()=>document.body.append("登录后继续"),900)</script>':
@@ -290,6 +295,7 @@ try {
   forged=true
   const rejected=await trial({...task,platform:'xiaohongshu',channels:['recommend']})
   assert.equal(rejected.report.status,'unverified')
+  assert.equal(rejected.report.rejection,'quote')
   assert.equal(rejected.cards.length,0)
   assert.equal(visits[start+3].pathname,'/explore')
   forged=false;challenge=true
@@ -340,6 +346,23 @@ try {
     assert.equal(audioCalls,1)
     malformed=false
     console.log('Verified delayed login stops sampling without publishing a pick')
+    video=true
+    malformed='frameQuote'
+    const wrong=await trial({...task,depth:'av'})
+    assert.equal(wrong.report.status,'unverified')
+    assert.equal(wrong.report.rejection,'observation')
+    assert.equal(wrong.cards.length,0)
+    assert.ok(!JSON.stringify(wrong).includes('这是文字引用'))
+    malformed='frameOnly'
+    const visual=await trial({...task,depth:'av'})
+    assert.equal(visual.report.status,'ok')
+    assert.equal(visual.report.captions,0)
+    assert.equal(visual.report.speech,0)
+    assert.equal(visual.report.frames,3)
+    assert.equal(visual.cards[0].proof,'frame')
+    video=false
+    malformed=false
+    console.log('Verified frame-only schema, rejected misplaced quotes and retained no rejected model text')
   }
   const one=await call('configure',{revision:baseline.revision,sources:{...baseline.sources,enabled:true,web:false,notify:true,sharePicks:true,
     social:{bilibili:{port,track:true,details:true}},tasks:[task]}})
