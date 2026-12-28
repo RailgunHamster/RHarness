@@ -41,6 +41,7 @@ const model=createHttpServer(async(req,res)=>{
     let answer
     if(phase==='Generate')answer={queries:malformed==='emptyPlan'?[]:['掌机 功耗','便携设备 测试']}
     if(phase==='Select')answer={indices:input.cards.some(c=>c.title==='我最近折腾的小工具')?[1]:[]}
+    if(phase==='Select' && malformed==='feedBatch')answer={indices:input.cards.length===3?[1,0,2]:[]}
     if(phase==='Judge'){
       const ev=input.cards[0].evidence.find(e=>e.type==='caption')
       answer={picks:[{index:0,evidence:ev?.index??0,quote:forged?'虚构的实验数据':'实测续航六小时',reason:'有续航对比和实测数据'}]}
@@ -54,6 +55,7 @@ const model=createHttpServer(async(req,res)=>{
       if(malformed==='frameQuote')answer={picks:[{index:0,evidence:ev.index,quote:'这是文字引用',reason:'不能把引文当作画面'}]}
     }
     if(malformed==='offline' && phase==='Select'){res.writeHead(503).end();return}
+    if(phase==='Judge' && malformed==='feedBatch')answer={picks:[]}
     const content=malformed===true && phase==='Select'?'Here is a general summary.':JSON.stringify(answer)
     res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content}}))
     return
@@ -103,9 +105,9 @@ try {
       const single=url.pathname.startsWith('/video/')||url.pathname.startsWith('/explore/')
       const matched=url.pathname.endsWith('2')
       const base=bili?'https://www.bilibili.com/video/BV':'https://www.xiaohongshu.com/explore/'
-      const cover='<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
+      const cover='<img data-src="https://i1.hdslb.com/bfs/archive/example.jpg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
       const list=['掌机续航实测（广告）','我最近折腾的小工具','额外候选'].map((title,i)=>
-        '<article>'+cover+'<a href="'+base+String(i+1).padStart(bili?10:24,'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
+        '<article>'+cover+'<a href="'+base+String(i+1).padStart(bili?10:24,malformed==='feedBatch'?'8':'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
       const body=framesOnly()?'<div id="v_desc"><div class="desc-info-text">无字幕的测试片段。</div></div>':malformed==='missingText'?'<div class="video-container"></div>':matched?
         '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
         '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
@@ -215,8 +217,10 @@ try {
     await page.setViewportSize({width,height:844})
     for(const name of ['精选','发现过程','定向搜集','平台与兴趣']){
       await page.getByRole('button',{name,exact:true}).first().click({timeout:4000})
+      if(name==='发现过程')await page.locator('.disc-explore').waitFor({timeout:4000})
       assert.ok(await page.locator('dialog[open]').evaluate(d=>d.scrollWidth<=d.clientWidth+1),name+' overflow')
       await page.screenshot({path:'.artifacts/discovery-'+width+'-'+name+'.png'})
+      if(name==='发现过程')await page.getByRole('button',{name:'‹ 返回',exact:true}).click()
     }
   }
   assert.equal(beforeSettings.models.length,2)
@@ -234,6 +238,11 @@ try {
   await page.getByLabel('主动发现模型').selectOption(JSON.stringify(['ollama-local','test-vision']))
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   await page.getByRole('button',{name:'＋ 新建搜集任务'}).click()
+  const watch=page.locator('.disc-platform').filter({has:page.getByLabel('观察目标')}).last()
+  assert.ok(await watch.getByLabel('推荐流',{exact:true}).isChecked())
+  assert.ok(!await watch.getByLabel('主动检索',{exact:true}).isChecked())
+  await watch.getByLabel('推荐流',{exact:true}).uncheck()
+  await watch.getByLabel('主动检索',{exact:true}).check()
   await page.getByLabel('观察目标').last().fill('希望找到真实电池寿命的对比')
   await page.getByLabel('筛选说明').last().fill('Only comparisons')
   await page.getByRole('button',{name:'设置模型',exact:true}).click()
@@ -302,8 +311,21 @@ try {
   forged=false;challenge=true
   const blocked=await trial({...task,channels:['recommend','search']})
   assert.equal(blocked.report.status,'verify')
-  assert.equal(visits.length,start+7)
+  assert.equal(visits.length,start+6)
   challenge=false
+  const feedStart=visits.length,feedPhase=phases.length
+  const feed=await trial({...task,channels:['recommend'],queries:['never-search']})
+  assert.equal(feed.report.feed,true)
+  assert.equal(feed.report.query,undefined)
+  assert.equal(feed.report.reviewed,1)
+  assert.equal(feed.report.count,3)
+  assert.deepEqual(phases.slice(feedPhase).map(x=>x.phase),['Select','Judge'])
+  assert.equal(phases[feedPhase].input.cards.length,3)
+  assert.deepEqual(visits.slice(feedStart).map(u=>u.hostname),['www.bilibili.com','www.bilibili.com'])
+  assert.equal(visits[feedStart].pathname,'/')
+  assert.ok(visits[feedStart+1].pathname.endsWith('2'))
+  assert.equal(feed.cards[0].channel,'recommend')
+  console.log('Verified home-only discovery screens all three cards without generating a query and opens one detail')
   malformed=true
   const invalid=await trial({...task,depth:'quick',queries:['设备'],channels:['search']})
   assert.equal(invalid.report.status,'invalidResponse')
@@ -385,6 +407,23 @@ try {
   assert.ok(!/xsec_token|\/9j\/|data:image/.test(JSON.stringify(trace)))
   await page.getByRole('button',{name:'发现过程',exact:true}).click()
   const historyView=page.locator('.disc-history')
+  await historyView.locator('.disc-mosaic button').first().waitFor({timeout:5000})
+  assert.equal(await historyView.locator('.disc-mosaic button').count(),3)
+  assert.ok(trace.items.every(x=>x.thumbnail==='https://i1.hdslb.com/bfs/archive/example.jpg'))
+  await historyView.locator('.disc-tree').getByRole('button',{name:/初筛未通过/}).first().click()
+  assert.equal(await historyView.locator('.disc-mosaic button').count(),1)
+  for(const width of [1280,768,390,320]){
+    await page.setViewportSize({width,height:860})
+    assert.ok(await page.locator('dialog[open]').evaluate(d=>d.clientWidth===innerWidth && d.clientHeight===innerHeight && d.scrollWidth<=innerWidth+1))
+    if(width===390){
+      await historyView.getByLabel('选择分支').selectOption('all')
+      await historyView.locator('.disc-mosaic button').first().click()
+      await historyView.locator('.disc-inspector-back').click()
+    }
+    await page.screenshot({path:'.artifacts/discovery-tree-'+width+'.png'})
+  }
+  await page.setViewportSize({width:1280,height:844})
+  await historyView.getByRole('button',{name:'时间线',exact:true}).click()
   await historyView.locator('[data-track="store"] .disc-preview summary').first().click({timeout:5000})
   assert.ok((await historyView.innerText()).includes('实测续航六小时'))
   assert.ok((await historyView.locator('.disc-preview[open] a').first().getAttribute('href')).includes('t=83'))
@@ -402,6 +441,7 @@ try {
     await page.screenshot({path:'.artifacts/discovery-history-'+width+'.png'})
   }
   await page.setViewportSize({width:1280,height:844})
+  await historyView.getByRole('button',{name:'‹ 返回',exact:true}).click()
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   console.log('Verified run timeline, per-card outcomes, temporal source link, trial isolation and four screen widths')
   assert.equal(finished.noticesAvailable,true)
@@ -467,6 +507,7 @@ try {
   await page.locator('.disc-status').getByText('正在查找…').waitFor({timeout:8000})
   await page.getByRole('button',{name:'查看过程',exact:true}).click()
   await historyView.locator('.disc-step[data-state="active"]').first().waitFor({timeout:5000})
+  await historyView.getByRole('button',{name:'‹ 返回',exact:true}).click()
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   await page.getByLabel('观察目标').last().fill('尚未保存的编辑')
   await page.waitForFunction(()=>window.refreshes>0,null,{timeout:25000})
@@ -482,6 +523,26 @@ try {
   assert.equal(insufficient.reports[0].nextAt-insufficient.reports[0].checkedAt,12*3600_000)
   assert.equal(notices(),1)
   console.log('Verified missing evidence respects the configured interval without extra notices')
+  malformed='feedBatch'
+  const feedConfig=await call('configure',{revision:recurring.revision,sources:{...recurring.sources,
+    tasks:[{...task,channels:['recommend'],once:false,queries:['ignored']}]}})
+  const feedAt=visits.length
+  const firstFeed=await run()
+  assert.equal(firstFeed.reports[0].status,'noMatch')
+  const tree=(await call('history')).run
+  assert.ok(tree.feed && !tree.query)
+  assert.deepEqual(tree.steps.map(s=>s.key),['plan','collect','screen','read','judge','store','notify'])
+  assert.equal(tree.items.filter(x=>x.read).length,2)
+  assert.equal(tree.items.filter(x=>x.outcome==='limit'&&x.passed&&!x.read).length,1)
+  assert.ok(tree.items.every(x=>x.source==='recommend'))
+  const nextFeed=await run()
+  assert.equal(nextFeed.reports[0].count,1)
+  assert.equal(nextFeed.reports[0].reviewed,0)
+  assert.equal((await call('history')).run.seen,2)
+  assert.equal(visits.length,feedAt+4)
+  assert.ok(visits.slice(feedAt).every(u=>u.hostname==='www.bilibili.com'&&!u.search))
+  await call('configure',{revision:feedConfig.revision,sources:recurring.sources})
+  console.log('Verified feed ranking before the detail limit, skipping recently read items and no search fallback')
   // Simulate an abandoned lease and a full index without making 30 extra searches.
   const records=new DatabaseSync(join(temp,'orchestrator.sqlite'))
   try {

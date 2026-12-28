@@ -87,7 +87,24 @@
     if (!title) continue
     const author = clean(card.querySelector(site.author)?.innerText, 60)
     const excerpt = clean(card.querySelector(site.detail)?.innerText, 240)
-    let cover
+    // Retain only a public CDN image path for the gallery. The optional model
+    // thumbnail below is separate and is never written to discovery history.
+    let cover,thumbnail
+    for(const image of card.querySelectorAll('picture img,.bili-video-card__cover img,.cover img,img')){
+      for(const src of [image.currentSrc,image.getAttribute('data-src'),image.getAttribute('src')]){
+        if(!src)continue
+        try {
+          const u=new URL(src,location.href)
+          if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.port||u.search||u.hash||u.href.length>512)continue
+          if(platform==='bilibili'? !/^i[012]\.hdslb\.com$/.test(u.hostname)||!u.pathname.startsWith('/bfs/')||u.pathname.includes('/face/') :
+            !u.hostname.endsWith('.xhscdn.com'))continue
+          u.protocol='https:'
+          thumbnail=u.href
+          break
+        } catch { /* Ignore incomplete lazy-load placeholders. */ }
+      }
+      if(thumbnail)break
+    }
     if(mode==='observe' && items.size<8){
       const image=card.querySelector('img')
       if(image?.naturalWidth && image.naturalHeight){
@@ -100,7 +117,7 @@
         } catch { /* Origin-protected covers stay on the page. */ }
       }
     }
-    items.set(url, {url,title,author,excerpt,cover})
+    items.set(url, {url,title,author,excerpt,cover,thumbnail})
     if (items.size >= 30) break
   }
   if (!items.size && /暂无动态|没有找到相关|暂时没有内容|暂无笔记|还没有投稿|暂无相关结果/.test(text)) return {state:'empty'}

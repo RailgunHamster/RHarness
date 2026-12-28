@@ -169,7 +169,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store, Disc
                 var term = topics.Find(t => text.Contains(t.query, StringComparison.OrdinalIgnoreCase))?.query;
                 int affinity = Affinity(card, feedback);
                 if (affinity < 0 && visit.Mode != "track") { history.Skip("filtered"); continue; }
-                history.Add(card.url,card.title,card.author,card.excerpt,visit.Mode);
+                history.Add(card.url,card.title,card.author,card.excerpt,visit.Mode,card.thumbnail);
                 var why = visit.Mode switch
                 {
                     "track" => "来自你指定的搜集任务", "following" => "来自你的关注动态",

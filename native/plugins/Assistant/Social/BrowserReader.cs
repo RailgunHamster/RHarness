@@ -4,7 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 
 internal record Caption(string text,int second);
-internal record SocialCard(string url, string title, string author, string excerpt, string? cover = null, Caption[]? cues = null);
+internal record SocialCard(string url, string title, string author, string excerpt, string? cover = null, Caption[]? cues = null, string? thumbnail = null);
 internal record VideoFrame(string image,int second);
 internal record AudioSample(string webm,int second);
 internal record VideoSample(VideoFrame[] frames,AudioSample? speech);

@@ -153,6 +153,8 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         var queries=Values(task["queries"]);
         var excluded=Values(cfg["exclude"]);
         bool Blocked(string text)=>excluded.Any(t=>text.Contains(t,StringComparison.OrdinalIgnoreCase))||NewsScan.IsSensitive(text);
+        bool feed=channels is ["recommend"];
+        if(feed)report["feed"]=true;
         if (channels.Contains("search"))
         {
             if (queries.Length==0)
@@ -185,6 +187,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         history?.Stage("collect");
         var feedback=DiscoveryFeedback.Load(store);
         var seen=state["seen"]!.AsArray();
+        var recent=feed && prior?["recent"] is JsonArray previous ? Values(previous).ToHashSet() : [];
         var groups=new List<List<Candidate>>();
         foreach(var channel in channels)
         {
@@ -201,7 +204,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             {
                 if (Blocked(card.title+" "+card.author+" "+card.excerpt))
                 { history?.Skip("filtered"); continue; }
-                if (seen.Any(s=>(string?)s?["url"]==card.url) || feedback.ContainsKey(SocialScan.CardId(card.url)))
+                if (seen.Any(s=>(string?)s?["url"]==card.url) || feedback.ContainsKey(SocialScan.CardId(card.url)) || recent.Contains(SocialScan.CardId(card.url)))
                 { history?.Skip("seen"); continue; }
                 group.Add(new(card,channel,[]));
             }
@@ -211,17 +214,60 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             .DistinctBy(v=>v.card.url).ToArray();
         report["count"]=pool.Length;
         if (pool.Length==0) return "empty";
-        var offset=(int)((long)round*limit%pool.Length);
-        var candidates=pool.Skip(offset).Concat(pool.Take(offset)).Take(limit).ToList();
-        if(history!=null)
+        var prefs=feedback.Select(p=>p.Value).Where(v=>(string?)v?["card"]?["taskId"]==(string)task["id"]!)
+            .TakeLast(8).Select(v=>new {action=(string?)v?["action"],title=(string?)v?["card"]?["title"]}).ToArray();
+        async Task<List<Candidate>> Shortlist(List<Candidate> cards)
         {
-            foreach(var c in pool)
+            var covers=cards.Select((v,i)=>(v.card.cover,i)).Where(p=>p.cover!=null).Take(limit).ToArray();
+            object Screening(bool includeImages)=>new {goal,criteria,feedback=prefs,
+                reviewMode=depth=="av" ? "Video sampling" : "Text and captions only",
+                coverIndices=includeImages?covers.Select(p=>p.i).ToArray():Array.Empty<int>(),
+                cards=cards.Select((c,index)=>new {index,c.card.title,c.card.author,c.card.excerpt,content=c.evidence.Take(12)})};
+            var prompt=feed ? Screen+"\nThese are already recommended by the platform. Rank plausible items by likely interest and variety, respecting feedback. Allow surprising connections. Do not force a pick or require literal keyword overlap." : Screen;
+            report["stage"]="screen";
+            history?.Stage("screen");
+            JsonElement screened;
+            if(cover && covers.Length>0)
             {
-                var row=history.Add(c.card.url,c.card.title,c.card.author,c.card.excerpt,c.channel);
-                if(!candidates.Contains(c))row["outcome"]="limit";
-            }
-            history.Stage("read");
+                try {
+                    screened=await Ask(prompt,Screening(true),ct,covers.Select(c=>c.cover!).ToArray());
+                    report["covers"]=covers.Length;
+                }
+                catch(Exception ex) when(!ct.IsCancellationRequested && ex is not (OutOfMemoryException or BrowserPaused or JsonException))
+                {
+                    report["visionUnavailable"]=true;
+                    screened=await Ask(prompt,Screening(false),ct);
+                }
+            } else screened=await Ask(prompt,Screening(false),ct);
+            if(cover && report["covers"]==null)report["covers"]=0;
+            var ranked=Rows(screened,"indices",cards.Count).Select(f=>cards[Index(f,cards.Count)]).Distinct().ToList();
+            report["plausible"]=ranked.Count;
+            foreach(var c in cards)
+                history?.Update(c.card.url,r=>{
+                    if(ranked.Contains(c))r["passed"]=true;
+                    else r["outcome"]=!feed && c.evidence.Count==0 && depth!="quick" && (string?)r["detail"]!="ok"?"noEvidence":"screenedOut";
+                });
+            return ranked;
         }
+        foreach(var c in pool)
+            history?.Add(c.card.url,c.card.title,c.card.author,c.card.excerpt,c.channel,c.card.thumbnail);
+
+        List<Candidate> candidates;
+        if(feed)
+        {
+            // Let the platform populate the pool. Read only the strongest recommendations.
+            var ranked=await Shortlist(pool.ToList());
+            candidates=ranked.Take(limit).ToList();
+            foreach(var c in ranked.Skip(limit))history?.Update(c.card.url,r=>r["outcome"]="limit");
+            if(candidates.Count==0)return "noMatch";
+        }
+        else
+        {
+            var offset=(int)((long)round*limit%pool.Length);
+            candidates=pool.Skip(offset).Concat(pool.Take(offset)).Take(limit).ToList();
+            foreach(var c in pool.Except(candidates))history?.Update(c.card.url,r=>r["outcome"]="limit");
+        }
+        history?.Stage("read");
         foreach (var c in candidates)
         {
             history?.Update(c.card.url,r=>r["read"]=true);
@@ -242,36 +288,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         report["withText"]=candidates.Count(c=>c.evidence.Any(e=>e.type is "body" or "summary"));
         report["contextTopics"]=context.Length;
         report["captions"]=candidates.Sum(c=>c.evidence.Count(e=>e.type=="caption"));
-        var prefs=feedback.Select(p=>p.Value).Where(v=>(string?)v?["card"]?["taskId"]==(string)task["id"]!)
-            .TakeLast(8).Select(v=>new {action=(string?)v?["action"],title=(string?)v?["card"]?["title"]}).ToArray();
-        var covers=candidates.Select((v,i)=>(v.card.cover,i)).Where(p=>p.cover!=null).ToArray();
-        object Screening(bool includeImages)=>new {goal,criteria,feedback=prefs,
-            reviewMode=depth=="av" ? "Video sampling" : "Text and captions only",
-            coverIndices=includeImages?covers.Select(p=>p.i).ToArray():Array.Empty<int>(),
-            cards=candidates.Select((c,index)=>new {index,c.card.title,c.card.author,c.card.excerpt,content=c.evidence.Take(12)})};
-        report["stage"]="screen";
-        history?.Stage("screen");
-        JsonElement screened;
-        if(cover && covers.Length>0)
-        {
-            try {
-                screened=await Ask(Screen,Screening(true),ct,covers.Select(c=>c.cover!).ToArray());
-                report["covers"]=covers.Length;
-            }
-            catch(Exception ex) when(!ct.IsCancellationRequested && ex is not (OutOfMemoryException or BrowserPaused or JsonException))
-            {
-                report["visionUnavailable"]=true;
-                screened=await Ask(Screen,Screening(false),ct);
-            }
-        } else screened=await Ask(Screen,Screening(false),ct);
-        if(cover && report["covers"]==null)report["covers"]=0;
-        var selected=Rows(screened,"indices",candidates.Count).Select(f=>candidates[Index(f,candidates.Count)]).Distinct().ToList();
-        report["plausible"]=selected.Count;
-        foreach(var c in candidates)
-            history?.Update(c.card.url,r=>{
-                if(selected.Contains(c))r["passed"]=true;
-                else r["outcome"]=c.evidence.Count==0 && depth!="quick" && (string?)r["detail"]!="ok"?"noEvidence":"screenedOut";
-            });
+        var selected=feed ? candidates.ToList() : await Shortlist(candidates);
         if(selected.Count==0)return candidates.All(c=>c.evidence.Count==0)?"noEvidence":"noMatch";
         if(depth=="av")
         {

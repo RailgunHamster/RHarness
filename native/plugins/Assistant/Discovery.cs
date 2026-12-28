@@ -347,6 +347,15 @@ internal sealed class Discovery(string dir)
             var clock=new JsonObject { ["round"]=((int?)clocks[key]?["round"]??0)+1,
                 ["nextAt"]=nextCheck,
                 ["queries"]=report["queries"]?.DeepClone(),["accepted"]=report["accepted"]?.DeepClone(),["report"]=report.DeepClone() };
+            if((bool?)report["feed"]==true)
+            {
+                // Only a bounded list of IDs of opened recommendations is needed across rounds.
+                var recent=(clocks[key]?["recent"] as JsonArray ?? []).Select(x=>(string)x!).ToList();
+                if(success || insufficient)
+                    foreach(var item in history.Data["items"]!.AsArray().OfType<JsonObject>())
+                        if((bool?)item["read"]==true && (string?)item["url"] is {} url)recent.Add(SocialScan.CardId(url));
+                clock["recent"]=JsonSerializer.SerializeToNode(recent.Distinct().TakeLast(40));
+            }
             next["observations"]![key]=clock;
             next["checkedAt"]=at.UtcDateTime.ToString("O");
             next["day"]=day;

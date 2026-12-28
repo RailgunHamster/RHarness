@@ -68,11 +68,13 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       let epoch=0, timer, sequence=0, snapshotInfo, previewPanel, refreshTasks, syncSwitches
       const announce=()=>this.dispatchEvent(new CustomEvent('rh-discovery-updated',{bubbles:true}))
       const selectPage = i => {
-        if(i===3 && page!==3)feedback.textContent=''
+        if(i===3 && page!==3){feedback.textContent='';previousPage=page}
+        dialog.classList.toggle('disc-full',i===3)
+        dialog.setAttribute('aria-label',i===3?t('发现过程','Discovery activity'):t('主动发现','Discovery'))
         page=i
         pages.forEach((p,n)=>{p.hidden=n!==i; tabButtons[n].setAttribute('aria-pressed',String(i===n))})
         footer.hidden=!editable || i===0 || i===3
-        if(i===3&&latest)loadHistory()
+        if(i===3&&latest){if(!lastSnapshot)historyPage.replaceChildren(leave(),el('p',t('正在读取…','Loading…')));loadHistory()}
         else if(i!==3)stopPlayer()
         dialog.scrollTop=0
       }
@@ -110,7 +112,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         quote:t('文字引文无效或与原文不符','Invalid or unmatched quotation'),
         reason:t('推荐理由缺失或不符合要求','Missing or invalid reason'),duplicate:t('同一内容重复入选','Duplicate pick')}
       const reportText=r=>[
-        r.accountBrowser&&t('B 站专用浏览器','Dedicated Bilibili browser'),stages[r.stage],r.modelUsed,
+        r.feed&&t('首页推荐','Home feed'),r.accountBrowser&&t('B 站专用浏览器','Dedicated Bilibili browser'),stages[r.stage],r.modelUsed,
         r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
@@ -175,6 +177,147 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         running:t('查找中','Running'),interrupted:t('已中断','Interrupted'),partial:t('部分来源未完成','Incomplete sources'),limited:t('已达每日上限','Daily limit reached')}
       const describe=x=>x.stored?t('已存入精选','Saved'):x.matched?t('已命中，未存入','Matched, not saved'):
         outcome[x.outcome]|| (x.passed?t('通过初筛','Shortlisted'):x.read?t('已处理','Reviewed'):t('候选','Candidate'))
+      const art=(x,index)=>{
+        const frame=el('div')
+        frame.className='disc-art'
+        const fallback=el('span',String(index+1).padStart(2,'0'))
+        frame.append(fallback)
+        if(!x.thumbnail)return frame
+        let u
+        try{u=new URL(x.thumbnail)}catch{return frame}
+        if(u.protocol!=='https:'||u.port||u.username||u.password||u.search||u.hash||u.href.length>512||
+          !( /^i[012]\.hdslb\.com$/.test(u.hostname)&&u.pathname.startsWith('/bfs/') || u.hostname.endsWith('.xhscdn.com')))return frame
+        const img=el('img')
+        img.alt='';img.loading='lazy';img.decoding='async';img.referrerPolicy='no-referrer'
+        img.onerror=()=>img.remove()
+        img.src=u.href
+        frame.append(img)
+        return frame
+      }
+      let branch='all', selectedUrl, timeline=false, previousPage=0
+      const gallery=(run,same)=>{
+        const root=el('div'), rail=el('nav'), main=el('div'), side=el('aside')
+        root.className='disc-explore';rail.className='disc-tree';main.className='disc-board';side.className='disc-inspector'
+        const rows=run.items||[], live=run.status==='running'
+        if(!same){branch='all';selectedUrl=undefined}
+        const platforms=run.feed?t('首页推荐','Home feed'):run.query?t('搜索结果','Search results'):t('全部候选','All items')
+        const node=(key,name,predicate,children=[])=>({key,name,items:rows.filter(predicate),children})
+        const saved=node('stored',t('存入精选','Saved'),x=>x.stored,[
+          node('notified',t('已写入提示','Notices'),x=>x.notice)])
+        const hit=node('hit',t('命中','Matched'),x=>x.matched,[saved])
+        const checks=[
+          node('miss',t('未命中','No match'),x=>['noMatch','notSelected'].includes(x.outcome)),
+          node('unclear',t('证据不足或中断','Inconclusive'),x=>!x.matched&&x.passed&&x.read&&!['noMatch','notSelected'].includes(x.outcome)),
+          hit]
+        const unread=node('limit',t('本轮暂缓','Deferred'),x=>x.outcome==='limit')
+        const dropped=node('out',t('初筛未通过','Screened out'),x=>x.outcome==='screenedOut')
+        const other=node('other',live?t('待判断','Pending'):t('未判定','Undecided'),
+          x=>!x.passed&&!x.matched&&!['limit','screenedOut'].includes(x.outcome))
+        const read=node('read',t('深入查看','Inspected'),x=>x.read,run.feed?checks:[
+          dropped,node('passed',t('初筛通过','Shortlisted'),x=>x.passed,checks),other])
+        const tree=node('all',run.legacy?t('留存精选','Earlier picks'):platforms,()=>true,run.legacy?[]:
+          run.feed?[dropped,node('passed',t('初筛通过','Shortlisted'),x=>x.passed,[unread,read]),other]:[unread,read])
+        const buttons=new Map(), mobile=el('select')
+        mobile.setAttribute('aria-label',t('选择分支','Select branch'))
+        const status=el('div')
+        status.className='disc-run-info'
+        const title=run.label||sites[run.platform]||t('综合发现','Feeds')
+        status.append(el('strong',title),el('small',[run.legacy?t('上一版记录','Legacy'):run.manual?t('手动','Manual'):t('自动','Scheduled'),
+          ownerName,run.modelUsed||run.legacy?.modelUsed,run.endedAt&&Math.ceil((run.endedAt-run.startedAt)/1000)+t(' 秒','s')].filter(Boolean).join(' · ')))
+        rail.append(status)
+        const walk=(part,depth)=>{
+          const group=el('div'), row=el('div'), kids=el('div')
+          group.className='disc-limb';row.className='disc-vertex';kids.className='disc-kids'
+          const nested=part.children.filter(c=>c.items.length || !['limit','other','unclear','miss','notified'].includes(c.key))
+          if(nested.length){
+            const caret=el('button','⌄');caret.type='button'
+            caret.setAttribute('aria-label',t('展开或折叠 ','Toggle ')+part.name)
+            caret.setAttribute('aria-expanded','true')
+            caret.onclick=()=>{kids.hidden=!kids.hidden;caret.setAttribute('aria-expanded',String(!kids.hidden))}
+            row.append(caret)
+          }else row.append(el('span'))
+          const btn=el('button');btn.type='button'
+          btn.append(el('span',part.name),el('b',part.items.length))
+          btn.onclick=()=>show(part.key)
+          row.append(btn);buttons.set(part.key,{part,btn})
+          const option=el('option','　'.repeat(depth)+part.name+' · '+part.items.length);option.value=part.key;mobile.append(option)
+          group.append(row,kids)
+          for(const sub of nested)kids.append(walk(sub,depth+1))
+          return group
+        }
+        rail.setAttribute('aria-label',t('发现分支','Discovery branches'))
+        rail.append(walk(tree,0))
+        if(run.nextAt)rail.append(el('small',t('计划下次 ','Next scheduled ')+format(run.nextAt)))
+        const boardTop=el('div'),grid=el('div'),headline=el('strong'), summary=el('small')
+        grid.className='disc-mosaic';boardTop.className='disc-board-top'
+        boardTop.append(headline,mobile,summary)
+        main.append(boardTop)
+        const info=run.legacy?t('旧版只留下结果摘要和精选。','Only earlier picks and a summary are available.'):
+          live?(stages[run.steps.at(-1)?.key]||t('读取中','Loading'))+'…':
+          run.status==='ok'?null:[outcome[run.status]||run.status,stages[run.stage],rejections[run.rejection]].filter(Boolean).join(' · ')
+        if(info){const note=el('p',info);note.className='disc-run-note';main.append(note)}
+        main.append(grid);root.append(rail,main,side)
+        const close=()=>{
+          stopPlayer();root.classList.remove('show-detail')
+          grid.querySelector('[aria-pressed=true]')?.focus({preventScroll:true})
+        }
+        const dismiss=el('button',t('返回列表','Back to list'))
+        dismiss.type='button';dismiss.className='disc-inspector-back';dismiss.onclick=close
+        let active
+        const focusItem=(x,button,open)=>{
+          if(!x)return
+          if(open)root.classList.add('show-detail')
+          if(active===button)return
+          stopPlayer()
+          selectedUrl=x.url
+          active?.setAttribute('aria-pressed','false');active=button;active.setAttribute('aria-pressed','true')
+          const detail=preview(x,'focused-'+rows.indexOf(x))
+          detail.open=true
+          const hero=art(x,rows.indexOf(x))
+          const trail=[x.read&&t('已读','Read'),x.passed&&t('初筛通过','Shortlisted')]
+          if(run.feed)trail.reverse()
+          if(x.outcome)trail.push(describe(x))
+          if(x.matched)trail.push(t('命中','Matched'))
+          if(x.stored)trail.push(t('已入库','Saved'))
+          if(x.notice)trail.push(t('已提示','Notified'))
+          side.replaceChildren(dismiss,hero,el('small',trail.filter(Boolean).join(' › ')||describe(x)),detail)
+          side.scrollTop=0
+        }
+        const show=key=>{
+          stopPlayer()
+          const target=buttons.get(key)||buttons.get('all')
+          branch=target.part.key
+          mobile.value=branch
+          for(const {btn} of buttons.values())btn.setAttribute('aria-pressed',String(btn===target.btn))
+          const list=target.part.items
+          headline.textContent=target.part.name+' · '+list.length
+          summary.textContent=[run.query,run.seen&&numSeen(run.seen),run.filtered&&run.filtered+t(' 条已过滤',' excluded'),
+            run.feed&&run.limit&&t('最多深入查看 ','Inspect up to ')+run.limit].filter(Boolean).join(' · ')
+          grid.replaceChildren();side.replaceChildren()
+          root.classList.remove('show-detail')
+          if(!list.length){
+            grid.append(el('p',live?t('这一分支还在处理中。','Processing this branch.'):t('这个分支暂无内容。','No items in this branch.')))
+            side.append(el('small',t('选择其他分支查看内容。','Choose another branch to preview.')))
+          }
+          const selected=list.find(x=>x.url&&x.url===selectedUrl)||list.find(x=>x.stored)||list.find(x=>x.passed)||list[0]
+          for(const x of list){
+            const b=el('button'),pic=art(x,rows.indexOf(x))
+            b.type='button';b.setAttribute('aria-pressed','false')
+            const badge=el('span',describe(x));badge.className='disc-tag'
+            if(x.passed||x.stored)badge.classList.add('picked')
+            pic.append(badge)
+            b.append(pic,el('strong',x.title||t('标题已隐藏','Title hidden')),el('small',x.author||modes[x.source]||''))
+            b.onclick=()=>focusItem(x,b,true)
+            grid.append(b)
+            if(x===selected)focusItem(x,b,false)
+          }
+          main.scrollTop=0
+        }
+        const numSeen=n=>n+t(' 条已看过',' seen before')
+        mobile.onchange=()=>show(mobile.value)
+        show(branch)
+        return root
+      }
       const preview=(x,key,stage)=>{
         const entry=el('details'), summary=el('summary')
         entry.className='disc-preview';entry.dataset.track=key
@@ -227,6 +370,13 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         return entry
       }
       let runId, historyRequest=0, lastSnapshot='', stopPlayer=()=>{}
+      const back=()=>{
+        const btn=historyPage.querySelector('.show-detail .disc-inspector-back')
+        if(btn?.offsetWidth){btn.click();return}
+        selectPage(previousPage)
+      }
+      dialog.addEventListener('cancel',event=>{if(page===3){event.preventDefault();back()}})
+      const leave=()=>action(t('‹ 返回','‹ Back'),back)
       const loadHistory=async()=>{
         if(page!==3||!dialog.open)return
         const id=epoch, ticket=++historyRequest
@@ -238,6 +388,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           if(stamp===lastSnapshot)return
           const same=historyPage.dataset.run===run?.id
           const scroll=same?dialog.scrollTop:0
+          const boardScroll=same?historyPage.querySelector('.disc-board')?.scrollTop:0
+          const previewOpen=same&&!!historyPage.querySelector('.show-detail')
           const expanded=new Set(same?[...historyPage.querySelectorAll('details[open]')].map(d=>d.dataset.track):[])
           if(same && historyPage.querySelector('iframe'))return
           if(!same){const stop=stopPlayer;stopPlayer=()=>{};stop()}
@@ -251,9 +403,21 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           }
           select.onchange=()=>{runId=select.value===runs[0].id?undefined:select.value;loadHistory()}
           const reset=()=>{runId=undefined;lastSnapshot='';return loadHistory()}
-          const top=line(select,action(runId?t('回到最新','Latest'):t('刷新','Refresh'),reset))
+          const switchView=action(timeline?t('分支图','Branches'):t('时间线','Timeline'),()=>{
+            stopPlayer()
+            timeline=!timeline
+            lastSnapshot=''
+            return loadHistory()
+          })
+          const top=line(leave(),el('strong',t('发现过程','Discovery activity')),select,switchView,action(runId?t('回到最新','Latest'):t('刷新','Refresh'),reset))
           top.classList.add('disc-run-select')
-          if(runs.length)body.append(top)
+          if(!runs.length){select.remove();switchView.remove()}
+          body.append(top)
+          if(run&&!timeline){
+            const view=gallery(run,same)
+            if(previewOpen)view.classList.add('show-detail')
+            body.append(view)
+          }else{
           if(!run)body.append(el('p',t('暂无正式运行记录。自动或手动查找时，这里会显示每一步的结果。试判不会写入。','No runs yet. Scheduled and manual searches appear here. Trials stay separate.')))
           else if(run.legacy){
             body.append(el('p',t('旧版仅保留摘要和精选，未记录各阶段的名单。','Only a summary and saved items are available for this earlier run.')),
@@ -271,10 +435,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             body.append(header)
             if(!['ok','running'].includes(run.status))body.append(el('p',[outcome[run.status]||run.status,
               stages[run.stage],rejections[run.rejection],statuses[run.mediaError]].filter(Boolean).join(' · ')))
-            const names={...stages,plan:t('准备检索','Plan search'),collect:t('找到候选','Candidates'),read:t('读取内容','Review'),
+            const names={...stages,plan:run.feed?t('浏览推荐流','Browse feed'):t('准备检索','Plan search'),collect:t('找到候选','Candidates'),read:t('读取内容','Review'),
               rank:t('筛选资讯','Rank news'),web:t('检索资讯','Search news'),store:t('存入精选','Save picks'),notify:t('助理提示','Notices')}
             const stageRows={collect:rows.filter(x=>x.source!=='web'),read:read.filter(x=>x.source!=='web'),
-              screen:read.filter(x=>x.source!=='web'),media:pass,judge:pass,store:matches,notify:stored,
+              screen:run.feed?rows:read.filter(x=>x.source!=='web'),media:pass.filter(x=>x.read),judge:pass.filter(x=>x.read),store:matches,notify:stored,
               web:rows.filter(x=>x.source==='web'),rank:rows.filter(x=>x.source==='web')}
             const num=(n,zh,en)=>n+t(zh,en)
             for(const step of run.steps){
@@ -304,7 +468,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
                 const render=()=>{
                   if(entry.querySelector('.disc-step-list'))return
                   const content=el('div');content.className='disc-step-list'
-                  const groups=k==='collect'?[
+                  const groups=k==='collect'&&!run.feed?[
                     [t('本轮已读','Reviewed'),group.filter(x=>x.read)],
                     [t('受上限影响，本轮未读','Skipped by limit'),group.filter(x=>x.outcome==='limit')],
                     [t('尚未处理','Pending'),group.filter(x=>!x.read&&x.outcome!=='limit')]]:
@@ -323,7 +487,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
                   if(entry.open)render()
                   else if(entry.querySelector('iframe'))stopPlayer()
                 }
-                if(expanded.has(k)||!same&&k==='store'&&stored.length){render();entry.open=true}
+                const enteringLog=!same||!historyPage.querySelector('.disc-log-view')
+                if(expanded.has(k)||enteringLog&&k==='store'&&stored.length){render();entry.open=true}
               }else if(entry.children.length===1)entry.classList.add('empty')
               list.append(entry)
             }
@@ -331,16 +496,19 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             if(run.nextAt)body.append(el('small',t('当时计划下次查找 ','Scheduled next at ')+format(run.nextAt)))
           }
           body.append(el('small',t('仅保留最近 30 轮正式查找。视频只在点预览后加载。','Last 30 searches. Videos load only on request.')))
+          }
+          body.className=timeline||!run?'disc-log-view':'disc-grid-view'
           for(const d of body.querySelectorAll('details'))if(expanded.has(d.dataset.track))d.open=true
           historyPage.replaceChildren(body)
           historyPage.dataset.run=run?.id||''
           dialog.scrollTop=scroll
+          if(boardScroll && !timeline)body.querySelector('.disc-board')?.scrollTo(0,boardScroll)
           lastSnapshot=stamp
         }catch(err){
           if(!current())return
           lastSnapshot=''
           if(historyPage.querySelector('iframe'))return
-          historyPage.replaceChildren(el('p',err.message),action(t('重新读取最新记录','Reload latest'),()=>{runId=undefined;return loadHistory()}))
+          historyPage.replaceChildren(leave(),el('p',err.message),action(t('重新读取最新记录','Reload latest'),()=>{runId=undefined;return loadHistory()}))
         }
       }
       const display = () => {
@@ -694,14 +862,14 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const area=el('div');area.className='disc-watch'
           item.insertBefore(area,controls)
           const channels=line()
-          const picks=Object.entries({search:t('主动检索','Explore'),recommend:t('推荐流','Home'),following:t('关注动态','Following'),author:t('指定作者','Author')})
-            .map(([key,name])=>[key,check(name,(task.channels||['search']).includes(key),channels)])
+          const picks=Object.entries({recommend:t('推荐流','Home feed'),following:t('关注动态','Following'),author:t('指定作者','Author'),search:t('主动检索','Search')})
+            .map(([key,name])=>[key,check(name,(task.channels||['recommend']).includes(key),channels)])
           area.append(el('strong',t('从哪里发现','Sources')),channels)
           const author=field(area,t('作者主页或 ID','Profile link or ID'),input(task.author))
           const params=line();area.append(params)
           const depth=field(params,t('判断深度','Review depth'),options({quick:t('快速 · 卡片摘要','Quick · card text'),
             read:t('深入 · 正文和字幕','Read · text and captions'),av:t('深入后采样视听','Read then sample video')},task.depth||'read'))
-          const limit=field(params,t('每轮候选数','Cards per run'),input(task.limit??2,'','number'));limit.min=1;limit.max=5
+          const limit=field(params,t('每轮最多查看','Review limit'),input(task.limit??2,'','number'));limit.min=1;limit.max=5
           const interval=field(params,t('间隔（小时）','Interval (hours)'),input(task.intervalHours??6,'','number'));interval.min=1;interval.max=168
           const advanced=el('details')
           advanced.append(el('summary',t('检索词、封面和关联背景','Queries, covers and context')))
@@ -718,6 +886,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             detail.checked=social[platform.value].details.checked
             detail.parentElement.hidden=depth.value==='quick'
             notice.textContent=[
+              enabled('recommend')&&!enabled('search')&&!enabled('following')&&!enabled('author')&&t('先看首页推荐，再挑少量内容深入查看。没有合适的就等下一轮。','Screen the home feed first, then open only promising items. No search fallback.'),
               enabled('search')&&t('平台只收到公开检索词。','Only search phrases go to the site.'),
               t('目标与材料交给模型判断。','The model receives the goal and evidence.'),
               cover.checked&&t('含可读取的封面。','Includes accessible covers.'),

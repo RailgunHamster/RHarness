@@ -24,6 +24,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
         if (task!=null)
         {
             Data["label"]=Text((string?)task["value"],80);
+            if(task["channels"] is JsonArray {Count:1} sources && (string?)sources[0]=="recommend") Data["feed"]=true;
             foreach(var k in new[]{"platform","limit","depth","taskId"})
                 Data[k]=task[k=="taskId"?"id":k]?.DeepClone();
         }
@@ -41,7 +42,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
         Stamp(stage);
         flush(this);
     }
-    internal JsonObject Add(string url,string title,string author,string excerpt,string source)
+    internal JsonObject Add(string url,string title,string author,string excerpt,string source,string? thumbnail=null)
     {
         if(cards.TryGetValue(url,out var existing))return existing;
         var row=new JsonObject {["title"]=Text(title,180),["author"]=Text(author,60),
@@ -49,6 +50,11 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
         // Social cards have canonical public links. Never retain a query string from a news search.
         if (Uri.TryCreate(url,UriKind.Absolute,out var uri) && uri.Scheme=="https" && uri.UserInfo=="" && uri.Query=="")
             row["url"]=uri.GetLeftPart(UriPartial.Path);
+        if(thumbnail is { Length: <=512 } && Uri.TryCreate(thumbnail,UriKind.Absolute,out var image) &&
+            image.Scheme=="https" && image.IsDefaultPort && image.UserInfo=="" && image.Query=="" && image.Fragment=="" &&
+            ((image.Host is "i0.hdslb.com" or "i1.hdslb.com" or "i2.hdslb.com") && image.AbsolutePath.StartsWith("/bfs/") ||
+                image.Host.EndsWith(".xhscdn.com",StringComparison.Ordinal)))
+            row["thumbnail"]=image.AbsoluteUri;
         cards[url]=row;
         rows.Add(row);
         return row;
