@@ -82,6 +82,7 @@ internal sealed class DiscoveryConfiguration(string directory)
 
     internal object Snapshot(JsonObject config, NodeStore store) => new { sources = config, enabled = Enabled(config), notify = Notify(config),
         compatibleRoles = new[] { "eval", "assistant", "executor" }.Where(role => new DiscoveryDrivers(store, directory, role).CanEvaluate).ToArray(),
+        roleModels = new[] { "eval", "assistant", "executor" }.ToDictionary(role=>role,role=>ModelSchedule.Active(store,role,DateTimeOffset.Now)),
         inferred = store.Get("proactive-discovery-state-v2")?["inferred"],
         completedTasks = Completed(config, store),asrConfigured=ObservationScan.HasAsr,
         models=DiscoveryModels.Catalog(directory).Select(m=>new {m.provider,m.model}).ToArray(),

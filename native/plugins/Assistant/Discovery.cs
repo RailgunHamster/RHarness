@@ -158,7 +158,7 @@ internal sealed class Discovery(string dir)
             var saved = records.Get(StateKey) as JsonObject ?? new();
             if (!Owns(records) || LeaseActive(records.Get(LeaseKey)) || !force && (long?)saved["nextAt"] > Now ||
                 DiscoveryConfiguration.Revision(settings.Load()) != revision) return null;
-            records.Set(LeaseKey, new JsonObject { ["id"] = id, ["until"] = Now + 150_000 });
+            records.Set(LeaseKey, new JsonObject { ["id"] = id, ["until"] = Now + 270_000 });
             return saved;
         });
         if (current == null) {
@@ -174,7 +174,7 @@ internal sealed class Discovery(string dir)
         Interlocked.Increment(ref activeJobs);
         _ = Task.Run(async () =>
         {
-            using var run = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            using var run = new CancellationTokenSource(TimeSpan.FromMinutes(4));
             try { await Execute(id, revision, config, current, run,sample,force); }
             catch(Exception e) when(sample!=null && e is not OutOfMemoryException) { }
             finally {
@@ -309,10 +309,14 @@ internal sealed class Discovery(string dir)
                 report["completed"]=true;
             }
             long interval=(int)due["intervalHours"]!*3600000L;
+            // A readable post without usable evidence isn't a transport failure. Don't poll
+            // every 30 minutes for missing captions or turn an inconclusive one-off into a match.
+            bool insufficient=(string?)report["status"]=="noEvidence" && report["detail"]==null && report["mediaError"]==null;
+            var nextCheck=ms+(success || insufficient ? interval : Math.Min(interval,NewsScan.Retry));
             report["checkedAt"]=ms;
-            if (report["completed"] == null) report["nextAt"]=ms+(success?interval:Math.Min(interval,NewsScan.Retry));
+            if (report["completed"] == null) report["nextAt"]=nextCheck;
             var clock=new JsonObject { ["round"]=((int?)clocks[key]?["round"]??0)+1,
-                ["nextAt"]=ms+(success?interval:Math.Min(interval,NewsScan.Retry)),
+                ["nextAt"]=nextCheck,
                 ["queries"]=report["queries"]?.DeepClone(),["accepted"]=report["accepted"]?.DeepClone(),["report"]=report.DeepClone() };
             next["observations"]![key]=clock;
             next["checkedAt"]=at.UtcDateTime.ToString("O");

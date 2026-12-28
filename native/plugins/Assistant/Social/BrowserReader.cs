@@ -82,7 +82,7 @@ internal sealed class BrowserReader : IDisposable
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         // Allow for cold navigation before the isolated world can inspect a public search.
-        timeout.CancelAfter(TimeSpan.FromSeconds(mode switch { "media" => 22, "observe" or "search" => 20, _ => 12 }));
+        timeout.CancelAfter(TimeSpan.FromSeconds(mode switch { "media" => 26, "observe" or "search" or "inspect" => 20, _ => 12 }));
         var token = timeout.Token;
         var endpoint = "http://127.0.0.1:" + port;
         string? target = null, context = null;

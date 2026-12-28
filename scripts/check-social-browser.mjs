@@ -49,7 +49,7 @@ const model=createHttpServer(async(req,res)=>{
       answer={picks:[{index:0,evidence:ev?.index,observation:'纯蓝色的测试画面',reason:'模拟采样判断'}]}
     }
     if(malformed==='offline' && phase==='Select'){res.writeHead(503).end();return}
-    const content=malformed && phase==='Select'?'Here is a general summary.':JSON.stringify(answer)
+    const content=malformed===true && phase==='Select'?'Here is a general summary.':JSON.stringify(answer)
     res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({message:{content}}))
     return
   }
@@ -101,10 +101,10 @@ try {
       const cover='<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
       const list=['掌机续航实测（广告）','我最近折腾的小工具','额外候选'].map((title,i)=>
         '<article>'+cover+'<a href="'+base+String(i+1).padStart(bili?10:24,'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
-      const body=matched?
+      const body=malformed==='missingText'?'<div class="video-container"></div>':matched?
         '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
         '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
-      const player=video&&matched?'<video muted preload="auto" src="/test.webm"></video>':''
+      const player=video&&matched?'<script>setTimeout(()=>{const v=document.createElement("video");v.muted=true;v.src="/test.webm";v.preload="auto";document.body.append(v)},1250)</script>':''
       const html=challenge?'<title>验证码_哔哩哔哩</title>':single?body+player:list
       return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
     }
@@ -259,6 +259,7 @@ try {
   const judged=await trial(task)
   console.log(JSON.stringify(judged.report))
   assert.equal(judged.report.status,'ok')
+  assert.equal(judged.report.modelUsed,'ollama-local / test-vision')
   assert.equal(judged.cards.length,1)
   assert.equal(judged.cards[0].title,'我最近折腾的小工具')
   assert.equal(judged.cards[0].proof,'caption')
@@ -305,6 +306,7 @@ try {
     assert.equal(deep.report.frames,3)
     assert.equal(deep.report.speech,1)
     assert.equal(audioCalls,1)
+    assert.equal(deep.report.sampledFrames,3)
     assert.equal(visits.length-at,4)
     assert.ok(visits.at(-1).pathname.endsWith('2'))
     const joint=phases.at(-1)
@@ -393,6 +395,12 @@ try {
   assert.equal((await call('settings')).revision,recurring.revision)
   assert.equal((await call('status')).candidates.filter(c=>c.id===pick).length,1)
   console.log('Verified automatic tick, manual early run, deduplication, one shared notice, completion refresh and preserved edits')
+  malformed='missingText'
+  const insufficient=await run()
+  assert.equal(insufficient.reports[0].status,'noEvidence')
+  assert.equal(insufficient.reports[0].nextAt-insufficient.reports[0].checkedAt,12*3600_000)
+  assert.equal(notices(),1)
+  console.log('Verified missing evidence respects the configured interval without extra notices')
   if(process.argv.includes('--guest')){
     await page.getByRole('button',{name:'关闭',exact:true}).first().click()
     malformed='emptyPlan'

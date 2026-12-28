@@ -16,6 +16,26 @@ internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string 
     };
     private ModelChoice? Selected => pinned==null ? ModelSchedule.Active(store,role,DateTimeOffset.Now) :
         DiscoveryModels.Catalog(stateDir).Contains(pinned) ? pinned : null;
+    internal ModelChoice? LastModel { get; private set; }
+    // The adapter normally unlinks its own frames. On cancellation its process may be
+    // terminated before its finally block runs, so scope the child's temp directory too.
+    private sealed class FrameDirectory : IDisposable
+    {
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("rh-scan-frames-");
+        internal void Apply(ProcessStartInfo start)
+        {
+            foreach (var key in new[] { "TMPDIR", "TMP", "TEMP" }) start.Environment[key]=directory.FullName;
+        }
+        public void Dispose()
+        {
+            for (var i=0; i<5; ++i)
+            {
+                try { directory.Delete(true); return; }
+                catch (DirectoryNotFoundException) { return; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Thread.Sleep(100*(i+1)); }
+            }
+        }
+    }
     internal bool CanEvaluate => Environment.GetEnvironmentVariable("RHARNESS_DISCOVERY_MODEL_DISABLED") != "1"
         && Selected?.provider is not (null or "codex" or "cursor" or "antigravity" or "human");
 
@@ -25,6 +45,7 @@ internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string 
             throw new InvalidOperationException("Live model drivers disabled");
         var selected = Selected ?? throw new InvalidOperationException("Configure an evaluation model on this node");
         if (selected.provider is "codex" or "cursor" or "antigravity" or "human") throw new InvalidOperationException("A tool-free evaluation model is required");
+        LastModel = selected;
         var prompt = JsonSerializer.Serialize(input);
         if (images != null && (images.Length > 5 || images.Any(i => i.Length is < 20 or > 160_000 || !i.StartsWith("/9j/"))))
             throw new InvalidDataException("Invalid observation frames");
@@ -62,6 +83,8 @@ internal sealed class DiscoveryDrivers(NodeStore store, string stateDir, string 
                 RedirectStandardError = true
             };
             start.ArgumentList.Add(script);
+            using var frames = images is { Length: >0 } ? new FrameDirectory() : null;
+            frames?.Apply(start);
             using var child = Process.Start(start) ?? throw new IOException("Could not start the DSH driver");
             // Closing the parent's pipe also cancels a driver if this plugin process exits unexpectedly.
             using var stop = cancel.Register(() => { try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } });

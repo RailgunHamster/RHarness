@@ -95,7 +95,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const stages={plan:t('生成检索词','Planning'),collect:t('读取列表','Fetching results'),read:t('读取详情','Reading details'),
         screen:t('模型初筛','Screening'),media:t('采样视听','Sampling media'),judge:t('核对证据','Checking evidence')}
       const reportText=r=>[
-        stages[r.stage],
+        stages[r.stage],r.modelUsed,
         r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
@@ -106,7 +106,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         r.captions!=null&&t('字幕 ','Captions ')+r.captions,r.covers!=null&&t('封面 ','Covers ')+r.covers,
         r.plausible!=null&&t('通过初筛 ','Shortlisted ')+r.plausible,
         r.contextTopics>0&&t('背景主题 ','Background topics ')+r.contextTopics,
-        r.frames!=null&&t('画面 ','Frames ')+r.frames,r.speech!=null&&t('转写 ','Transcripts ')+r.speech,
+        r.sampledFrames!=null&&t('取得画面 ','Sampled frames ')+r.sampledFrames,
+        r.mediaError&&t('视听读取 ','Media ')+(statuses[r.mediaError]||r.mediaError),
+        r.detail&&t('详情 ','Details ')+(statuses[r.detail]||r.detail),
+        r.frames!=null&&t('模型判断画面 ','Reviewed frames ')+r.frames,r.speech!=null&&t('转写 ','Transcripts ')+r.speech,
         r.visionUnavailable&&t('模型无法读取图片','Vision unavailable'),r.audioUnavailable&&t('转写不可用','ASR unavailable'),
         r.accepted!=null&&t('符合 ','Matches ')+r.accepted,
         r.checkedAt&&format(r.checkedAt),r.completed?t('已完成','Completed'):r.nextAt&&t('下次 ','Next ')+format(r.nextAt)
@@ -314,9 +317,12 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         cap.min=1;cap.max=50
         const models=snapshot.models||[]
         const modelKey=m=>JSON.stringify([m.provider,m.model])
-        const control=field(settings,t('主动发现模型','Discovery model'),options({
-          eval:t('跟随评估角色','Follow evaluation'),assistant:t('跟随个人助理','Follow assistant'),executor:t('跟随执行角色','Follow executor')
-        },cfg.evaluator||'eval'))
+        const roles={eval:t('跟随评估角色','Follow evaluation'),assistant:t('跟随个人助理','Follow assistant'),executor:t('跟随执行角色','Follow executor')}
+        for(const [key,label] of Object.entries(roles)){
+          const model=snapshot.roleModels?.[key]
+          if(model?.model)roles[key]=label+' · '+model.provider+' / '+model.model
+        }
+        const control=field(settings,t('主动发现模型','Discovery model'),options(roles,cfg.evaluator||'eval'))
         const groups=new Map()
         for(const model of models){
           if(!groups.has(model.provider)){
@@ -465,7 +471,9 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           control.focus({preventScroll:true})
           control.scrollIntoView({block:'center'})
         }
-        tasks.append(line(el('small',ownerName+' · '+control.selectedOptions[0].textContent),
+        const modelSummary=el('small',ownerName+' · '+control.selectedOptions[0].textContent)
+        control.addEventListener('change',()=>{modelSummary.textContent=ownerName+' · '+control.selectedOptions[0].textContent+t('（保存后生效）',' (save to apply)')})
+        tasks.append(line(modelSummary,
           action(t('设置模型','Model settings'),configureModel)))
         tasks.append(el('h3',t('想让助理关注什么？','What should I watch for?')),switches,
           el('small',t('写下要判断的内容。定时执行需要开启自动发现和对应平台的定向追踪。试判不用开定时。','Describe the content you want. Scheduled reviews require discovery and tracking. Trials run independently.')),list)
@@ -526,7 +534,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             const rev=generation
             try{
               let state=await api('discovery/trial',{task,openDetails:task.depth!=='quick',generation:rev})
-              for(let i=0;state.running&&i<65;i++){
+              for(let i=0;state.running&&i<125;i++){
                 await new Promise(resolve=>setTimeout(resolve,2000))
                 if(!dialog.open||!output.isConnected)return
                 state=await api('discovery/trial',{ticket:state.ticket,generation:rev})
