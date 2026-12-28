@@ -89,6 +89,10 @@ internal static class DiscoveryPreferences
             settings["port"] = Number(source, "port", 9222, 1024, 65535);
             settings["autoGuest"] = Flag(source, "autoGuest");
             settings["guest"] = Flag(source, "guest") || (bool)settings["autoGuest"]!;
+            bool account=Flag(source,"accountBrowser");
+            if (account && (site.Id!="bilibili" || (bool)settings["guest"]!))
+                throw new InputError("B 站专用登录和访客模式不能混用");
+            if (site.Id=="bilibili") settings["accountBrowser"]=account;
             settings["details"] = Flag(source, "details");
             social[site.Id] = settings;
         }

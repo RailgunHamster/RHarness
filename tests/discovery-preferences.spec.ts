@@ -46,6 +46,19 @@ it('reads existing config without enabling any browser access',async()=>{
   expect(sources).toMatchObject({enabled:false,web:true,interests:[],exclude:[],tasks:[],includePersonalAssistant:false,noteFolders:[dir]})
   for(const platform of platforms) for(const mode of modes) expect(sources.social[platform][mode]).toBe(false)
   for(const platform of platforms) expect(sources.social[platform].autoGuest).toBe(false)
+  expect(sources.social.bilibili.accountBrowser).toBe(false)
+})
+it('keeps dedicated Bilibili sign-in exclusive to that platform and never accepts a supplied profile path',async()=>{
+  const cfg={enabled:false,web:false,social:{bilibili:{accountBrowser:true,profile:'ignored',port:9001}}}
+  expect((await save(cfg)).ok).toBe(true)
+  const {sources}=await config()
+  expect(sources.social.bilibili).toMatchObject({accountBrowser:true,guest:false,autoGuest:false,port:9001})
+  expect(sources.social.bilibili.profile).toBeUndefined()
+  for(const bad of [{xiaohongshu:{accountBrowser:true}}, {bilibili:{accountBrowser:true,autoGuest:true}},
+    {bilibili:{accountBrowser:true,guest:true}}, {bilibili:{accountBrowser:'yes'}}]){
+    expect((await save({social:bad})).status).toBe(400)
+  }
+  expect((await config()).sources).toEqual(sources)
 })
 it('isolates automatic guest browsing and rejects non-boolean opt-ins',async()=>{
   const cfg={enabled:false,web:false,social:{bilibili:{autoGuest:true,guest:false}}}

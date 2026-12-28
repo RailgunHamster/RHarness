@@ -14,11 +14,13 @@ async (expected, audio) => {
     try {
       v.pause()
       v.currentTime=Math.max(0,Math.min(v.duration-.2,v.duration*ratio))
-      for(let i=0;i<15 && (v.seeking||v.readyState<2);i++)await wait(100)
-      if(v.seeking||!valid())continue
+      const deadline=performance.now()+3200
+      while((v.seeking||v.readyState<2) && samePage() && performance.now()<deadline)await wait(100)
+      if(v.seeking||!valid()||!v.videoWidth||!v.videoHeight)continue
       const c=document.createElement('canvas')
-      c.width=Math.min(560,v.videoWidth)
-      c.height=Math.min(640,Math.round(c.width*v.videoHeight/v.videoWidth))
+      const scale=Math.min(1,560/v.videoWidth,640/v.videoHeight)
+      c.width=Math.max(1,Math.round(v.videoWidth*scale))
+      c.height=Math.max(1,Math.round(v.videoHeight*scale))
       c.getContext('2d').drawImage(v,0,0,c.width,c.height)
       const image=c.toDataURL('image/jpeg',.68).split(',')[1]
       if(image?.length<160000)frames.push({image,second:Math.floor(v.currentTime)})

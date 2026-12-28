@@ -41,6 +41,9 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const modes = {recommend:t('推荐流','Home'),following:t('关注动态','Following'),search:t('兴趣搜索','Search'),track:t('定向追踪','Track')}
       const sites = {bilibili:t('B 站','Bilibili'),xiaohongshu:t('小红书','RedNote')}
       const statuses = {
+        accountSetup:t('尚无 B 站专用资料。请先在执行节点登录。','Set up the dedicated Bilibili profile on the owner first.'),
+        accountUnavailable:t('无法启动 B 站专用浏览器。请确认已安装 Chrome，关闭专用登录窗口后重试。','Check that Chrome is installed and close the dedicated sign-in window before retrying.'),
+        accountLogin:t('B 站需要重新登录。请在执行节点用专用 Chrome 窗口扫码。','Sign in again with the dedicated Chrome profile on the owner.'),
         guestUnavailable:t('无法启动独立访客浏览器。请在执行节点安装 Chrome 或 Edge，或切换为手动连接。','Could not start the guest browser. Install Chrome or Edge on the owner, or connect manually.'),
         playerUnavailable:t('未加载可读取的播放器','No readable video player loaded'),
         guestLogin:t('平台要求登录。访客模式无法继续，请在执行节点连接已登录的专用浏览器。','Sign-in required. Connect a dedicated signed-in browser on the owner.'),
@@ -97,11 +100,11 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const stages={plan:t('生成检索词','Planning'),collect:t('读取列表','Fetching results'),read:t('读取详情','Reading details'),
         screen:t('模型初筛','Screening'),media:t('采样视听','Sampling media'),judge:t('核对证据','Checking evidence')}
       const reportText=r=>[
-        stages[r.stage],r.modelUsed,
+        r.accountBrowser&&t('B 站专用浏览器','Dedicated Bilibili browser'),stages[r.stage],r.modelUsed,
         r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
-          r.status==='login'&&r.guest?statuses.guestLogin:statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
+          r.status==='login'&&r.accountBrowser?statuses.accountLogin:r.status==='login'&&r.guest?statuses.guestLogin:statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
         r.queries?.length>1&&t('其他检索词 ','Alternatives ')+r.queries.filter(q=>q!==r.query).join(' / '),
         t('候选 ','Candidates ')+r.count,t('已读 ','Reviewed ')+r.reviewed,
         r.withText!=null&&t('有正文或摘要 ','With text ')+r.withText,
@@ -352,7 +355,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               'Choose one multimodal model for text, captions, covers and video frames. Save to apply to discovery only.'))
         }
         control.onchange=showModel;showModel();settings.append(hint)
-        settings.append(el('h3',t('内容平台','Platforms')),el('small',t('使用执行节点的 Chrome 调试端口。访客模式不读取登录状态，无法查看关注动态。','Use Chrome on the assigned node. Guest sessions cannot read following feeds.')))
+        settings.append(el('h3',t('内容平台','Platforms')),el('small',t('选择执行节点使用的浏览器。独立访客与 B 站专用登录各自使用独立资料。','Choose the browser on the assigned node. The Bilibili account stays separate from guests.')))
         const social={}
         for(const id of Object.keys(cfg.social||{})){
           const spec=cfg.social[id], panel=el('div');panel.className='disc-platform'
@@ -363,19 +366,34 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             toggles[mode]=check(label,spec[mode],grid)
             toggles[mode].setAttribute('aria-label',sites[id]+' '+label)
           }
-          const conn=el('details');conn.append(el('summary',t('浏览器与账号','Browser session')))
+          const conn=el('details'),summary=el('summary');conn.append(summary)
+          const choices={auto:t('独立访客','Isolated guest'),...(id==='bilibili'?{account:t('B 站专用登录','Dedicated Bilibili account')}:{}),
+            manual:t('手动连接浏览器','Manual connection'),private:t('手动连接 · 访客窗口','Manual · guest window')}
+          const mode=field(conn,t('浏览器与账号','Browser session'),options(choices,
+            spec.accountBrowser?'account':spec.autoGuest?'auto':spec.guest?'private':'manual'))
+          mode.setAttribute('aria-label',sites[id]+' '+t('浏览器与账号','Browser session'))
           const port=field(conn,t('执行节点端口','Owner port'),input(spec.port,'','number'));port.min=1024;port.max=65535
-          const guest=check(t('使用临时访客窗口','Use guest context'),spec.guest,conn)
-          const autoGuest=check(t('按需启动独立访客浏览器','Launch an isolated guest browser on demand'),spec.autoGuest,conn)
-          conn.append(el('small',t('使用执行节点的 Chrome 或 Edge，结束后移除临时资料。无需手动启动或登录，无法读取关注动态。','Uses Chrome or Edge on the owner. Temporary data is removed after each run. Following feeds require sign-in.')))
-          const browserMode=()=>{
-            port.disabled=guest.disabled=autoGuest.checked
-            if(autoGuest.checked)guest.checked=true
+          const hint=el('small')
+          const login=el('div');login.className='disc-signin'
+          if(id==='bilibili'){
+            login.append(el('small',t('在 '+ownerName+' 的 Windows 桌面按 Win + R，粘贴以下命令。扫码确认后关闭专用窗口。','On '+ownerName+' use Win + R to run this command. Scan the code and close the dedicated window.')),
+              el('code',String.raw`"%ProgramFiles%\Google\Chrome\Application\chrome.exe" --user-data-dir="%LOCALAPPDATA%\RHarness\Discovery\bilibili" --disable-sync --disable-background-mode --no-first-run --no-default-browser-check --new-window https://passport.bilibili.com/login`))
           }
-          autoGuest.onchange=browserMode;browserMode()
+          conn.append(hint,login)
+          const browserMode=()=>{
+            const manual=['manual','private'].includes(mode.value)
+            summary.textContent=t('浏览器与账号 · ','Browser · ')+choices[mode.value]
+            port.disabled=port.parentElement.hidden=!manual
+            login.hidden=mode.value!=='account'
+            hint.textContent=manual?t('只连接执行节点本机的浏览器调试端口。','Connect only to the local browser port on the owner.'):
+              mode.value==='account'?t('按需打开专用 Chrome，保留该账号登录状态。访问内容可能计入平台历史。','Chrome opens on demand and keeps this sign-in. Visits may appear in account history.'):
+              t('使用临时资料，完成后自动清理。不能读取关注动态。','Temporary data is removed after each run. Following feeds require sign-in.')
+          }
+          mode.onchange=()=>{browserMode();refreshTasks?.()}
+          browserMode()
           panel.append(conn);settings.append(panel)
           const details=check(t('允许打开详情读正文或简介，可能影响浏览历史','Read details, which may affect history'),spec.details,panel)
-          social[id]={toggles,guest,port,details,autoGuest}
+          social[id]={toggles,mode,port,details}
         }
         const web=check(t('同时搜索通用网页','Include web news'),cfg.web!==false)
         settings.append(el('h3',t('我的兴趣','Interests')))
@@ -545,8 +563,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               output.textContent=reportText(state.report)
               if(['modelFailed','needsModel','invalidResponse'].includes(state.report.status))
                 output.append(action(t('检查模型设置','Check model settings'),configureModel))
-              if(state.report.status==='offline')output.append(action(t('检查浏览器设置','Check browser settings'),()=>{
-                const port=social[task.platform].port
+              if(['offline','accountUnavailable','accountSetup','login','guestUnavailable'].includes(state.report.status))output.append(action(t('检查浏览器设置','Check browser settings'),()=>{
+                const port=state.report.status==='offline'?social[task.platform].port:social[task.platform].mode
                 selectPage(2)
                 port.closest('details').open=true
                 port.focus({preventScroll:true})
@@ -596,7 +614,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             const done=cycle.value==='once' && (last?.completed||snapshot.completedTasks?.includes(id))
             const blocks=[!active.checked&&t('任务已暂停','Task paused'),!enabled.checked&&t('自动发现关闭','Discovery off'),
               !site.toggles.track.checked&&t('未开启平台定向追踪','Tracking off'),needsDetail&&statuses.needsDetails,
-              observe && site.guest.checked && extra.read().channels.includes('following') && statuses.login].filter(Boolean)
+              observe && ['auto','private'].includes(site.mode.value) && extra.read().channels.includes('following') && statuses.login].filter(Boolean)
             status.textContent=[done?t('已完成','Completed'):blocks.length?blocks.join(' · '):cycle.selectedOptions[0].textContent,
               last&&(observe?reportText(last):statuses[last.status]||last.status)].filter(Boolean).join(' · ')
           }
@@ -625,7 +643,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           }
           const channels={}
           for(const [id,p] of Object.entries(social)){
-            channels[id]={port:Number(p.port.value),guest:p.guest.checked,autoGuest:p.autoGuest.checked,details:p.details.checked}
+            channels[id]={port:Number(p.port.value),guest:['auto','private'].includes(p.mode.value),autoGuest:p.mode.value==='auto',
+              accountBrowser:p.mode.value==='account',details:p.details.checked}
             for(const [mode,box] of Object.entries(p.toggles)) channels[id][mode]=box.checked
           }
           const jobs=subscriptions.map(read=>read())

@@ -157,7 +157,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             if (!CanBrowse()) { report["status"] = "paused"; continue; }
             report["status"] = page.State;
             report["count"] = page.Cards.Count;
-            if (page.State is "verify" or "offline" || page.State == "login" && !(bool)settings["guest"]!) blocked[site.Id] = page.State;
+            if (page.State is "verify" or "offline" or "accountUnavailable" or "accountSetup" || page.State == "login" && !(bool)settings["guest"]!) blocked[site.Id] = page.State;
             if (page.State is not ("ok" or "empty")) continue;
             foreach (var card in page.Cards)
             {
@@ -202,7 +202,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             var detail = await browser.Read(site, "detail", match.Card.url, settings, cancel);
             consent();
             if (!CanBrowse()) break;
-            if (detail.State is "verify" or "login" or "offline") blocked[site.Id] = detail.State;
+            if (detail.State is "verify" or "login" or "offline" or "accountUnavailable" or "accountSetup") blocked[site.Id] = detail.State;
             reportByVisit[match.Visit]["detail"] = detail.State;
             if (detail.Cards.FirstOrDefault()?.excerpt is not { Length: > 0 } excerpt || NewsScan.IsSensitive(excerpt)) continue;
             for (int n = i; n < shortlist.Count; n++)

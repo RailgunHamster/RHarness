@@ -66,7 +66,7 @@ const fixture=JSON.stringify({catalogVersion:3,groups:[
 ]})
 writeFileSync(catalog,fixture)
 const child = spawn(bin, ['--discovery'], { windowsHide:true, env:{...process.env, RHARNESS_STATE_DIR:temp,
-  TEMP:temp, TMP:temp, TMPDIR:temp,
+  TEMP:temp, TMP:temp, TMPDIR:temp, LOCALAPPDATA:temp, XDG_DATA_HOME:temp,
   RHARNESS_DISCOVERY_MODEL_DISABLED:'0', RHARNESS_PROACTIVE_DISCOVERY:'0',
   RHARNESS_DISCOVERY_ASR_URL:media?'http://127.0.0.1:'+model.address().port+'/asr':'',
   RHARNESS_OLLAMA_URL:'http://127.0.0.1:'+model.address().port} })
@@ -216,6 +216,16 @@ try {
   }
   assert.equal(beforeSettings.models.length,2)
   assert.equal(await page.getByLabel('主动发现模型').count(),1)
+  const accountMode=page.getByLabel('B 站 浏览器与账号',{exact:true})
+  const box=accountMode.locator('xpath=ancestor::details[1]')
+  await box.locator('summary').click()
+  const originalMode=await accountMode.inputValue()
+  await accountMode.selectOption('account')
+  assert.ok((await box.locator('.disc-signin code').textContent()).includes(String.raw`%LOCALAPPDATA%\RHarness\Discovery\bilibili`))
+  assert.equal(await box.locator('input[type=number]').isVisible(),false)
+  assert.equal(await page.getByLabel('小红书 浏览器与账号',{exact:true}).locator('option[value=account]').count(),0)
+  await accountMode.selectOption(originalMode)
+  await box.locator('summary').click()
   await page.getByLabel('主动发现模型').selectOption(JSON.stringify(['ollama-local','test-vision']))
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   await page.getByRole('button',{name:'＋ 新建搜集任务'}).click()
@@ -424,6 +434,28 @@ try {
     assert.deepEqual(readdirSync(temp).filter(n=>n.startsWith('rh-discovery-')),[])
     assert.ok(!page.isClosed())
     console.log('Verified automatic guest startup, profile cleanup and isolation from the existing browser')
+    if(process.platform==='win32'){
+      const cfg=await call('settings')
+      await call('configure',{revision:cfg.revision,sources:{...cfg.sources,
+        social:{bilibili:{accountBrowser:true,port,details:true}}}})
+      const check=()=>trial({...task,queries:[],channels:['search']})
+      assert.equal((await check()).report.status,'accountSetup')
+      const dedicated=join(temp,'RHarness','Discovery','bilibili')
+      const isolated=await chromium.launchPersistentContext(dedicated,{channel:'chrome',headless:true,
+        serviceWorkers:'block',args:['--disable-background-networking']})
+      await isolated.close()
+      const marker=join(dedicated,'keep-profile.txt')
+      writeFileSync(marker,'session kept')
+      for(let n=0;n<2;n++){
+        const reviewed=await check()
+        assert.equal(reviewed.report.accountBrowser,true)
+        assert.equal(reviewed.report.status,'needsQuery')
+        assert.equal(readFileSync(marker,'utf8'),'session kept')
+      }
+      assert.equal(visits.length,before)
+      assert.ok(!page.isClosed())
+      console.log('Verified account opt-in, missing profile, reuse across runs and separation from the manual browser')
+    }
   }
 } finally {
   model.close()

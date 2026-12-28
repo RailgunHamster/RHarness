@@ -67,8 +67,8 @@ internal sealed class BrowserReader : IDisposable
         { return null; }
     }
 
-    // Called only with the exact endpoint from our new temporary profile, never a configured port.
-    internal static async Task CloseGuest(Uri socketUri)
+    // Called only with the exact endpoint from our own newly launched browser, never a configured port.
+    internal static async Task CloseOwned(Uri socketUri)
     {
         using var browser = new BrowserReader();
         using var end = new CancellationTokenSource(TimeSpan.FromMilliseconds(1200));
@@ -78,7 +78,7 @@ internal sealed class BrowserReader : IDisposable
     }
 
     internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel,
-        bool audio = false, bool ownedHeadless = false)
+        bool audio = false, Uri? ownedEndpoint = null)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
@@ -91,14 +91,14 @@ internal sealed class BrowserReader : IDisposable
         try
         {
             var ws = await DebuggerEndpoint(port, token);
-            if (ws == null) return new("offline", []);
+            if (ws == null || (ownedEndpoint != null && ownedEndpoint != ws)) return new("offline", []);
             socket.Options.Proxy = null;
             await socket.ConnectAsync(ws, token);
             error = "browser";
             if (guest) context = (await Call("Target.createBrowserContext", new { disposeOnDetach = true }, token)).GetProperty("browserContextId").GetString()!;
             // A background-only player can remain uninitialized indefinitely. Only bring
             // media forward inside our own windowless profile, never a user's browser.
-            var options = new JsonObject { ["url"] = "about:blank", ["background"] = !(ownedHeadless && mode=="media") };
+            var options = new JsonObject { ["url"] = "about:blank", ["background"] = !(ownedEndpoint != null && mode=="media") };
             if (context != null) options["browserContextId"] = context;
             target = (await Call("Target.createTarget", options, token)).GetProperty("targetId").GetString()!;
             var session = (await Call("Target.attachToTarget", new { targetId = target, flatten = true }, token)).GetProperty("sessionId").GetString()!;
