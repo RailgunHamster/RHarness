@@ -92,7 +92,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         if(!label)return ''
         return label+(Number.isInteger(c.second)?' · '+Math.floor(c.second/60)+':'+String(c.second%60).padStart(2,'0'):'')
       }
+      const stages={plan:t('生成检索词','Planning'),collect:t('读取列表','Fetching results'),read:t('读取详情','Reading details'),
+        screen:t('模型初筛','Screening'),media:t('采样视听','Sampling media'),judge:t('核对证据','Checking evidence')}
       const reportText=r=>[
+        stages[r.stage],
         r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
@@ -523,7 +526,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             const rev=generation
             try{
               let state=await api('discovery/trial',{task,openDetails:task.depth!=='quick',generation:rev})
-              for(let i=0;state.running&&i<52;i++){
+              for(let i=0;state.running&&i<65;i++){
                 await new Promise(resolve=>setTimeout(resolve,2000))
                 if(!dialog.open||!output.isConnected)return
                 state=await api('discovery/trial',{ticket:state.ticket,generation:rev})

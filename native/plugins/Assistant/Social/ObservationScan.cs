@@ -93,7 +93,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         var report=new JsonObject { ["platform"]=(string)task["platform"]!,["mode"]="observe",["taskId"]=(string)task["id"]!,
             ["count"]=0,["reviewed"]=0,["accepted"]=0,["depth"]=(string)task["depth"]! };
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(88));
+        timeout.CancelAfter(TimeSpan.FromSeconds((bool)task["context"]! ? 98 : 108));
         try {
             var status=await Assess(task,cfg,state,context,budget,at,report,timeout.Token);
             report["status"]=status;
@@ -106,6 +106,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         catch (InvalidDataException) { report["status"]="unverified"; }
         catch (Exception e) when (!ct.IsCancellationRequested && e is IOException or HttpRequestException) { report["status"]="modelFailed"; }
         catch (Exception e) when (!ct.IsCancellationRequested && e is not OutOfMemoryException) { report["status"]="needsModel"; }
+        if ((string?)report["status"] is "ok" or "noMatch" or "empty") report.Remove("stage");
         return report;
     }
 
@@ -140,6 +141,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                 if(port==0)return "guestUnavailable";
                 if(await BrowserReader.DebuggerEndpoint(port,ct)==null)return (bool)settings["autoGuest"]!?"guestUnavailable":"offline";
                 Guard();
+                report["stage"]="plan";
                 var plan=await Ask(Plan,new {goal,previousSearches=prior?["queries"],priorMatches=(int?)prior?["accepted"]},ct);
                 queries=Rows(plan,"queries",3).Select(r=>r.Str()?.Trim()??"")
                     .Where(q=>Safe(q,48) && q.Length>=2 && !q.Contains(goal,StringComparison.OrdinalIgnoreCase) &&
@@ -168,6 +170,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                 "author"=>site.Profile+(string)task["author"]!,
                 "following"=>site.Following, "recommend"=>site.Home, _=>throw new InvalidDataException()
             };
+            report["stage"]="collect";
             var page=await Read(cover ? "observe" : channel,url);
             if (page.State is not ("ok" or "empty")) { report["source"]=channel; return page.State; }
             var group=new List<Candidate>();
@@ -191,6 +194,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                 if(c.card.excerpt.Length>0)c.evidence.Add(new("summary",c.card.excerpt));
                 continue;
             }
+            report["stage"]="read";
             var detail=await Read("inspect",c.card.url);
             if (detail.State is "verify" or "login" or "offline" or "guest" or "guestUnavailable") return detail.State;
             if (detail.Cards.FirstOrDefault() is not {} article) {report["detail"]=detail.State;continue;}
@@ -208,6 +212,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         object Screening(bool includeImages)=>new {goal,criteria,feedback=prefs,
             coverIndices=includeImages?covers.Select(p=>p.i).ToArray():Array.Empty<int>(),
             cards=candidates.Select((c,index)=>new {index,c.card.title,c.card.author,c.card.excerpt,content=c.evidence.Take(12)})};
+        report["stage"]="screen";
         JsonElement screened;
         if(cover && covers.Length>0)
         {
@@ -230,6 +235,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             report["asrConfigured"]=HasAsr;
             foreach(var c in selected)
             {
+                report["stage"]="media";
                 var media=await Read("media",c.card.url);
                 if (media.State is "verify" or "login" or "offline" or "guest" or "guestUnavailable") return media.State;
                 if(media.Sample!=null)await AddSamples(media.Sample,c.evidence,report,ct);
@@ -249,6 +255,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             object Input()=>new {goal,criteria,context,feedback=prefs,
                 cards=batch.Select((c,index)=> new {index,c.card.title,c.card.author,
                     evidence=c.evidence.Select((e,i)=>new {index=i,e.type,e.text,e.second})})};
+            report["stage"]="judge";
             JsonElement decision;
             try {
                 decision=await Ask(Decide,Input(),ct,frames.Length>0?frames:null);

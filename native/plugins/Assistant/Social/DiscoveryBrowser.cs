@@ -8,6 +8,7 @@ internal sealed class DiscoveryBrowser : IDisposable
     private string? profile;
     private Process? process;
     private int guestPort;
+    private Uri? guestEndpoint;
 
     private static string? Chromium()
     {
@@ -48,7 +49,11 @@ internal sealed class DiscoveryBrowser : IDisposable
                 try { lines = await File.ReadAllLinesAsync(file,ct); } catch (IOException) { continue; }
                 if (lines.Length < 2 || !int.TryParse(lines[0], out int port) || port is < 1024 or > 65535) continue;
                 var socket = await BrowserReader.DebuggerEndpoint(port,ct);
-                if (socket != null && socket.AbsolutePath == lines[1]) return guestPort = port;
+                if (socket != null && socket.AbsolutePath == lines[1])
+                {
+                    guestEndpoint = socket;
+                    return guestPort = port;
+                }
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
@@ -73,6 +78,13 @@ internal sealed class DiscoveryBrowser : IDisposable
         {
             try
             {
+                if (!process.HasExited && guestEndpoint != null)
+                {
+                    // Give the network service a chance to flush and release its cache handles.
+                    try { BrowserReader.CloseGuest(guestEndpoint).GetAwaiter().GetResult(); }
+                    catch (Exception e) when (e is not OutOfMemoryException) { }
+                    process.WaitForExit(1500);
+                }
                 if (!process.HasExited) process.Kill(entireProcessTree:true);
                 process.WaitForExit(2000);
             }
@@ -80,10 +92,11 @@ internal sealed class DiscoveryBrowser : IDisposable
             finally { process.Dispose(); }
         }
         if (profile == null) return;
-        for (int i=0; i<4; ++i)
+        for (int i=0; i<8; ++i)
         {
             try { Directory.Delete(profile,true); break; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Thread.Sleep(100); }
+            catch (DirectoryNotFoundException) { break; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Thread.Sleep(80*(i+1)); }
         }
     }
 }

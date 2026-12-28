@@ -67,11 +67,22 @@ internal sealed class BrowserReader : IDisposable
         { return null; }
     }
 
+    // Called only with the exact endpoint from our new temporary profile, never a configured port.
+    internal static async Task CloseGuest(Uri socketUri)
+    {
+        using var browser = new BrowserReader();
+        using var end = new CancellationTokenSource(TimeSpan.FromMilliseconds(1200));
+        browser.socket.Options.Proxy = null;
+        await browser.socket.ConnectAsync(socketUri, end.Token);
+        await browser.Call("Browser.close", new { }, end.Token);
+    }
+
     internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel, bool audio = false)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        timeout.CancelAfter(TimeSpan.FromSeconds(mode=="media" ? 22 : 12));
+        // Allow for cold navigation before the isolated world can inspect a public search.
+        timeout.CancelAfter(TimeSpan.FromSeconds(mode switch { "media" => 22, "observe" or "search" => 20, _ => 12 }));
         var token = timeout.Token;
         var endpoint = "http://127.0.0.1:" + port;
         string? target = null, context = null;

@@ -4,7 +4,7 @@ import { chromium } from 'playwright-core'
 import { execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -38,7 +38,7 @@ const model=createHttpServer(async(req,res)=>{
     const phase=packet.messages[0].content.split(' ')[0]
     phases.push({phase,input,model:packet.model,images:packet.messages[1].images?.length||0})
     let answer
-    if(phase==='Generate')answer={queries:['掌机 功耗','便携设备 测试']}
+    if(phase==='Generate')answer={queries:malformed==='emptyPlan'?[]:['掌机 功耗','便携设备 测试']}
     if(phase==='Select')answer={indices:input.cards.some(c=>c.title==='我最近折腾的小工具')?[1]:[]}
     if(phase==='Judge'){
       const ev=input.cards[0].evidence.find(e=>e.type==='caption')
@@ -66,6 +66,7 @@ const fixture=JSON.stringify({catalogVersion:3,groups:[
 ]})
 writeFileSync(catalog,fixture)
 const child = spawn(bin, ['--discovery'], { windowsHide:true, env:{...process.env, RHARNESS_STATE_DIR:temp,
+  TEMP:temp, TMP:temp, TMPDIR:temp,
   RHARNESS_DISCOVERY_MODEL_DISABLED:'0', RHARNESS_PROACTIVE_DISCOVERY:'0',
   RHARNESS_DISCOVERY_ASR_URL:media?'http://127.0.0.1:'+model.address().port+'/asr':'',
   RHARNESS_OLLAMA_URL:'http://127.0.0.1:'+model.address().port} })
@@ -292,6 +293,7 @@ try {
   malformed='offline'
   const unavailable=await trial({...task,depth:'quick',cover:false,queries:['设备'],channels:['search']})
   assert.equal(unavailable.report.status,'modelFailed')
+  assert.equal(unavailable.report.stage,'screen')
   assert.equal(unavailable.cards.length,0)
   malformed=false
   if(media){
@@ -391,6 +393,21 @@ try {
   assert.equal((await call('settings')).revision,recurring.revision)
   assert.equal((await call('status')).candidates.filter(c=>c.id===pick).length,1)
   console.log('Verified automatic tick, manual early run, deduplication, one shared notice, completion refresh and preserved edits')
+  if(process.argv.includes('--guest')){
+    await page.getByRole('button',{name:'关闭',exact:true}).first().click()
+    malformed='emptyPlan'
+    await call('configure',{revision:recurring.revision,sources:{...recurring.sources,enabled:false,
+      social:{bilibili:{autoGuest:true,details:true,port:1024}}}})
+    // An empty plan lets the plugin exercise the actual browser lifecycle without visiting a site.
+    const before=visits.length
+    const guest=await trial({...task,queries:[],channels:['search']})
+    assert.equal(guest.report.status,'needsQuery')
+    assert.equal(guest.report.stage,'plan')
+    assert.equal(visits.length,before)
+    assert.deepEqual(readdirSync(temp).filter(n=>n.startsWith('rh-discovery-')),[])
+    assert.ok(!page.isClosed())
+    console.log('Verified automatic guest startup, profile cleanup and isolation from the existing browser')
+  }
 } finally {
   model.close()
   child.stdin.end()
