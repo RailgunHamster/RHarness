@@ -1,5 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { startStandaloneServer } from '../src/server/standalone.ts'
@@ -79,6 +80,20 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     const trial=await call(b,'/trial',{task:observe,generation:1,openDetails:true})
     expect((await raw(b,'discovery/trial',{ticket:trial.ticket,generation:0})).status).toBe(409)
     expect((await raw(b,'discovery/history',{generation:0})).status).toBe(409)
+    const frameId='a'.repeat(64)
+    expect((await raw(b,'discovery/frame',{id:frameId,generation:0})).status).toBe(409)
+    expect((await raw(b,'discovery/recapture',{id:frameId,generation:0})).status).toBe(409)
+    expect((await raw(b,'discovery/frame',{id:'device-group-identity',generation:1})).ok).toBe(false)
+    expect((await raw(b,'discovery/recapture',{id:frameId,url:'https://example.test',generation:1})).ok).toBe(false)
+    const db = new DatabaseSync(join(dir,'owner','orchestrator.sqlite'))
+    const jpeg='/9j/'+ 'YQAA'.repeat(25000)
+    try {
+      const put=db.prepare('INSERT INTO kv(key,value) VALUES(?,?)')
+      put.run('discovery-frames-v1',JSON.stringify({[frameId]:'matched'}))
+      put.run('discovery-frames-v1/'+frameId,JSON.stringify(jpeg))
+    } finally { db.close() }
+    expect(await call(b,'/frame',{id:frameId,generation:1})).toEqual({id:frameId,image:jpeg})
+    await expect(second.request('news.discovery','discovery.frame',{body:{id:frameId}})).rejects.toThrow()
     await vi.waitFor(async()=>expect(await call(b,'/trial',{ticket:trial.ticket,generation:1})).toMatchObject({
       running:false,cards:[],report:{status:'needsModel'}
     }))

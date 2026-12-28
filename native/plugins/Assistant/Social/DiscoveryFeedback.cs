@@ -4,7 +4,7 @@ using RHarness.PluginSdk;
 
 internal static class DiscoveryFeedback
 {
-    private const string Key = "discovery-feedback-v1";
+    internal const string Key = "discovery-feedback-v1";
     internal static JsonObject Load(NodeStore store) => store.Get(Key) as JsonObject ?? new();
 
     // Kept separate so a running scan cannot overwrite a user's corrections.

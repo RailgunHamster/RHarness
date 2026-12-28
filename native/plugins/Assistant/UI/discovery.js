@@ -14,6 +14,21 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
     if (!response.ok) throw new Error(result.error || String(response.status))
     return result
   }
+  // A hidden workspace or collapsed timeline should not fetch every frame.
+  customElements.define('rh-match-frame',class extends HTMLElement {
+    connectedCallback(){
+      if(!this.load)return
+      if(!window.IntersectionObserver){this.load();return}
+      this.observer=new IntersectionObserver(entries=>{
+        if(entries.some(e=>e.isIntersecting)){
+          this.observer?.disconnect()
+          this.load?.()
+        }
+      })
+      this.observer.observe(this)
+    }
+    disconnectedCallback(){this.observer?.disconnect()}
+  })
   customElements.define('rh-discovery', class extends HTMLElement {
     static get observedAttributes(){return ['hidden']}
     attributeChangedCallback(){if(this.isConnected)this.visibility?.()}
@@ -181,6 +196,77 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       }
       const clock=at=>new Date(at).toLocaleTimeString(undefined,{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'})
       const offset=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0')
+      const frames=new Map()
+      const frameData=id=>{
+        if(frames.has(id))return frames.get(id)
+        if(frames.size>=16)frames.delete(frames.keys().next().value)
+        const request=api('discovery/frame',{id,generation}).then(data=>{
+          if(data.id!==id||!validImage(data.image))throw Error(t('截图无效','Invalid frame'))
+          return 'data:image/jpeg;base64,'+data.image
+        }).catch(err=>{if(frames.get(id)===request)frames.delete(id);throw err})
+        frames.set(id,request)
+        return request
+      }
+      const validImage=value=>typeof value==='string'&&value.startsWith('/9j/')&&value.length<=160000
+      const showFrame=(src,label)=>{
+        const viewer=el('dialog'),pic=el('img'),close=el('button',t('关闭','Close'))
+        viewer.className='disc-zoom'
+        viewer.setAttribute('aria-label',label)
+        pic.alt=label;pic.src=src
+        close.type='button';close.onclick=()=>viewer.close()
+        viewer.onclick=e=>{if(e.target===viewer)viewer.close()}
+        viewer.onclose=()=>viewer.remove()
+        viewer.append(line(el('strong',label),close),pic)
+        surface.append(viewer)
+        viewer.showModal()
+      }
+      const frameView=(x,tile=false)=>{
+        const host=el('rh-match-frame')
+        const label=(x.frameKind==='recovered'?t('按时间补取','Recaptured'):t('命中画面','Matched frame'))+' · '+offset(x.second)
+        host.className=tile?'disc-frame-tile':'disc-frame'
+        const load=async()=>{
+          host.load=null
+          host.textContent=tile?'':t('正在加载截图…','Loading frame…')
+          try{
+            const src=await frameData(x.frameId)
+            const pic=el('img')
+            pic.alt=label;pic.src=src
+            await pic.decode()
+            if(tile){host.replaceChildren(pic,el('span',offset(x.second)));return}
+            const enlarge=el('button')
+            enlarge.type='button'
+            enlarge.setAttribute('aria-label',t('放大','Enlarge ')+label)
+            enlarge.onclick=()=>showFrame(src,label)
+            enlarge.append(pic)
+            host.replaceChildren(enlarge,el('small',label))
+          }catch{
+            frames.delete(x.frameId)
+            host.replaceChildren(...(tile?[]:[action(t('截图未加载，重试','Retry loading frame'),load)]))
+          }
+        }
+        host.load=load
+        return host
+      }
+      const recoverButton=x=>{
+        const button=action(t('补取截图','Retrieve frame')+' · '+offset(x.second),async()=>{
+          const before=button.textContent, id=epoch
+          button.textContent=t('正在补取…','Retrieving…')
+          try{
+            let job=await api('discovery/recapture',{id:x.captureId,generation})
+            for(let n=0;job.running&&n<48;n++){
+              await new Promise(resolve=>setTimeout(resolve,1000))
+              if(id!==epoch)return
+              job=await api('discovery/recapture',{ticket:job.ticket,generation})
+            }
+            if(id!==epoch)return
+            if(job.status!=='ok')throw Error(statuses[job.status]||statuses.timeout)
+            feedback.textContent=''
+            lastSnapshot=''
+            await loadResults()
+          }finally{button.textContent=before}
+        })
+        return line(button,el('small',t('将访问原视频，可能计入观看记录。','Opens the source and may affect watch history.')))
+      }
       const outcome={...statuses,limit:t('本轮未读','Not read this run'),screenedOut:t('初筛未通过','Screened out'),
         notSelected:t('未入选','Not selected'),filtered:t('排除词过滤','Excluded'),visionUnavailable:t('画面未能判断','Vision unavailable'),
         running:t('查找中','Running'),interrupted:t('已中断','Interrupted'),partial:t('部分来源未完成','Incomplete sources'),limited:t('已达每日上限','Daily limit reached')}
@@ -282,7 +368,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           active?.setAttribute('aria-pressed','false');active=button;active.setAttribute('aria-pressed','true')
           const detail=preview(x,'focused-'+rows.indexOf(x))
           detail.open=true
-          const hero=art(x,rows.indexOf(x))
+          const hero=x.frameId?frameView(x):art(x,rows.indexOf(x))
           const trail=[x.read&&t('已读','Read'),x.passed&&t('初筛通过','Shortlisted')]
           if(run.feed)trail.reverse()
           if(x.withCover!=null)trail.splice(run.feed?0:1,0,x.withCover?t('带图初筛','Screened with cover'):t('仅文字初筛','Text-only screening'))
@@ -311,7 +397,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           }
           const selected=list.find(x=>x.url&&x.url===selectedUrl)||list.find(x=>x.stored)||list.find(x=>x.passed)||list[0]
           for(const x of list){
-            const b=el('button'),pic=art(x,rows.indexOf(x))
+            const b=el('button'),pic=art(x.frameId?{}:x,rows.indexOf(x))
+            if(x.frameId)pic.append(frameView(x,true))
             b.type='button';b.setAttribute('aria-pressed','false')
             const badge=el('span',describe(x));badge.className='disc-tag'
             if(x.passed||x.stored)badge.classList.add('picked')
@@ -340,6 +427,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const byline=[x.author,modes[x.source]||({author:t('作者','Author'),web:t('资讯','News')})[x.source],
           label!==describe(x)&&describe(x)].filter(Boolean)
         if(byline.length)entry.append(el('small',byline.join(' · ')))
+        if(x.frameId&&!key.startsWith('focused-'))entry.append(frameView(x))
         if(x.reason)entry.append(el('p',x.reason))
         if(x.proof)entry.append(el('small',proofLabel(x)))
         if(x.excerpt)entry.append(el('blockquote',x.excerpt))
@@ -399,7 +487,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         try{
           const {runs,run}=await api('discovery/history',{generation,id:runId})
           if(!current())return
-          const stamp=JSON.stringify([runs,run?.id,run?.steps?.length,run?.status])
+          const stamp=JSON.stringify([runs,run?.id,run?.steps?.length,run?.status,run?.items?.map(x=>x.frameId)])
           if(stamp===lastSnapshot)return
           const same=historyPage.dataset.run===run?.id
           const scroll=same?historyPage.scrollTop:0
@@ -595,7 +683,12 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const card=el('article')
           card.append(el('small',[sites[candidate.platform],candidate.mode==='observe'?t('观察任务','Observation'):modes[candidate.mode],candidate.author,format(candidate.firstSeenAt)].filter(Boolean).join(' · ')),
             el('h3',candidate.title),el('p',candidate.reason))
-          if(candidate.proof)card.append(el('small',proofLabel(candidate)),el('blockquote',candidate.excerpt))
+          if(candidate.frameId)card.append(frameView(candidate))
+          else if(candidate.captureId)card.append(recoverButton(candidate))
+          if(candidate.proof){
+            if(!candidate.frameId)card.append(el('small',proofLabel(candidate)))
+            card.append(el('blockquote',candidate.excerpt))
+          }
           else if(candidate.excerpt || !candidate.platform) card.append(el('p',candidate.excerpt||candidate.nextStep))
           const controls=line()
           for(const href of candidate.sources || []) {
@@ -908,7 +1001,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               t('目标与材料交给模型判断。','The model receives the goal and evidence.'),
               cover.checked&&t('含可读取的封面。','Includes accessible covers.'),
               depth.value!=='quick'&&t('试判也会打开详情。','Trial opens detail pages.'),
-              depth.value==='av'&&t('仅初筛通过后，发送最多 3 帧给模型。','Only shortlisted videos send up to three frames to the vision model.'),
+              depth.value==='av'&&t('初筛通过后发送最多 3 帧给模型。仅入选时保留引用画面的缩略图。','Send up to three frames after screening. Only the cited thumbnail of a saved match is cached.'),
               depth.value==='av'&&(snapshot.asrConfigured?t('本机转写约 4 秒音频。','Transcribes 4 seconds locally.'):t('未配置本地转写。','Local transcription unavailable.'))
             ].filter(Boolean).join(' ')
           }
@@ -1076,6 +1169,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       }
       const openPanel=async assigned=>{
         this.stopWatching()
+        frames.clear()
         const id=epoch
         document.addEventListener('visibilitychange',visible)
         runId=undefined;lastSnapshot='';delete historyPage.dataset.run

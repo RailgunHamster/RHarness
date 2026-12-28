@@ -9,6 +9,8 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
     private readonly string id = Guid.NewGuid().ToString("N");
     private readonly JsonArray steps = new(), rows = new();
     private readonly Dictionary<string, JsonObject> cards = new();
+    private readonly Dictionary<string, string> matchedFrames = new();
+    internal void RememberFrame(string url,string image) => matchedFrames[url]=image;
     internal JsonObject Data { get; } = new() { ["startedAt"]=start.ToUnixTimeMilliseconds(), ["manual"]=manual };
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private static string? Text(string? s, int max)
@@ -81,7 +83,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
             if(report[k]!=null)Data[k]=report[k]!.DeepClone();
     }
 
-    internal void Finish(JsonObject next,HashSet<string> emitted, bool notify)
+    internal void Finish(NodeStore.Records records,JsonObject next,HashSet<string> emitted, bool notify)
     {
         Stamp("store");
         int stored=0, notices=0;
@@ -92,6 +94,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
                 (string?)item["sources"]?[0] is not {} url || Find(url) is not {} row) continue;
             row["matched"]=true;
             row["stored"]=true;
+            if (matchedFrames.TryGetValue(url,out var image)) DiscoveryFrames.Save(records,item,image,false);
             stored++;
             if (emitted.Contains((string)item["id"]!)) {row["notice"]=true;notices++;}
             foreach (var k in new[]{"reason","proof","second","excerpt"})
@@ -164,7 +167,10 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
     {
         var index=records?.Get(Index) as JsonArray ?? new();
         if(index.Count==0 && Previous(records?.Get(stateKey) as JsonObject) is {} old)
+        {
+            DiscoveryFrames.Decorate(records,old["items"] as JsonArray,(long?)old["startedAt"]);
             return new {runs=new[]{Summary(old)},run=old};
+        }
         var latest=(string?)index.FirstOrDefault()?["id"];
         var selected=requested??latest;
         if(selected!=null && !index.Any(x=>(string?)x?["id"]==selected))
@@ -177,6 +183,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
             row["status"]=state;
             if((string?)row["id"]==selected && run!=null)run["status"]=state;
         }
+        DiscoveryFrames.Decorate(records,run?["items"] as JsonArray,(long?)run?["startedAt"]);
         return new {runs=index,run};
     }
 }

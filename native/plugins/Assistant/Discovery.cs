@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using RHarness.PluginSdk;
 
-internal sealed class Discovery(string dir)
+internal sealed partial class Discovery(string dir)
 {
     private const string StateKey = "proactive-discovery-state-v2", LeaseKey = "proactive-discovery-run-v1";
     private readonly NodeStore store = new(dir);
@@ -17,6 +17,11 @@ internal sealed class Discovery(string dir)
     internal Dictionary<string, Func<JsonElement, object>> Methods() => new()
     {
         ["discovery.status"] = _ => { RequireOwner(); return Status(); },
+        ["discovery.frame"] = request => store.Read(records => {
+            if (!Owns(records)) throw new InputError("请在执行节点查看截图",409);
+            return DiscoveryFrames.Read(records,request.Field("body").Text("id"));
+        }),
+        ["discovery.recapture"] = request => Recapture(request.Field("body")),
         ["discovery.history"] = request =>
         {
             var selected=request.Field("body").Text("id");
@@ -87,6 +92,11 @@ internal sealed class Discovery(string dir)
         state.Remove("cursor");
         state.Remove("feedback");
         DiscoveryFeedback.Decorate(store, state);
+        store.Read(records => {
+            DiscoveryFrames.Decorate(records,state["candidates"] as JsonArray);
+            DiscoveryFrames.Decorate(records,state["saved"] as JsonArray);
+            return true;
+        });
         state["candidates"] ??= new JsonArray();
         // The same SQLite lease gates starts and visibility, even across gateway processes.
         state["running"] = running;
@@ -268,7 +278,7 @@ internal sealed class Discovery(string dir)
                 if(history!.Data["id"]!=null)
                 {
                     if(drivers.LastModel is {} model)history.Data["modelUsed"]=model.provider+" / "+model.model;
-                    history.Finish(next,emitted,notify);
+                    history.Finish(records,next,emitted,notify);
                     history.Save(records);
                 }
                 records.Set(StateKey, next);

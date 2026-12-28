@@ -1,5 +1,5 @@
 // Only sample the video in the task's temporary, validated tab. Never request microphone or screen access.
-async (expected, audio) => {
+async (expected, audio, seekSecond) => {
   const v=document.querySelector('video')
   const frames=[]
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -9,11 +9,12 @@ async (expected, audio) => {
   if(!valid())return {frames}
   v.muted=true
   let speech
-  for(const ratio of [.1,.5,.85]){
+  if(seekSecond!=null && (!Number.isInteger(seekSecond)||seekSecond<0||seekSecond>=v.duration))return {frames}
+  for(const ratio of seekSecond==null?[.1,.5,.85]:[null]){
     if(!valid())break
     try {
       v.pause()
-      v.currentTime=Math.max(0,Math.min(v.duration-.2,v.duration*ratio))
+      v.currentTime=seekSecond??Math.max(0,Math.min(v.duration-.2,v.duration*ratio))
       const deadline=performance.now()+3200
       while((v.seeking||v.readyState<2) && samePage() && performance.now()<deadline)await wait(100)
       if(v.seeking||!valid()||!v.videoWidth||!v.videoHeight)continue

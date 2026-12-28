@@ -11,6 +11,33 @@ const labels = {
   fit: { zh: 'K 线契合度', en: 'K-line fit report' },
 }
 
+// Resolve the exact occurrence on demand. Events and shared notifications remain text only.
+function DiscoveryNoticeFrame({ notice, lang }: { notice: AssistantEvent; lang: Lang }) {
+  type Pick = { id:string; firstSeenAt:string; frameId?:string; frameKind?:string; second:number }
+  const [frame,setFrame] = useState<{src:string; pick:Pick}>()
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    async function load() {
+      const { candidates } = await standaloneFetch<{ candidates:Pick[] }>('discovery','GET',undefined,signal)
+      const pick = candidates.find(x => x.id === notice.id && Date.parse(x.firstSeenAt) === Date.parse(notice.at))
+      if (!pick?.frameId) return
+      const data = await standaloneFetch<{id:string; image:string}>('discovery/frame','POST',{id:pick.frameId},signal)
+      if (!signal.aborted && data.id === pick.frameId && data.image.startsWith('/9j/') && data.image.length <= 160000)
+        setFrame({src:'data:image/jpeg;base64,' + data.image,pick})
+    }
+    void load().catch(() => {}) // The original text remains usable offline or after eviction.
+    return () => controller.abort()
+  }, [notice.id, notice.at])
+  if (!frame) return null
+  const { second, frameKind } = frame.pick
+  const label = frameKind === 'recovered' ? (lang === 'zh' ? '按时间补取' : 'Recaptured') : (lang === 'zh' ? '命中画面' : 'Matched frame')
+  return <figure style={{margin:'0 0 12px'}}>
+    <img src={frame.src} alt={label} style={{display:'block',width:'100%',maxHeight:'50dvh',objectFit:'contain',borderRadius:8}} />
+    <figcaption>{label} · {Math.floor(second / 60)}:{String(second % 60).padStart(2,'0')}</figcaption>
+  </figure>
+}
+
 export function PersonalNotices({ lang, onDiscovery }: { lang: Lang; onDiscovery: () => void }) {
   const zh = lang === 'zh'
   const title = zh ? '助理提示' : 'Assistant notices'
@@ -95,6 +122,8 @@ export function PersonalNotices({ lang, onDiscovery }: { lang: Lang; onDiscovery
     <Modal open={Boolean(selected)} title={selected ? label(selected) : title}
       className="dt-notice-dialog" closeLabel={zh ? '关闭' : 'Close'} onClose={() => setSelected(undefined)}
       description={selected && `${selected.kind === 'event' ? [selected.originName,selected.source,selected.severity].filter(Boolean).join(' · ') : zh ? '飞书' : 'Feishu'} · ${formatSmartTimestamp(selected.at, lang)}`}>
+      {selected?.kind === 'event' && selected.type === 'discovery.news' &&
+        <DiscoveryNoticeFrame key={selected.id + selected.at} notice={selected} lang={lang} />}
       <div className="dt-notice-text">{selected?.text}</div>
       {selected?.kind === 'event' && selected.type === 'discovery.news' &&
         selected.text.split('\n').filter(line => /^https:\/\/[^\s]+$/.test(line)).map(href =>

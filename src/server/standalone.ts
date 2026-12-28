@@ -3618,6 +3618,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             'GET discovery': 'discovery.status', 'GET discovery/config': 'discovery.settings',
             'POST discovery/config': 'discovery.configure', 'POST discovery/inspect': 'discovery.inspect',
             'POST discovery/run': 'discovery.run', 'POST discovery/history': 'discovery.history',
+            'POST discovery/frame': 'discovery.frame', 'POST discovery/recapture': 'discovery.recapture',
             'POST discovery/preview': 'discovery.preview',
             'POST discovery/trial': 'discovery.trial',
             'POST discovery/feedback': 'discovery.feedback',

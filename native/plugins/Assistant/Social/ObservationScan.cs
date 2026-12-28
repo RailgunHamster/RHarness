@@ -350,7 +350,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         if(selected.Count==0)return "noEvidence";
         history?.Stage("judge");
         var fresh=new Dictionary<string,JsonNode>();
-        // Keep frames with their own video and timestamps, and never persist image data.
+        // Retain only the exact cited frame in memory until the corresponding pick commits.
         foreach(var batch in selected.Chunk(depth=="av"?1:limit))
         {
             var frames=batch.SelectMany(c=>c.evidence).Where(e=>e.image!=null).Select(e=>e.image!).ToArray();
@@ -387,6 +387,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                 if(!Safe(reason,240))throw new Rejected("reason");
                 if(fresh.ContainsKey(match.card.url))throw new Rejected("duplicate");
                 var card=match.card;
+                if (evidence.type=="frame" && evidence.image is {} image) history?.RememberFrame(card.url,image);
                 var moment=evidence.second is int s ? TimeSpan.FromSeconds(s).ToString(@"hh\:mm\:ss")+" · " : "";
                 fresh.Add(card.url,JsonSerializer.SerializeToNode(new {
                     id=SocialScan.CardId(card.url),card.title,card.author,platform=site.Id,mode="observe",taskId=(string)task["id"]!,

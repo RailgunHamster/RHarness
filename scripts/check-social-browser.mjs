@@ -20,8 +20,9 @@ const requests=[]
 let observing=false, forged=false, video=false, audioCalls=0, malformed=false
 const media=process.argv.includes('--media')
 const clip=join(temp,'test.webm')
-if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=6','-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
+if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',"color=c=blue:s=160x90:r=6,drawbox=w=24:h=16:c=red:t=fill:enable='between(t,4,8)'",'-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
 const phases=[]
+let citedImage
 const framesOnly=()=>malformed==='frameQuote'||malformed==='frameOnly'
 const model=createHttpServer(async(req,res)=>{
   const chunks=[]
@@ -47,7 +48,13 @@ const model=createHttpServer(async(req,res)=>{
       answer={picks:[{index:0,evidence:ev?.index??0,quote:forged?'虚构的实验数据':'实测续航六小时',reason:'有续航对比和实测数据'}]}
     }
     if(phase==='Judge' && video){
-      const ev=input.cards[0].evidence.find(e=>e.type==='frame')
+      const choice=malformed==='savedFrame'?1:0
+      const ev=input.cards[0].evidence.filter(e=>e.type==='frame')[choice]
+      if(choice===1){
+        citedImage=packet.messages[1].images[choice]
+        assert.ok(citedImage && citedImage!==packet.messages[1].images[0],JSON.stringify({
+          times:input.cards[0].evidence.filter(e=>e.type==='frame').map(e=>e.second),sizes:packet.messages[1].images.map(i=>i.length)}))
+      }
       const prompt=packet.messages[0].content
       assert.ok(prompt.includes('"observation":'))
       assert.equal(prompt.includes('"quote":'),!framesOnly())
@@ -97,7 +104,8 @@ let profile, challenge = false
 try {
   profile = await chromium.launchPersistentContext(join(temp,'browser'),{
     channel:process.env.CHROME_CHANNEL || 'chrome', headless:true,
-    serviceWorkers:'block',args:['--remote-debugging-port='+port,'--disable-background-networking']})
+    serviceWorkers:'block',args:['--remote-debugging-port='+port,'--disable-background-networking',
+      '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows']})
   const fixtureImage=await profile.pages()[0].evaluate(()=>{
     const canvas=document.createElement('canvas')
     canvas.width=320;canvas.height=180
@@ -116,7 +124,6 @@ try {
       const body=Buffer.from(fixtureImage,'base64')
       return route.fulfill({headers,contentType:'image/png',body:url.pathname.endsWith('/large.jpg')?Buffer.concat([body,Buffer.alloc(1048576)]):body})
     }
-    if(video && url.pathname==='/test.webm')return route.fulfill({path:clip,contentType:'video/webm'})
     if (route.request().resourceType()!=='document') return route.abort()
     visits.push(url)
     const bili=url.hostname.endsWith('.bilibili.com')
@@ -127,12 +134,12 @@ try {
       const photos=malformed==='mosaic'?['a','blocked','b','redirect','large','c','d','e','f','g','h']:null
       const cover=i=>'<img data-src="https://i1.hdslb.com/bfs/archive/'+(photos?.[i]||'example')+'.jpg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
       const list=(photos||['掌机续航实测（广告）','我最近折腾的小工具','额外候选']).map((title,i)=>
-        '<article>'+cover(i)+'<a href="'+base+String(i+1).padStart(bili?10:24,malformed==='feedBatch'?'8':'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
+        '<article>'+cover(i)+'<a href="'+base+String(i+1).padStart(bili?10:24,malformed==='feedBatch'?'8':malformed==='savedFrame'?'9':'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
       const body=framesOnly()?'<div id="v_desc"><div class="desc-info-text">无字幕的测试片段。</div></div>':malformed==='missingText'?'<div class="video-container"></div>':matched?
         '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
         '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
       const player=malformed==='lateLogin'&&matched&&phases.at(-1)?.phase==='Select'?'<script>setTimeout(()=>document.body.append("登录后继续"),900)</script>':
-        video&&matched?'<script>setTimeout(()=>{const v=document.createElement("video");v.muted=true;v.src="/test.webm";v.preload="auto";document.body.append(v)},1250)</script>':''
+        video&&matched?'<script>setTimeout(()=>{const v=document.createElement("video");v.muted=true;v.src="data:video/webm;base64,'+readFileSync(clip).toString("base64")+'";v.preload="auto";document.body.append(v)},1250)</script>':''
       const html=challenge?'<title>验证码_哔哩哔哩</title>':single?body+player:list
       return route.fulfill({contentType:'text/html; charset=utf-8',body:html})
     }
@@ -205,7 +212,7 @@ try {
   await page.route('http://localhost/**',async route=>{
     const url=new URL(route.request().url())
     if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><style>body{margin:0}rh-discovery{height:100dvh!important}</style><rh-discovery lang="zh"></rh-discovery>'})
-    const method=({'discovery':'status','history':'history','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
+    const method=({'discovery':'status','history':'history','frame':'frame','recapture':'recapture','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
     return method?route.fulfill({json:await call(method,route.request().postDataJSON()??{})}):route.abort()
   })
   await page.goto('http://localhost/')
@@ -447,7 +454,7 @@ try {
     assert.ok(!JSON.stringify(wrong).includes('这是文字引用'))
     malformed='frameOnly'
     const visual=await trial({...task,depth:'av'})
-    assert.equal(visual.report.status,'ok')
+    assert.equal(visual.report.status,'ok',JSON.stringify(visual.report))
     assert.equal(visual.report.captions,0)
     assert.equal(visual.report.speech,0)
     assert.equal(visual.report.frames,3)
@@ -639,6 +646,64 @@ try {
     assert.equal((await call('history',{id:'run0'})).run.status,'interrupted')
     console.log('Verified interrupted runs and bounded 30-run retention')
   }finally{records.close()}
+  if(media){
+    await page.locator('rh-discovery').evaluate(host=>{host.hidden=true})
+    const db=new DatabaseSync(join(temp,'orchestrator.sqlite'))
+    const cache='discovery-frames-v1'
+    const rows=()=>db.prepare('SELECT key FROM kv WHERE key LIKE ?').all(cache+'/%')
+    try{
+      assert.equal(rows().length,0,'trials, rejected picks and caption matches must not persist frames')
+      const settings=await call('settings')
+      video=true
+      malformed='savedFrame'
+      const av=await call('configure',{revision:settings.revision,sources:{...recurring.sources,tasks:[{...task,depth:'av',once:false}]}})
+      const picked=await run()
+      const card=picked.candidates.find(x=>x.proof==='frame')
+      assert.ok(card?.frameId,JSON.stringify(picked.reports))
+      const history=await call('history')
+      const hit=history.run.items.find(x=>x.stored)
+      assert.equal(card.frameKind,'matched')
+      assert.equal(card.second,hit.seconds[1])
+      assert.equal(hit.frameId,card.frameId)
+      assert.equal(history.run.items.filter(x=>x.frameId).length,1)
+      assert.equal(rows().length,1)
+      assert.ok(!/\/9j\/|data:image/.test(JSON.stringify({picked,history})))
+      const frame=await call('frame',{id:card.frameId})
+      assert.ok(citedImage?.length>100 && frame.image===citedImage)
+      const before=visits.length,judgements=phases.length,asr=audioCalls
+      await remount()
+      await goTo('精选')
+      const thumb=page.locator('.disc-picks .disc-frame img').first()
+      await thumb.waitFor({timeout:7000})
+      assert.ok(await thumb.evaluate(i=>i.complete && i.naturalWidth>0))
+      await thumb.click()
+      await page.locator('.disc-zoom[open] img').waitFor()
+      assert.ok(await page.locator('rh-discovery').evaluate(host=>host.dismissPreview()))
+      await goTo('发现过程')
+      await historyView.locator('.disc-inspector .disc-frame img').waitFor()
+      await historyView.locator('.disc-frame-tile img').waitFor()
+      await historyView.getByRole('button',{name:'时间线',exact:true}).click()
+      await historyView.locator('[data-track="store"] .disc-preview summary').first().click()
+      await historyView.locator('[data-track="store"] .disc-frame img').first().waitFor()
+      assert.equal(visits.length,before)
+      assert.equal(await page.locator('iframe').count(),0)
+      db.prepare('DELETE FROM kv WHERE key IN (?,?)').run(cache,cache+'/'+card.frameId)
+      await remount()
+      await goTo('精选')
+      await page.getByRole('button',{name:/补取截图/}).click({timeout:5000})
+      await thumb.waitFor({timeout:45000})
+      const restored=(await call('status')).candidates.find(x=>x.frameId===card.frameId)
+      assert.equal(restored.frameKind,'recovered')
+      assert.equal(restored.second,card.second)
+      assert.equal((await call('history')).run.items.find(x=>x.stored).frameKind,'recovered')
+      assert.equal(visits.length,before+1)
+      assert.equal(phases.length,judgements)
+      assert.equal(audioCalls,asr)
+      await call('configure',{revision:av.revision,sources:recurring.sources})
+      video=false
+      console.log('Verified stored cited frame, picks, enlargement, inspector, grid, timeline and recovery without model or audio')
+    }finally{db.close()}
+  }
   if(process.argv.includes('--guest')){
     await page.locator('rh-discovery').evaluate(host=>{host.hidden=true})
     malformed='emptyPlan'
