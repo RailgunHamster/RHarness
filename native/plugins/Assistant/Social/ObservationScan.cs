@@ -122,6 +122,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         bool guest=(bool)settings["guest"]!,cover=(bool)task["cover"]!;
         if (depth!="quick" && !(bool)settings["details"]!) return "needsDetails";
         if (channels.Contains("following") && guest) return "login";
+        using var browser = new DiscoveryBrowser();
         var goal=(string)task["value"]!;
         var criteria=(string)task["brief"]!;
         var signature=SocialScan.Signature(task);
@@ -135,7 +136,10 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             if (queries.Length==0)
             {
                 // Avoid sending the goal to a model when there is no browser to run the search.
-                if(await BrowserReader.DebuggerEndpoint((int)settings["port"]!,ct)==null)return "offline";
+                var port = await browser.Port(settings,ct);
+                if(port==0)return "guestUnavailable";
+                if(await BrowserReader.DebuggerEndpoint(port,ct)==null)return (bool)settings["autoGuest"]!?"guestUnavailable":"offline";
+                Guard();
                 var plan=await Ask(Plan,new {goal,previousSearches=prior?["queries"],priorMatches=(int?)prior?["accepted"]},ct);
                 queries=Rows(plan,"queries",3).Select(r=>r.Str()?.Trim()??"")
                     .Where(q=>Safe(q,48) && q.Length>=2 && !q.Contains(goal,StringComparison.OrdinalIgnoreCase) &&
@@ -150,8 +154,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         async Task<PageResult> Read(string mode,string url)
         {
             Guard();
-            using var reader=new BrowserReader();
-            var data=await reader.Read(site,mode,url,(int)settings["port"]!,guest,ct,mode=="media" && HasAsr);
+            var data=await browser.Read(site,mode,url,settings,ct,mode=="media" && HasAsr);
             Guard();
             return data;
         }
@@ -189,13 +192,14 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                 continue;
             }
             var detail=await Read("inspect",c.card.url);
-            if (detail.State is "verify" or "login" or "offline" or "guest") return detail.State;
+            if (detail.State is "verify" or "login" or "offline" or "guest" or "guestUnavailable") return detail.State;
             if (detail.Cards.FirstOrDefault() is not {} article) {report["detail"]=detail.State;continue;}
             if (article.excerpt.Length>0 && !Blocked(article.excerpt)) c.evidence.Add(new("body",article.excerpt));
             foreach(var cue in article.cues??[])
                 if (cue.second>=0 && !Blocked(cue.text)) c.evidence.Add(new("caption",cue.text,cue.second));
         }
         report["reviewed"]=candidates.Count;
+        report["withText"]=candidates.Count(c=>c.evidence.Any(e=>e.type is "body" or "summary"));
         report["contextTopics"]=context.Length;
         report["captions"]=candidates.Sum(c=>c.evidence.Count(e=>e.type=="caption"));
         var prefs=feedback.Select(p=>p.Value).Where(v=>(string?)v?["card"]?["taskId"]==(string)task["id"]!)
@@ -227,7 +231,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             foreach(var c in selected)
             {
                 var media=await Read("media",c.card.url);
-                if (media.State is "verify" or "login" or "offline" or "guest") return media.State;
+                if (media.State is "verify" or "login" or "offline" or "guest" or "guestUnavailable") return media.State;
                 if(media.Sample!=null)await AddSamples(media.Sample,c.evidence,report,ct);
                 c.evidence.RemoveAll(e=>Blocked(e.text));
             }

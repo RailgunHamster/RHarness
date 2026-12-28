@@ -87,7 +87,8 @@ internal static class DiscoveryPreferences
             var settings = new JsonObject();
             foreach (var key in SocialSite.Modes) settings[key] = Flag(source, key);
             settings["port"] = Number(source, "port", 9222, 1024, 65535);
-            settings["guest"] = Flag(source, "guest");
+            settings["autoGuest"] = Flag(source, "autoGuest");
+            settings["guest"] = Flag(source, "guest") || (bool)settings["autoGuest"]!;
             settings["details"] = Flag(source, "details");
             social[site.Id] = settings;
         }

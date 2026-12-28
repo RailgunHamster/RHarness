@@ -23,6 +23,11 @@
   border:1px solid var(--disc-line); padding:16px; border-radius:14px;gap:9px
 }
 .discovery-dialog .disc-platform + .disc-platform {margin-top:10px}
+.discovery-dialog .disc-status {display:grid;gap:7px;padding:0 0 14px;border-bottom:1px solid var(--disc-line)}
+.discovery-dialog .disc-status strong {margin-right:auto;font-size:16px}
+.discovery-dialog .disc-status p,.discovery-dialog .disc-task-state {font-size:13px;line-height:1.65;color:var(--ink,#352e28)}
+.discovery-dialog .disc-task-state {border-top:1px solid var(--disc-line);padding-top:10px}
+.discovery-dialog :disabled {opacity:.57;cursor:default}
 .discovery-dialog .disc-tabs {position:sticky;top:0;z-index:1;padding-bottom:10px;border-bottom:1px solid var(--disc-line)}
 .discovery-dialog footer {position:sticky;bottom:0;justify-content:flex-end;border-top:1px solid var(--disc-line);padding:12px 0}
 .discovery-dialog button,.discovery-dialog article a {

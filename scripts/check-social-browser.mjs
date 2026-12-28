@@ -39,7 +39,7 @@ const model=createHttpServer(async(req,res)=>{
     phases.push({phase,input,model:packet.model,images:packet.messages[1].images?.length||0})
     let answer
     if(phase==='Generate')answer={queries:['掌机 功耗','便携设备 测试']}
-    if(phase==='Select')answer={indices:[1]}
+    if(phase==='Select')answer={indices:input.cards.some(c=>c.title==='我最近折腾的小工具')?[1]:[]}
     if(phase==='Judge'){
       const ev=input.cards[0].evidence.find(e=>e.type==='caption')
       answer={picks:[{index:0,evidence:ev?.index??0,quote:forged?'虚构的实验数据':'实测续航六小时',reason:'有续航对比和实测数据'}]}
@@ -71,7 +71,7 @@ const child = spawn(bin, ['--discovery'], { windowsHide:true, env:{...process.en
   RHARNESS_OLLAMA_URL:'http://127.0.0.1:'+model.address().port} })
 const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]()
 const call = async(method,body={})=>{
-  child.stdin.write(JSON.stringify({method:'discovery.'+method,params:{body}})+'\n')
+  child.stdin.write(JSON.stringify({method:method==='tick'?'lifecycle.tick':'discovery.'+method,params:{body}})+'\n')
   const reply = JSON.parse((await lines.next()).value)
   assert.ok(!reply.error,JSON.stringify(reply.error))
   return reply.result
@@ -121,8 +121,8 @@ try {
       {id:'author',platform:'bilibili',kind:'author',value:'123456',once:true},
       {id:'keyword',platform:'xiaohongshu',kind:'keyword',value:'定向测试',once:true}]}
   const saved=await call('configure',{revision:settings.revision,sources})
-  async function run() {
-    await call('run')
+  async function run(trigger='run') {
+    await call(trigger)
     for(let i=0;i<320;i++) {
       const data=await call('status')
       if (!data.running) return data
@@ -176,7 +176,7 @@ try {
   await page.route('http://localhost/**',async route=>{
     const url=new URL(route.request().url())
     if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><rh-discovery lang="zh"></rh-discovery>'})
-    const method=({'discovery':'status','config':route.request().method()==='POST'?'configure':'settings','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
+    const method=({'discovery':'status','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
     return method?route.fulfill({json:await call(method,route.request().postDataJSON()??{})}):route.abort()
   })
   await page.goto('http://localhost/')
@@ -204,7 +204,7 @@ try {
   assert.deepEqual(await call('settings'),beforeSettings)
   assert.deepEqual(await call('status'),beforePreview)
   console.log('Both previews returned canonical links, without ranking, saving picks or enabling the schedule')
-  for(const width of [1280,390]){
+  for(const width of [1280,768,390]){
     await page.setViewportSize({width,height:844})
     for(const name of ['精选','定向搜集','平台与兴趣']){
       await page.getByRole('button',{name,exact:true}).first().click({timeout:4000})
@@ -226,7 +226,7 @@ try {
   await page.getByRole('button',{name:'保存设置'}).click()
   await page.getByRole('status').filter({hasText:'已保存'}).waitFor({timeout:5000})
   assert.equal((await call('settings')).sources.tasks.at(-1).brief,'Only comparisons')
-  console.log('Passed 8 platform modes, one-off replay, verification stop, model filtering, feedback, task editing and 6 responsive views')
+  console.log('Passed 8 platform modes, one-off replay, verification stop, model filtering, feedback, task editing and 9 responsive views')
   observing=true
   const baseline=await call('settings'),original=await call('status')
   assert.equal(await page.getByLabel('视觉模型角色').count(),0)
@@ -318,10 +318,20 @@ try {
     console.log('Verified direct multimodal judgement with caption, transcript and 3 frames in one request')
     video=false
   }
-  const one=await call('configure',{revision:baseline.revision,sources:{...baseline.sources,enabled:true,web:false,
+  const one=await call('configure',{revision:baseline.revision,sources:{...baseline.sources,enabled:true,web:false,notify:true,sharePicks:true,
     social:{bilibili:{port,track:true,details:true}},tasks:[task]}})
-  const finished=await run()
+  const finished=await run('tick')
   assert.equal(finished.reports[0].status,'ok')
+  assert.equal(finished.candidates[0].share,true)
+  assert.equal(finished.noticesAvailable,true)
+  const pick=finished.candidates[0].id
+  function notices(){
+    const db=new DatabaseSync(join(temp,'orchestrator.sqlite'),{readOnly:true})
+    try{return JSON.parse(db.prepare('SELECT value FROM kv WHERE key=?').get('clawfeed-plugin-notifications').value)
+      .filter(n=>n.id===pick).length}
+    finally{db.close()}
+  }
+  assert.equal(notices(),1)
   assert.deepEqual((await call('settings')).completedTasks,[task.id])
   const done=visits.length
   await run()
@@ -356,6 +366,31 @@ try {
     assert.equal((await call('settings')).revision,saved.revision)
     console.log('Offline browser detected before model calls, both settings shortcuts verified')
   } finally {offline.close()}
+  await page.getByRole('button',{name:'关闭',exact:true}).first().click()
+  const cfg=await call('settings')
+  const recurring=await call('configure',{revision:cfg.revision,sources:{...one.sources,
+    tasks:[{...task,once:false,intervalHours:12}]}})
+  const scheduled=await run('tick')
+  assert.equal(scheduled.reports[0].status,'noMatch')
+  assert.equal(scheduled.reports[0].nextAt-scheduled.reports[0].checkedAt,12*3600_000)
+  assert.equal(scheduled.nextAt,scheduled.reports[0].nextAt)
+  assert.equal(scheduled.reports[0].count,2)
+  const prior=visits.length
+  await run('tick')
+  assert.equal(visits.length,prior)
+  await page.evaluate(()=>{window.refreshes=0;document.addEventListener('rh-discovery-updated',()=>window.refreshes++)})
+  await page.locator('rh-discovery > button').click()
+  await page.getByRole('button',{name:'立即查找',exact:true}).click()
+  await page.locator('.disc-status').getByText('正在查找…').waitFor({timeout:8000})
+  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  await page.getByLabel('观察目标').last().fill('尚未保存的编辑')
+  await page.waitForFunction(()=>window.refreshes>0,null,{timeout:25000})
+  assert.equal(await page.getByLabel('观察目标').last().inputValue(),'尚未保存的编辑')
+  assert.equal(visits.length,prior+3)
+  assert.equal(notices(),1)
+  assert.equal((await call('settings')).revision,recurring.revision)
+  assert.equal((await call('status')).candidates.filter(c=>c.id===pick).length,1)
+  console.log('Verified automatic tick, manual early run, deduplication, one shared notice, completion refresh and preserved edits')
 } finally {
   model.close()
   child.stdin.end()

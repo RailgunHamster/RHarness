@@ -4961,9 +4961,9 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const names = new Map(storage.nodes().map(n => [n.id,n.name]))
           const central = centralizedDiscovery()
           const native = events().list().filter(e=>!central || e.type!=='discovery.news').map(e => ({...e,originName:names.get(e.origin)}))
-          const discoveries = central ? await discovery.invoke('discovery.notices',{}).catch(()=>[]) as AssistantEvent[] : discoveryNotices()
-          const items = [...native, ...discoveries, ...(feed?.items ?? [])].sort((a,b) => b.at.localeCompare(a.at)).slice(0,50)
-          sendJson(res,200,{items,partial:!feed})
+          const discoveries = central ? await discovery.invoke('discovery.notices',{}).catch(()=>undefined) as AssistantEvent[] | undefined : discoveryNotices()
+          const items = [...native, ...(discoveries ?? []), ...(feed?.items ?? [])].sort((a,b) => b.at.localeCompare(a.at)).slice(0,50)
+          sendJson(res,200,{items,partial:!feed,...(discoveries == null ? {discoveryOffline:true} : {})})
           return
         }
 

@@ -15,6 +15,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
     return result
   }
   customElements.define('rh-discovery', class extends HTMLElement {
+    disconnectedCallback() { this.stopWatching?.() }
     connectedCallback() {
       if (this.childElementCount) return
       const t = (zh, en) => this.lang.startsWith('en') ? en : zh
@@ -40,6 +41,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       const modes = {recommend:t('推荐流','Home'),following:t('关注动态','Following'),search:t('兴趣搜索','Search'),track:t('定向追踪','Track')}
       const sites = {bilibili:t('B 站','Bilibili'),xiaohongshu:t('小红书','RedNote')}
       const statuses = {
+        guestUnavailable:t('无法启动独立访客浏览器。请在执行节点安装 Chrome 或 Edge，或切换为手动连接。','Could not start the guest browser. Install Chrome or Edge on the owner, or connect manually.'),
         noMatch:t('未满足观察条件','No match'),noEvidence:t('正文或视听证据不足','Insufficient evidence'),
         needsDetails:t('请先允许该平台打开详情','Enable details for this platform'),
         needsQuery:t('未生成安全的检索词，可手动指定','No safe search phrase. Supply one below.'),
@@ -56,6 +58,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         needsModel:t('筛选要求需要可用的主动发现模型','A model is needed to apply instructions')
       }
       let page = 0, latest, listing = 'all', editable = false, generation, ownerName
+      let epoch=0, timer, sequence=0, snapshotInfo, previewPanel, refreshTasks, syncSwitches
+      const announce=()=>this.dispatchEvent(new CustomEvent('rh-discovery-updated',{bubbles:true}))
       const selectPage = i => {
         page=i
         pages.forEach((p,n)=>{p.hidden=n!==i; tabs.children[n].setAttribute('aria-pressed',String(i===n))})
@@ -68,7 +72,12 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       title.setAttribute('role','heading')
       title.setAttribute('aria-level','2')
       heading.append(title,action(t('关闭','Close'),()=>dialog.close()))
-      dialog.addEventListener('close',()=>results.replaceChildren())
+      const visible=()=>{if(!document.hidden && dialog.open) follow(0)}
+      this.stopWatching=()=>{
+        ++epoch; clearTimeout(timer)
+        document.removeEventListener('visibilitychange',visible)
+      }
+      dialog.addEventListener('close',()=>{this.stopWatching();results.replaceChildren()})
       const placement=el('details')
       placement.className='disc-owner'
       placement.hidden=true
@@ -90,12 +99,14 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
         r.queries?.length>1&&t('其他检索词 ','Alternatives ')+r.queries.filter(q=>q!==r.query).join(' / '),
         t('候选 ','Candidates ')+r.count,t('已读 ','Reviewed ')+r.reviewed,
+        r.withText!=null&&t('有正文或摘要 ','With text ')+r.withText,
         r.captions!=null&&t('字幕 ','Captions ')+r.captions,r.covers!=null&&t('封面 ','Covers ')+r.covers,
         r.plausible!=null&&t('通过初筛 ','Shortlisted ')+r.plausible,
         r.contextTopics>0&&t('背景主题 ','Background topics ')+r.contextTopics,
         r.frames!=null&&t('画面 ','Frames ')+r.frames,r.speech!=null&&t('转写 ','Transcripts ')+r.speech,
         r.visionUnavailable&&t('模型无法读取图片','Vision unavailable'),r.audioUnavailable&&t('转写不可用','ASR unavailable'),
-        r.accepted!=null&&t('符合 ','Matches ')+r.accepted
+        r.accepted!=null&&t('符合 ','Matches ')+r.accepted,
+        r.checkedAt&&format(r.checkedAt),r.completed?t('已完成','Completed'):r.nextAt&&t('下次 ','Next ')+format(r.nextAt)
       ].filter(Boolean).join(' · ')
       const trial = () => {
         const panel=el('details');panel.className='disc-trial'
@@ -139,16 +150,43 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const data=latest
         if (!data) return
         results.replaceChildren()
-        const state = data.running ? t('正在查找','Searching') : data.enabled ? t('自动发现已开启','Enabled') : t('自动发现已关闭','Disabled')
-        const actions=line(el('strong',state),action(t('刷新结果','Refresh'),loadResults))
-        if (editable && data.enabled && !data.running) actions.append(action(t('立即查找','Search now'),async()=>{
-          await api('discovery/run',{generation}); await loadResults()
+        const cfg=snapshotInfo?.sources
+        const active=(cfg?.tasks||[]).filter(x=>x.enabled && !snapshotInfo.completedTasks?.includes(x.id) &&
+          !data.reports?.some(r=>r.taskId===x.id && r.completed))
+        const reports=(data.reports||[]).filter(r=>r.mode==='observe')
+        const panel=el('div');panel.className='disc-status'
+        const heading=el('strong',data.running?t('正在查找…','Searching…'):data.enabled?t('自动发现已开启','Discovery on'):t('自动发现已关闭','Discovery off'))
+        const refresh=action(t('刷新结果','Refresh'),loadResults)
+        const actions=line(heading,refresh)
+        panel.append(actions)
+        if(editable && data.enabled && !data.running) actions.append(action(t('立即查找','Search now'),async()=>{
+          const id=epoch
+          const result=await api('discovery/run',{generation})
+          if(id!==epoch)return
+          if(!result.running)throw Error(t('未能启动，请刷新设置。','Could not start. Reload settings.'))
+          await loadResults()
         }))
-        results.append(actions)
-        if(editable) results.append(trial())
-        if (data.checkedAt) results.append(el('small',t('上次查找 ','Last run ')+format(data.checkedAt)+
-          (data.nextAt && data.enabled ? t('  ·  下次 ','  ·  Next ')+format(data.nextAt):'')+
-          t('  ·  当日已选 ','  ·  Daily picks ')+(data.delivered || 0)))
+        if(editable && !data.enabled) actions.append(action(t('设置自动发现','Set up discovery'),()=>selectPage(2)))
+        const notice=!data.notify?t('提示关闭','Notices off'):data.noticesAvailable===false?t('提示插件已停用','Notices plugin off'):
+          data.sharePicks?t('已向配对设备共享新提示','New notices shared'):t('仅执行节点显示提示','Notices on owner only')
+        panel.append(el('small',[ownerName,notice,data.checkedAt?t('上次 ','Last ')+format(data.checkedAt):!data.running&&t('尚未运行','Never run'),
+          data.enabled&&data.nextAt>Date.now()&&t('下次检查 ','Next check ')+format(data.nextAt),
+          data.enabled&&t('今天已选 ','Today ')+(data.delivered||0)+(cfg?'/'+cfg.dailyLimit:'')].filter(Boolean).join(' · ')))
+        if(!data.enabled&&active.length)panel.append(el('p',t('已勾选的任务不会自动执行。可先在「定向搜集」里试判。','Selected tasks will not run automatically. Try a review in Collections.')))
+        if(data.notify && snapshotInfo?.remote && !data.sharePicks)panel.append(el('p',t('要在本机看到新提示，请在「平台与兴趣」中打开共享。','Enable sharing in Preferences to see new notices here.')))
+        if(data.enabled && cfg) {
+          const blocked=active.filter(task=>!cfg.social[task.platform]?.track || (task.kind==='observe' && task.depth!=='quick' && !cfg.social[task.platform]?.details))
+          if(blocked.length)panel.append(action(t('检查任务开关和详情权限','Check collection settings')+' ('+blocked.length+')',()=>selectPage(1)))
+          if(!active.length && !cfg.web && !Object.values(cfg.social).some(p=>p.search||p.recommend||p.following))
+            panel.append(el('p',t('没有待执行的任务或已开启的内容来源。','No pending collections or active sources.')))
+        }
+        if(reports.length && !data.running){
+          const last=[...reports].sort((a,b)=>(b.checkedAt||0)-(a.checkedAt||0))[0]
+          panel.append(el('p',[sites[last.platform],statuses[last.status]||last.status,
+            t('候选 ','Candidates ')+last.count,t('已读 ','Reviewed ')+last.reviewed,t('符合 ','Matches ')+last.accepted].join(' · ')))
+        }
+        results.append(panel)
+        if(editable)results.append(previewPanel??=trial())
         if(data.limited) results.append(el('p',t('已达到当日上限。','Daily limit reached.')))
         if(data.modelUnavailable) results.append(el('p',t('评估模型不可用，当前仅做本地匹配。带筛选要求的任务会保留。','Model unavailable. Only local matching is active. Filtered tasks are pending.')))
         if (data.error) results.append(el('p',data.error))
@@ -191,7 +229,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             const active=(listing==='save'?'save':candidate.feedback)===id
             const b=action((active?t('取消','Undo '):'')+label,async()=>{
               await api('discovery/feedback',{id:candidate.id,action:active?'clear':id,generation})
-              await loadResults()
+              await loadResults();announce()
             });b.setAttribute('aria-pressed',String(active)); controls.append(b)
           }
           if(this.closest('.dt-assistant-page')){
@@ -204,12 +242,42 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           }
           card.append(controls);results.append(card)
         }
-        if(!cards?.length) results.append(el('p',listing!=='all'?t('这里还没有内容。','Nothing here yet.'):t('还没有匹配的内容。可以先写一条定向搜集任务。','No results yet. Add a collection to get started.')))
-        if(editable && !cards?.length && listing==='all') results.append(action(t('写搜集任务','Create a collection'),()=>selectPage(1)))
+        if(!cards?.length) results.append(el('p',listing!=='all'?t('这里还没有内容。','Nothing here yet.'):
+          data.running?t('本轮结束后将自动更新。','Results will refresh automatically.'):
+          active.length || reports.length?t('还没有符合条件的精选。可展开读取记录查看原因。','No picks yet. Check source activity for details.'):
+          t('还没有精选。可以先写一条定向搜集任务。','No picks yet. Add a collection to get started.')))
+        if(editable && !cards?.length && listing==='all') results.append(action(active.length?t('查看搜集任务','View collections'):t('写搜集任务','Create a collection'),()=>selectPage(1)))
       }
-      const loadResults=async()=>{latest=await api('discovery');display()}
+      const follow=delay=>{
+        clearTimeout(timer)
+        if(!dialog.open || document.hidden || !this.isConnected)return
+        const id=epoch
+        timer=setTimeout(async()=>{
+          try {await loadResults(true)}
+          catch(err){if(id===epoch){feedback.textContent=err.message;follow(12000)}}
+        },delay)
+      }
+      const loadResults=async (background=false)=>{
+        const id=epoch, seq=++sequence
+        const data=await api('discovery')
+        if(id!==epoch || seq!==sequence || !dialog.open)return
+        const previous=latest
+        latest=data
+        const changed=!previous || data.running!==previous.running || data.checkedAt!==previous.checkedAt ||
+          data.enabled!==previous.enabled || data.notify!==previous.notify
+        if(!background || changed){
+          display()
+          refreshTasks?.()
+          if(previous && !data.running && changed)announce()
+        }
+        clearTimeout(timer)
+        if(data.running || data.enabled)follow(data.running?2500:data.nextAt>Date.now()?Math.min(60000,data.nextAt-Date.now()+1500):10000)
+      }
       const loadSettings = async () => {
+        const id=epoch
         const snapshot = await api('discovery/config')
+        if(id!==epoch || !dialog.open)return
+        snapshotInfo=snapshot
         const cfg = snapshot.sources
         for(const site of snapshot.sites||[]) sites[site.id]??=site.name
         editable=snapshot.processorAvailable!==false
@@ -232,7 +300,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           x.value=value;return x
         }
         const enabled=check(t('开启自动发现','Enable automatic discovery'),snapshot.enabled)
-        const notify=check(t('新内容显示在助理提示','Show picks in assistant notices'),snapshot.notify)
+        const notify=check(t('新内容显示在助理提示','Show picks in assistant notices'),cfg.notify??snapshot.notify)
         const share=check(t('将新提示共享给已配对节点','Share new notices with paired nodes'),cfg.sharePicks)
         notify.onchange=()=>{share.disabled=!notify.checked;if(share.disabled)share.checked=false}
         notify.onchange()
@@ -287,9 +355,16 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const conn=el('details');conn.append(el('summary',t('浏览器与账号','Browser session')))
           const port=field(conn,t('执行节点端口','Owner port'),input(spec.port,'','number'));port.min=1024;port.max=65535
           const guest=check(t('使用临时访客窗口','Use guest context'),spec.guest,conn)
+          const autoGuest=check(t('按需启动独立访客浏览器','Launch an isolated guest browser on demand'),spec.autoGuest,conn)
+          conn.append(el('small',t('使用执行节点的 Chrome 或 Edge，结束后移除临时资料。无需手动启动或登录，无法读取关注动态。','Uses Chrome or Edge on the owner. Temporary data is removed after each run. Following feeds require sign-in.')))
+          const browserMode=()=>{
+            port.disabled=guest.disabled=autoGuest.checked
+            if(autoGuest.checked)guest.checked=true
+          }
+          autoGuest.onchange=browserMode;browserMode()
           panel.append(conn);settings.append(panel)
           const details=check(t('允许打开详情读正文或简介，可能影响浏览历史','Read details, which may affect history'),spec.details,panel)
-          social[id]={toggles,guest,port,details}
+          social[id]={toggles,guest,port,details,autoGuest}
         }
         const web=check(t('同时搜索通用网页','Include web news'),cfg.web!==false)
         settings.append(el('h3',t('我的兴趣','Interests')))
@@ -362,6 +437,26 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         else settings.append(action(t('添加来源','Add source'),()=>add({provider:'codex'})))
         const list=el('div'), subscriptions=[]
         const switches=line()
+        const automation=line()
+        const auto=check(t('开启自动发现','Enable automatic discovery'),enabled.checked,automation)
+        const alerts=check(t('助理提示','Assistant notices'),notify.checked,automation)
+        const relay=check(t('共享给配对设备','Share with paired devices'),share.checked,automation)
+        const problem=el('small')
+        tasks.append(automation,problem)
+        const indicators=new Map()
+        refreshTasks=()=>{for(const refresh of indicators.values())refresh()}
+        syncSwitches=()=>{
+          auto.checked=enabled.checked;alerts.checked=notify.checked
+          relay.checked=share.checked;relay.disabled=!notify.checked
+          problem.textContent=!enabled.checked?t('自动发现关闭，只有手动试判可用。','Discovery is off. Only trials are available.'):
+            notify.checked && snapshot.remote && !share.checked?t('当前只在执行节点提示。','Notices are visible only on the owner.'):''
+          problem.hidden=!problem.textContent
+          refreshTasks()
+        }
+        for(const [copy,source] of [[auto,enabled],[alerts,notify],[relay,share]]){
+          copy.onchange=()=>{source.checked=copy.checked;source.dispatchEvent(new Event('change'))}
+          source.addEventListener('change',()=>queueMicrotask(syncSwitches))
+        }
         const configureModel=()=>{
           selectPage(2)
           control.focus({preventScroll:true})
@@ -373,8 +468,9 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           el('small',t('写下要判断的内容。定时执行需要开启自动发现和对应平台的定向追踪。试判不用开定时。','Describe the content you want. Scheduled reviews require discovery and tracking. Trials run independently.')),list)
         for(const [id,p] of Object.entries(social)){
           const toggle=check(sites[id]+t(' 定向追踪',' tracking'),p.toggles.track.checked,switches)
-          toggle.onchange=()=>{p.toggles.track.checked=toggle.checked}
-          p.toggles.track.onchange=()=>{toggle.checked=p.toggles.track.checked}
+          toggle.onchange=()=>{p.toggles.track.checked=toggle.checked;refreshTasks()}
+          p.toggles.track.onchange=()=>{toggle.checked=p.toggles.track.checked;refreshTasks()}
+          p.details.addEventListener('change',()=>refreshTasks())
         }
         const observationFields=(item,controls,platform,task)=>{
           const area=el('div');area.className='disc-watch'
@@ -479,9 +575,21 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const controls=line();item.append(controls)
           const extra=observe?observationFields(item,controls,platform,task):null
           const active=check(t('启用任务','Active'),task.enabled!==false,controls)
-          const last=latest?.reports?.find(r=>r.taskId===id)
-          if(snapshot.completedTasks?.includes(id)) controls.append(el('small',t('已完成','Completed')))
-          else if(last) controls.append(el('small',observe?reportText(last):statuses[last.status]||last.status))
+          const status=el('small');status.className='disc-task-state';item.insertBefore(status,controls)
+          const updateStatus=()=>{
+            const last=latest?.reports?.find(r=>r.taskId===id)
+            const site=social[platform.value]
+            const needsDetail=observe && extra.read().depth!=='quick' && !site.details.checked
+            const done=cycle.value==='once' && (last?.completed||snapshot.completedTasks?.includes(id))
+            const blocks=[!active.checked&&t('任务已暂停','Task paused'),!enabled.checked&&t('自动发现关闭','Discovery off'),
+              !site.toggles.track.checked&&t('未开启平台定向追踪','Tracking off'),needsDetail&&statuses.needsDetails,
+              observe && site.guest.checked && extra.read().channels.includes('following') && statuses.login].filter(Boolean)
+            status.textContent=[done?t('已完成','Completed'):blocks.length?blocks.join(' · '):cycle.selectedOptions[0].textContent,
+              last&&(observe?reportText(last):statuses[last.status]||last.status)].filter(Boolean).join(' · ')
+          }
+          indicators.set(id,updateStatus)
+          item.addEventListener('change',updateStatus)
+          updateStatus()
           const entry=()=>({id,platform:platform.value,kind:observe?'observe':kind.value,value:value.value.trim(),brief:brief.value.trim(),enabled:active.checked,once:cycle.value==='once',...extra?.read()})
           subscriptions.push(entry)
           if(extra){
@@ -489,7 +597,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             test.className='disc-review'
             controls.append(test)
           }
-          controls.append(action(t('移除','Remove'),()=>{subscriptions.splice(subscriptions.indexOf(entry),1);item.remove()}))
+          controls.append(action(t('移除','Remove'),()=>{subscriptions.splice(subscriptions.indexOf(entry),1);indicators.delete(id);item.remove()}))
           list.append(item)
           if(!task.id)value.focus()
         }
@@ -504,7 +612,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           }
           const channels={}
           for(const [id,p] of Object.entries(social)){
-            channels[id]={port:Number(p.port.value),guest:p.guest.checked,details:p.details.checked}
+            channels[id]={port:Number(p.port.value),guest:p.guest.checked,autoGuest:p.autoGuest.checked,details:p.details.checked}
             for(const [mode,box] of Object.entries(p.toggles)) channels[id][mode]=box.checked
           }
           const jobs=subscriptions.map(read=>read())
@@ -516,17 +624,23 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             social:channels,tasks:jobs,...(snapshot.remote?{}:{includePersonalAssistant:personal.checked,includeRharnessConversations:engineering.checked,platforms,noteFolders})}
           const updated=await api('discovery/config',{revision:snapshot.revision,sources,generation})
           snapshot.revision=updated.revision
+          if(id!==epoch)return
           if(run)await api('discovery/run',{generation})
+          if(id!==epoch)return
           const pending=jobs.filter(j=>j.enabled&&!channels[j.platform].track).length
           feedback.textContent=!sources.enabled?t('已保存。自动发现尚未开启。','Saved. Discovery is off.'):pending?
             t('已保存。仍有任务对应的平台未开启定向追踪。','Saved. Some tasks have tracking off.'):t('已保存。','Saved.')
-          await loadResults()
           await loadSettings()
+          if(id!==epoch)return
+          await loadResults()
+          if(id!==epoch)return
           selectPage(run?0:page)
+          announce()
         }
         const runNow=action(t('保存并查找','Save and run'),()=>save(true))
         runNow.hidden=!enabled.checked
         enabled.onchange=()=>{runNow.hidden=!enabled.checked}
+        syncSwitches()
         footer.append(action(t('保存设置','Save'),()=>save(false)),runNow)
       }
       const showPlacement = info => {
@@ -556,20 +670,27 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         if(info.error)placement.open=true
       }
       const openPanel=async assigned=>{
+        this.stopWatching()
+        const id=epoch
+        document.addEventListener('visibilitychange',visible)
+        snapshotInfo=previewPanel=refreshTasks=undefined
         feedback.textContent='';editable=false;listing='all';latest=undefined
         for(const p of pages)p.replaceChildren(el('small',t('正在读取…','Loading…')))
         selectPage(0)
         const info=assigned||await api('discovery/placement').catch(()=>null)
+        if(id!==epoch)return
         showPlacement(info)
         if(info?.error){for(const p of pages)p.replaceChildren(el('p',info.error));return}
         try {await loadResults()} catch(err) {
           for(const p of pages)p.replaceChildren(el('p',err.message),action(t('重试','Retry'),()=>openPanel()))
           return
         }
+        if(id!==epoch)return
         try {await loadSettings()} catch(err){
           const hint=t('请在执行节点的本机面板编辑设置。','Edit settings on the local node.')
           settings.textContent=hint+' '+err.message;tasks.textContent=hint
         }
+        if(id!==epoch)return
         selectPage(page);display()
       }
       selectPage(0)

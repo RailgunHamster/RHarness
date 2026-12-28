@@ -103,6 +103,18 @@ internal sealed class DiscoveryConfiguration(string directory)
             var previous=Load();
             if (body.Text("revision") != Revision(previous)) throw new InputError("Reload the latest source settings", 409);
             DiscoveryModels.Validate(directory,previous,next);
+            // A newly enabled or edited collection must not wait for the previous global
+            // timer. Preserve the clocks and completion markers of unchanged collections.
+            const string key = "proactive-discovery-state-v2";
+            if (Enabled(next) && records.Get(key) is JsonObject state &&
+                (!Enabled(previous) || !JsonNode.DeepEquals(previous["tasks"], next["tasks"]) ||
+                 !JsonNode.DeepEquals(previous["social"], next["social"]) ||
+                 !JsonNode.DeepEquals(previous["intervalHours"], next["intervalHours"])))
+            {
+                state.Remove("nextAt");
+                state.Remove("generalAt");
+                records.Set(key,state);
+            }
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {

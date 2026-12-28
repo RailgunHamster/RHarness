@@ -138,6 +138,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
         var reportByVisit = new Dictionary<Visit, JsonObject>();
         var blocked = new Dictionary<string,string>();
         var visits = Plan(cfg, topics, completed, cursor).ToArray();
+        using var browser = new DiscoveryBrowser();
         var watch = Stopwatch.StartNew();
         var elapsed = TimeSpan.FromSeconds(55);
         foreach (var visit in visits)
@@ -151,8 +152,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             if (watch.Elapsed >= elapsed) { report["status"] = "queued"; continue; }
             if (!CanBrowse()) { report["status"] = "paused"; continue; }
             if (blocked.TryGetValue(site.Id, out var reason)) { report["status"] = reason; continue; }
-            using var reader = new BrowserReader();
-            var page = await reader.Read(site, visit.Mode, visit.Url, (int)settings["port"]!, (bool)settings["guest"]!, cancel);
+            var page = await browser.Read(site, visit.Mode, visit.Url, settings, cancel);
             consent();
             if (!CanBrowse()) { report["status"] = "paused"; continue; }
             report["status"] = page.State;
@@ -199,8 +199,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             if (!(bool)settings["details"]! || blocked.ContainsKey(site.Id) || !expanded.Add(match.Id)) continue;
             consent();
             if (!CanBrowse()) break;
-            using var reader = new BrowserReader();
-            var detail = await reader.Read(site, "detail", match.Card.url, (int)settings["port"]!, (bool)settings["guest"]!, cancel);
+            var detail = await browser.Read(site, "detail", match.Card.url, settings, cancel);
             consent();
             if (!CanBrowse()) break;
             if (detail.State is "verify" or "login" or "offline") blocked[site.Id] = detail.State;

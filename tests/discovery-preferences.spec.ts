@@ -45,6 +45,16 @@ it('reads existing config without enabling any browser access',async()=>{
   const {sources}=await config()
   expect(sources).toMatchObject({enabled:false,web:true,interests:[],exclude:[],tasks:[],includePersonalAssistant:false,noteFolders:[dir]})
   for(const platform of platforms) for(const mode of modes) expect(sources.social[platform][mode]).toBe(false)
+  for(const platform of platforms) expect(sources.social[platform].autoGuest).toBe(false)
+})
+it('isolates automatic guest browsing and rejects non-boolean opt-ins',async()=>{
+  const cfg={enabled:false,web:false,social:{bilibili:{autoGuest:true,guest:false}}}
+  expect((await save(cfg)).ok).toBe(true)
+  const {sources}=await config()
+  expect(sources.social.bilibili).toMatchObject({autoGuest:true,guest:true,details:false,track:false})
+  expect(sources.social.xiaohongshu).toMatchObject({autoGuest:false,guest:false})
+  expect((await save({social:{bilibili:{autoGuest:'yes'}}})).status).toBe(400)
+  expect((await config()).sources).toEqual(sources)
 })
 it.each(platforms.flatMap(p=>modes.map(m=>[p,m] as const)))('isolates %s.%s across platforms and modes',async(platform,mode)=>{
   const res=await save({enabled:false,web:false,social:{[platform]:{[mode]:true}}})

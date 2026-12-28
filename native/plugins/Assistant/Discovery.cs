@@ -69,9 +69,9 @@ internal sealed class Discovery(string dir)
     private JsonObject Status()
     {
         var config = settings.Load();
-        var (state, running) = store.Read(records => (
+        var (state, running, noticesAvailable) = store.Read(records => (
             records?.Get(StateKey) as JsonObject ?? new JsonObject(),
-            LeaseActive(records?.Get(LeaseKey))));
+            LeaseActive(records?.Get(LeaseKey)), records == null || !Disabled(records, "dsh-clawfeed")));
         state.Remove("seen");
         state.Remove("completed");
         state.Remove("observations");
@@ -84,6 +84,8 @@ internal sealed class Discovery(string dir)
         state["running"] = running;
         state["enabled"] = DiscoveryConfiguration.Enabled(config);
         state["notify"] = DiscoveryConfiguration.Notify(config);
+        state["noticesAvailable"] = noticesAvailable;
+        state["sharePicks"] = (bool)config["sharePicks"]!;
         state["processorAvailable"] = true;
         return state;
     }
@@ -108,10 +110,10 @@ internal sealed class Discovery(string dir)
         });
         try
         {
-            using var reader = new BrowserReader();
+            using var reader = new DiscoveryBrowser();
             using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(7500));
             var page = reader.Read(site, "track", site.Search + Uri.EscapeDataString(query),
-                (int)options["port"]!, (bool)options["guest"]!, timeout.Token).GetAwaiter().GetResult();
+                options, timeout.Token).GetAwaiter().GetResult();
             RequireOwner();
             if (Paused()) return new { status = "paused" };
             var cards = page.Cards.Where(c => !NewsScan.IsSensitive(c.title + " " + c.author))
@@ -173,7 +175,7 @@ internal sealed class Discovery(string dir)
         _ = Task.Run(async () =>
         {
             using var run = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            try { await Execute(id, revision, config, current, run,sample); }
+            try { await Execute(id, revision, config, current, run,sample,force); }
             catch(Exception e) when(sample!=null && e is not OutOfMemoryException) { }
             finally {
                 if (sample!=null && trial?.Ticket==id && trial.Value is not TrialDone)
@@ -185,7 +187,7 @@ internal sealed class Discovery(string dir)
     }
 
     private sealed record TrialDone(string ticket,bool running,JsonObject report,JsonNode? cards);
-    private async Task Execute(string id, string revision, JsonObject config, JsonObject current, CancellationTokenSource run,JsonObject? sample)
+    private async Task Execute(string id, string revision, JsonObject config, JsonObject current, CancellationTokenSource run,JsonObject? sample,bool force)
     {
         var now = DateTimeOffset.UtcNow;
         var inputs = new DiscoveryInputs(dir, store);
@@ -226,7 +228,7 @@ internal sealed class Discovery(string dir)
             JsonObject next;
             try
             {
-                next=await Scheduled(config,current,now,inputs,drivers,observations,Consent,run.Token);
+                next=await Scheduled(config,current,now,inputs,drivers,observations,Consent,run.Token,force);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -262,7 +264,7 @@ internal sealed class Discovery(string dir)
     // Keep the general feeds on their own clock. Run one due observation per lease so a slow
     // platform cannot consume the next task's time budget.
     private async Task<JsonObject> Scheduled(JsonObject cfg,JsonObject current,DateTimeOffset at,DiscoveryInputs inputs,
-        DiscoveryDrivers drivers,ObservationScan observations,Action consent,CancellationToken ct)
+        DiscoveryDrivers drivers,ObservationScan observations,Action consent,CancellationToken ct,bool force)
     {
         var ms=at.ToUnixTimeMilliseconds();
         var all=cfg["tasks"]!.AsArray().OfType<JsonObject>().ToArray();
@@ -273,9 +275,12 @@ internal sealed class Discovery(string dir)
         var pending=active.Where(t=>!(bool)t["once"]! || !(current["completed"] as JsonArray ?? [])
             .Any(v=>(string?)v==SocialScan.Signature(t))).ToArray();
         var clocks=current["observations"] as JsonObject ?? new();
-        var due=pending.OrderBy(t=>(long?)clocks[SocialScan.Signature(t)]?["nextAt"]??0)
-            .FirstOrDefault(t=>((long?)clocks[SocialScan.Signature(t)]?["nextAt"]??0)<=ms);
         var generalAt=(long?)current["generalAt"]??0;
+        // A manual request may advance one pending observation. Preserve one-off completion,
+        // daily budget and the independent schedule of any due general feeds.
+        var due=pending.OrderBy(t=>(long?)clocks[SocialScan.Signature(t)]?["nextAt"]??0)
+            .FirstOrDefault(t=>((long?)clocks[SocialScan.Signature(t)]?["nextAt"]??0)<=ms ||
+                force && (!regular || generalAt>ms));
         var day=at.ToLocalTime().ToString("yyyy-MM-dd");
         int used=(string?)current["day"]==day ? (int?)current["delivered"]??0 : 0;
         int budget=(int)cfg["dailyLimit"]!-used;
@@ -304,6 +309,8 @@ internal sealed class Discovery(string dir)
                 report["completed"]=true;
             }
             long interval=(int)due["intervalHours"]!*3600000L;
+            report["checkedAt"]=ms;
+            if (report["completed"] == null) report["nextAt"]=ms+(success?interval:Math.Min(interval,NewsScan.Retry));
             var clock=new JsonObject { ["round"]=((int?)clocks[key]?["round"]??0)+1,
                 ["nextAt"]=ms+(success?interval:Math.Min(interval,NewsScan.Retry)),
                 ["queries"]=report["queries"]?.DeepClone(),["accepted"]=report["accepted"]?.DeepClone(),["report"]=report.DeepClone() };
@@ -328,7 +335,7 @@ internal sealed class Discovery(string dir)
         if (active.Length==0)return next;
         next["generalAt"]=generalAt;
         next["reports"]??=new JsonArray();
-        long upcoming=regular?generalAt:ms+(int)cfg["intervalHours"]!*3600000L;
+        long upcoming=regular?generalAt:long.MaxValue;
         foreach(var task in active)
         {
             var signature=SocialScan.Signature(task);
@@ -337,7 +344,7 @@ internal sealed class Discovery(string dir)
             if((bool)task["once"]! && next["completed"]!.AsArray().Any(v=>(string?)v==signature))continue;
             upcoming=Math.Min(upcoming,(long?)slot?["nextAt"]??0);
         }
-        if (budget>0)next["nextAt"]=Math.Max(upcoming,ms+30_000);
+        if (budget>0)next["nextAt"]=upcoming==long.MaxValue ? ms+(int)cfg["intervalHours"]!*3600000L : Math.Max(upcoming,ms+30_000);
         return next;
     }
     private static bool Disabled(NodeStore.Records records, string id) =>

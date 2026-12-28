@@ -20,6 +20,7 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
   const label = (item: Notice) => item.kind === 'event' ? item.title : labels[item.kind][lang]
   const [items, setItems] = useState<Notice[]>()
   const [partial, setPartial] = useState(false)
+  const [discoveryOffline, setDiscoveryOffline] = useState(false)
   const [more, setMore] = useState(false)
   const [failed, setFailed] = useState(false)
   const [expanded, setExpanded] = useState(false)
@@ -30,21 +31,32 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
   useEffect(() => {
     const controller = new AbortController()
     let pending = false
+    let queued = false
     async function refresh() {
-      if (pending || document.visibilityState === 'hidden') return
+      if (controller.signal.aborted || document.visibilityState === 'hidden') return
+      if (pending) { queued = true; return }
       pending = true
       try {
-        const feed = await standaloneFetch<{ items: Notice[]; partial?: boolean }>('personal-notices', 'GET', undefined, controller.signal)
-        if (!controller.signal.aborted) { setItems(feed.items); setFailed(false); setPartial(!!feed.partial) }
+        const feed = await standaloneFetch<{ items: Notice[]; partial?: boolean; discoveryOffline?: boolean }>('personal-notices', 'GET', undefined, controller.signal)
+        if (!controller.signal.aborted) {
+          setItems(feed.items); setFailed(false); setPartial(!!feed.partial); setDiscoveryOffline(!!feed.discoveryOffline)
+        }
       } catch {
         if (!controller.signal.aborted) setFailed(true)
       } finally {
         pending = false
+        if (queued) { queued = false; void refresh() }
       }
     }
+    document.addEventListener('visibilitychange', refresh)
+    document.addEventListener('rh-discovery-updated', refresh)
+    const interval = window.setInterval(refresh, 120_000)
     void refresh()
     return () => {
       controller.abort()
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', refresh)
+      document.removeEventListener('rh-discovery-updated', refresh)
     }
   }, [attempt])
 
@@ -66,10 +78,11 @@ export function PersonalNotices({ lang }: { lang: Lang }) {
         {zh ? '暂时无法更新提示。' : 'Notices could not be refreshed. '}
         <button type="button" className="dt-textlink" onClick={() => setAttempt(n => n + 1)}>{zh ? '重试' : 'Retry'}</button>
       </div>}
-      {!failed && !items?.length && <span className="dt-hint">{items
+      {!failed && !discoveryOffline && !items?.length && <span className="dt-hint">{items
         ? (zh ? '近期暂无提示' : 'No recent notices')
         : (zh ? '正在读取…' : 'Loading…')}</span>}
       {partial && <small className="dt-hint">{zh ? '飞书简报暂不可用' : 'Feishu briefs unavailable'}</small>}
+      {discoveryOffline && <small className="dt-hint">{zh ? '暂时无法读取主动发现提示，请稍后刷新。' : 'Discovery notices unavailable. Refresh later.'}</small>}
       {items?.slice(0, more ? 50 : 12).map(item => {
         const preview = item.kind === 'event' ? item.text.split('\n')[0] : item.text.split(/\r?\n| \| /).slice(1).find(line => line.trim())
         return <button type="button" className="dt-notice-row" key={item.id} onClick={() => setSelected(item)}>
