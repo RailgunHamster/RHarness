@@ -78,10 +78,12 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     const observe={kind:'observe',id:'first',platform:'bilibili',value:'find coffee reviews',channels:['search'],depth:'read'}
     const trial=await call(b,'/trial',{task:observe,generation:1,openDetails:true})
     expect((await raw(b,'discovery/trial',{ticket:trial.ticket,generation:0})).status).toBe(409)
+    expect((await raw(b,'discovery/history',{generation:0})).status).toBe(409)
     await vi.waitFor(async()=>expect(await call(b,'/trial',{ticket:trial.ticket,generation:1})).toMatchObject({
       running:false,cards:[],report:{status:'needsModel'}
     }))
     expect(await call(b,'/preview',preview)).toEqual({status:'paused'})
+    expect(await call(b,'/history',{generation:1})).toEqual({runs:[],run:null})
     expect((await raw(b,'discovery/preview',{...preview,platform:'other'})).ok).toBe(false)
     expect((await raw(b,'discovery/preview',{...preview,generation:0})).status).toBe(409)
     expect(await call(b,'/config')).toEqual(s)
@@ -100,6 +102,10 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     expect((await raw(b,'discovery/placement',assign(panel.deviceId,1))).status).toBe(409)
     await call(b,'/run',{})
     await vi.waitFor(async()=>expect(await call(b,'')).toMatchObject({running:false,reports:[{taskId:'example',status:'paused'}]}),{timeout:6000})
+    const activity=await call(b,'/history',{generation:1})
+    expect(activity.run).toMatchObject({status:'partial',stored:0,notices:0,sources:[{status:'paused'}]})
+    expect(await call(a,'/history',{id:activity.run.id})).toEqual(activity)
+    expect((await raw(b,'discovery/history',{id:'device-group-identity',generation:1})).ok).toBe(false)
     expect(JSON.parse(readFileSync(join(dir,'owner','discovery-sources.json'),'utf8')).tasks).toEqual([task])
     const at=new Date().toISOString()
     const card={id:'result',title:'Sample',firstSeenAt:at,publishedAt:at,reason:'match',nextStep:'read',sources:['https://example.test/'],share:true}

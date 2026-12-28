@@ -17,6 +17,14 @@ internal sealed class Discovery(string dir)
     internal Dictionary<string, Func<JsonElement, object>> Methods() => new()
     {
         ["discovery.status"] = _ => { RequireOwner(); return Status(); },
+        ["discovery.history"] = request =>
+        {
+            var selected=request.Field("body").Text("id");
+            return store.Read(records=>{
+                if (!Owns(records)) throw new InputError("请在执行节点查看发现过程",409);
+                return DiscoveryHistory.Read(records,selected,records?.Get(LeaseKey),StateKey);
+            });
+        },
         ["discovery.settings"] = _ => { RequireOwner(); return settings.Snapshot(settings.Load(), store); },
         ["discovery.feedback"] = request => { RequireOwner(); return DiscoveryFeedback.Update(store, request.GetProperty("body")); },
         ["discovery.configure"] = request =>
@@ -215,7 +223,18 @@ internal sealed class Discovery(string dir)
         TrialDone? outcome=null;
         try
         {
-            var observations=new ObservationScan(drivers,store,Consent);
+            // Trials use a fresh, in-memory result only. Never put the lease ID in the history API.
+            var history=sample==null ? new DiscoveryHistory(now,force,progress=>{
+                store.Atomic(records=>{
+                    var lease=records.Get(LeaseKey);
+                    if ((string?)lease?["id"]!=id || !Owns(records)) return false;
+                    lease!["history"]=progress.Data["id"]!.DeepClone();
+                    records.Set(LeaseKey,lease);
+                    progress.Save(records,current);
+                    return true;
+                });
+            }) : null;
+            var observations=new ObservationScan(drivers,store,Consent,history);
             if(sample!=null)
             {
                 var preview=NewsScan.Baseline(current,now);
@@ -228,7 +247,7 @@ internal sealed class Discovery(string dir)
             JsonObject next;
             try
             {
-                next=await Scheduled(config,current,now,inputs,drivers,observations,Consent,run.Token,force);
+                next=await Scheduled(config,current,now,inputs,drivers,observations,Consent,run.Token,force,history!);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -244,8 +263,14 @@ internal sealed class Discovery(string dir)
             store.Atomic(records =>
             {
                 if (!Owns(records) || (string?)records.Get(LeaseKey)?["id"] != id || DiscoveryConfiguration.Revision(settings.Load()) != revision) return false;
-                if (DiscoveryConfiguration.Notify(config) && !Disabled(records, "dsh-clawfeed"))
-                    Publish(records, current, next, (bool)config["sharePicks"]!);
+                bool notify=DiscoveryConfiguration.Notify(config) && !Disabled(records, "dsh-clawfeed");
+                var emitted=notify ? Publish(records, current, next, (bool)config["sharePicks"]!) : new HashSet<string>();
+                if(history!.Data["id"]!=null)
+                {
+                    if(drivers.LastModel is {} model)history.Data["modelUsed"]=model.provider+" / "+model.model;
+                    history.Finish(next,emitted,notify);
+                    history.Save(records);
+                }
                 records.Set(StateKey, next);
                 records.Delete(LeaseKey);
                 return true;
@@ -264,7 +289,7 @@ internal sealed class Discovery(string dir)
     // Keep the general feeds on their own clock. Run one due observation per lease so a slow
     // platform cannot consume the next task's time budget.
     private async Task<JsonObject> Scheduled(JsonObject cfg,JsonObject current,DateTimeOffset at,DiscoveryInputs inputs,
-        DiscoveryDrivers drivers,ObservationScan observations,Action consent,CancellationToken ct,bool force)
+        DiscoveryDrivers drivers,ObservationScan observations,Action consent,CancellationToken ct,bool force,DiscoveryHistory history)
     {
         var ms=at.ToUnixTimeMilliseconds();
         var all=cfg["tasks"]!.AsArray().OfType<JsonObject>().ToArray();
@@ -288,6 +313,7 @@ internal sealed class Discovery(string dir)
         if (due!=null && budget>0)
         {
             next=NewsScan.Baseline(current,at);
+            history.Begin(due);
             var key=SocialScan.Signature(due);
             string[] context=[];
             if ((bool)due["context"]! && drivers.CanEvaluate)
@@ -317,6 +343,7 @@ internal sealed class Discovery(string dir)
             var nextCheck=ms+(success || insufficient || needsUser ? interval : Math.Min(interval,NewsScan.Retry));
             report["checkedAt"]=ms;
             if (report["completed"] == null) report["nextAt"]=nextCheck;
+            history.Result(report);
             var clock=new JsonObject { ["round"]=((int?)clocks[key]?["round"]??0)+1,
                 ["nextAt"]=nextCheck,
                 ["queries"]=report["queries"]?.DeepClone(),["accepted"]=report["accepted"]?.DeepClone(),["report"]=report.DeepClone() };
@@ -328,9 +355,10 @@ internal sealed class Discovery(string dir)
         }
         else if (regular || active.Length==0 || budget<=0)
         {
+            history.Begin();
             if (SocialScan.NeedsTopics(cfg) && drivers.CanEvaluate) inputs.Collect(cfg,ct);
             consent();
-            next=await new SocialScan(drivers, store).Run(cfg,current,inputs,at,consent,ct);
+            next=await new SocialScan(drivers, store, history).Run(cfg,current,inputs,at,consent,ct);
             generalAt=(long)next["nextAt"]!;
         }
         else next=NewsScan.Baseline(current,at);
@@ -355,7 +383,7 @@ internal sealed class Discovery(string dir)
     }
     private static bool Disabled(NodeStore.Records records, string id) =>
         (records.Get("plugin-registry-state")?["disabledPlugins"] as JsonArray ?? []).Any(v => (string?)v == id);
-    private static void Publish(NodeStore.Records records, JsonObject current, JsonObject next, bool sharePicks)
+    private static HashSet<string> Publish(NodeStore.Records records, JsonObject current, JsonObject next, bool sharePicks)
     {
         const string key = "clawfeed-plugin-notifications";
         var feed = records.Get(key) as JsonArray ?? [];
@@ -377,9 +405,10 @@ internal sealed class Discovery(string dir)
                 message = string.Join('\n', lines)
             })!);
         }
-        if (inserted.Count == 0) return;
+        if (inserted.Count == 0) return [];
         var configured = records.Get("plugin-custom-config:dsh-clawfeed")?["maxRetained"]?.ToString();
         var keep = int.TryParse(configured, out var max) ? Math.Clamp(max, 20, 1000) : 200;
         records.Set(key, new JsonArray(inserted.Concat(feed).Take(keep).Select(v => v?.DeepClone()).ToArray()));
+        return inserted.Take(keep).Select(v=>(string)v["id"]!).ToHashSet();
     }
 }

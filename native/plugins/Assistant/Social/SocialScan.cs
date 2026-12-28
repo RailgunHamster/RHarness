@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
+internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store, DiscoveryHistory history)
 {
     private sealed record Visit(SocialSite Site, string Mode, string Url, string? TaskId = null,
         string? Signature = null, string Brief = "", string Query = "");
@@ -138,6 +138,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
         var reportByVisit = new Dictionary<Visit, JsonObject>();
         var blocked = new Dictionary<string,string>();
         var visits = Plan(cfg, topics, completed, cursor).ToArray();
+        history.Stage("collect");
         using var browser = new DiscoveryBrowser();
         var watch = Stopwatch.StartNew();
         var elapsed = TimeSpan.FromSeconds(55);
@@ -162,12 +163,13 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             foreach (var card in page.Cards)
             {
                 var id = CardId(card.url);
-                if (seen.Any(s => (string?)s?["url"] == card.url) || feedback.ContainsKey(id)) continue;
+                if (seen.Any(s => (string?)s?["url"] == card.url) || feedback.ContainsKey(id)) { history.Skip("seen"); continue; }
                 var text = card.title + " " + card.author + " " + card.excerpt;
-                if (excluded.Any(s => text.Contains(s, StringComparison.OrdinalIgnoreCase)) || NewsScan.IsSensitive(text)) continue;
+                if (excluded.Any(s => text.Contains(s, StringComparison.OrdinalIgnoreCase)) || NewsScan.IsSensitive(text)) { history.Skip("filtered"); continue; }
                 var term = topics.Find(t => text.Contains(t.query, StringComparison.OrdinalIgnoreCase))?.query;
                 int affinity = Affinity(card, feedback);
-                if (affinity < 0 && visit.Mode != "track") continue;
+                if (affinity < 0 && visit.Mode != "track") { history.Skip("filtered"); continue; }
+                history.Add(card.url,card.title,card.author,card.excerpt,visit.Mode);
                 var why = visit.Mode switch
                 {
                     "track" => "来自你指定的搜集任务", "following" => "来自你的关注动态",
@@ -190,6 +192,10 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             .SelectMany(g => g.OrderByDescending(m => m.Score).Take(8).Select((m,i) => (m,i)))
             .OrderBy(p => p.i).ThenByDescending(p => p.m.Score).Select(p => p.m).Take(36).ToList();
         // Details are opt-in because opening a video can affect the account's history.
+        var selectedIds=shortlist.Select(m=>m.Id).ToHashSet();
+        foreach(var candidate in matches)
+            history.Update(candidate.Card.url,r=>{ if(selectedIds.Contains(candidate.Id))r["read"]=true; else r["outcome"]="limit"; });
+        history.Stage("read");
         var expanded = new HashSet<string>();
         for (int i = 0; i < shortlist.Count && expanded.Count < 3 && watch.Elapsed < elapsed; i++)
         {
@@ -204,11 +210,19 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             if (!CanBrowse()) break;
             if (detail.State is "verify" or "login" or "offline" or "accountUnavailable" or "accountSetup") blocked[site.Id] = detail.State;
             reportByVisit[match.Visit]["detail"] = detail.State;
+            history.Detail(match.Card.url,null,detail.State);
             if (detail.Cards.FirstOrDefault()?.excerpt is not { Length: > 0 } excerpt || NewsScan.IsSensitive(excerpt)) continue;
             for (int n = i; n < shortlist.Count; n++)
                 if (shortlist[n].Id == match.Id) shortlist[n] = shortlist[n] with { Card = shortlist[n].Card with {excerpt = excerpt} };
         }
+        foreach(var match in shortlist)
+        {
+            if(excluded.Any(term=>match.Card.excerpt.Contains(term,StringComparison.OrdinalIgnoreCase)))
+                history.Update(match.Card.url,r=>r["outcome"]="filtered");
+            else if(expanded.Contains(match.Id))history.Detail(match.Card.url,match.Card.excerpt,(string?)history.Find(match.Card.url)?["detail"]??"ok");
+        }
         shortlist.RemoveAll(m => excluded.Any(term => m.Card.excerpt.Contains(term,StringComparison.OrdinalIgnoreCase)));
+        history.Stage("screen");
         Dictionary<int,string>? ranked = null;
         if (shortlist.Count > 0 && drivers.CanEvaluate)
         {
@@ -231,6 +245,11 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             else if (m.Visit.Brief.Length > 0) reportByVisit[m.Visit]["status"] = "needsModel";
             else if (m.Score > 0 || m.Visit.Mode == "recommend" && topics.Count == 0) eligible.Add(m);
         }
+        foreach(var match in shortlist)
+            history.Update(match.Card.url,r=>{
+                if(eligible.Any(m=>m.Id==match.Id)) {r["passed"]=true;r["matched"]=true;}
+                else r["outcome"]=ranked==null && match.Visit.Brief.Length>0?"needsModel":"screenedOut";
+            });
         var chosen = eligible.DistinctBy(m => m.Id).Take(Math.Min(8,budget)).ToList();
         foreach (var (visit, report) in reportByVisit)
         {
@@ -263,7 +282,7 @@ internal sealed class SocialScan(DiscoveryDrivers drivers, NodeStore store)
             try
             {
                 var web = result.DeepClone().AsObject();
-                await news.FindNews(web, topics.Take(3).ToList(), at, consent, budget - fresh.Count, excluded, timeout.Token);
+                await news.FindNews(web, topics.Take(3).ToList(), at, consent, budget - fresh.Count, excluded, timeout.Token,history);
                 result = web;
             }
             catch (Exception e) when (!cancel.IsCancellationRequested && e is not OutOfMemoryException)

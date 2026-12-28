@@ -183,7 +183,7 @@ try {
   await page.route('http://localhost/**',async route=>{
     const url=new URL(route.request().url())
     if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><rh-discovery lang="zh"></rh-discovery>'})
-    const method=({'discovery':'status','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
+    const method=({'discovery':'status','history':'history','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
     return method?route.fulfill({json:await call(method,route.request().postDataJSON()??{})}):route.abort()
   })
   await page.goto('http://localhost/')
@@ -213,7 +213,7 @@ try {
   console.log('Both previews returned canonical links, without ranking, saving picks or enabling the schedule')
   for(const width of [1280,768,390]){
     await page.setViewportSize({width,height:844})
-    for(const name of ['精选','定向搜集','平台与兴趣']){
+    for(const name of ['精选','发现过程','定向搜集','平台与兴趣']){
       await page.getByRole('button',{name,exact:true}).first().click({timeout:4000})
       assert.ok(await page.locator('dialog[open]').evaluate(d=>d.scrollWidth<=d.clientWidth+1),name+' overflow')
       await page.screenshot({path:'.artifacts/discovery-'+width+'-'+name+'.png'})
@@ -243,7 +243,7 @@ try {
   await page.getByRole('button',{name:'保存设置'}).click()
   await page.getByRole('status').filter({hasText:'已保存'}).waitFor({timeout:5000})
   assert.equal((await call('settings')).sources.tasks.at(-1).brief,'Only comparisons')
-  console.log('Passed 8 platform modes, one-off replay, verification stop, model filtering, feedback, task editing and 9 responsive views')
+  console.log('Passed 8 platform modes, one-off replay, verification stop, model filtering, feedback, task editing and 12 responsive views')
   observing=true
   const baseline=await call('settings'),original=await call('status')
   assert.equal(await page.getByLabel('视觉模型角色').count(),0)
@@ -261,6 +261,7 @@ try {
     assert.ok(await page.locator('dialog[open]').evaluate(d=>d.scrollWidth<=d.clientWidth+1))
     await page.screenshot({path:'.artifacts/observation-'+width+'.png'})
   }
+  const historyBefore=await call('history')
   const start=visits.length
   const trial=async item=>{
     let state=await call('trial',{task:item,openDetails:true})
@@ -364,11 +365,45 @@ try {
     malformed=false
     console.log('Verified frame-only schema, rejected misplaced quotes and retained no rejected model text')
   }
+  assert.deepEqual(await call('history'),historyBefore)
   const one=await call('configure',{revision:baseline.revision,sources:{...baseline.sources,enabled:true,web:false,notify:true,sharePicks:true,
     social:{bilibili:{port,track:true,details:true}},tasks:[task]}})
   const finished=await run('tick')
   assert.equal(finished.reports[0].status,'ok')
   assert.equal(finished.candidates[0].share,true)
+  const trace=(await call('history')).run
+  assert.equal(trace.status,'ok')
+  assert.equal(trace.items.length,3)
+  assert.equal(trace.items.filter(x=>x.read).length,2)
+  assert.equal(trace.items.filter(x=>x.outcome==='limit').length,1)
+  assert.equal(trace.items.filter(x=>x.outcome==='screenedOut').length,1)
+  assert.equal(trace.items.filter(x=>x.passed&&x.matched&&x.stored&&x.notice&&x.second===83).length,1)
+  assert.equal(trace.stored,1)
+  assert.equal(trace.notices,1)
+  assert.deepEqual(trace.steps.map(x=>x.key),['plan','collect','read','screen','judge','store','notify'])
+  assert.ok(trace.steps.every(x=>x.until>=x.at))
+  assert.ok(!/xsec_token|\/9j\/|data:image/.test(JSON.stringify(trace)))
+  await page.getByRole('button',{name:'发现过程',exact:true}).click()
+  const historyView=page.locator('.disc-history')
+  await historyView.locator('[data-track="store"] .disc-preview summary').first().click({timeout:5000})
+  assert.ok((await historyView.innerText()).includes('实测续航六小时'))
+  assert.ok((await historyView.locator('.disc-preview[open] a').first().getAttribute('href')).includes('t=83'))
+  assert.equal(await historyView.locator('iframe').count(),0)
+  await page.route('https://player.bilibili.com/**',route=>route.fulfill({contentType:'text/html',body:'<p>Preview</p>'}))
+  await historyView.getByRole('button',{name:'预览视频',exact:true}).first().click({timeout:4000})
+  assert.match(await historyView.locator('iframe').getAttribute('src'),/^https:\/\/player\.bilibili\.com\/player\.html\?autoplay=0&bvid=BV\w+&t=83$/)
+  await historyView.getByRole('button',{name:'关闭预览',exact:true}).first().click()
+  assert.equal(await historyView.locator('iframe').count(),0)
+  await historyView.locator('[data-track="screen"]>summary').click()
+  await historyView.locator('[data-track="collect"]>summary').click()
+  for(const width of [1280,768,390,320]){
+    await page.setViewportSize({width,height:900})
+    assert.ok(await page.locator('dialog[open]').evaluate(d=>{d.scrollTop=0;return d.scrollWidth<=d.clientWidth+1}),'timeline overflow '+width)
+    await page.screenshot({path:'.artifacts/discovery-history-'+width+'.png'})
+  }
+  await page.setViewportSize({width:1280,height:844})
+  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  console.log('Verified run timeline, per-card outcomes, temporal source link, trial isolation and four screen widths')
   assert.equal(finished.noticesAvailable,true)
   const pick=finished.candidates[0].id
   function notices(){
@@ -421,6 +456,8 @@ try {
   assert.equal(scheduled.reports[0].nextAt-scheduled.reports[0].checkedAt,12*3600_000)
   assert.equal(scheduled.nextAt,scheduled.reports[0].nextAt)
   assert.equal(scheduled.reports[0].count,2)
+  assert.deepEqual((await call('history',{id:trace.id})).run,trace)
+  assert.equal((await call('history')).run.stored,0)
   const prior=visits.length
   await run('tick')
   assert.equal(visits.length,prior)
@@ -428,6 +465,8 @@ try {
   await page.locator('rh-discovery > button').click()
   await page.getByRole('button',{name:'立即查找',exact:true}).click()
   await page.locator('.disc-status').getByText('正在查找…').waitFor({timeout:8000})
+  await page.getByRole('button',{name:'查看过程',exact:true}).click()
+  await historyView.locator('.disc-step[data-state="active"]').first().waitFor({timeout:5000})
   await page.getByRole('button',{name:'定向搜集',exact:true}).click()
   await page.getByLabel('观察目标').last().fill('尚未保存的编辑')
   await page.waitForFunction(()=>window.refreshes>0,null,{timeout:25000})
@@ -443,6 +482,24 @@ try {
   assert.equal(insufficient.reports[0].nextAt-insufficient.reports[0].checkedAt,12*3600_000)
   assert.equal(notices(),1)
   console.log('Verified missing evidence respects the configured interval without extra notices')
+  // Simulate an abandoned lease and a full index without making 30 extra searches.
+  const records=new DatabaseSync(join(temp,'orchestrator.sqlite'))
+  try {
+    const key='discovery-history-v1'
+    const put=records.prepare('INSERT OR REPLACE INTO kv (key,value) VALUES (?,?)')
+    const entries=Array.from({length:30},(_,i)=>({id:'run'+i,startedAt:100-i,...(i?{endedAt:101-i,status:'ok'}:{})}))
+    put.run(key,JSON.stringify(entries))
+    for(const x of entries)put.run(key+'/'+x.id,JSON.stringify(x))
+    assert.equal((await call('history')).run.status,'interrupted')
+    malformed='emptyPlan'
+    await run()
+    const retained=await call('history')
+    assert.equal(retained.runs.length,30)
+    assert.equal(retained.runs.at(-1).id,'run28')
+    assert.equal(records.prepare('SELECT value FROM kv WHERE key=?').get(key+'/run29'),undefined)
+    assert.equal((await call('history',{id:'run0'})).run.status,'interrupted')
+    console.log('Verified interrupted runs and bounded 30-run retention')
+  }finally{records.close()}
   if(process.argv.includes('--guest')){
     await page.getByRole('button',{name:'关闭',exact:true}).first().click()
     malformed='emptyPlan'

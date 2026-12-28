@@ -47,6 +47,7 @@ for (const rid of targets) {
     { id: 'news.discovery', args: ['--discovery'], lifecycle: true, routes: {
       [base + 'discovery']: 'discovery.status', [base + 'discovery/config']: 'discovery.settings',
       ['POST ' + base + 'discovery/config']: 'discovery.configure', ['POST ' + base + 'discovery/inspect']: 'discovery.inspect',
+      ['POST ' + base + 'discovery/history']: 'discovery.history',
       ['POST ' + base + 'discovery/run']: 'discovery.run', ['POST ' + base + 'discovery/preview']: 'discovery.preview',
       ['POST ' + base + 'discovery/trial']: 'discovery.trial', ['POST ' + base + 'discovery/feedback']: 'discovery.feedback' } },
     { id: 'conversations.reader', args: ['--conversations'], routes: {

@@ -3617,7 +3617,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
           const methods: Record<string, string> = {
             'GET discovery': 'discovery.status', 'GET discovery/config': 'discovery.settings',
             'POST discovery/config': 'discovery.configure', 'POST discovery/inspect': 'discovery.inspect',
-            'POST discovery/run': 'discovery.run',
+            'POST discovery/run': 'discovery.run', 'POST discovery/history': 'discovery.history',
             'POST discovery/preview': 'discovery.preview',
             'POST discovery/trial': 'discovery.trial',
             'POST discovery/feedback': 'discovery.feedback',

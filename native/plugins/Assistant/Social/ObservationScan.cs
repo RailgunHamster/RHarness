@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 // Discovery terms retrieve candidates. Only evidence from a candidate can establish a match.
-internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store, Action consent)
+internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store, Action consent, DiscoveryHistory? history)
 {
     private sealed record Evidence(string type, string text, int? second = null, [property: System.Text.Json.Serialization.JsonIgnore] string? image = null);
     private sealed record Candidate(SocialCard card, string channel, List<Evidence> evidence);
@@ -181,6 +181,8 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             Guard();
             return data;
         }
+        if(history!=null)history.Data["query"]=report["query"]?.DeepClone();
+        history?.Stage("collect");
         var feedback=DiscoveryFeedback.Load(store);
         var seen=state["seen"]!.AsArray();
         var groups=new List<List<Candidate>>();
@@ -197,8 +199,10 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             var group=new List<Candidate>();
             foreach (var card in page.Cards)
             {
-                if (Blocked(card.title+" "+card.author+" "+card.excerpt) ||
-                    seen.Any(s=>(string?)s?["url"]==card.url) || feedback.ContainsKey(SocialScan.CardId(card.url))) continue;
+                if (Blocked(card.title+" "+card.author+" "+card.excerpt))
+                { history?.Skip("filtered"); continue; }
+                if (seen.Any(s=>(string?)s?["url"]==card.url) || feedback.ContainsKey(SocialScan.CardId(card.url)))
+                { history?.Skip("seen"); continue; }
                 group.Add(new(card,channel,[]));
             }
             if(group.Count>0)groups.Add(group);
@@ -209,14 +213,25 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         if (pool.Length==0) return "empty";
         var offset=(int)((long)round*limit%pool.Length);
         var candidates=pool.Skip(offset).Concat(pool.Take(offset)).Take(limit).ToList();
+        if(history!=null)
+        {
+            foreach(var c in pool)
+            {
+                var row=history.Add(c.card.url,c.card.title,c.card.author,c.card.excerpt,c.channel);
+                if(!candidates.Contains(c))row["outcome"]="limit";
+            }
+            history.Stage("read");
+        }
         foreach (var c in candidates)
         {
+            history?.Update(c.card.url,r=>r["read"]=true);
             if(depth=="quick"){
                 if(c.card.excerpt.Length>0)c.evidence.Add(new("summary",c.card.excerpt));
                 continue;
             }
             report["stage"]="read";
             var detail=await Read("inspect",c.card.url);
+            history?.Detail(c.card.url,detail.Cards.FirstOrDefault()?.excerpt is {} text && !Blocked(text)?text:null,detail.State);
             if (detail.State is "verify" or "login" or "offline" or "guest" or "guestUnavailable" or "accountUnavailable" or "accountSetup") return detail.State;
             if (detail.Cards.FirstOrDefault() is not {} article) {report["detail"]=detail.State;continue;}
             if (article.excerpt.Length>0 && !Blocked(article.excerpt)) c.evidence.Add(new("body",article.excerpt));
@@ -235,6 +250,7 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             coverIndices=includeImages?covers.Select(p=>p.i).ToArray():Array.Empty<int>(),
             cards=candidates.Select((c,index)=>new {index,c.card.title,c.card.author,c.card.excerpt,content=c.evidence.Take(12)})};
         report["stage"]="screen";
+        history?.Stage("screen");
         JsonElement screened;
         if(cover && covers.Length>0)
         {
@@ -251,26 +267,37 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         if(cover && report["covers"]==null)report["covers"]=0;
         var selected=Rows(screened,"indices",candidates.Count).Select(f=>candidates[Index(f,candidates.Count)]).Distinct().ToList();
         report["plausible"]=selected.Count;
+        foreach(var c in candidates)
+            history?.Update(c.card.url,r=>{
+                if(selected.Contains(c))r["passed"]=true;
+                else r["outcome"]=c.evidence.Count==0 && depth!="quick" && (string?)r["detail"]!="ok"?"noEvidence":"screenedOut";
+            });
         if(selected.Count==0)return candidates.All(c=>c.evidence.Count==0)?"noEvidence":"noMatch";
         if(depth=="av")
         {
+            history?.Stage("media");
             report["asrConfigured"]=HasAsr;
             foreach(var c in selected)
             {
                 report["stage"]="media";
                 var media=await Read("media",c.card.url);
+                history?.Update(c.card.url,r=>r["media"]=media.State);
                 if (media.State is "verify" or "login" or "offline" or "guest" or "guestUnavailable" or "accountUnavailable" or "accountSetup") return media.State;
                 if (media.State!="ok") report["mediaError"]=media.State;
                 if(media.Sample!=null)await AddSamples(media.Sample,c.evidence,report,ct);
                 c.evidence.RemoveAll(e=>Blocked(e.text));
+                history?.Update(c.card.url,r=>r["seconds"]=JsonSerializer.SerializeToNode(c.evidence.Where(e=>e.type=="frame").Select(e=>e.second)));
             }
             report["frames"]=0;
             report["sampledFrames"]=selected.Sum(c=>c.evidence.Count(e=>e.type=="frame"));
             report["speech"]=selected.Sum(c=>c.evidence.Count(e=>e.type=="speech"));
             foreach(var c in selected)c.evidence.RemoveAll(e=>e.type is not ("frame" or "speech" or "caption"));
         }
+        foreach(var c in selected.Where(c=>c.evidence.Count==0))
+            history?.Update(c.card.url,r=>r["outcome"]="noEvidence");
         selected.RemoveAll(c=>c.evidence.Count==0);
         if(selected.Count==0)return "noEvidence";
+        history?.Stage("judge");
         var fresh=new Dictionary<string,JsonNode>();
         // Keep frames with their own video and timestamps, and never persist image data.
         foreach(var batch in selected.Chunk(depth=="av"?1:limit))
@@ -289,9 +316,13 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             {
                 report["visionUnavailable"]=true;
                 batch[0].evidence.RemoveAll(e=>e.image!=null);
-                if(batch[0].evidence.Count==0)continue;
+                if(batch[0].evidence.Count==0) {
+                    history?.Update(batch[0].card.url,r=>r["outcome"]="visionUnavailable");
+                    continue;
+                }
                 decision=await Ask(Decide(batch),Input(),ct);
             }
+            foreach(var candidate in batch)history?.Update(candidate.card.url,r=>r["judged"]=true);
             foreach(var row in Rows(decision,"picks",batch.Length))
             {
                 var match=batch[Index(row.Field("index"),batch.Length)];
@@ -312,6 +343,12 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
                     nextStep=moment+quote,firstSeenAt=at.UtcDateTime.ToString("O"),sources=new[]{card.url}
                 })!);
             }
+            foreach(var c in batch)
+                history?.Update(c.card.url,r=>{
+                    if(!fresh.TryGetValue(c.card.url,out var hit)) { r["outcome"]="noMatch"; return; }
+                    r["matched"]=true;
+                    foreach(var k in new[]{"reason","excerpt","proof","second"})r[k]=hit[k]?.DeepClone();
+                });
         }
         if(selected.All(c=>c.evidence.Count==0))return "noEvidence";
         Guard();

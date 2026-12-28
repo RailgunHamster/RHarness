@@ -89,9 +89,10 @@ internal sealed class NewsScan(DiscoveryDrivers drivers, NodeStore store)
                 && !Regex.IsMatch(t.query, @"\b(?:CVE-\d{4}|exploit|weapon|bioweapon)\b|漏洞利用|武器化", RegexOptions.IgnoreCase)).ToList();
     }
     internal async Task FindNews(JsonObject result, List<InterestTopic> topics, DateTimeOffset now,
-        Action checkConsent, int allowance, string[] excluded, CancellationToken cancel)
+        Action checkConsent, int allowance, string[] excluded, CancellationToken cancel, DiscoveryHistory history)
     {
         if (topics.Count == 0 || allowance <= 0) return;
+        history.Stage("web");
         var hits = new List<SearchHit>();
         foreach (var query in topics.Select(t => t.query).Distinct())
         {
@@ -107,6 +108,9 @@ internal sealed class NewsScan(DiscoveryDrivers drivers, NodeStore store)
             .Where(a => !seen.Any(s => (string?)s?["url"] == a.url)).Take(18).ToList();
         if (articles.Count == 0) return;
         checkConsent();
+        foreach(var article in articles)
+            history.Add(article.url,article.title,"",article.snippet,"web")["read"]=true;
+        history.Stage("rank");
         var ranked = await drivers.Evaluate(Rank, new { topics, articles }, cancel);
         var fresh = new List<JsonNode>();
         foreach (var pick in Rows(ranked, "picks", 2))
@@ -137,6 +141,11 @@ internal sealed class NewsScan(DiscoveryDrivers drivers, NodeStore store)
                 sources = new[] { item.url }
             })!);
         }
+        foreach(var article in articles)
+            history.Update(article.url,row=>{
+                if(fresh.Any(x=>(string?)x?["sources"]?[0]==article.url)) {row["matched"]=true;row["passed"]=true;}
+                else if(row["matched"]==null)row["outcome"]="notSelected";
+            });
         result["candidates"] = new JsonArray(fresh.Concat(result["candidates"]!.AsArray().OfType<JsonNode>())
             .Take(50).Select(n => n.DeepClone()).ToArray());
         while (seen.Count > 300) seen.RemoveAt(0);

@@ -36,8 +36,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       feedback.setAttribute('role','status')
       const heading = el('header'), tabs = el('div'), footer = el('footer')
       const results = el('section'), tasks = el('section'), settings = el('section')
-      const pages = [results, tasks, settings]
-      const names = [t('精选','Discover'), t('定向搜集','Collections'), t('平台与兴趣','Preferences')]
+      const historyPage=el('section')
+      historyPage.className='disc-history'
+      const pages = [results, tasks, settings, historyPage]
+      const names = [t('精选','Discover'), t('定向搜集','Collections'), t('平台与兴趣','Preferences'),t('发现过程','Activity')]
       const modes = {recommend:t('推荐流','Home'),following:t('关注动态','Following'),search:t('兴趣搜索','Search'),track:t('定向追踪','Track')}
       const sites = {bilibili:t('B 站','Bilibili'),xiaohongshu:t('小红书','RedNote')}
       const statuses = {
@@ -66,20 +68,24 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       let epoch=0, timer, sequence=0, snapshotInfo, previewPanel, refreshTasks, syncSwitches
       const announce=()=>this.dispatchEvent(new CustomEvent('rh-discovery-updated',{bubbles:true}))
       const selectPage = i => {
+        if(i===3 && page!==3)feedback.textContent=''
         page=i
-        pages.forEach((p,n)=>{p.hidden=n!==i; tabs.children[n].setAttribute('aria-pressed',String(i===n))})
-        footer.hidden=!editable || i===0
+        pages.forEach((p,n)=>{p.hidden=n!==i; tabButtons[n].setAttribute('aria-pressed',String(i===n))})
+        footer.hidden=!editable || i===0 || i===3
+        if(i===3&&latest)loadHistory()
+        else if(i!==3)stopPlayer()
         dialog.scrollTop=0
       }
       tabs.className='disc-tabs'
-      names.forEach((label,i)=>tabs.append(action(label,()=>selectPage(i))))
+      const tabButtons=names.map((label,i)=>action(label,()=>selectPage(i)))
+      tabs.append(tabButtons[0],tabButtons[3],tabButtons[1],tabButtons[2])
       const title=el('strong',t('主动发现','Discovery'))
       title.setAttribute('role','heading')
       title.setAttribute('aria-level','2')
       heading.append(title,action(t('关闭','Close'),()=>dialog.close()))
       const visible=()=>{if(!document.hidden && dialog.open) follow(0)}
       this.stopWatching=()=>{
-        ++epoch; clearTimeout(timer)
+        ++epoch; clearTimeout(timer);stopPlayer()
         document.removeEventListener('visibilitychange',visible)
       }
       dialog.addEventListener('close',()=>{this.stopWatching();results.replaceChildren()})
@@ -162,6 +168,181 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           el('small',t('仅向所选平台发送关键词，使用执行节点已保存的浏览器设置。不会开启定时任务或写入精选。','Uses the owner’s saved browser settings. Sends only your keyword to this site. No scheduling or saved picks.')),output)
         return panel
       }
+      const clock=at=>new Date(at).toLocaleTimeString(undefined,{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'})
+      const offset=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0')
+      const outcome={...statuses,limit:t('本轮未读','Not read this run'),screenedOut:t('初筛未通过','Screened out'),
+        notSelected:t('未入选','Not selected'),filtered:t('排除词过滤','Excluded'),visionUnavailable:t('画面未能判断','Vision unavailable'),
+        running:t('查找中','Running'),interrupted:t('已中断','Interrupted'),partial:t('部分来源未完成','Incomplete sources'),limited:t('已达每日上限','Daily limit reached')}
+      const describe=x=>x.stored?t('已存入精选','Saved'):x.matched?t('已命中，未存入','Matched, not saved'):
+        outcome[x.outcome]|| (x.passed?t('通过初筛','Shortlisted'):x.read?t('已处理','Reviewed'):t('候选','Candidate'))
+      const preview=(x,key,stage)=>{
+        const entry=el('details'), summary=el('summary')
+        entry.className='disc-preview';entry.dataset.track=key
+        const label=stage==='notify'?(x.notice?t('已写入提示','Notice created'):t('未写入提示','No notice')):
+          stage==='screen'&&x.passed?t('初筛通过','Passed screening'):
+          stage==='media'&&x.seconds?.length?x.seconds.length+t(' 帧',' frames'):
+          stage==='judge'&&x.matched?t('已命中','Matched'):describe(x)
+        summary.append(el('span',x.title||t('标题已隐藏','Title hidden')),el('small',label))
+        entry.append(summary)
+        const byline=[x.author,modes[x.source]||({author:t('作者','Author'),web:t('资讯','News')})[x.source],
+          label!==describe(x)&&describe(x)].filter(Boolean)
+        if(byline.length)entry.append(el('small',byline.join(' · ')))
+        if(x.reason)entry.append(el('p',x.reason))
+        if(x.proof)entry.append(el('small',proofLabel(x)))
+        if(x.excerpt)entry.append(el('blockquote',x.excerpt))
+        const context=[x.detail&&x.detail!=='ok'&&(statuses[x.detail]||x.detail),x.media&&x.media!=='ok'&&(statuses[x.media]||x.media),
+          x.seconds?.length&&t('采样位置 ','Samples ')+x.seconds.map(offset).join(' · '),x.notice&&t('已写入助理提示','Notice created')].filter(Boolean)
+        if(context.length)entry.append(el('small',context.join(' · ')))
+        let url
+        try{url=new URL(x.url)}catch{return entry}
+        if(url.protocol!=='https:'||url.username||url.password)return entry
+        const controls=line()
+        const bili=url.hostname==='www.bilibili.com' && /^\/video\/(BV[a-z0-9]{10})\/?$/i.exec(url.pathname)
+        if(bili&&Number.isInteger(x.second))url.searchParams.set('t',x.second)
+        const link=el('a',t('打开原文','Open source')+(bili&&Number.isInteger(x.second)?' · '+offset(x.second):'')+' ↗')
+        link.href=url.href;link.target='_blank';link.rel='noreferrer noopener'
+        if(bili){
+          const play=action(t('预览视频','Preview video'),()=>{
+            if(entry.querySelector('iframe')){stop();return}
+            stopPlayer()
+            const player=el('iframe')
+            player.title=t('B 站视频预览','Bilibili video preview')
+            player.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation')
+            player.allowFullscreen=true
+            player.referrerPolicy='no-referrer'
+            player.src='https://player.bilibili.com/player.html?autoplay=0&bvid='+bili[1]+(Number.isInteger(x.second)?'&t='+x.second:'')
+            entry.append(player)
+            play.textContent=t('关闭预览','Close preview')
+            stopPlayer=stop
+          })
+          const stop=()=>{
+            entry.querySelector('iframe')?.remove()
+            play.textContent=t('预览视频','Preview video')
+            if(stopPlayer===stop){stopPlayer=()=>{};if(page===3&&dialog.open)loadHistory()}
+          }
+          entry.ontoggle=()=>{if(!entry.open)stop()}
+          controls.append(play)
+        }
+        controls.append(link);entry.append(controls)
+        return entry
+      }
+      let runId, historyRequest=0, lastSnapshot='', stopPlayer=()=>{}
+      const loadHistory=async()=>{
+        if(page!==3||!dialog.open)return
+        const id=epoch, ticket=++historyRequest
+        const current=()=>ticket===historyRequest && id===epoch && dialog.open && page===3
+        try{
+          const {runs,run}=await api('discovery/history',{generation,id:runId})
+          if(!current())return
+          const stamp=JSON.stringify([runs,run?.id,run?.steps?.length,run?.status])
+          if(stamp===lastSnapshot)return
+          const same=historyPage.dataset.run===run?.id
+          const scroll=same?dialog.scrollTop:0
+          const expanded=new Set(same?[...historyPage.querySelectorAll('details[open]')].map(d=>d.dataset.track):[])
+          if(same && historyPage.querySelector('iframe'))return
+          if(!same){const stop=stopPlayer;stopPlayer=()=>{};stop()}
+          const body=el('div')
+          const select=el('select')
+          select.setAttribute('aria-label',t('选择发现轮次','Choose run'))
+          for(const r of runs){
+            const option=el('option',[format(r.startedAt),sites[r.platform]||t('综合发现','Feeds'),
+              r.id==='previous'?t('历史摘要','Summary'):r.status==='ok'?t('已存入 ','Saved ')+r.stored:outcome[r.status]||r.status].join('  ·  '))
+            option.value=r.id;option.selected=r.id===run?.id;select.append(option)
+          }
+          select.onchange=()=>{runId=select.value===runs[0].id?undefined:select.value;loadHistory()}
+          const reset=()=>{runId=undefined;lastSnapshot='';return loadHistory()}
+          const top=line(select,action(runId?t('回到最新','Latest'):t('刷新','Refresh'),reset))
+          top.classList.add('disc-run-select')
+          if(runs.length)body.append(top)
+          if(!run)body.append(el('p',t('暂无正式运行记录。自动或手动查找时，这里会显示每一步的结果。试判不会写入。','No runs yet. Scheduled and manual searches appear here. Trials stay separate.')))
+          else if(run.legacy){
+            body.append(el('p',t('旧版仅保留摘要和精选，未记录各阶段的名单。','Only a summary and saved items are available for this earlier run.')),
+              el('small',reportText(run.legacy)))
+            run.items.forEach((x,i)=>body.append(preview(x,'legacy'+i)))
+          }else{
+            const rows=run.items, forKey=key=>rows.filter(x=>x[key])
+            const read=forKey('read'), pass=forKey('passed'), matches=forKey('matched'), stored=forKey('stored')
+            const notRead=rows.filter(x=>x.outcome==='limit'), rejected=rows.filter(x=>x.outcome==='screenedOut')
+            const list=el('div');list.className='disc-steps'
+            const header=el('div');header.className='disc-run-head'
+            header.append(el('strong',run.label||sites[run.platform]||t('综合发现','Feeds')),
+              el('small',[run.manual?t('手动查找','Manual'):t('自动查找','Scheduled'),ownerName,run.modelUsed,
+                run.endedAt&&Math.ceil((run.endedAt-run.startedAt)/1000)+t(' 秒','s')].filter(Boolean).join(' · ')))
+            body.append(header)
+            if(!['ok','running'].includes(run.status))body.append(el('p',[outcome[run.status]||run.status,
+              stages[run.stage],rejections[run.rejection],statuses[run.mediaError]].filter(Boolean).join(' · ')))
+            const names={...stages,plan:t('准备检索','Plan search'),collect:t('找到候选','Candidates'),read:t('读取内容','Review'),
+              rank:t('筛选资讯','Rank news'),web:t('检索资讯','Search news'),store:t('存入精选','Save picks'),notify:t('助理提示','Notices')}
+            const stageRows={collect:rows.filter(x=>x.source!=='web'),read:read.filter(x=>x.source!=='web'),
+              screen:read.filter(x=>x.source!=='web'),media:pass,judge:pass,store:matches,notify:stored,
+              web:rows.filter(x=>x.source==='web'),rank:rows.filter(x=>x.source==='web')}
+            const num=(n,zh,en)=>n+t(zh,en)
+            for(const step of run.steps){
+              const k=step.key, group=stageRows[k]||[], active=!step.until&&run.status==='running'
+              const info={
+                plan:run.query|| (run.limit?t('每轮最多读取 ','Read up to ')+run.limit:''),
+                collect:[num(group.length,' 条',' items'),run.seen&&num(run.seen,' 条已看过',' seen'),run.filtered&&num(run.filtered,' 条已过滤',' excluded')].filter(Boolean).join(' · '),
+                read:[num(group.length,' 条已读',' reviewed'),notRead.length&&num(notRead.length,' 条本轮未读',' skipped by limit')].filter(Boolean).join(' · '),
+                screen:[num(group.filter(x=>x.passed).length,' 条通过',' passed'),num(rejected.length,' 条未通过',' rejected'),
+                  group.filter(x=>!x.passed&&x.outcome!=='screenedOut').length&&t('另有未判定项','Some undecided')].filter(Boolean).join(' · '),
+                media:num(run.sampledFrames??group.reduce((n,x)=>n+(x.seconds?.length||0),0),' 帧',' frames'),
+                judge:[num(matches.length,' 条命中',' matches'),run.frames!=null&&num(run.frames,' 帧已判断',' frames reviewed')].filter(Boolean).join(' · '),
+                store:num(stored.length,' 条已存入',' saved'),notify:run.notify?num(run.notices,' 条已写入',' created'):t('提示关闭','Disabled')
+              }
+              const entry=el('details'), summary=el('summary')
+              entry.dataset.track=k;entry.className='disc-step'
+              const failed=run.stage===k && !['ok','noMatch','running'].includes(run.status)
+              entry.dataset.state=active?'active':failed?'failed':'done'
+              summary.append(el('time',clock(step.at)),el('strong',names[k]),el('span',active?t('进行中…','In progress…'):!step.until?t('已中断','Interrupted'):info[k]??num(group.length,' 条',' items')))
+              entry.append(summary)
+              if(k==='plan')entry.append(el('small',run.query?t('本轮实际使用的检索词','Query used this run')+' · '+run.query:t('按已配置的来源查找。','Searching the configured sources.')))
+              if(k==='collect')for(const s of run.sources||[])entry.append(el('small',[sites[s.platform],modes[s.mode],statuses[s.status]||s.status,s.count].filter(x=>x!=null).join(' · ')))
+              if(k==='read'&&notRead.length)entry.append(el('small',t('其余候选受本轮阅读上限影响，可展开「找到候选」查看。','Other candidates exceeded this run’s reading limit. See Candidates.')))
+              if(k==='judge'&&run.rejection)entry.append(el('small',rejections[run.rejection]))
+              if(k==='notify')entry.append(el('small',t('记录写入助理提示的结果，不代表设备已读。','Created notices do not indicate device reads.')))
+              if(group.length){
+                const render=()=>{
+                  if(entry.querySelector('.disc-step-list'))return
+                  const content=el('div');content.className='disc-step-list'
+                  const groups=k==='collect'?[
+                    [t('本轮已读','Reviewed'),group.filter(x=>x.read)],
+                    [t('受上限影响，本轮未读','Skipped by limit'),group.filter(x=>x.outcome==='limit')],
+                    [t('尚未处理','Pending'),group.filter(x=>!x.read&&x.outcome!=='limit')]]:
+                    k==='screen'?[
+                    [t('通过','Passed'),group.filter(x=>x.passed)],
+                    [t('未通过','Rejected'),group.filter(x=>x.outcome==='screenedOut')],
+                    [t('未判定','Undecided'),group.filter(x=>!x.passed&&x.outcome!=='screenedOut')]]:[[null,group]]
+                  for(const [title,items] of groups){
+                    if(!items.length)continue
+                    if(title)content.append(el('small',title+' · '+items.length))
+                    for(const x of items)content.append(preview(x,k+'-'+rows.indexOf(x),k))
+                  }
+                  entry.append(content)
+                }
+                entry.ontoggle=()=>{
+                  if(entry.open)render()
+                  else if(entry.querySelector('iframe'))stopPlayer()
+                }
+                if(expanded.has(k)||!same&&k==='store'&&stored.length){render();entry.open=true}
+              }else if(entry.children.length===1)entry.classList.add('empty')
+              list.append(entry)
+            }
+            body.append(list)
+            if(run.nextAt)body.append(el('small',t('当时计划下次查找 ','Scheduled next at ')+format(run.nextAt)))
+          }
+          body.append(el('small',t('仅保留最近 30 轮正式查找。视频只在点预览后加载。','Last 30 searches. Videos load only on request.')))
+          for(const d of body.querySelectorAll('details'))if(expanded.has(d.dataset.track))d.open=true
+          historyPage.replaceChildren(body)
+          historyPage.dataset.run=run?.id||''
+          dialog.scrollTop=scroll
+          lastSnapshot=stamp
+        }catch(err){
+          if(!current())return
+          lastSnapshot=''
+          if(historyPage.querySelector('iframe'))return
+          historyPage.replaceChildren(el('p',err.message),action(t('重新读取最新记录','Reload latest'),()=>{runId=undefined;return loadHistory()}))
+        }
+      }
       const display = () => {
         const data=latest
         if (!data) return
@@ -173,7 +354,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const panel=el('div');panel.className='disc-status'
         const heading=el('strong',data.running?t('正在查找…','Searching…'):data.enabled?t('自动发现已开启','Discovery on'):t('自动发现已关闭','Discovery off'))
         const refresh=action(t('刷新结果','Refresh'),loadResults)
-        const actions=line(heading,refresh)
+        const actions=line(heading,action(t('查看过程','View activity'),()=>selectPage(3)),refresh)
         panel.append(actions)
         if(editable && data.enabled && !data.running) actions.append(action(t('立即查找','Search now'),async()=>{
           const id=epoch
@@ -281,6 +462,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         latest=data
         const changed=!previous || data.running!==previous.running || data.checkedAt!==previous.checkedAt ||
           data.enabled!==previous.enabled || data.notify!==previous.notify
+        if(page===3 && (!background||changed||data.running||!lastSnapshot))loadHistory()
         if(!background || changed){
           display()
           refreshTasks?.()
@@ -710,6 +892,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         this.stopWatching()
         const id=epoch
         document.addEventListener('visibilitychange',visible)
+        runId=undefined;lastSnapshot='';delete historyPage.dataset.run
         snapshotInfo=previewPanel=refreshTasks=undefined
         feedback.textContent='';editable=false;listing='all';latest=undefined
         for(const p of pages)p.replaceChildren(el('small',t('正在读取…','Loading…')))

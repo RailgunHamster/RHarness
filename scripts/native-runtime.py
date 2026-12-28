@@ -84,6 +84,7 @@ def write_profile(path, *plugins, session_port=None, models_app=MODELS, event_ap
                  "routes": {BASE + "discovery": "discovery.status", BASE + "discovery/config": "discovery.settings",
                             "POST " + BASE + "discovery/config": "discovery.configure",
                             "POST " + BASE + "discovery/inspect": "discovery.inspect",
+                            "POST " + BASE + "discovery/history": "discovery.history",
                             "POST " + BASE + "discovery/run": "discovery.run",
                             "POST " + BASE + "discovery/preview": "discovery.preview",
                             "POST " + BASE + "discovery/trial": "discovery.trial",
