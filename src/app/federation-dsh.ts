@@ -31,6 +31,7 @@ function mapStepStatus(raw: unknown): NativeGoalStep['status'] {
 }
 
 export interface DshLogMeta {
+  inspectedRequest?: string
   goal?: NativeGoalInfo
   provider?: string
   model?: string
@@ -46,9 +47,11 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
   let model: string | undefined
   let effort: string | undefined
   let teamMode: boolean | undefined
+  let auditRequest: string | undefined, inspectedRequest: string | undefined
   for (const line of jsonl.split(/\r?\n/)) {
     if (!line || line[0] !== '{') continue
     if (
+      !line.includes('user/message') && !line.includes('tool/result') &&
       !line.includes('goal') &&
       !line.includes('todo_write') &&
       !line.includes('update_plan') &&
@@ -62,6 +65,17 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
     const data = ev.data && typeof ev.data === 'object' ? ev.data as Record<string, unknown> : undefined
     const at = typeof ev.time === 'number' ? ev.time : undefined
 
+    if (evType === 'user/message' && data) {
+      const source = data.source as {kind?:string}
+      if (source?.kind === 'user') {
+        auditRequest = /^\[RH:AUDIT:([a-f0-9-]{36})\]/i.exec(dshMessageText({type:evType, data}))?.[1]
+        inspectedRequest = undefined
+      }
+    }
+    if (evType === 'tool/result' && data && auditRequest && !data.private && !data.hidden && !data.redacted &&
+        !data.isError && !data.error && !data.failed && (data.isError === false || data.success === true) &&
+        /^(?:read|read_file|grep|glob|list_dir|search|file_read|rg|cat)$/i.test(String(data.name ?? data.tool)))
+      inspectedRequest = auditRequest
     if (evType === 'model/selection' && data) {
       const sel = (data.selection && typeof data.selection === 'object' ? data.selection : data) as Record<string, unknown>
       if (typeof sel.provider === 'string' && sel.provider.trim()) provider = sel.provider.trim()
@@ -174,6 +188,7 @@ export function parseDshMetaFromJsonl(jsonl: string): DshLogMeta {
     }
   }
   return {
+    ...(inspectedRequest ? { inspectedRequest } : {}),
     ...(resolvedGoal ? { goal: resolvedGoal } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
@@ -404,6 +419,10 @@ export class DshConnector implements NativeRuntimeAdapter {
     }
     if (page?.mode === 'preview' || needsArchive(page)) return view
     const meta = await this.readLocalSessionMeta(view.nativeSessionId ?? id)
+    const request = view.messages.findLast(m => m.role === 'user')
+    const answer = view.messages.at(-1)
+    if (meta.inspectedRequest && request?.text.startsWith('[RH:AUDIT:' + meta.inspectedRequest + ']') &&
+        answer?.role === 'assistant' && answer.turn === request.turn && answer.final) answer.inspected = true
     const mergedGoal = view.goal
       ? { ...view.goal, phase: mapGoalPhase(view.goal.phase), ...(meta.goal?.steps ? { steps: meta.goal.steps } : {}) }
       : view.goalControlSupported && meta.goal?.autonomous ? undefined : meta.goal

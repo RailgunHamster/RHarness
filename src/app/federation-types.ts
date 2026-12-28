@@ -71,6 +71,8 @@ export interface NativeMessage {
   cliEnd?: 'failed' | 'cancelled'
   /** Display-only activity, separate from the text used by audits and relays. */
   progress?: string
+  /** Successful native read in this turn. Never contains tool input or output. */
+  inspected?: boolean
   images?: string[]
 }
 
@@ -126,6 +128,8 @@ export interface NativeView extends NativeSession {
   reviewWork?: string[]
   /** Opaque event key only. Raw patch content stays on the executor. */
   reviewCriteria?: string
+  /** This connector can enforce a one-turn native read policy. */
+  nativeReadReview?: boolean
   liveProgress?: string
   goalEditSupported?: boolean
   approvalRequests?: CodexApproval[]
@@ -187,11 +191,13 @@ export interface ReviewIssue {
   id: string
   at: number
   text: string
-  kind: 'criteria' | 'failure' | 'finding'
+  subject?: string
+  kind: 'criteria' | 'failure' | 'finding' | 'unverified'
 }
 
 export interface AuditState extends AuditConfig {
   openIssues?: ReviewIssue[]
+  reviewBasis?: 'native' | 'reported'
   reviewingWith?: string
   evidence?: string
   deliveryDigest?: string
@@ -200,7 +206,7 @@ export interface AuditState extends AuditConfig {
   round: number
   startedAt?: number
   question?: string
-  log: { at: number; text: string }[]
+  log: { at: number; text: string; basis?: 'native' | 'reported' }[]
 }
 
 export interface AgentIdentity {

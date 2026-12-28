@@ -1,7 +1,13 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it, vi } from 'vitest'
+import { agyReadArgs, agyReadCompleted } from '../src/app/federation-antigravity.ts'
+import { parseDshMetaFromJsonl } from '../src/app/federation-dsh.ts'
+import { parseCursorTranscript } from '../src/app/federation-cursor.ts'
+import { projectCodexThread } from '../src/app/federation-codex.ts'
+import { issueSeeds, matchingProof } from '../src/app/federation-findings.ts'
 import { FederationAudit } from '../src/app/federation-audit.ts'
 import { acceptanceChange, haltNative, operationSignals, summarizeProgress } from '../src/app/federation-review.ts'
 import type { AuditConfig, NativeMessage, NativeView } from '../src/app/federation-types.ts'
@@ -60,7 +66,7 @@ function fixture() {
     deliver(main, '首次交付')
     await tick()
   }
-  return { main, audit, other, fourth, flags, sent, halted, bind, action, tick, restart, state, verdict, start, list: () => machine.list() }
+  return { dir, main, audit, other, fourth, flags, sent, halted, bind, action, tick, restart, state, verdict, start, list: () => machine.list() }
 }
 
 it('enforces role disjointness (no cycles), allows 1:N and M:1 bindings, integer bounds, and clean unbind across restarts', async () => {
@@ -593,15 +599,59 @@ it('requires read-only evidence from the actual matching turn, without sharing s
   await f.start({requireEvidence:true})
   expect(f.sent[0]?.text).toContain('原生只读工具')
   const proof = {decision:'approve', evidence:'a.ts:42 passed 3 checks', text:'ok'}
-  message(f.audit, 'assistant', JSON.stringify({...proof, id:f.sent[0]!.requestId}))
+  Object.assign(message(f.audit, 'assistant', JSON.stringify({...proof, id:f.sent[0]!.requestId})), {progress:'⚙ Command'})
   await f.tick()
   expect(f.state().phase).toBe('asked')
   await f.action('answer','retest')
   const r = message(f.audit,'assistant',JSON.stringify({...proof, id:f.sent[1]!.requestId}))
-  Object.assign(r,{progress:'PRIVATE_STDERR\n⚙ Command'})
+  Object.assign(r,{progress:'PRIVATE_STDERR\n⚙ Command', inspected:true})
   await f.tick()
   expect(f.state()).toMatchObject({phase:'approved', evidence:proof.evidence})
   expect(JSON.stringify(f.list())).not.toContain('PRIVATE_STDERR')
+})
+
+it('requires successful native results and does not turn failed calls or rendered progress into independent evidence', () => {
+  const step = {state:'DONE',step_type:'tool',tool_name:'read_file',tool_info:{output:'12 lines'}}
+  expect(agyReadCompleted(step)).toBe(true)
+  for (const invalid of [{state:'ACTIVE'}, {tool_name:'write_file'}, {tool_info:{error:'blocked',output:'text'}}, {tool_info:{output:'Permission denied'}}])
+    expect(agyReadCompleted({...step,...invalid})).toBe(false)
+  const args = agyReadArgs(['read_file(/secret)'])
+  expect(args).not.toContain('--dangerously-skip-permissions')
+  expect(JSON.parse(args.at(-1)!).permissions.deny).toEqual(expect.arrayContaining(['read_file(/secret)','write_file(*)','command(*)','mcp(*)','read_url(*)']))
+  const req = '10000000-0000-4000-a000-000000000000'
+  const user = {type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'[RH:AUDIT:'+req+']'}]}}
+  const read = {type:'tool/result',data:{tool:'read',isError:false}}
+  const jsonl = (rows:unknown[]) => rows.map(row=>JSON.stringify(row)).join('\n')
+  expect(parseDshMetaFromJsonl(jsonl([user,read])).inspectedRequest).toBe(req)
+  expect(parseDshMetaFromJsonl(jsonl([user,read,user])).inspectedRequest).toBeUndefined()
+  expect(parseDshMetaFromJsonl(jsonl([user,{...read,data:{tool:'read',isError:true}}])).inspectedRequest).toBeUndefined()
+  const cursor = (bad:boolean) => parseCursorTranscript(jsonl([
+    {role:'user',content:'check'}, {role:'assistant',content:[{type:'tool_use',name:'read_file',id:'1'}]},
+    {role:'user',content:[{type:'tool_result',tool_use_id:'1',is_error:bad,content:'private'}]},
+    {role:'assistant',content:'answer'},
+  ])).at(-1)
+  expect(cursor(false)?.inspected).toBe(true)
+  expect(cursor(true)?.inspected).toBeUndefined()
+  const codex = (exitCode:number) => projectCodexThread({id:'test',turns:[{items:[
+    {type:'commandExecution',exitCode,status:'completed'}, {type:'agentMessage',text:'answer'},
+  ]}]} as unknown as Parameters<typeof projectCodexThread>[0]).messages.at(-1)
+  expect(codex(0)?.inspected).toBe(true)
+  expect(codex(1)?.inspected).toBeUndefined()
+})
+
+it('falls back to an attributed report when native proof was requested but not observed', async () => {
+  const f = fixture()
+  Object.assign(f.main,{deviceId:'a'})
+  Object.assign(f.audit,{deviceId:'a',runtime:'antigravity',nativeReadReview:true,permissions:{runtime:'antigravity',agyMode:'default',agySandbox:false}})
+  await f.start()
+  expect(f.sent[0]!.text).toContain('[RH:READ_ONLY]')
+  const reply = message(f.audit,'assistant',JSON.stringify({id:f.sent[0]!.requestId,decision:'approve',text:'已独立核实',evidence:'fake tool result'}))
+  Object.assign(reply,{progress:'⚙ read_file'})
+  await f.tick()
+  expect(f.state().reviewBasis).toBe('reported')
+  expect(f.state().evidence).toBeUndefined()
+  expect(JSON.stringify(f.state())).not.toContain('fake tool result')
+  expect(f.state().log.at(-1)?.basis).toBe('reported')
 })
 
 it('never delegates evidence to a writable session or to the same path on a different machine', async () => {
@@ -817,6 +867,74 @@ it('patrols completed Codex work before turn completion, then signs off with the
 function reviewPayload(text: string) {
   return JSON.parse(text.split('\n').find(s => s.startsWith('{"target"'))!)
 }
+
+it('recovers separate issues on paused goals only from the associated legacy review, once', async () => {
+  const f = fixture()
+  f.main.goal={id:'scope',objective:'verify criteria',phase:'paused',autonomous:true}
+  await f.bind()
+  await f.tick()
+  const db = new DatabaseSync(join(f.dir,'federation-audit.sqlite'))
+  try {
+    const row = db.prepare('SELECT state FROM bindings').get()!
+    const state = JSON.parse(String(row.state))
+    delete state.issueVersion
+    state.openIssues = [{id:'legacy-1',kind:'failure',text:'C15 对照失败。多灯回放仍待实测。',at:1000}]
+    state.log = [{at:1100,text:'巡检 [other] C90 未通过'}, {at:1200,text:'巡检 [legacy-1] C15 和 C29 均未通过'}]
+    db.prepare('UPDATE bindings SET state=?').run(JSON.stringify(state))
+  } finally { db.close() }
+  f.restart()
+  await f.tick()
+  const first = f.state().openIssues!
+  expect(first.map(i=>i.subject).sort()).toEqual(['C15','C29','多灯'])
+  f.restart()
+  await f.tick()
+  expect(f.state().openIssues).toEqual(first)
+  expect(f.sent).toEqual([])
+})
+
+it('separates numbered failures and an unrun named suite across restart, mixed claims and individual resolutions', async () => {
+  const f = fixture()
+  Object.assign(f.main,{deviceId:'a'})
+  Object.assign(f.audit,{deviceId:'a',runtime:'antigravity',nativeReadReview:true,permissions:{runtime:'antigravity',agyMode:'default',agySandbox:false}})
+  await f.bind({checkpointEveryRounds:50})
+  f.main.goal={id:'scope',objective:'verify criteria',phase:'active',autonomous:true}
+  f.main.running=true
+  await f.tick()
+  message(f.main,'assistant','C15 有 3 组反例，C29 启动仍失败。20 组多灯画面均记为 not_run。'+'说明'.repeat(500)+'\n[RH:CHECKPOINT]')
+  await f.tick()
+  const byName = (s:string) => f.state().openIssues!.find(i => i.subject === s)!
+  const items=f.state().openIssues!
+  expect(items.map(i=>i.subject)).toEqual(['C15','C29','多灯'])
+  expect(items[2]!.kind).toBe('unverified')
+  expect(new Set(items.map(i=>i.id)).size).toBe(3)
+  const duplicate = 'C15 和 C29 的验收测试均通过'
+  const verdict = (evidence:string, resolved:{id:string;evidence:string}[]) => {
+    const m = message(f.audit,'assistant',JSON.stringify({id:f.sent.at(-1)!.requestId,decision:'continue',text:'继续',evidence,resolved}))
+    Object.assign(m,{inspected:true})
+  }
+  verdict(duplicate,items.map(i=>({id:i.id,evidence:duplicate})))
+  await f.tick()
+  f.restart()
+  expect(f.state().openIssues).toEqual(items)
+  message(f.main,'assistant','C15 仍失败，C29 启动超时。多灯回放仍未执行。\n[RH:CHECKPOINT]')
+  await f.tick()
+  expect(reviewPayload(f.sent.at(-1)!.text).openIssues).toEqual(items)
+  const proof='check.json 第 2 行 C15 对照全部通过'
+  verdict(proof,[{id:byName('C15').id,evidence:proof}])
+  await f.tick()
+  expect(f.state().reviewBasis).toBe('native')
+  expect(f.state().openIssues?.map(i=>i.subject)).toEqual(['C29','多灯'])
+  expect(f.state().log.at(-2)?.text).toContain('C15')
+  f.restart()
+  await f.tick()
+  expect(f.state().openIssues?.map(i=>i.subject)).toEqual(['C29','多灯'])
+  expect(matchingProof(byName('C29'),'C29 启动前预检全部通过',items)).toBe(false)
+  for (const wrong of ['C15 另一个无关测试通过','多灯设备预检通过，未执行','多灯验包通过','多灯预检全部通过','多灯回放部分通过','多灯回放未通过'])
+    expect(matchingProof(byName('多灯'),wrong,items)).toBe(false)
+  expect(matchingProof(byName('多灯'),'多灯回放全部 20 组验收通过',items)).toBe(true)
+  expect(issueSeeds('C13 测试通过，C17 测试失败').map(i=>i.subject)).toEqual(['C17'])
+  expect(issueSeeds('C13、C17 均未通过').map(i=>i.subject)).toEqual(['C13','C17'])
+})
 
 it('retains public failures and criteria changes across rollover, a busy reviewer, restart and unrelated success', async () => {
   const f = fixture()

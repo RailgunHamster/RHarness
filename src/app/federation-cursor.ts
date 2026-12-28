@@ -130,6 +130,8 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number, offs
   let seq = 1
   let turn = 0
   let progress = ''
+  const readCalls = new Set<string>()
+  let inspected = false
   let lastAt = fallbackTimeMs ?? Date.now()
 
   for (const line of raw.split('\n')) {
@@ -142,6 +144,15 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number, offs
     if (role !== 'user' && role !== 'assistant') continue
     const msgObj = (row.message && typeof row.message === 'object' ? row.message : row) as Record<string, unknown>
     const content = msgObj.content
+    if (Array.isArray(content) && !row.private && !row.hidden && !row.redacted) {
+      for (const part of content) {
+        if (!part || part.private || part.hidden || part.redacted) continue
+        if (role === 'assistant' && part.type === 'tool_use' && typeof part.id === 'string' &&
+            /^(?:read|read_file|grep|glob|list_dir|search|file_read|rg|cat)$/i.test(part.name)) readCalls.add(part.id)
+        if (role === 'user' && part.type === 'tool_result' && readCalls.delete(part.tool_use_id) &&
+            !part.is_error && !part.error && part.content) inspected = true
+      }
+    }
     if (Array.isArray(content) && content.some(p => p && typeof p === 'object' && (p as { type?: string }).type === 'tool_result')) {
       continue
     }
@@ -160,12 +171,14 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number, offs
         ? queries.join('\n')
         : textRaw.replace(/<timestamp>[\s\S]*?<\/timestamp>/gi, '').trim()
       if (!cleaned) continue
+      readCalls.clear()
+      inspected = false
       progress = ''
       turn++
       const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(cleaned)?.[1]
       messages.push({ seq: position ?? seq++, role: 'user', text: cleaned, at, turn, requestId: rhId })
     } else {
-      messages.push({ seq: position ?? seq++, role: 'assistant', text: textRaw, at, turn: Math.max(1, turn), final: true, ...(progress ? {progress} : {}) })
+      messages.push({ seq: position ?? seq++, role: 'assistant', text: textRaw, at, turn: Math.max(1, turn), final: true, ...(inspected ? {inspected:true} : {}), ...(progress ? {progress} : {}) })
       progress = ''
     }
   }

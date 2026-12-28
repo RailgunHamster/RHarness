@@ -136,6 +136,15 @@ function mapCodexPlanGoal(rawPlan: unknown, fallbackTitle?: string): NativeGoalI
   }
 }
 
+function completedInspection(value: unknown) {
+  const v = value as Record<string, unknown>
+  if (!v || v.hidden || v.private || v.redacted || v.error || v.success === false || v.status === 'failed') return false
+  const exit = v.exit_code ?? v.exitCode
+  const type = String(v.type).toLowerCase()
+  return (type === 'commandexecution' || type === 'exec_command_end') && exit === 0 &&
+    (!v.status || v.status === 'completed' || v.status === 'success')
+}
+
 export function projectCodexThread(
   thread: CodexThreadRow,
   liveState?: CodexLive,
@@ -155,9 +164,12 @@ export function projectCodexThread(
     delivered = undefined
     let lastAssistant: NativeMessage | undefined
     let candidateDelivery: number | undefined
+    let inspected = false
     for (const item of turn.items ?? []) {
       if (turn === thread.turns?.at(-1)) activity.add(item)
+      if (completedInspection(item)) inspected = true
       if (item.type === 'userMessage') {
+        inspected = false
         const text = (item.content ?? [])
           .filter(part => part.type === 'text' && typeof part.text === 'string')
           .map(part => part.text!)
@@ -183,6 +195,7 @@ export function projectCodexThread(
           seq: seq++,
           role: 'assistant',
           text: item.text,
+          ...(inspected ? {inspected:true} : {}),
           ...(progress ? { progress } : {}),
           at: item.completedAtMs ?? item.startedAtMs ?? Date.now(),
           turn: turnIndex,
@@ -263,6 +276,7 @@ function extractRolloutText(item: Record<string, unknown>): string {
 // stays attached to the same event when another client appends to the rollout.
 function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
   let activity = operationSignals()
+  let inspected = false
   let openTurn: boolean | undefined
   let progress = ''
   let plan: NativeGoalInfo | undefined
@@ -308,12 +322,14 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
     if (row.type !== 'event_msg') return
     const eventId = typeof row.ordinal === 'number' ? String(row.ordinal) : offset?.toString()
     activity.add(payload, eventId)
+    if (completedInspection(payload)) inspected = true
     const state = boundary(pType)
     if (state) {
       openTurn = state.running
       localLastEnd = state.end
       if (state.running) {
         activity = operationSignals()
+        inspected = false
         progress = ''
         lastItemAssistant = lastLegacyAssistant = undefined
         itemDelivered = legacyDelivered = undefined
@@ -331,10 +347,14 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
 
     if (pType === 'item_completed' && payload.item && typeof payload.item === 'object') {
       const item = payload.item as Record<string, unknown>
-      if (!payload.hidden && !payload.private && !payload.redacted) activity.add(item, eventId)
+      if (!payload.hidden && !payload.private && !payload.redacted) {
+        activity.add(item, eventId)
+        if (completedInspection(item)) inspected = true
+      }
       const iType = String(item.type ?? '')
       const turn = turnNoOf(typeof payload.turn_id === 'string' ? payload.turn_id : undefined)
       if (iType === 'UserMessage') {
+        inspected = false
         const user = codexUserContent(extractRolloutText(item), item.content)
         if (!user.text && !user.images?.length) return
         const rhId = /^\[RH:(?:AUDIT|REWORK):([0-9a-f-]{36})\]/i.exec(user.text)?.[1]
@@ -347,7 +367,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
       } else if (iType === 'AgentMessage') {
         const text = extractRolloutText(item)
         if (!text) return
-        const msg: NativeMessage = { seq: offset, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'assistant', text, at, turn, final: false, ...(progress ? { progress } : {}) }
+        const msg: NativeMessage = { seq: offset, nativeItemId: typeof item.id === 'string' ? item.id : undefined, role: 'assistant', text, at, turn, final: false, ...(inspected ? {inspected:true} : {}), ...(progress ? { progress } : {}) }
         progress = ''
         itemMsgs.push(msg)
         lastItemAssistant = msg
@@ -359,6 +379,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
       const text = typeof payload.message === 'string' ? payload.message.trim() : ''
       if (!text && pType !== 'user_message') return
       if (pType === 'user_message') {
+        inspected = false
         const user = codexUserContent(text, payload.local_images)
         if (!user.text && !user.images?.length) return
         turnCounter++
@@ -368,7 +389,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
         lastLegacyAssistant = undefined
         legacyDelivered = undefined
       } else {
-        const msg: NativeMessage = { seq: offset, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false, ...(progress ? { progress } : {}) }
+        const msg: NativeMessage = { seq: offset, role: 'assistant', text, at, turn: Math.max(1, turnCounter), final: false, ...(inspected ? {inspected:true} : {}), ...(progress ? { progress } : {}) }
         progress = ''
         legacyMsgs.push(msg)
         lastLegacyAssistant = msg
@@ -389,6 +410,7 @@ function rolloutProjector(thread: CodexThreadRow, liveState?: CodexLive) {
         if (prev && items.has(prev) !== items.has(message) && prev.role === message.role &&
           prev.text === message.text && Math.abs(prev.at-message.at) <= 2000) {
           const item = items.has(message) ? message : prev
+          if (prev.inspected || message.inspected) item.inspected = true
           item.progress ??= prev.progress ?? message.progress
           item.images ??= prev.images ?? message.images
           chosen[chosen.length-1] = item

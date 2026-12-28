@@ -74,10 +74,27 @@ interface DraftConversation {
 }
 
 interface ActiveTurn {
+  inspected?: boolean
   abort: AbortController
   live: string
   progress?: string
   userMessage?: NativeMessage
+}
+
+// This restriction is per CLI invocation. It never adds an allowed path, changes
+// the user setting, or relies on a model promise or on plan mode to deny writes.
+export function agyReadArgs(existing: string[] = []) {
+  const deny = [...new Set([...existing, 'write_file(*)','command(*)','mcp(*)',
+    'read_url(*)','execute_url(*)','download_url(*)','unsandboxed_command(*)'])]
+  return ['--disable-slash-commands', '--settings', JSON.stringify({permissions:{deny}})]
+}
+
+export function agyReadCompleted(value: unknown) {
+  const step = value as {state?:string;step_type?:string;tool_name?:string;tool_info?:{error?:unknown;output?:unknown};error?:unknown}
+  const info = step?.tool_info
+  return step?.state === 'DONE' && step.step_type === 'tool' && !step.error && !info?.error &&
+    /^(?:read_file|view_file|grep_search|search_files|list_dir|find_by_name|view_file_outline)$/.test(step.tool_name ?? '') &&
+    typeof info?.output === 'string' && !!info.output.trim() && !/^(?:error|failed|denied|permission denied|access denied)\b/i.test(info.output.trim())
 }
 
 export function parseAgyConversationsList(output: string): NativeSession[] {
@@ -493,6 +510,23 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
   }
 
   private archive = new ArchiveCache()
+  private reviewCapable?: Promise<boolean>
+  private supportsReadReview() {
+    const bin = this.findBin()
+    if (!bin) return Promise.resolve(false)
+    return this.reviewCapable ??= execFileAsync(bin, [...this.commandPrefix,'--help'], {
+      timeout:5000, windowsHide:true, encoding:'utf8',
+    }).then(({stdout,stderr}) => ['--settings','--disable-slash-commands'].every(flag => (stdout + stderr).includes(flag)), () => false)
+  }
+
+  private async readRules() {
+    const path = join(this.home, '.gemini', 'antigravity-cli', 'settings.json')
+    if (!existsSync(path)) return agyReadArgs()
+    const settings = JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/, ''))
+    const deny = settings?.permissions?.deny ?? []
+    if (!Array.isArray(deny) || deny.some(v => typeof v !== 'string')) throw new Error('无法保留已有只读规则')
+    return agyReadArgs(deny)
+  }
   async view(id: string, page?: HistoryRequest): Promise<NativeView> {
     let hasMore = false
     const draft = this.findDraft(id)
@@ -535,6 +569,16 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     if (draft && draft.messages.length > messages.length) {
       messages = [...draft.messages]
     }
+    // The transcript can be longer than the local draft. Match the tool receipt
+    // to the exact echoed request rather than copying the latest turn's status.
+    const terminal = draft?.messages.at(-1)
+    if (terminal?.inspected && !terminal.cliEnd && draft) {
+      const request = draft.messages.findLast(m => m.role === 'user')
+      const echo = messages.findLast(m => m.role === 'user')
+      const answer = messages.at(-1)
+      if (request?.requestId && echo?.requestId === request.requestId && answer?.role === 'assistant' &&
+          answer.turn === echo.turn && answer.text === terminal.text) answer.inspected = true
+    }
     const runningTurn = this.active.get(activeKey)
     if (runningTurn?.userMessage && !messages.some(m => m.requestId && m.requestId === runningTurn.userMessage?.requestId)) {
       messages = [...messages, runningTurn.userMessage]
@@ -554,6 +598,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       runtime: 'antigravity',
       title: title || `Antigravity · ${nativeId.slice(0, 8)}`,
       cwd: draft?.cwd,
+      ...(draft?.cwd && !page && await this.supportsReadReview() ? {nativeReadReview:true} : {}),
       model,
       permissions: settings.permissions,
       effort: settings.effort ?? override?.effort ?? draft?.effort,
@@ -622,6 +667,14 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
     const bin = this.findBin()
     if (!bin) throw Object.assign(new Error('当前设备仅检测到 Antigravity 桌面端会话库（只读）；安装 agy CLI 后可双向发送消息。'), { notSent: true })
 
+    const inspection = text.startsWith('[RH:AUDIT:' + requestId + ']\n[RH:READ_ONLY]\n')
+    let readArgs: string[] = []
+    if (inspection) {
+      if (!found?.cwd || (permissions?.runtime === 'antigravity' && !['plan','default'].includes(permissions.agyMode)) || !await this.supportsReadReview()) throw Object.assign(new Error('原生只读取证不可用'), {notSent:true})
+      try { readArgs = await this.readRules() }
+      catch { throw Object.assign(new Error('无法安全加载原生权限规则'), {notSent:true}) }
+      if (this.active.has(activeKey)) throw Object.assign(new Error('Antigravity 会话正忙'), {notSent:true})
+    }
     let draft = found
     if (!draft) {
       const now = Date.now()
@@ -641,7 +694,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
       ? `[会话初始角色/规则要求]\n${draft.systemPrompt}\n\n[消息正文]\n${basePayload}`
       : basePayload
     if (draft.systemPrompt && !draft.systemPromptSent) draft.systemPromptSent = true
-    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', ...agyPermissionArgs(permissions)]
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', ...agyPermissionArgs(permissions), ...readArgs]
     if (draft.nativeId) args.push('--conversation', draft.nativeId)
     const ov = this.modelOverrides.get(activeKey) ?? this.modelOverrides.get(id)
     const effectiveModel = ov?.model ?? draft.model
@@ -681,6 +734,7 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
         if (ev.event === 'delta' && typeof ev.text === 'string') {
           turnState.live += ev.text
         } else if (ev.event === 'step_update') {
+          if (inspection && agyReadCompleted(ev.step_update)) turnState.inspected = true
           const update = ev.step_update as { type?: string; text?: string; delta?: string } | undefined
           turnState.progress = appendProgress(turnState.progress, visibleActivity(update))
           if (/reasoning|think|thought|tool/i.test(update?.type ?? '')) return
@@ -710,6 +764,8 @@ export class AntigravityConnector implements NativeRuntimeAdapter {
         body: finalResponse || turnState.live, progress: turnState.progress,
         failure: launchError ?? (resultError || undefined), stderr: stderrBuf,
       })
+      const answer = draft!.messages.at(-1)
+      if (turnState.inspected && answer?.final && !answer.cliEnd) answer.inspected = true
       this.persistDrafts()
       this.cachedIndex = undefined
     }

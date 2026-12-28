@@ -182,7 +182,7 @@ function ReviewSettings({value, onChange, index, zh, excluded}: {
     <summary>{zh ? '原生取证与候补审计' : 'Native evidence and backup review'}</summary>
     <div className="rf-row"><span>{zh ? '通过前必须独立取证' : 'Require evidence to approve'}</span>
       <Switch label="require-evidence" checked={!!value.requireEvidence} onChange={requireEvidence => patch({requireEvidence})} /></div>
-    <small>{zh ? '优先用同节点、同目录的原生只读工具检查改动。强制取证时，缺少工具记录或证据不能通过。' : 'Reviewers in the same project can use native read-only tools. Required checks need both a tool record and evidence.'}</small>
+    <small>{zh ? '优先使用同节点、同项目的原生只读工具。未取得本轮工具回执和证据时标记为“仅核对材料”。开启强制取证后不能据此通过。' : 'Prefer native read-only tools on the same device and project. Without a successful tool record and evidence, the review is marked report-only and cannot pass a required check.'}</small>
     <div className="rf-row"><span>{zh ? '会签意见不一致时询问我' : 'Ask me when reviewers disagree'}</span>
       <Switch label="ask-on-conflict" checked={!!value.askOnConflict} onChange={askOnConflict => patch({askOnConflict})} /></div>
     <label>{zh ? '审计超时（分钟）' : 'Review timeout (minutes)'}
@@ -2869,12 +2869,21 @@ function History({
 
 type Post = (endpoint: string, body: object) => Promise<boolean>
 
+function ReviewBasis({ basis, zh }: { basis?: AuditState['reviewBasis']; zh:boolean }) {
+  if (!basis) return null
+  return <small>{basis === 'native' ? (zh ? '原生工具取证' : 'Native tool evidence') : (zh ? '仅核对材料' : 'Report only')} · </small>
+}
+
 function ReviewIssues({ binding, zh }: { binding: AuditState; zh: boolean }) {
   if (!binding.openIssues?.length) return null
   return <details>
     <summary>{zh ? '待复核问题' : 'Open review issues'} ({binding.openIssues.length})</summary>
     <ol className="rf-log">{binding.openIssues.map(item => <li key={item.id}>
-      <time>{new Date(item.at).toLocaleString()}</time><div>{item.text}</div>
+      <time>{new Date(item.at).toLocaleString()}</time><div>
+        <strong>{item.subject ?? (zh ? '问题' : 'Issue')} · {item.kind === 'unverified' ? (zh ? '待实测' : 'Not run')
+          : item.kind === 'failure' ? (zh ? '未通过' : 'Failed') : (zh ? '待复核' : 'Review needed')}</strong>
+        <div>{item.text}</div><code>{item.id}</code>
+      </div>
     </li>)}</ol>
   </details>
 }
@@ -3095,10 +3104,11 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           <p>{b.auto ? (zh ? `自动审计 · ${formatReworkLimits(b, zh)}` : `Automatic review · ${formatReworkLimits(b, zh)}`)
             : (zh ? '手动提交 · 不自动返工' : 'Manual review · no automatic rework')}</p>
           {b.prompt && <details><summary>{zh ? '审核要求' : 'Review criteria'}</summary><p>{b.prompt}</p></details>}
+          {b.evidence && <details><summary>{zh ? '独立取证记录' : 'Independent evidence'}</summary><p>{b.evidence}</p></details>}
           <ReviewIssues binding={b} zh={zh} />
           <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
           {b.log.length ? <ol className="rf-log">{[...b.log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
-            <time>{timestamp(item.at, lang)}</time><div>{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
+            <time>{timestamp(item.at, lang)}</time><div><ReviewBasis basis={item.basis} zh={zh} />{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
         </div>
       })}
     </div>
@@ -3173,7 +3183,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
         <ReviewIssues binding={b} zh={zh} />
         <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
         {b.log.length ? <ol className="rf-log">{[...b.log].reverse().map((item, i) => <li key={`${item.at}-${i}`}>
-          <time>{timestamp(item.at, lang)}</time><div>{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
+          <time>{timestamp(item.at, lang)}</time><div><ReviewBasis basis={item.basis} zh={zh} />{item.text}</div></li>)}</ol> : <p>{zh ? '尚无记录' : 'No reviews yet'}</p>}
       </div>
     })}
     <Button size="sm" variant="outline" disabled={disabled} onClick={() => {
