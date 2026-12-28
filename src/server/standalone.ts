@@ -6756,7 +6756,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             tags = [...identity.tags.filter(t => !remove.has(t)), ...add]
           }
           if (tags.includes(DISCOVERY_TAG) || (Array.isArray(body.removeTags) && body.removeTags.includes(DISCOVERY_TAG))) {
-            sendJson(res,409,{error:'请在「主动发现 → 执行与数据」中分配专用标签。'})
+            sendJson(res,409,{error:'请在「主动发现 → 设置 → 执行与数据」中分配专用标签。'})
             return
           }
           tags = [...new Set(tags)]
@@ -6907,7 +6907,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
               ? body.tags.split(/[\s,]+/).map(t => t.trim()).filter(Boolean)
               : []
           if (tags.includes(DISCOVERY_TAG)) {
-            sendJson(res,409,{error:'请在「主动发现 → 执行与数据」中分配专用标签。'})
+            sendJson(res,409,{error:'请在「主动发现 → 设置 → 执行与数据」中分配专用标签。'})
             return
           }
           const gitUrl = typeof body.gitUrl === 'string' && body.gitUrl.trim() ? body.gitUrl.trim() : undefined

@@ -204,7 +204,7 @@ try {
   const page=profile.pages()[0]
   await page.route('http://localhost/**',async route=>{
     const url=new URL(route.request().url())
-    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><rh-discovery lang="zh"></rh-discovery>'})
+    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><style>body{margin:0}rh-discovery{height:100dvh!important}</style><rh-discovery lang="zh"></rh-discovery>'})
     const method=({'discovery':'status','history':'history','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
     return method?route.fulfill({json:await call(method,route.request().postDataJSON()??{})}):route.abort()
   })
@@ -214,8 +214,15 @@ try {
     if(ext==='css')await page.addStyleTag({content})
     else await page.addScriptTag({content})
   }
-  await page.locator('rh-discovery > button').click()
-  await page.locator('dialog article').first().waitFor({timeout:5000})
+  const goTo=name=>page.locator('.disc-tabs').getByRole('button',{name,exact:true}).click({timeout:4000})
+  const remount=()=>page.evaluate(()=>{
+    const host=document.createElement('rh-discovery')
+    host.lang='zh'
+    document.querySelector('rh-discovery').replaceWith(host)
+  })
+  assert.equal(await page.locator('dialog[open]').count(),0)
+  await page.locator('.discovery-page article').first().waitFor({timeout:5000})
+  await goTo('设置')
   await page.locator('.disc-trial summary').click()
   const count=visits.length
   for(const platform of ['bilibili','xiaohongshu']){
@@ -235,12 +242,14 @@ try {
   console.log('Both previews returned canonical links, without ranking, saving picks or enabling the schedule')
   for(const width of [1280,768,390]){
     await page.setViewportSize({width,height:844})
-    for(const name of ['精选','发现过程','定向搜集','平台与兴趣']){
+    for(const name of ['精选','发现过程','搜集任务','设置']){
       await page.getByRole('button',{name,exact:true}).first().click({timeout:4000})
       if(name==='发现过程')await page.locator('.disc-explore').waitFor({timeout:4000})
-      assert.ok(await page.locator('dialog[open]').evaluate(d=>d.scrollWidth<=d.clientWidth+1),name+' overflow')
+      assert.ok(await page.locator('.discovery-page').evaluate(d=>d.scrollWidth<=d.clientWidth+1),name+' overflow')
       await page.screenshot({path:'.artifacts/discovery-'+width+'-'+name+'.png'})
-      if(name==='发现过程')await page.getByRole('button',{name:'‹ 返回',exact:true}).click()
+      assert.equal(await page.locator('.disc-tabs button:visible').count(),4)
+      assert.equal(await page.locator('dialog[open]').count(),0)
+      assert.equal(await page.locator('.disc-tabs button[aria-pressed=true]').innerText(),name)
     }
   }
   assert.equal(beforeSettings.models.length,2)
@@ -256,7 +265,7 @@ try {
   await accountMode.selectOption(originalMode)
   await box.locator('summary').click()
   await page.getByLabel('主动发现模型').selectOption(JSON.stringify(['ollama-local','test-vision']))
-  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  await page.getByRole('button',{name:'搜集任务',exact:true}).click()
   await page.getByRole('button',{name:'＋ 新建搜集任务'}).click()
   const watch=page.locator('.disc-platform').filter({has:page.getByLabel('观察目标')}).last()
   assert.ok(await watch.getByLabel('推荐流',{exact:true}).isChecked())
@@ -267,7 +276,7 @@ try {
   await page.getByLabel('筛选说明').last().fill('Only comparisons')
   await page.getByRole('button',{name:'设置模型',exact:true}).click()
   assert.ok(await page.getByLabel('主动发现模型').evaluate(n=>document.activeElement===n))
-  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  await page.getByRole('button',{name:'搜集任务',exact:true}).click()
   assert.equal(await page.getByLabel('观察目标').last().inputValue(),'希望找到真实电池寿命的对比')
   await page.getByRole('button',{name:'保存设置'}).click()
   await page.getByRole('status').filter({hasText:'已保存'}).waitFor({timeout:5000})
@@ -282,19 +291,20 @@ try {
     {profiles:[{id:'fixture',eval:{defaultModel:{provider:'ollama-local',model:'fixture'}}}]})
   checkDb.close()
   const task={...baseline.sources.tasks.at(-1),context:false,limit:2,cover:true,once:true}
-  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  await page.getByRole('button',{name:'搜集任务',exact:true}).click()
   for(const width of [390,1280]){
     await page.setViewportSize({width,height:844})
     await page.getByLabel('观察目标').last().evaluate(n=>n.closest('.disc-platform').scrollIntoView({block:'start'}))
-    await page.locator('dialog[open]').evaluate(d=>d.scrollTop-=55)
-    assert.ok(await page.locator('dialog[open]').evaluate(d=>d.scrollWidth<=d.clientWidth+1))
+    await page.locator('.discovery-page').evaluate(d=>d.scrollTop-=55)
+    assert.ok(await page.locator('.discovery-page').evaluate(d=>d.scrollWidth<=d.clientWidth+1))
     await page.screenshot({path:'.artifacts/observation-'+width+'.png'})
   }
   const historyBefore=await call('history')
   const start=visits.length
   const trial=async item=>{
     let state=await call('trial',{task:item,openDetails:true})
-    for(let i=0;state.running&&i<120;i++){await delay(200);state=await call('trial',{ticket:state.ticket})}
+    // An AV trial can include several page loads, frame sampling and one retry.
+    for(let i=0;state.running&&i<(item.depth==='av'?420:120);i++){await delay(200);state=await call('trial',{ticket:state.ticket})}
     assert.ok(state.report,JSON.stringify(state))
     return state
   }
@@ -342,6 +352,7 @@ try {
   challenge=false
   const feedStart=visits.length,feedPhase=phases.length
   const feed=await trial({...task,channels:['recommend'],queries:['never-search']})
+  assert.equal(feed.report.status,'ok',JSON.stringify(feed.report))
   assert.equal(feed.report.feed,true)
   assert.equal(feed.report.query,undefined)
   assert.equal(feed.report.reviewed,1)
@@ -467,6 +478,8 @@ try {
   assert.ok(!/xsec_token|\/9j\/|data:image/.test(JSON.stringify(trace)))
   await page.getByRole('button',{name:'发现过程',exact:true}).click()
   const historyView=page.locator('.disc-history')
+  // The previous round stays visible until the requested history has arrived.
+  await page.waitForFunction(id=>document.querySelector('.disc-history')?.dataset.run===id,trace.id,{timeout:5000})
   await historyView.locator('.disc-mosaic button').first().waitFor({timeout:5000})
   assert.equal(await historyView.locator('.disc-mosaic button').count(),3)
   assert.match(await historyView.locator('.disc-inspector').innerText(),/带图初筛/)
@@ -475,7 +488,7 @@ try {
   assert.equal(await historyView.locator('.disc-mosaic button').count(),1)
   for(const width of [1280,768,390,320]){
     await page.setViewportSize({width,height:860})
-    assert.ok(await page.locator('dialog[open]').evaluate(d=>d.clientWidth===innerWidth && d.clientHeight===innerHeight && d.scrollWidth<=innerWidth+1))
+    assert.ok(await page.locator('.discovery-page').evaluate(d=>d.clientWidth===innerWidth && d.clientHeight===innerHeight && d.scrollWidth<=innerWidth+1))
     if(width===390){
       await historyView.getByLabel('选择分支').selectOption('all')
       await historyView.locator('.disc-mosaic button').first().click()
@@ -498,12 +511,12 @@ try {
   await historyView.locator('[data-track="collect"]>summary').click()
   for(const width of [1280,768,390,320]){
     await page.setViewportSize({width,height:900})
-    assert.ok(await page.locator('dialog[open]').evaluate(d=>{d.scrollTop=0;return d.scrollWidth<=d.clientWidth+1}),'timeline overflow '+width)
+    assert.ok(await page.locator('.discovery-page').evaluate(d=>{d.scrollTop=0;return d.scrollWidth<=d.clientWidth+1}),'timeline overflow '+width)
     await page.screenshot({path:'.artifacts/discovery-history-'+width+'.png'})
   }
   await page.setViewportSize({width:1280,height:844})
-  await historyView.getByRole('button',{name:'‹ 返回',exact:true}).click()
-  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  await goTo('精选')
+  await page.getByRole('button',{name:'搜集任务',exact:true}).click()
   console.log('Verified run timeline, per-card outcomes, temporal source link, trial isolation and four screen widths')
   assert.equal(finished.noticesAvailable,true)
   const pick=finished.candidates[0].id
@@ -535,20 +548,19 @@ try {
     const otherPort=offline.address().port
     cfg.sources.social.bilibili.port=otherPort
     const saved=await call('configure',{revision:cfg.revision,sources:cfg.sources})
-    await page.getByRole('button',{name:'关闭',exact:true}).first().click()
-    await page.locator('rh-discovery > button').click()
-    await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+    await remount()
+    await page.getByRole('button',{name:'搜集任务',exact:true}).click()
     await page.getByRole('button',{name:'试判一次',exact:true}).click()
     const fix=page.getByRole('button',{name:'检查浏览器设置'})
     await fix.waitFor({timeout:10000})
     assert.ok((await answer.innerText()).includes(String(otherPort)))
     await fix.click()
-    assert.equal(await page.locator('dialog :focus').inputValue(),String(otherPort))
+    assert.equal(await page.locator('.discovery-page :focus').inputValue(),String(otherPort))
     assert.equal(phases.length,countBefore)
     assert.equal((await call('settings')).revision,saved.revision)
     console.log('Offline browser detected before model calls, both settings shortcuts verified')
   } finally {offline.close()}
-  await page.getByRole('button',{name:'关闭',exact:true}).first().click()
+  await page.locator('rh-discovery').evaluate(host=>{host.hidden=true})
   const cfg=await call('settings')
   const recurring=await call('configure',{revision:cfg.revision,sources:{...one.sources,
     tasks:[{...task,once:false,intervalHours:12}]}})
@@ -563,14 +575,19 @@ try {
   await run('tick')
   assert.equal(visits.length,prior)
   await page.evaluate(()=>{window.refreshes=0;document.addEventListener('rh-discovery-updated',()=>window.refreshes++)})
-  await page.locator('rh-discovery > button').click()
+  await remount()
+  await goTo('精选')
   await page.getByRole('button',{name:'立即查找',exact:true}).click()
   await page.locator('.disc-status').getByText('正在查找…').waitFor({timeout:8000})
   await page.getByRole('button',{name:'查看过程',exact:true}).click()
+  await historyView.getByRole('button',{name:'时间线',exact:true}).click()
   await historyView.locator('.disc-step[data-state="active"]').first().waitFor({timeout:5000})
-  await historyView.getByRole('button',{name:'‹ 返回',exact:true}).click()
-  await page.getByRole('button',{name:'定向搜集',exact:true}).click()
+  await goTo('精选')
+  await page.getByRole('button',{name:'搜集任务',exact:true}).click()
   await page.getByLabel('观察目标').last().fill('尚未保存的编辑')
+  await goTo('发现过程')
+  await page.locator('rh-discovery').evaluate(host=>{host.hidden=true;host.hidden=false})
+  await goTo('搜集任务')
   await page.waitForFunction(()=>window.refreshes>0,null,{timeout:25000})
   assert.equal(await page.getByLabel('观察目标').last().inputValue(),'尚未保存的编辑')
   assert.equal(visits.length,prior+3)
@@ -623,7 +640,7 @@ try {
     console.log('Verified interrupted runs and bounded 30-run retention')
   }finally{records.close()}
   if(process.argv.includes('--guest')){
-    await page.getByRole('button',{name:'关闭',exact:true}).first().click()
+    await page.locator('rh-discovery').evaluate(host=>{host.hidden=true})
     malformed='emptyPlan'
     await call('configure',{revision:recurring.revision,sources:{...recurring.sources,enabled:false,
       social:{bilibili:{autoGuest:true,details:true,port:1024}}}})

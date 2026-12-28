@@ -396,8 +396,9 @@ it('keeps secondary views and tools reachable from the phone navigation in both 
   expect(palette.getAttribute('aria-expanded')).toBe('false')
   for (const layout of ['focus', 'studio']) {
     await act(async () => container.querySelector<HTMLButtonElement>(`[data-testid="layout-${layout}"]`)!.click())
-    expect(container.querySelectorAll('.dt-workspace-tabs [role=tab]')).toHaveLength(3)
-    expect(container.querySelector('.dt-workspace-tabs [data-testid="view-tab-federation"]')).toBeTruthy()
+    expect(Array.from(container.querySelectorAll('.dt-workspace-tabs [role=tab]'), el => el.getAttribute('data-testid'))).toEqual([
+      'view-tab-assistant', 'view-tab-discovery', 'view-tab-federation', 'view-tab-workbench',
+    ])
     await act(async () => container.querySelector<HTMLButtonElement>('.dt-nav-more')!.click())
     expect(document.querySelector('.dt-nav-tools [data-testid="open-markdown-reader-btn"]')).toBeTruthy()
     await act(async () => document.querySelector<HTMLButtonElement>('.dt-nav-tools [data-testid="view-tab-live-inspector"]')!.click())
@@ -407,6 +408,28 @@ it('keeps secondary views and tools reachable from the phone navigation in both 
   }
   await act(async () => { media.matches = false; media.dispatchEvent(new Event('change')) })
   expect(container.querySelector('.dt-workspace-tabs [data-testid="view-tab-live-inspector"]')).toBeTruthy()
+})
+
+it('opens discovery inline from either entry point and reuses the same page when switching workspaces', async () => {
+  const baseFetch = globalThis.fetch
+  vi.stubGlobal('fetch', (path: string, req: RequestInit) => {
+    if (path.includes('/discovery/config')) return Response.json({ sources: { tasks: [], social: {} }, models: [] })
+    if (path.includes('/discovery')) return Response.json({ candidates: [], reports: [] })
+    return baseFetch(path, req)
+  })
+  await act(async () => root.render(<StandaloneRoot />))
+  expect(container.querySelector('rh-discovery')).toBeNull()
+  await act(async () => container.querySelector<HTMLButtonElement>('.dt-discovery-link')!.click())
+  const host = container.querySelector<HTMLElement>('rh-discovery')!
+  expect(host.hidden).toBe(false)
+  expect(host.querySelectorAll('.disc-tabs button')).toHaveLength(4)
+  expect(host.querySelector('.discovery-page')?.closest('dialog')).toBeNull()
+  expect(container.querySelector('.dt-assistant-page')).toBeNull()
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-assistant"]')!.click())
+  expect(host.hidden).toBe(true)
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="view-tab-discovery"]')!.click())
+  expect(container.querySelector('rh-discovery')).toBe(host)
+  expect(host.hidden).toBe(false)
 })
 
 it('keeps the inline input and draft while switching the workspace language', async () => {

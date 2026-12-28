@@ -8,8 +8,11 @@
   <script src="/runtime.js" defer></script>
 </head>
 <body>
-  <header><div class="brand"><span aria-hidden="true">R</span> RHarness</div><button type="button" id="refresh">刷新</button></header>
-  <main>
+  <header class="runtime-nav"><div class="brand"><span aria-hidden="true">R</span> RHarness</div>
+    <nav aria-label="工作区"><a href="#assistant">个人助理</a><a href="#discovery">主动发现</a></nav>
+    <button type="button" id="refresh">刷新</button>
+  </header>
+  <main id="assistant-page">
     <div class="columns">
       <section class="chat">
         <h1>个人助理</h1>
@@ -20,7 +23,7 @@
           <div class="send-row"><span id="send-state" role="status"></span><button type="submit">发送</button></div>
         </form>
       </section>
-      <aside><h2>助理提示</h2><rh-discovery lang="zh"></rh-discovery><div id="events"></div></aside>
+      <aside><h2>助理提示</h2><div id="events"></div></aside>
     </div>
     <details id="workspace"><summary>草稿与确认 <span id="pending-count"></span></summary>
       <div id="workspace-items"></div><button id="new-draft" type="button">新建草稿</button>
@@ -35,5 +38,6 @@
     <details><summary>节点运行状态</summary><p id="profile"></p><div id="plugins"></div></details>
     <p id="notice" role="status"></p>
   </main>
+  <rh-discovery lang="zh" hidden></rh-discovery>
 </body>
 </html>

@@ -491,6 +491,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/scheduled-reviews.tsx` | Schedule, pause and resume recurring or one-time reviews |
 | `src/client/workspace-records.tsx` | Document revision editor and connector action review |
 | `src/client/personal-notices.tsx` | Compact notice list beside the assistant, mobile disclosure and full message reader |
+| `src/client/discovery-view.tsx` | Hosts the shared discovery page in the main workspace, preserves edits across tabs and routes drafts and back actions |
 | `src/client/node-connectivity.tsx` | Visible-page heartbeat, node badges and an interactive directed connection matrix |
 | `src/client/storage-panel.tsx` | Manual storage refresh, historical readings and self-test progress |
 | `src/client/backup-config-panel.tsx` | Interactive layered backup configuration editor, target scope selector, override-chain (`trace`) inspector and audit history drawer |

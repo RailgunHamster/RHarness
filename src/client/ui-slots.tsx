@@ -37,7 +37,7 @@ import {
   type StickerInfo,
 } from './standalone-api.ts'
 
-export type MainViewSlotId = 'workbench' | 'federation' | 'assistant' | 'clawfeed' | 'rhtoolkit' | 'memory-library' | 'siyuan-kb' | 'persona-ambient' | 'plugin-center' | 'live-inspector' | 'pipeline' | 'management'
+export type MainViewSlotId = 'workbench' | 'federation' | 'assistant' | 'discovery' | 'clawfeed' | 'rhtoolkit' | 'memory-library' | 'siyuan-kb' | 'persona-ambient' | 'plugin-center' | 'live-inspector' | 'pipeline' | 'management'
 
 export interface UIViewSlotCounts {
   assistantCount: number
@@ -110,6 +110,7 @@ export const BUILTIN_UI_VIEW_SLOTS: UIViewSlotPlugin[] = [
     order: 10,
     label: (lang, c) => countedLabel(lang === 'zh' ? '个人助理' : 'Personal Assistant', c?.assistantCount),
   },
+  { id: 'discovery', pluginId: 'dsh-claw-assistant', order: 15, label: lang => lang === 'zh' ? '主动发现' : 'Discovery' },
   {
     id: 'workbench',
     pluginId: 'ui-workbench',
@@ -1103,6 +1104,7 @@ export function PersonalAssistantSlotView(props: {
   onJumpToEngineeringTicket: (ticketId?: string) => void
   onSwitchToMemoryTab: () => void
   onOpenAssistantSession?: (() => void) | undefined
+  discoveryDraft?: { text: string; consume: () => void } | undefined
 }): ReactNode {
   const {
     lang,
@@ -1268,15 +1270,12 @@ export function PersonalAssistantSlotView(props: {
   useFollowOnResize(historyRef, follow)
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
-    const insert = (event: Event) => {
-      const text = (event as CustomEvent<unknown>).detail
-      if (typeof text !== 'string' || !(event.target instanceof HTMLElement) || event.target.localName !== 'rh-discovery') return
-      setDraft([draft, text].filter(Boolean).join('\n\n'))
-      requestAnimationFrame(() => composerInputRef.current?.focus())
-    }
-    document.addEventListener('rh-discovery-draft', insert)
-    return () => document.removeEventListener('rh-discovery-draft', insert)
-  }, [draft, setDraft])
+    const request = props.discoveryDraft
+    if (!request) return
+    setDraft([draft, request.text].filter(Boolean).join('\n\n'))
+    request.consume()
+    requestAnimationFrame(() => composerInputRef.current?.focus())
+  }, [props.discoveryDraft])
 
   // Clear optimistic user bubble and pending turn tracker once the server message / bot reply arrives
   useEffect(() => {

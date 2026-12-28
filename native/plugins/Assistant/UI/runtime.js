@@ -1,5 +1,18 @@
 const base = '/orchestrator/standalone/'
 const element = id => document.getElementById(id)
+function showSection() {
+  const discovery=location.hash==='#discovery'
+  element('assistant-page').hidden=discovery
+  element('refresh').hidden=discovery
+  document.querySelector('rh-discovery').hidden=!discovery
+  for(const link of document.querySelectorAll('.runtime-nav a')){
+    if(link.hash===(discovery?'#discovery':'#assistant'))link.setAttribute('aria-current','page')
+    else link.removeAttribute('aria-current')
+  }
+  document.title=discovery?'RHarness · 主动发现':'RHarness · 个人助理'
+}
+window.addEventListener('hashchange',showSection)
+showSection()
 function node(tag, value, className) {
   const item = document.createElement(tag)
   item.textContent = value

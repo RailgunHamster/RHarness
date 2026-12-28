@@ -21,6 +21,7 @@ import { GlobalContextMenu } from './context-menu.tsx'
 import { ReviewSchedule } from './scheduled-reviews.tsx'
 import { useWorkspaceInbox, WorkspaceApprovalButton, WorkspaceApprovals, WorkspaceDocuments } from './workspace-records.tsx'
 import { PersonalNotices } from './personal-notices.tsx'
+import { DiscoveryView } from './discovery-view.tsx'
 import { StoragePanel } from './storage-panel.tsx'
 import { LayeredBackupConfigPanel } from './backup-config-panel.tsx'
 import { NodeBadge, NodeConnectivityPanel, useNodeHealth } from './node-connectivity.tsx'
@@ -80,14 +81,14 @@ function makeTranslator(dict: Record<string, string>): T {
 }
 
 const workspaceIcons: Record<string, IconName> = {
-  assistant: 'message', workbench: 'session', federation: 'team', clawfeed: 'inbox', rhtoolkit: 'hash',
+  assistant: 'message', discovery: 'compass', workbench: 'session', federation: 'team', clawfeed: 'inbox', rhtoolkit: 'hash',
   knowledge: 'review', 'persona-ambient': 'user', 'plugin-center': 'settings',
   'live-inspector': 'running', pipeline: 'pull', management: 'shield',
 }
 
 type WorkspaceLayout = 'focus' | 'studio'
 const layoutKey = 'rharness.web.layout'
-const primaryViews = new Set(['assistant', 'workbench', 'federation'])
+const primaryViews = new Set(['assistant', 'discovery', 'workbench', 'federation'])
 
 function initialLayout(): WorkspaceLayout {
   return appearancePreference(layoutKey, 'layout', (id): id is WorkspaceLayout => id === 'focus' || id === 'studio') ?? 'studio'
@@ -2877,10 +2878,16 @@ export function StandaloneRoot() {
     currentView.current = next
     selectView(next)
   }, [])
-  useBackAction(previousViews.current.length > 0, 5, () => {
-    currentView.current = previousViews.current.pop() ?? viewMode
+  const returnToView = () => {
+    currentView.current = previousViews.current.pop() ?? 'assistant'
     selectView(currentView.current)
-  })
+  }
+  useBackAction(previousViews.current.length > 0, 5, returnToView)
+  const [discoveryDraft, setDiscoveryDraft] = useState<{ text: string; consume: () => void }>()
+  const insertDiscoveryDraft = useCallback((text: string) => {
+    setDiscoveryDraft({ text, consume: () => setDiscoveryDraft(undefined) })
+    setViewMode('assistant')
+  }, [setViewMode])
   useEffect(() => {
     try { window.localStorage.setItem('rharness:standalone:view-mode-v1', viewMode) } catch {}
     if (viewMode !== 'federation' && /^#(?:federation|spaces|agents)(?:[/?]|$)/i.test(window.location.hash)) {
@@ -3265,8 +3272,12 @@ export function StandaloneRoot() {
             </> : (lang === 'zh' ? '正在读取本机记录…' : 'Loading records from this node…')}
           </div>
         )}
+        {enabledSlots.some(slot => slot.id === 'discovery') && <DiscoveryView
+          lang={lang} active={viewMode === 'discovery'} onBack={returnToView} onDraft={insertDiscoveryDraft}
+        />}
         {viewMode === 'assistant' && hasSnapshot && <div className="dt-assistant-page"><PersonalAssistantSlotView
           lang={lang}
+          discoveryDraft={discoveryDraft}
           pendingApprovalsButton={pendingApprovals.length > 0 ? approvalButton : null}
           messages={assistantMessages}
           liveRun={assistantLiveRun}
@@ -3290,7 +3301,7 @@ export function StandaloneRoot() {
           onSwitchToMemoryTab={() => setViewMode('memory-library')}
           onOpenAssistantSession={() => setActiveSession('claw-assistant-main')}
         />
-          <PersonalNotices lang={lang} />
+          <PersonalNotices lang={lang} onDiscovery={() => setViewMode('discovery')} />
         </div>}
         {viewMode === 'clawfeed' && hasSnapshot && <ClawFeedNotificationsSlotView
           lang={lang}
@@ -3346,7 +3357,7 @@ export function StandaloneRoot() {
           <PipelineAuditSection rows={pipelineRows} lang={lang} onInspectSession={id => { handleInspectSession(id) }} />
         </section>}
         {viewMode === 'federation' && <FederationView lang={lang} memory={federationMemory.current} navHost={brokerNav} />}
-        <div className="dt-management-suite" hidden={viewMode === 'federation' || viewMode === 'pipeline' || viewMode === 'memory-library' || viewMode === 'siyuan-kb' || viewMode === 'persona-ambient' || viewMode === 'plugin-center' || viewMode === 'live-inspector' || viewMode === 'assistant' || viewMode === 'clawfeed' || viewMode === 'rhtoolkit'}>
+        <div className="dt-management-suite" hidden={viewMode !== 'management'}>
           <App t={t} openSession={async id => setActiveSession(id)} deploymentForm={undefined}
             renderSessionActivity={id => <TicketActivity key={id} sessionId={id} lang={lang} />} />
         </div>
