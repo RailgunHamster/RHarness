@@ -21,7 +21,7 @@ function clean(s: string) {
 // blocker from e.g. "31 other items incomplete" or a normal wait notification.
 function groupName(line: string) {
   const s = line.replace(/[*`]/g,'')
-  const named = s.match(/(?:^|[，,：:\s]|(?:\d+\s*组))([\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_-]{1,14}?)(?:回放|画面|场景|用例|套件|测试组|实测)(?=仍|尚|均|未|待|的|已|在|[，,：:\s]|$)/u)?.[1]
+  const named = s.match(/(?:^|[，,：:\s]|(?:\d+\s*组))([\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_-]{1,14}?)(?:回放|画面|场景|用例|套件|测试组|实测)(?=预检|仍|尚|均|未|待|的|已|在|[，,：:\s]|$)/u)?.[1]
   const english = s.match(/(?:^|\s)([A-Za-z][\w-]{1,40})\s+(?:suite|replay|scenarios?)\b/i)?.[1]
   const name = (named ?? english)?.replace(/^(?:以及|另有|其中|当前|本轮|本次|新的?|已有|已完成|待测|其他|其余|全部)+/,'')
   return name && !/^(?:执行|验证|组新?|所有|部分|实际|剩余|设备|完整|正常|真实|同版|新|相关|逐项)$/.test(name) ? name : undefined

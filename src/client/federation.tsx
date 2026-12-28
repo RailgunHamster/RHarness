@@ -389,8 +389,8 @@ function ReworkLimitsEditor({
         </label>
       </div>
       <small>{zh
-        ? '按原生轮次计数，无轮次时统计补丁、验证批次或阶段成果。建议只记入审计记录，可与审计员交流。严重风险立即送审。长时间未巡检时检查原因，正常等待不打扰，复查间隔逐步延长。两项均为 0 时仅保留事件、里程碑与最终会审。'
-        : 'Count native rounds, or changes, checks and completed results. Suggestions stay in review history. Urgent risks trigger review immediately. Slow tasks are checked silently with longer intervals for normal waits. Set both to 0 for events, milestones and final review only.'}</small>
+        ? '按原生轮次或工作量巡检。普通建议只记入审计记录。同一项验证多次未能实测时，审计员可向运行中的执行者提建议。执行者可带证据申请复议，每条意见最多两轮，不占返工次数。严重风险立即送审，正常等待不打扰。两项均为 0 时仅保留事件、里程碑与最终会审。'
+        : 'Count native rounds or work units. Routine advice stays in review history. Reviewers may suggest a next step when the same verification repeatedly stalls. Executors may appeal with evidence twice per opinion without spending rework attempts. Urgent risks trigger review immediately. Normal waits stay quiet. Set both to 0 for events, milestones and final review only.'}</small>
       <label>
         <span>{zh ? '自定义终止 / 人工升级条件（可选）' : 'Custom stop / escalation rule (optional)'}</span>
         <input
@@ -5036,7 +5036,9 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
     : searchScope === 'content' ? (zh ? '输入正文，按回车搜索' : 'Search messages with Enter')
     : (zh ? '搜索标题、目录或设备' : 'Search title, folder or device')
   const audit = zh ? '协作' : 'Review'
-  const decision = index?.bindings.some(b => b.phase === 'asked' && (b.executor === id || b.auditor === id))
+  const decisions = index?.bindings.filter(b => b.phase === 'asked' && b.question) ?? []
+  const decision = decisions.some(b => b.executor === id || b.auditor === id)
+  const pendingDecisions = [...new Set(decisions.map(b=>b.executor))]
   const onlineRuntimes = index?.runtimes?.filter(r => r.available).length ?? 0
 
   if (index?.pairing && !indexError) return <section className="rh-federation"><style>{styles}</style><Pair url={index.url} zh={zh} done={reload} /></section>
@@ -5092,6 +5094,18 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
           </>}
         </div>
       </header>
+      {!!pendingDecisions.length && !selection && <div className="rf-review-notice" role="status">
+        {pendingDecisions.map(ref=>{
+          const session = sessions.find(s=>s.id===ref)
+          return <button key={ref} type="button" onClick={()=>{
+            open(ref); setAuditOpen(true); setPane('audit'); onChoose?.()
+          }}>
+            <Icon name="alert" size={15} />
+            <strong>{zh ? '需要你决定' : 'Decision needed'}</strong>
+            <span>{session ? nameOf(session) : ref}</span>
+          </button>
+        })}
+      </div>}
       {selection && <Button size="sm" variant="primary" disabled={!selection.length || busy || paused} onClick={() => setGroupDraft({ refs: selection })}>
         {zh ? `加入或创建空间 (${selection.length})` : `Group (${selection.length})`}
       </Button>}
@@ -5358,7 +5372,8 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                   <Icon name="shield" size={17} />
                   <span>{auditOpen
                     ? (zh ? '收起 ▸' : 'Hide ▸')
-                    : (zh ? `协作${decision ? ' •' : index?.bindings.some(b => b.executor === id || b.auditor === id) ? ' · 已绑' : ''}` : `Review${decision ? ' •' : ''}`)}</span>
+                    : decision ? (zh ? '待决定' : 'Decision needed')
+                    : (zh ? `协作${index?.bindings.some(b => b.executor === id || b.auditor === id) ? ' · 已绑' : ''}` : 'Review')}</span>
                 </Button>
               </div>
             </header>

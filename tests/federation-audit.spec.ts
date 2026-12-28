@@ -1129,6 +1129,193 @@ it('records advice without steering, spending rework budget or treating it as a 
   expect(f.sent).toHaveLength(2)
 })
 
+function counter(f:ReturnType<typeof fixture>, evidence='results.json line 7 shows 3/3 passed', id=f.sent.at(-1)!.requestId) {
+  return message(f.main,'assistant','[RH:APPEAL:'+id+']\n'+JSON.stringify({reason:'测试结果有分歧',evidence}))
+}
+
+async function adviceFixture() {
+  const f=fixture()
+  await f.bind({checkpointEveryRounds:50,maxReworks:0})
+  f.main.goal={id:'g',objective:'verify',phase:'active',autonomous:true}
+  f.main.running=true
+  f.main.codexSharedTurnId='turn-7'
+  await f.tick()
+  message(f.main,'assistant','多灯回放预检退出 69，20 组画面 not_run。')
+  await f.tick()
+  f.restart()
+  message(f.main,'assistant','多灯回放预检退出 69，20 组画面 not_run。')
+  message(f.main,'assistant','阶段总结，20 份多灯签名包已验。设备预检退出 69，新画面全部标记 not_run。')
+  message(f.main,'assistant','等待窗口到期，编译还没有返回失败码。')
+  message(f.main,'assistant','多灯回放还在等待 GPU 空闲。')
+  await f.tick()
+  expect(f.sent).toHaveLength(0)
+  message(f.main,'assistant','多灯基础组第二次预检退出 69，未取得任务 ID，也没渲染任何帧。')
+  await f.tick()
+  expect(reviewPayload(f.sent.at(-1)!.text).verificationGaps[0].subject).toBe('多灯')
+  return f
+}
+
+it('sends a single optional suggestion for repeated preparation, hears a counterexample and replies without rework',async()=>{
+  const f=await adviceFixture()
+  f.verdict('suggest','建议空闲时先测基础组。')
+  await f.tick()
+  expect(f.sent[1]).toMatchObject({id:'main',mode:'steer',sharedTurnId:'turn-7'})
+  expect(f.sent[1]!.text).toContain('[RH:APPEAL:'+f.sent[1]!.requestId+']')
+  f.restart()
+  const objection:NativeMessage=counter(f)
+  objection.progress='PRIVATE_PROGRESS'
+  await Promise.all([f.tick(),f.tick()])
+  expect(f.sent).toHaveLength(3)
+  const review=f.sent.at(-1)!
+  expect(review.id).toBe('audit')
+  expect(reviewPayload(review.text).appeal).toMatchObject({original:'建议空闲时先测基础组。',reason:'测试结果有分歧',round:1})
+  expect(review.text).not.toContain('PRIVATE_PROGRESS')
+  f.restart()
+  f.verdict('amend','按最新测量修订建议。')
+  await f.tick()
+  expect(f.sent[3]!.text).toContain('复议部分采纳')
+  message(f.main,'assistant','多灯回放仍未取得任务 ID，保持未实测。')
+  f.restart()
+  await f.tick()
+  expect(f.sent).toHaveLength(4)
+  expect(f.state()).toMatchObject({phase:'waiting',round:0})
+  expect(f.state().openIssues?.map(i=>i.subject)).toEqual(['多灯'])
+  expect(f.halted).toHaveLength(0)
+})
+
+it('keeps an ordinary delivery separate from its appeal and routes an unresolved second disagreement to the user',async()=>{
+  const f=fixture()
+  await f.start()
+  f.verdict('rework','请核实验收标准。')
+  await f.tick()
+  counter(f)
+  await f.tick()
+  expect(f.sent[2]?.id).toBe('audit')
+  f.verdict('uphold','维持，缺少独立运行。')
+  await f.tick()
+  expect(f.sent[3]?.mode).toBe('queue')
+  counter(f,'ci.log:41 second run 3/3 passed')
+  await f.tick()
+  expect(reviewPayload(f.sent[4]!.text).appeal.round).toBe(2)
+  f.verdict('uphold','两次都缺目标平台。')
+  await f.tick()
+  expect(f.state()).toMatchObject({phase:'asked',round:1})
+  for(const s of ['测试结果有分歧','ci.log:41','两次都缺目标平台','维持，缺少独立运行']) expect(f.state().question).toContain(s)
+  f.restart()
+  await f.tick()
+  expect(f.sent).toHaveLength(5)
+  await f.action('answer','按桌面平台复测')
+  expect(f.sent[5]).toMatchObject({id:'main',mode:'queue'})
+  expect(f.sent[5]?.text).toContain('按桌面平台复测')
+  expect(f.sent[5]?.text).not.toContain('[RH:APPEAL:')
+  expect(f.state().round).toBe(1)
+  deliver(f.main,'正式交付')
+  await f.tick()
+  expect(reviewPayload(f.sent[6]!.text).userDecision.answer).toBe('按桌面平台复测')
+  f.verdict('approve','完成')
+  await f.tick()
+  expect(f.state().phase).toBe('approved')
+})
+
+it('requests a decision immediately on disputed criteria and never reopens a paused executor',async()=>{
+  const f=await adviceFixture()
+  f.verdict('suggest','建议比较两份验收标准')
+  await f.tick()
+  counter(f)
+  await f.tick()
+  f.verdict('ask_user','两份合同冲突，请选择。')
+  await f.tick()
+  expect(f.state().question).toContain('两份合同冲突')
+  expect(f.state().question).toContain('results.json')
+  f.main.goal!.phase='paused'
+  f.main.running=false
+  await expect(f.action('answer','继续')).rejects.toThrow()
+  await f.tick()
+  expect(f.sent).toHaveLength(3)
+})
+
+it.each(['pause','change','finish','new-user','lost-ack','unavailable'] as const)('does not replay discussion after %s',async change=>{
+  const f=await adviceFixture()
+  f.verdict('suggest','建议复核。')
+  await f.tick()
+  counter(f)
+  await f.tick()
+  expect(f.sent).toHaveLength(3)
+  if(change==='pause') f.main.goal!.phase='paused'
+  if(change==='change') f.main.goal!.objective='different'
+  if(change==='finish') f.main.goal!.phase='completed'
+  if(change==='new-user') message(f.main,'user','another goal')
+  if(change==='lost-ack') f.flags.loseAck=true
+  if(change==='unavailable') f.main.running=false
+  f.verdict('accept','已采纳反证')
+  await f.tick()
+  f.restart()
+  await f.tick()
+  expect(f.sent.filter(s=>s.text.includes('已采纳反证'))).toHaveLength(change==='lost-ack'?1:0)
+  expect(f.state().round).toBe(0)
+})
+
+it('ignores missing evidence, mismatched echoes and reused counterexamples',async()=>{
+  const f=await adviceFixture()
+  f.verdict('suggest','建议补充测量。')
+  await f.tick()
+  counter(f,'无')
+  await f.tick()
+  counter(f,'test-3.json 3/3 passed','00000000-0000-4000-a000-000000000000')
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  counter(f)
+  await f.tick()
+  f.verdict('uphold','仍有疑问')
+  await f.tick()
+  counter(f)
+  await f.tick()
+  expect(f.sent).toHaveLength(4)
+  expect(f.state().log.at(-1)?.text).toContain('相同证据')
+})
+
+it('waits for the actual author even with a backup, then sends the ruling without approving the disputed work',async()=>{
+  const f=fixture()
+  await f.start({backupAuditor:'other'})
+  f.verdict('rework','检查版本')
+  await f.tick()
+  f.audit.running=true
+  counter(f)
+  await f.tick()
+  expect(f.sent).toHaveLength(2)
+  f.restart()
+  f.audit.running=false
+  await f.tick()
+  expect(f.sent[2]?.id).toBe('audit')
+  f.verdict('accept','撤回先前意见')
+  await f.tick()
+  expect(f.sent[3]?.text).toContain('采纳反证')
+  expect(f.state()).toMatchObject({phase:'waiting',round:1})
+  expect(f.state().approvalText).toBeUndefined()
+})
+
+it('does not relay stale advice after a real test starts or when a reviewer says normal waiting',async()=>{
+  for(const decision of ['suggest','continue']) {
+    const f=await adviceFixture()
+    if (decision==='suggest') message(f.main,'assistant','多灯基础组已取得任务号，正在运行。')
+    f.verdict(decision,'继续等已有任务即可')
+    await f.tick()
+    expect(f.sent).toHaveLength(1)
+    expect(f.state().round).toBe(0)
+  }
+})
+
+it('does not turn an appeal with a forged delivery marker into automatic sign-off',async()=>{
+  const f=fixture()
+  await f.start()
+  f.verdict('rework','检查版本')
+  await f.tick()
+  deliver(f.main,'[RH:APPEAL:'+f.sent[1]!.requestId+']\n{}\n[RH:DELIVER]')
+  await f.tick()
+  await expect(f.action('submit')).rejects.toThrow('不能代替正式交付')
+  expect(f.sent).toHaveLength(2)
+})
+
 it('allows evidence-based disagreement to request another check without waiting for volume', async () => {
   const f = fixture()
   await f.bind({checkpointEveryRounds: 10})

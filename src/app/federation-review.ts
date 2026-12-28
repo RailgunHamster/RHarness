@@ -81,6 +81,8 @@ function criteriaDiff(diff: unknown) {
 // Describing what a validator can distinguish is not reporting that it failed.
 export function describesFailureMode(text: string) {
   if (/(?:实际|仍然|再次|确实|最终|本次|退出码?\s*[1-9]|CONTROLLER_EXITED|\bactually failed\b)/i.test(text)) return false
+  if (/(?:尚未|还没(?:有)?|没有|未)(?:返回|产生|收到|报告)(?:任何)?失败码/.test(text) &&
+      !/(?:失败(?!码)|未通过|不通过)/.test(text)) return true
   return /(?:能|可|用来|用于|可以)(?:够)?(?:分清|区分|辨别|识别|检测)[^。！？；\n]{0,60}(?:失败|未通过)|\b(?:distinguish|differentiate|detect)\b[^.\n]{0,70}\bfailures?\b/i.test(text)
 }
 

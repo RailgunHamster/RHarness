@@ -367,6 +367,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-audit.ts` | Durable 1:1 / 1:N / M:N review state machine (role-cycle protected), correlated JSON verdicts, user questions and multi-dimensional rework budgets (count/time/no-progress/custom stop rules) |
 | `src/app/federation-review.ts` | Native read-only inspection eligibility, evidence checks, anonymous action counters, patrol triggers and confirmed goal interruption |
 | `src/app/federation-findings.ts` | Extracts individual review issues from progress reports and checks evidence against each issue before closure |
+| `src/app/federation-discussion.ts` | Matches evidence appeals to the original feedback and tracks repeated gaps in verification |
 | `src/app/antigravity-driver.ts` | Antigravity CLI discovery, headless turns and scoped RHarness tool dispatch |
 | `src/app/ollama-driver.ts` | Local Ollama model discovery, message and image transport, and scoped tool calls |
 | `src/app/model-probe.ts` | Isolated role-model text, tool and image capability probes |

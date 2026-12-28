@@ -52,6 +52,10 @@
 .rh-federation :is(.rf-history, .rf-list, .rf-audit, .rf-agents-page, .rf-turn-list)::-webkit-scrollbar-thumb:active { background: var(--accent); border: 2px solid transparent; background-clip: content-box; }
 .rf-sessions { padding: 0 14px; gap: 8px; background: color-mix(in srgb, var(--rail) 64%, var(--dsw-alias-bg-layer-1)); border-right: 1px solid var(--line); }
 .rf-sessions > :not(.rf-list) { flex: none; }
+.rf-review-notice { max-height: 100px; overflow: auto; }
+.rf-review-notice button { display: flex; align-items: center; gap: 7px; width: 100%; border: 0; padding: 8px; background: var(--wash); color: var(--accent); border-radius: 7px; font: inherit; font-size: 13px; cursor: pointer; }
+.rf-review-notice strong { flex: none; }
+.rf-review-notice span { min-width: 0; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-sessions > header { flex-wrap: wrap; padding-top: 13px; padding-bottom: 3px; }
 .rf-sessions > header h2 small { color: var(--muted); font-size: 12px; font-weight: 500; }
 .rf-index-notice { display: inline-grid; place-items: center; width: 30px; height: 30px; margin: -4px -6px; padding: 0; cursor: pointer; color: var(--dsw-alias-state-warn-primary); border: 0; border-radius: 50%; background: transparent; }
