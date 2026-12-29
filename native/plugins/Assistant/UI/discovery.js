@@ -142,7 +142,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const frames=r.sampledFrames??r.items?.reduce((n,x)=>n+(x.seconds?.length||0),0)
         return [timeoutLabel(r),seconds>0&&t('该阶段用时 '+seconds+' 秒',seconds+'s in this stage'),
           key==='verifyFrame'&&frames>0&&t('已取 '+frames+' 帧',frames+' frames sampled'),
-          key==='verifyFrame'&&r.stored===0&&t('本轮未存入精选','No picks saved this run')].filter(Boolean).join(' · ')
+          key==='verifyFrame'&&r.stored===0&&t('本轮未存入精选','No picks saved this run'),
+          key==='verifyFrame'&&r.stored>0&&t('已保留 '+r.stored+' 条确认结果',r.stored+' verified picks saved')].filter(Boolean).join(' · ')
       }
       const strengthLabel={clear:t('明确可见','Clearly visible'),possible:t('疑似符合','Possible match'),unconfirmed:t('无法确认','Unconfirmed')}
       const rejections={reference:t('引用编号无效','Invalid reference'),list:t('返回的列表格式或数量不符','Invalid list or item count'),
@@ -299,7 +300,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         }
         return line(button,el('small',t('将访问原视频，可能计入观看记录。','Opens the source and may affect watch history.')))
       }
-      const outcome={...statuses,...strengthLabel,limit:t('本轮未读','Not read this run'),screenedOut:t('初筛未通过','Screened out'),
+      const outcome={...statuses,...strengthLabel,reviewTimeout:t('本轮复核未完成','Verification incomplete'),
+        limit:t('本轮未读','Not read this run'),screenedOut:t('初筛未通过','Screened out'),
         notSelected:t('未入选','Not selected'),filtered:t('排除词过滤','Excluded'),visionUnavailable:t('画面未能判断','Vision unavailable'),
         running:t('查找中','Running'),interrupted:t('已中断','Interrupted'),partial:t('部分来源未完成','Incomplete sources'),limited:t('已达每日上限','Daily limit reached')}
       const describe=x=>x.stored?t('已存入精选','Saved'):x.matched?t('已命中，未存入','Matched, not saved'):

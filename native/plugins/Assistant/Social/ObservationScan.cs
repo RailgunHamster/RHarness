@@ -122,15 +122,28 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         if((bool?)cfg["social"]![(string)task["platform"]!]!["accountBrowser"]==true)report["accountBrowser"]=true;
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter((string)task["depth"]! == "av" ? VideoPhaseLimit : TimeSpan.FromSeconds(165));
+        var confirmed=new Dictionary<string,JsonNode>();
         try {
-            var status=await Assess(task,cfg,state,context,budget,at,report,timeout);
+            var status=await Assess(task,cfg,state,context,budget,at,report,timeout,confirmed);
             report["status"]=status;
+            if(status is "ok" or "queued") Accept(state,report,confirmed,budget);
             if(status=="login")report["guest"]=(bool)cfg["social"]![(string)task["platform"]!]!["guest"]!;
             if(status=="offline")report["browserPort"]=(int)cfg["social"]![(string)task["platform"]!]!["port"]!;
         }
         catch (BrowserPaused) { report["status"]="paused"; }
         catch (Exception e) when (!ct.IsCancellationRequested && e is not OutOfMemoryException &&
-            (timeout.IsCancellationRequested || e is OperationCanceledException)) { report["status"]="timeout"; }
+            (timeout.IsCancellationRequested || e is OperationCanceledException))
+        {
+            report["status"]="timeout";
+            // Only a local verification deadline can retain finished matches.
+            // A cancelled parent, changed owner/config or paused browser must not publish.
+            if (timeout.IsCancellationRequested && (string?)report["stage"]=="verifyFrame" && confirmed.Count>0)
+            {
+                ct.ThrowIfCancellationRequested();
+                try { Guard(); Accept(state,report,confirmed,budget); }
+                catch (BrowserPaused) { report["status"]="paused"; }
+            }
+        }
         catch (JsonException) { report["status"]="invalidResponse"; }
         catch (Rejected e) { report["status"]="unverified"; report["rejection"]=e.Code; }
         catch (InvalidDataException) { report["status"]="unverified"; }
@@ -141,8 +154,20 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         return report;
     }
 
+    private static void Accept(JsonObject state,JsonObject report,Dictionary<string,JsonNode> confirmed,int budget)
+    {
+        var seen=state["seen"]!.AsArray();
+        foreach(var entry in confirmed.Take(budget)){
+            seen.Add(new JsonObject{["url"]=entry.Key,["event"]=(string)entry.Value["id"]!,["title"]=(string)entry.Value["title"]!});
+            state["candidates"]!.AsArray().Insert(0,entry.Value);
+        }
+        while(seen.Count>300)seen.RemoveAt(0);
+        while(state["candidates"]!.AsArray().Count>50)state["candidates"]!.AsArray().RemoveAt(50);
+        report["accepted"]=Math.Min(confirmed.Count,budget);
+    }
+
     private async Task<string> Assess(JsonObject task,JsonObject cfg,JsonObject state,string[] context,int budget,
-        DateTimeOffset at,JsonObject report,CancellationTokenSource timeout)
+        DateTimeOffset at,JsonObject report,CancellationTokenSource timeout,Dictionary<string,JsonNode> fresh)
     {
         var ct=timeout.Token;
         if (!drivers.CanEvaluate) return "needsModel";
@@ -368,7 +393,6 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         selected.RemoveAll(c=>c.evidence.Count==0);
         if(selected.Count==0)return "noEvidence";
         history?.Stage("judge");
-        var fresh=new Dictionary<string,JsonNode>();
         var proposed=new Dictionary<string,(Candidate match,Evidence evidence,string quote,string reason)>();
         foreach(var batch in selected.Chunk(depth=="av"?1:limit))
         {
@@ -492,13 +516,6 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         if(selected.All(c=>c.evidence.Count==0))return "noEvidence";
         Guard();
         ct.ThrowIfCancellationRequested();
-        foreach(var entry in fresh.Take(budget)){
-            seen.Add(new JsonObject{["url"]=entry.Key,["event"]=(string)entry.Value["id"]!,["title"]=(string)entry.Value["title"]!});
-            state["candidates"]!.AsArray().Insert(0,entry.Value);
-        }
-        while(seen.Count>300)seen.RemoveAt(0);
-        while(state["candidates"]!.AsArray().Count>50)state["candidates"]!.AsArray().RemoveAt(50);
-        report["accepted"]=Math.Min(fresh.Count,budget);
         if(fresh.Count>budget)return "queued";
         if(fresh.Count>0)return "ok";
         return report["frameChecks"]!=null?"noEvidence":"noMatch";

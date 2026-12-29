@@ -21,7 +21,7 @@ let observing=false, forged=false, video=false, audioCalls=0, malformed=false
 const media=process.argv.includes('--media')
 // With --media --slow-review, cross the old 210s/240s/270s deadlines in real time.
 const slowReview=process.argv.includes('--slow-review')
-let watchLease=false, beforeVerify
+let watchLease=false, beforeVerify, partialChecks=0
 function readLease(){
   const db=new DatabaseSync(join(temp,'orchestrator.sqlite'),{readOnly:true})
   try{return JSON.parse(db.prepare('SELECT value FROM kv WHERE key=?').get('proactive-discovery-run-v1').value)}
@@ -70,6 +70,9 @@ const model=createHttpServer(async(req,res)=>{
     if(phase==='Generate')answer={queries:malformed==='emptyPlan'?[]:['掌机 功耗','便携设备 测试']}
     if(phase==='Select')answer={indices:input.cards.some(c=>c.title==='我最近折腾的小工具')?[1]:[]}
     if(phase==='Select' && malformed==='feedBatch')answer={indices:input.cards.length===3?[1,0,2]:[]}
+    if(phase==='Select' && malformed==='partialReview')answer={indices:[1,2]}
+    // Leave the second HTTP response open until the real review timeout cancels it.
+    if(phase==='Verify' && malformed==='partialReview' && ++partialChecks===2)return
     if(phase==='Rank'){
       assert.deepEqual(Object.keys(input).sort(),['count','criteria','goal','visualTarget'])
       assert.equal(packet.messages[1].images.length,input.count)
@@ -151,7 +154,9 @@ try {
     channel:process.env.CHROME_CHANNEL || 'chrome', headless:true,
     serviceWorkers:'block',args:['--remote-debugging-port='+port,'--disable-background-networking',
       '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
-      '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows']})
+      '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows',
+      ...(process.argv.includes('--software-video')?['--disable-gpu','--disable-accelerated-video-decode',
+        '--disable-accelerated-video-encode','--disable-features=CalculateNativeWinOcclusion','--autoplay-policy=no-user-gesture-required']:[])]})
   // Match the owned headless player's foreground tab. Chromium can indefinitely
   // defer play() in a never-visible tab even when timer throttling is disabled.
   profile.on('page',p=>{
@@ -180,12 +185,12 @@ try {
     const bili=url.hostname.endsWith('.bilibili.com')
     if(observing){
       const single=url.pathname.startsWith('/video/')||url.pathname.startsWith('/explore/')
-      const matched=url.pathname.endsWith('2')
+      const matched=url.pathname.endsWith('2')||malformed==='partialReview'&&url.pathname.endsWith('3')
       const base=bili?'https://www.bilibili.com/video/BV':'https://www.xiaohongshu.com/explore/'
       const photos=malformed==='mosaic'?['a','blocked','b','redirect','large','c','d','e','f','g','h']:null
       const cover=i=>'<img data-src="https://i1.hdslb.com/bfs/archive/'+(photos?.[i]||'example')+'.jpg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="60" height="60">'
       const list=(photos||['掌机续航实测（广告）','我最近折腾的小工具','额外候选']).map((title,i)=>
-        '<article>'+cover(i)+'<a href="'+base+String(i+1).padStart(bili?10:24,malformed==='feedBatch'?'8':malformed==='savedFrame'?'9':'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
+        '<article>'+cover(i)+'<a href="'+base+String(i+1).padStart(bili?10:24,malformed==='partialReview'?'6':malformed==='feedBatch'?'8':malformed==='savedFrame'?'9':'7')+'?xsec_token=fixture"><h3>'+title+'</h3></a></article>').join('')
       const body=framesOnly()?'<div id="v_desc"><div class="desc-info-text">无字幕的测试片段。</div></div>':malformed==='missingText'?'<div class="video-container"></div>':matched?
         '<div id="v_desc"><div class="desc-info-text">两台设备同场比较。</div></div><div id="detail-desc">两台设备同场比较。</div><div data-subtitle-time="01:23">画质相同，实测续航六小时。</div>':
         '<div id="v_desc"><div class="desc-info-text">厂商标称，尚未测试。</div></div><div id="detail-desc">厂商标称，尚未测试。</div>'
@@ -210,7 +215,7 @@ try {
   const saved=await call('configure',{revision:settings.revision,sources})
   async function run(trigger='run') {
     await call(trigger)
-    for(let i=0;i<(watchLease&&slowReview?1650:320);i++) {
+    for(let i=0;i<(watchLease&&slowReview||malformed==='partialReview'?1650:320);i++) {
       const data=await call('status')
       if (!data.running) return data
       await delay(300)
@@ -859,6 +864,26 @@ try {
       assert.equal(visits.length,before+3)
       assert.equal(audioCalls,asr)
       console.log('Verified video recheck, blind alternate frames, exact new image/time, pending promotion, feedback, original history and schedule')
+      if(process.argv.includes('--partial-review')){
+        malformed='partialReview'
+        const before=await call('status')
+        const config=await call('configure',{revision:av.revision,sources:{...av.sources,
+          tasks:[{...task,depth:'av',channels:['recommend'],visualTarget:'可辨认的色块',once:false}]}})
+        const partial=await run()
+        const result=(await call('history')).run
+        assert.equal(partialChecks,2)
+        assert.equal(result.status,'timeout')
+        assert.equal(result.stage,'verifyFrame')
+        assert.equal(result.stored,1)
+        assert.equal(result.notices,1)
+        assert.equal(partial.delivered,before.delivered+1)
+        assert.equal(partial.reports[0].accepted,1)
+        assert.equal(result.items.filter(x=>x.stored&&x.frameId&&x.strength==='clear').length,1)
+        assert.equal(result.items.filter(x=>x.outcome==='reviewTimeout'&&!x.stored&&!x.notice&&!x.frameId).length,1)
+        assert.equal(result.nextAt-result.startedAt,30*60000)
+        await call('configure',{revision:config.revision,sources:av.sources})
+        console.log('PASS real verification timeout saves only the first verified frame, with one notice and one budget charge')
+      }
       await call('configure',{revision:av.revision,sources:recurring.sources})
       video=false
       console.log('Verified stored cited frame, picks, enlargement, inspector, grid, timeline and recovery without model or audio')

@@ -90,7 +90,9 @@ internal sealed class BrowserReader : IDisposable
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         // Allow for cold navigation before the isolated world can inspect a public search.
-        timeout.CancelAfter(TimeSpan.FromSeconds(mode switch { "media" => reviewAt==null ? 26 : 42, "observe" or "search" or "inspect" => 20, _ => 12 }));
+        bool ownedFeed=ownedEndpoint!=null && url==site.Home && mode is "observe" or "recommend";
+        timeout.CancelAfter(TimeSpan.FromSeconds(mode switch {
+            _ when ownedFeed => 45, "media" => 42, "observe" or "search" or "inspect" => 20, _ => 12 }));
         var token = timeout.Token;
         var endpoint = "http://127.0.0.1:" + port;
         string? target = null, context = null;
@@ -103,9 +105,9 @@ internal sealed class BrowserReader : IDisposable
             await socket.ConnectAsync(ws, token);
             error = "browser";
             if (guest) context = (await Call("Target.createBrowserContext", new { disposeOnDetach = true }, token)).GetProperty("browserContextId").GetString()!;
-            // A background-only player can remain uninitialized indefinitely. Only bring
-            // media forward inside our own windowless profile, never a user's browser.
-            var options = new JsonObject { ["url"] = "about:blank", ["background"] = !(ownedEndpoint != null && mode=="media") };
+            // Allow the feed or player to render in the dedicated headless profile.
+            // Never take focus from a manually connected browser.
+            var options = new JsonObject { ["url"] = "about:blank", ["background"] = !(ownedFeed || ownedEndpoint != null && mode=="media") };
             if (context != null) options["browserContextId"] = context;
             target = (await Call("Target.createTarget", options, token)).GetProperty("targetId").GetString()!;
             var session = (await Call("Target.attachToTarget", new { targetId = target, flatten = true }, token)).GetProperty("sessionId").GetString()!;

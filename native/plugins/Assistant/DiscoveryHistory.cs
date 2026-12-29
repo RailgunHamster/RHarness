@@ -76,6 +76,9 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
     internal void Skip(string reason) => Data[reason]=((int?)Data[reason]??0)+1;
     internal void Result(JsonObject report)
     {
+        if ((string?)report["status"]=="timeout" && (string?)report["stage"]=="verifyFrame")
+            foreach(var row in rows.OfType<JsonObject>().Where(r=>r["judged"]!=null && r["outcome"]==null && r["matched"]==null))
+                row["outcome"]="reviewTimeout";
         if(report["status"]?.GetValue<string>()=="unverified")
             foreach(var row in rows.OfType<JsonObject>().Where(r=>r["judged"]!=null && r["outcome"]==null && r["matched"]==null))
                 row["outcome"]="unverified";
