@@ -84,12 +84,12 @@ internal sealed class BrowserReader : IDisposable
     }
 
     internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel,
-        bool audio = false, Uri? ownedEndpoint = null, SocialCard[]? covers = null, int[]? seekSeconds = null)
+        bool audio = false, Uri? ownedEndpoint = null, SocialCard[]? covers = null, int[]? seekSeconds = null, int? reviewAt = null)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         // Allow for cold navigation before the isolated world can inspect a public search.
-        timeout.CancelAfter(TimeSpan.FromSeconds(mode switch { "media" => 26, "observe" or "search" or "inspect" => 20, _ => 12 }));
+        timeout.CancelAfter(TimeSpan.FromSeconds(mode switch { "media" => reviewAt==null ? 26 : 42, "observe" or "search" or "inspect" => 20, _ => 12 }));
         var token = timeout.Token;
         var endpoint = "http://127.0.0.1:" + port;
         string? target = null, context = null;
@@ -150,12 +150,14 @@ internal sealed class BrowserReader : IDisposable
                     if (mode == "media")
                     {
                         var sample = await Call("Runtime.evaluate", new {
-                            expression = "(" + Sample.Value + ")(..." + JsonSerializer.Serialize(new object?[]{url,audio,seekSeconds}) + ")",
+                            expression = "(" + Sample.Value + ")(..." + JsonSerializer.Serialize(new object?[]{url,audio,seekSeconds,reviewAt}) + ")",
                             contextId = world.GetProperty("executionContextId").GetInt32(), awaitPromise = true, returnByValue = true
                         }, token, session);
                         var payload = sample.Field("result").Field("value");
-                        return payload.ValueKind == JsonValueKind.Object
-                            ? new("ok", [], payload.Deserialize<VideoSample>()) : new("unknown", []);
+                        if (payload.ValueKind!=JsonValueKind.Object) return new("unknown", []);
+                        var result=payload.Deserialize<VideoSample>();
+                        if (result?.frames is not {Length: >0} && result?.speech==null) return new("playerUnavailable", []);
+                        return new("ok", [], result);
                     }
                     bool second = cards.Count > 0;
                     foreach (var item in page.GetProperty("items").EnumerateArray().Take(30))

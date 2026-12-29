@@ -344,7 +344,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-activity.ts` | Native display summaries, tool names and Codex user attachment projection, kept separate from assistant replies |
 | `src/app/federation-codex-state.ts` | Codex goal status and bounded lifecycle lookup for Desktop-owned rollouts |
 | `src/app/codex-desktop.ts` | Windows desktop launcher for a shared authenticated Codex app server on loopback |
-| `src/app/codex-bridge.ts`, `scripts/codex-bridge.ps1` | Optional per-user Windows bridge for the original app icon. Validates the desktop connection and forwards it through Codex's local proxy independently of the RHarness web process |
+| `src/app/codex-app-connection.ts` | Shared transport for the Codex control socket and authenticated loopback connection, including the read-only idle probe |
+| `src/app/codex-bridge.ts`, `scripts/codex-bridge.ps1` | Optional per-user Windows bridge for the original app icon. Validates the desktop connection and forwards it through Codex's local proxy independently of the RHarness web process. On a verified new package path, checks every loaded thread and retires only the bridge's own idle backend. Busy or uncertain states defer replacement |
 | `src/app/federation-codex-shared.ts` | Discovers Codex's local control socket through the official CLI proxy or connects to the shared desktop server. Verifies the active turn before steering or interrupting it |
 | `src/app/federation-permissions.ts` | Native permission schemas, per-session overrides on the executing device and CLI / app-server mapping |
 | `src/app/federation-dsh.ts` | Same-user authenticated transport to the native DSH Cordis bridge plugin |

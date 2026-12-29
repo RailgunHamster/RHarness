@@ -20,7 +20,7 @@ const requests=[]
 let observing=false, forged=false, video=false, audioCalls=0, malformed=false
 const media=process.argv.includes('--media')
 const clip=join(temp,'test.webm')
-if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',"color=c=blue:s=160x90:r=6,drawbox=w=24:h=16:c=red:t=fill:enable='between(t,4,8)',drawbox=x=60:w=20:h=20:c=yellow:t=fill:enable='between(t,2.5,3.5)'",'-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
+if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',"color=c=blue:s=160x90:r=6,drawbox=w=24:h=16:c=red:t=fill:enable='between(t,4,8)',drawbox=x=60:w=20:h=20:c=yellow:t=fill:enable='between(t,2.5,3.5)',drawbox=x=30:w=16:h=16:c=white:t=fill:enable='between(t,3.8,4.3)',drawbox=x=90:w=16:h=16:c=green:t=fill:enable='between(t,7.8,8.3)'",'-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
 const phases=[]
 let citedImage
 const framesOnly=()=>malformed==='frameQuote'||malformed==='frameOnly'
@@ -43,6 +43,12 @@ const model=createHttpServer(async(req,res)=>{
     if(phase==='Generate')answer={queries:malformed==='emptyPlan'?[]:['掌机 功耗','便携设备 测试']}
     if(phase==='Select')answer={indices:input.cards.some(c=>c.title==='我最近折腾的小工具')?[1]:[]}
     if(phase==='Select' && malformed==='feedBatch')answer={indices:input.cards.length===3?[1,0,2]:[]}
+    if(phase==='Rank'){
+      assert.deepEqual(Object.keys(input).sort(),['count','criteria','goal','visualTarget'])
+      assert.equal(packet.messages[1].images.length,input.count)
+      assert.ok(input.count>2&&input.count<=5)
+      answer={indices:[2,0]}
+    }
     if(phase==='Verify'){
       assert.deepEqual(Object.keys(input).sort(),['criteria','goal','visualTarget'])
       assert.equal(packet.messages[1].images.length,1)
@@ -755,6 +761,47 @@ try {
       assert.equal(visits.length,before+1)
       assert.equal(audioCalls,asr)
       assert.equal(phases.length,judgements+2)
+      await call('feedback',{id:card.id,action:'save'})
+      const recheck=async(scope)=>{
+        let job=await call('recheck',{id:card.frameId,scope,url:'https://example.invalid/never',second:400})
+        for(let i=0;i<240&&job.running;i++){await delay(250);job=await call('recheck',{ticket:job.ticket})}
+        assert.equal(job.status,'ok')
+      }
+      malformed='invisible'
+      await recheck('video')
+      assert.equal(visits.at(-1).href,card.sources[0])
+      const unchanged=(await call('status')).candidates.find(c=>c.id===card.id)
+      assert.equal(unchanged.videoReview.outcome,'unconfirmed')
+      assert.equal(unchanged.videoReview.checks.length,2)
+      assert.equal(unchanged.frameId,card.frameId)
+      assert.equal(unchanged.strength,'clear')
+      await recheck('frame')
+      assert.equal((await call('status')).pendingReview[0].id,card.id)
+      await remount()
+      await goTo('精选')
+      await page.getByRole('button',{name:'待复核 1'}).click({timeout:9000})
+      malformed='savedFrame'
+      await page.getByRole('button',{name:'补帧复核',exact:true}).click({timeout:6000})
+      await page.locator('.disc-picks article').getByText(/补帧复核 · 明确可见/).first().waitFor({timeout:50000})
+      const reviewed=await call('status'),updated=reviewed.candidates.find(c=>c.id===card.id)
+      assert.deepEqual(phases.slice(-2).map(p=>p.phase),['Rank','Verify'])
+      assert.equal(reviewed.pendingReview.length,0)
+      assert.equal(updated.videoReview.from,card.second)
+      assert.deepEqual(updated.videoReview.seconds.slice(0,2),[card.second-2,card.second+2])
+      assert.equal(updated.second,updated.videoReview.seconds[2])
+      assert.equal(updated.second,updated.videoReview.checks[0].second)
+      assert.equal(updated.firstSeenAt,card.firstSeenAt)
+      assert.equal(updated.feedback,'save')
+      assert.equal(reviewed.saved.find(v=>v.id===card.id).frameId,updated.frameId)
+      assert.notEqual(updated.frameId,card.frameId)
+      assert.equal(reviewed.nextAt,picked.nextAt)
+      assert.equal(reviewed.delivered,picked.delivered)
+      assert.equal((await call('history')).run.items.find(x=>x.stored).frameId,card.frameId)
+      assert.notEqual((await call('frame',{id:updated.frameId})).image,(await call('frame',{id:card.frameId})).image)
+      assert.equal(rows().length,2)
+      assert.equal(visits.length,before+3)
+      assert.equal(audioCalls,asr)
+      console.log('Verified video recheck, blind alternate frames, exact new image/time, pending promotion, feedback, original history and schedule')
       await call('configure',{revision:av.revision,sources:recurring.sources})
       video=false
       console.log('Verified stored cited frame, picks, enlargement, inspector, grid, timeline and recovery without model or audio')

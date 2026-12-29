@@ -250,14 +250,15 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         host.load=load
         return host
       }
-      const recoverButton=(x,review=false)=>{
+      const recoverButton=(x,review=false,video=false)=>{
         const path=review?'discovery/recheck':'discovery/recapture'
-        const button=action((review?t('复核截图','Recheck frame'):t('补取截图','Retrieve frame'))+' · '+offset(x.second),async()=>{
+        const label=video?t('补帧复核','Check more frames'):(review?t('复核截图','Recheck frame'):t('补取截图','Retrieve frame'))+' · '+offset(x.second)
+        const button=action(label,async()=>{
           const before=button.textContent, id=epoch
           button.textContent=review?t('正在复核…','Reviewing…'):t('正在补取…','Retrieving…')
           try{
-            let job=await api(path,{id:review?x.frameId:x.captureId,generation})
-            for(let n=0;job.running&&n<(review?100:48);n++){
+            let job=await api(path,{id:review?x.frameId:x.captureId,generation,...(video?{scope:'video'}:{})})
+            for(let n=0;job.running&&n<(video?220:review?100:48);n++){
               await new Promise(resolve=>setTimeout(resolve,1000))
               if(id!==epoch)return
               job=await api(path,{ticket:job.ticket,generation})
@@ -267,8 +268,17 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             feedback.textContent=''
             lastSnapshot=''
             await loadResults()
+            if(video&&id===epoch){
+              const item=[...latest.candidates,...(latest.pendingReview||[])].find(c=>c.id===x.id)
+              const result=item?.videoReview
+              if(result?.outcome==='clear'){
+                if(listing==='pending'){listing='all';display()}
+                feedback.textContent=t('已确认新画面 · ','Verified new frame · ')+offset(item.second)
+              }else feedback.textContent=t('补帧未能确认，已保留原结果。','No conclusive new frame. Previous result kept.')
+            }
           }finally{button.textContent=before}
         })
+        if(video)return line(button,el('small',t('打开原视频，在附近和其他段落最多再取 5 帧，可能计入观看记录。','Opens the source for up to 5 nearby and other frames. May affect watch history.')))
         if(review){
           button.title=t('用当前任务条件和模型只看这张截图。未通过会移到待复核。','Check this screenshot with the current model and task. Unconfirmed picks move to Pending review.')
           return button
@@ -710,7 +720,20 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           }
           else if(candidate.excerpt || !candidate.platform) card.append(el('p',candidate.excerpt||candidate.nextStep))
           const controls=line()
-          if(editable&&candidate.frameId&&listing!=='save'&&cfg?.tasks?.some(x=>x.id===candidate.taskId&&x.depth==='av'))controls.append(recoverButton(candidate,true))
+          const result=candidate.videoReview
+          if(result){
+            const trail=el('details')
+            trail.append(el('summary',t('补帧复核 · ','Video review · ')+strengthLabel[result.outcome]+' · '+format(result.at)),
+              el('small',t('原画面 ','Previous frame ')+offset(result.from)+t(' · 补帧 ',' · Sampled ')+result.seconds.map(offset).join(' / ')))
+            for(const c of result.checks)trail.append(el('p',[offset(c.second),strengthLabel[c.strength],c.observation,c.reason].join(' · ')))
+            if(result.outcome!=='clear')trail.append(el('small',t('保留原结果。抽样不能确认整段视频都未出现目标。','Original result kept. Sampling cannot rule out other scenes.')))
+            card.append(trail)
+          }
+          if(editable&&candidate.frameId&&listing!=='save'&&cfg?.tasks?.some(x=>x.id===candidate.taskId&&x.depth==='av')){
+            controls.append(recoverButton(candidate,true))
+            if(data.videoReviewAvailable&&candidate.platform==='bilibili'&&cfg.social?.bilibili?.details)
+              card.append(recoverButton(candidate,true,true))
+          }
           for(const href of candidate.sources || []) {
             let url
             try {url=new URL(href)} catch {continue}

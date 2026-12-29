@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 
+import { SharedConnection, type Rpc } from './codex-app-connection.ts'
+
 const loopback = '127.0.0.1'
 const root = dirname(fileURLToPath(import.meta.url))
 const execute = promisify(execFile)
@@ -79,7 +81,49 @@ async function upgrade(binary: string, key: string, signal: AbortSignal) {
   } catch (error) { stop(); throw error }
 }
 
+// This is a separate, read-only connection. The bridge never inspects desktop traffic.
+// Failure to account for every loaded thread defers a version change.
+export async function threadsIdle(rpc: Rpc) {
+  let cursor: string | undefined
+  const seen = new Set<string>()
+  do {
+    const page = await rpc<{data:string[],nextCursor?:string|null}>('thread/loaded/list', {cursor,limit:100})
+    if (!Array.isArray(page.data) || page.data.length > 100 || page.data.some(id=>typeof id!=='string'||!id)) return false
+    for (let i=0; i<page.data.length; i+=8) {
+      const idle = await Promise.all(page.data.slice(i,i+8).map(async threadId => {
+        const {thread} = await rpc<{thread:{id:string,status:{type:string}}}>('thread/read', {threadId,includeTurns:false})
+        return thread?.id===threadId && thread.status?.type==='idle'
+      }))
+      if (!idle.every(Boolean)) return false
+    }
+    if (page.nextCursor == null) return true
+    cursor = page.nextCursor
+    if (typeof cursor!=='string' || !cursor || seen.has(cursor) || seen.size>=24) return false
+    seen.add(cursor)
+  } while (cursor)
+  return false
+}
+
+async function idleBackend(binary:string) {
+  if (!existsSync(binary)) return false
+  const observer = new SharedConnection(binary)
+  const timeout = setTimeout(()=>observer.close(), 5000)
+  try {
+    await observer.ready
+    return await threadsIdle(observer.rpc) && observer.usable() && existsSync(binary)
+  } finally {
+    clearTimeout(timeout)
+    observer.close()
+  }
+}
+
+function packageVersion(path?:string) {
+  return path?.match(/OpenAI\.Codex_([\d.]+)_/i)?.[1]
+}
+
 type BridgeOptions = {
+  idle?: (binary:string) => Promise<boolean>
+  retryMs?: number
   port: number
   path: string
   identify?: typeof identifyDesktop
@@ -94,7 +138,45 @@ export async function runBridge(options: BridgeOptions) {
   const connect = options.connect ?? upgrade
   const start = options.start ?? ((binary:string) => spawnCli(binary, ['--listen', 'unix://'], false))
   const clients = new Set<Socket>()
-  let backend: ChildProcess | undefined
+  let backend: {child:ChildProcess,binary:string} | undefined
+  let pending: string | undefined
+  let retry: NodeJS.Timeout | undefined
+  let checking: Promise<void> | undefined
+  const idle = options.idle ?? idleBackend
+  function clearPending() {
+    pending = undefined
+    clearTimeout(retry)
+    retry = undefined
+  }
+  // Only a verified connection can request a new executable. An already working
+  // proxy does not imply its service belongs to the current Windows package.
+  function checkVersion(binary: string) {
+    const owned = backend
+    if (!owned || closed || owned.binary.toLowerCase()===binary.toLowerCase()) return
+    pending = binary
+    if (checking) return checking
+    clearTimeout(retry)
+    checking = (async () => {
+      try {
+        if (!await idle(binary) || closed || owned!==backend || pending!==binary) return
+        const child = owned.child
+        if (child.exitCode!==null || child.killed) return
+        // Only this exact child can be stopped. Never scan for another user's
+        // service or stop a daemon that the native proxy happened to reuse.
+        const exited = new Promise<void>(resolve => child.once('exit',()=>resolve()))
+        if (!child.kill()) return
+        await Promise.race([exited,sleep(1800)])
+      } catch { /* A busy or unreadable service is left alone. */ }
+      finally {
+        checking = undefined
+        if (!closed && pending && backend) {
+          retry = setTimeout(()=>{ if(pending) void checkVersion(pending) }, options.retryMs ?? 30000)
+          retry.unref()
+        }
+      }
+    })()
+    return checking
+  }
   let connecting = 0
   let closed = false
   let lastFailure = ''
@@ -105,7 +187,8 @@ export async function runBridge(options: BridgeOptions) {
         req.headers.host === loopback + ':' + port) {
       res.writeHead(200, {'Content-Type':'application/json','Cache-Control':'no-store'})
       res.end(JSON.stringify({service:'RHarness.CodexBridge',pid:process.pid,connected:clients.size,
-        connecting,connectedAt,lastFailure,ownedBackend:!!backend}))
+        connecting,connectedAt,lastFailure,ownedBackend:!!backend,backendVersion:packageVersion(backend?.binary),
+        upgradePending:!!pending,pendingVersion:packageVersion(pending)}))
     } else res.writeHead(404).end()
   })
   server.on('upgrade', (req, raw, head) => {
@@ -131,6 +214,9 @@ export async function runBridge(options: BridgeOptions) {
       try {
         const binary = await identify(remotePort,port)
         if (signal.aborted || closed) return client.destroy()
+        phase = 'backend-version'
+        await checkVersion(binary)
+        if (signal.aborted || closed) return client.destroy()
         phase = 'native-proxy'
         let proxy
         try {
@@ -140,10 +226,12 @@ export async function runBridge(options: BridgeOptions) {
           // Reuse an existing service first. Start at most one backend here,
           // only for a verified client and only when the native socket is down.
           if (!backend) {
-            const owned = backend = start(binary)
-            const release = () => { if (backend === owned) backend = undefined }
-            owned.once('error', release)
-            owned.once('exit', release)
+            const owned = backend = {child:start(binary),binary}
+            const release = () => {
+              if (backend === owned) { backend = undefined; clearPending() }
+            }
+            owned.child.once('error', release)
+            owned.child.once('exit', release)
           }
           for (const ms of [150,300,600,1000,1500]) {
             await sleep(ms,undefined,{signal})
@@ -192,7 +280,9 @@ export async function runBridge(options: BridgeOptions) {
       server.close()
       server.closeAllConnections()
       for (const client of clients) client.destroy()
-      if (backend?.pid && backend.exitCode === null && !backend.killed) backend.kill()
+      clearPending()
+      const child = backend?.child
+      if (child?.pid && child.exitCode === null && !child.killed) child.kill()
     },
   }
 }

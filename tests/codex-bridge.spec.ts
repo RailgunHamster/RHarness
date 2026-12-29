@@ -2,24 +2,24 @@ import { ChildProcess, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import WebSocket from 'ws'
 import { expect, it, vi } from 'vitest'
-import { runBridge } from '../src/app/codex-bridge.ts'
+import { runBridge, threadsIdle } from '../src/app/codex-bridge.ts'
 
 const path = () => '/' + randomBytes(32).toString('hex')
 const health = async (url:string) => (await fetch(url.replace('ws:', 'http:') + '/health')).json()
 
 it('exits the standalone worker and releases its listener on an uninstall request', async () => {
-  const dir = mkdtempSync(join(tmpdir(),'rh-bridge-stop-'))
+  const dir = mkdtempSync(join(import.meta.dirname,'rh-bridge-stop-'))
   const worker = join(dir,'codex-bridge.mts')
   const probe = await runBridge({port:0,path:path()})
   const url = new URL(probe.url)
   probe.close()
   copyFileSync(new URL('../src/app/codex-bridge.ts',import.meta.url),worker)
   writeFileSync(join(dir,'bridge.json'),JSON.stringify({port:Number(url.port),path:url.pathname}))
+  copyFileSync(new URL('../src/app/codex-app-connection.ts',import.meta.url),join(dir,'codex-app-connection.ts'))
   const child = spawn(process.execPath,['--experimental-strip-types',worker],{windowsHide:true,stdio:'ignore'})
   try {
     await vi.waitFor(async () => expect((await health(probe.url)).pid).toBe(child.pid),{timeout:5000})
@@ -115,4 +115,68 @@ it('starts just one local backend for simultaneous first connections and recover
     expect(start).toHaveBeenCalledTimes(2)
     for (const client of [...clients,next]) client.terminate()
   } finally { server.close() }
+})
+
+it('requires explicit idle status on every page and fails closed on an ambiguous thread list',async()=>{
+  const rpc=vi.fn(async (method:string,params:Record<string,string>)=>{
+    if(method==='thread/loaded/list')return params.cursor?{data:['b']}:{data:['a'],nextCursor:'more'}
+    expect(params.includeTurns).toBe(false)
+    return {thread:{id:params.threadId,status:{type:params.threadId==='a'?'idle':'active'}}}
+  })
+  expect(await threadsIdle(rpc as Parameters<typeof threadsIdle>[0])).toBe(false)
+  expect(rpc).toHaveBeenCalledTimes(4)
+  const repeated=vi.fn(async()=>({data:[],nextCursor:'again'}))
+  expect(await threadsIdle(repeated as Parameters<typeof threadsIdle>[0])).toBe(false)
+  expect(repeated).toHaveBeenCalledTimes(2)
+  const idle=vi.fn(async(method:string)=>method==='thread/loaded/list'?{data:['a']}:{thread:{id:'a',status:{type:'idle'}}})
+  expect(await threadsIdle(idle as Parameters<typeof threadsIdle>[0])).toBe(true)
+})
+
+it('replaces an owned stale package on reconnect even when its native proxy still works',async()=>{
+  const old='OpenAI.Codex_1.0_x64/cli', next='OpenAI.Codex_2.0_x64/cli'
+  let version=old, running=false
+  const start=vi.fn((_binary:string)=>{
+    const child=new ChildProcess()
+    running=true
+    child.kill=vi.fn(()=>{running=false; child.emit('exit',0);return true})
+    return child
+  })
+  const idle=vi.fn(async()=>true)
+  const bridge=await runBridge({port:0,path:path(),identify:async()=>version,start,idle,
+    connect:async(_,key)=>{if(!running)throw Error('missing socket');return mockProxy(key)}})
+  try {
+    for(const binary of [old,old,next]){
+      version=binary
+      const client=new WebSocket(bridge.url)
+      await once(client,'open')
+      client.terminate()
+    }
+    expect(start.mock.calls.map(([binary])=>binary)).toEqual([old,next])
+    expect(idle).toHaveBeenCalledTimes(1)
+    expect(await health(bridge.url)).toMatchObject({backendVersion:'2.0',upgradePending:false})
+  } finally {bridge.close()}
+})
+
+it('defers replacement when busy or unreadable and only stops its own child once idle',async()=>{
+  let version='v1',allow=false,started=false
+  const child=new ChildProcess()
+  const kill=vi.fn(()=>{child.emit('exit',0);return true})
+  child.kill=kill
+  const idle=vi.fn(async()=>allow).mockRejectedValueOnce(Error('unavailable'))
+  const bridge=await runBridge({port:0,path:path(),retryMs:30,idle,identify:async()=>version,
+    start:()=>{started=true;return child},connect:async(_,key)=>{if(!started)throw Error('missing');return mockProxy(key)}})
+  try {
+    const a=new WebSocket(bridge.url)
+    await once(a,'open')
+    version='v2'
+    const b=new WebSocket(bridge.url)
+    await once(b,'open')
+    await vi.waitFor(()=>expect(idle.mock.calls.length).toBeGreaterThan(1))
+    expect(kill).not.toHaveBeenCalled()
+    expect(await health(bridge.url)).toMatchObject({upgradePending:true})
+    allow=true
+    await vi.waitFor(()=>expect(kill).toHaveBeenCalledTimes(1))
+    expect(await health(bridge.url)).toMatchObject({ownedBackend:false,upgradePending:false})
+    a.terminate();b.terminate()
+  } finally {bridge.close()}
 })

@@ -107,6 +107,7 @@ internal sealed partial class Discovery(string dir)
             pending.Add(card);
         }
         state["pendingReview"]=pending;
+        state["videoReviewAvailable"]=true;
         // The same SQLite lease gates starts and visibility, even across gateway processes.
         state["running"] = running;
         state["enabled"] = DiscoveryConfiguration.Enabled(config);

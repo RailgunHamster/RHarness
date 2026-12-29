@@ -1,5 +1,5 @@
 // Only sample the video in the task's temporary, validated tab. Never request microphone or screen access.
-async (expected, audio, seekSeconds) => {
+async (expected, audio, seekSeconds, reviewAt) => {
   const v=document.querySelector('video')
   const frames=[]
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -9,15 +9,30 @@ async (expected, audio, seekSeconds) => {
   if(!valid())return {frames}
   v.muted=true
   let speech
-  const targets=seekSeconds==null?[.1,.5,.85].map(r=>Math.max(0,Math.min(v.duration-.2,v.duration*r))):
-    [...new Set(seekSeconds)].filter(s=>Number.isInteger(s)&&s>=0&&s<v.duration).slice(0,2)
+  const inRange=s=>Number.isInteger(s)&&s>=0&&s<v.duration
+  // A manual second pass gets two neighbors and three different parts of the
+  // video, deliberately offset from the first pass at 10%, 50% and 85%.
+  const targets=[]
+  if(reviewAt!=null){
+    if(!Number.isInteger(reviewAt)||reviewAt<0)return {frames}
+    targets.push(...[reviewAt-2,reviewAt+2].filter(inRange))
+    for(const ratio of [.05,.35,.65,.95,.25,.75]){
+      const s=Math.floor(v.duration*ratio)
+      if(targets.length===5)break
+      if(inRange(s)&&s!==reviewAt&&!targets.includes(s))targets.push(s)
+    }
+  }else if(seekSeconds==null)targets.push(...[.1,.5,.85].map(r=>Math.max(0,Math.min(v.duration-.2,v.duration*r))))
+  else targets.push(...[...new Set(seekSeconds)].filter(inRange).slice(0,2))
   for(const [index,target] of targets.entries()){
-    if(!valid())break
+    if(!v.isConnected||!samePage()||v.mediaKeys)break
     try {
+      const deadline=performance.now()+(reviewAt==null?3200:4800)
       v.pause()
       v.currentTime=target
-      const deadline=performance.now()+3200
-      while((v.seeking||v.readyState<2) && samePage() && performance.now()<deadline)await wait(100)
+      while((v.seeking||v.readyState<2||Math.abs(v.currentTime-target)>.25)&&v.isConnected&&samePage()&&!v.mediaKeys&&performance.now()<deadline){
+        await wait(100)
+        if(valid()&&!v.seeking&&Math.abs(v.currentTime-target)>.25){v.pause();v.currentTime=target}
+      }
       if(v.seeking||!valid()||!v.videoWidth||!v.videoHeight||Math.abs(v.currentTime-target)>.25)continue
       const c=document.createElement('canvas')
       const scale=Math.min(1,560/v.videoWidth,640/v.videoHeight)
@@ -25,9 +40,9 @@ async (expected, audio, seekSeconds) => {
       c.height=Math.max(1,Math.round(v.videoHeight*scale))
       c.getContext('2d').drawImage(v,0,0,c.width,c.height)
       const image=c.toDataURL('image/jpeg',.68).split(',')[1]
-      if(image?.length<160000)frames.push({image,second:Math.floor(v.currentTime)})
+      if(image?.length<160000)frames.push({image,second:Math.floor(target)})
     } catch { /* Some origins disallow canvas reads. */ }
-    if(audio && seekSeconds==null && index===1 && valid() && !v.seeking && v.captureStream && typeof MediaRecorder==='function'){
+    if(audio && reviewAt==null && seekSeconds==null && index===1 && valid() && !v.seeking && v.captureStream && typeof MediaRecorder==='function'){
       let stream
       try {
         stream=v.captureStream()

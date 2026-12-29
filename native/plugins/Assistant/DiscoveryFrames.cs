@@ -14,6 +14,8 @@ internal static class DiscoveryFrames
     internal static string? Key(JsonObject card, long? run = null)
     {
         if ((string?)card["proof"] != "frame" || (int?)card["second"] is not int second || second < 0) return null;
+        // Repeated visits to the same second must not alias a cached historical shot.
+        run ??= (long?)card["frameRevision"];
         if (run == null && DateTimeOffset.TryParse((string?)card["firstSeenAt"],out var time)) run = time.ToUnixTimeMilliseconds();
         var url = (string?)card["url"] ?? (string?)card["sources"]?[0];
         if (url == null || run == null) return null;
@@ -65,7 +67,7 @@ internal static class DiscoveryFrames
         }
     }
 
-    private static bool Recoverable(JsonObject card) =>
+    internal static bool Recoverable(JsonObject card) =>
         (string?)card["platform"] == "bilibili" && (string?)card["depth"] == "av" &&
         Regex.IsMatch((string?)card["sources"]?[0] ?? "", @"\Ahttps://www\.bilibili\.com/video/BV[A-Za-z0-9]{10}/?\z");
 
@@ -96,7 +98,8 @@ internal sealed partial class Discovery
         var cfg = settings.Load();
         var revision = DiscoveryConfiguration.Revision(cfg);
         var options = cfg["social"]!["bilibili"]!;
-        if (!review && (bool?)options["details"] != true) throw new InputError("请先允许打开 B 站详情",403);
+        var video=review && body.Text("scope")=="video";
+        if ((!review || video) && (bool?)options["details"] != true) throw new InputError("请先允许打开 B 站详情",403);
         JsonObject? Candidate(JsonNode? state) => (state?["candidates"] as JsonArray)?.OfType<JsonObject>()
             .FirstOrDefault(c=>DiscoveryFrames.Key(c)==key);
         VideoFrame? cached=null;
@@ -110,44 +113,85 @@ internal sealed partial class Discovery
                 ?? throw new InputError("请从当前列表选择相应的截图任务",404);
             if (review)
             {
+                if (video && !DiscoveryFrames.Recoverable(pick)) throw new InputError("请选择可补帧的已存入视频",400);
                 cached=new VideoFrame(DiscoveryFrames.Image(r,key),(int)pick["second"]!);
                 task=cfg["tasks"]!.AsArray().OfType<JsonObject>().FirstOrDefault(t=>
                     (string?)t["id"]==(string?)pick["taskId"] && (string?)t["depth"]=="av" &&
                     (string?)t["platform"]==(string?)pick["platform"])
                     ?? throw new InputError("原视听任务已删除或变更",409);
             }
-            r.Set(LeaseKey,new JsonObject { ["id"]=lease, ["until"]=Now+(review?110_000:50_000) });
+            r.Set(LeaseKey,new JsonObject { ["id"]=lease, ["until"]=Now+(video?230_000:review?110_000:50_000) });
             return pick;
         });
-        // Re-evaluate exactly the stored image against the current task, without
-        // revisiting the site, rewriting run history, or producing new notices.
+        // Only an explicit video review can open the page. Preserve the original
+        // run, subscription schedule, feedback and notification identifiers.
         async Task<string> Recheck(JsonObject goal,VideoFrame frame)
         {
-            using var timer=new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            using var timer=new CancellationTokenSource(TimeSpan.FromSeconds(video?210:90));
+            bool Valid()=>store.Read(r=>r!=null && Allowed(r) && (string?)r.Get(LeaseKey)?["id"]==lease);
+            var retried=false;
             var drivers=new DiscoveryDrivers(store,dir,(string)cfg["evaluator"]!,DiscoveryModels.Fixed(cfg));
             var excluded=cfg["exclude"]!.AsArray().Select(x=>(string)x!).ToArray();
             async Task<JsonElement> Ask(string prompt,object input,string[] images)
             {
+                if(!Valid())throw new InputError("任务或执行节点已更改",409);
                 try { return await drivers.Evaluate(prompt,input,timer.Token,images); }
-                catch (JsonException) when (!timer.IsCancellationRequested && store.Read(r=>r!=null && Allowed(r) && (string?)r.Get(LeaseKey)?["id"]==lease))
+                catch (JsonException) when (!retried && !timer.IsCancellationRequested && Valid())
                 {
+                    retried=true;
                     return await drivers.Evaluate(prompt+"\nReturn valid JSON only. Start with { and end with }.",input,timer.Token,images);
                 }
             }
-            var check=await VisualReview.Check(goal,frame,Ask,
-                text=>NewsScan.IsSensitive(text)||excluded.Any(t=>text.Contains(t,StringComparison.OrdinalIgnoreCase)));
+            bool Blocked(string text)=>NewsScan.IsSensitive(text)||excluded.Any(t=>text.Contains(t,StringComparison.OrdinalIgnoreCase));
+            var frames=new[]{frame};
+            if(video)
+            {
+                using var browser=new DiscoveryBrowser();
+                var page=await browser.Read(SocialSite.All.Single(s=>s.Id=="bilibili"),"media",
+                    (string)card["sources"]![0]!,options,timer.Token,reviewAt:frame.second);
+                if(page.State!="ok")return page.State;
+                frames=(page.Sample?.frames??[]).Where(f=>f.second>=0 && f.second!=frame.second &&
+                    f.image.Length is >=20 and <=160000 && f.image.StartsWith("/9j/") && f.image!=frame.image)
+                    .DistinctBy(f=>f.second).DistinctBy(f=>f.image).Take(5).ToArray();
+                if(frames.Length==0)return "playerUnavailable";
+            }
+            var checks=new List<VisualReview.Verdict>();
+            VideoFrame? confirmed=null;
+            foreach(var candidate in await VisualReview.Nominate(goal,frames,Ask))
+            {
+                var verdict=await VisualReview.Check(goal,candidate,Ask,Blocked);
+                checks.Add(verdict);
+                if(verdict.strength!="clear")continue;
+                confirmed=candidate;
+                break;
+            }
+            var check=checks.Last();
+            var outcome=confirmed!=null?"clear":checks.Any(x=>x.strength=="possible")?"possible":"unconfirmed";
+            var stamp=Now;
             void Apply(JsonObject current)
             {
+                if(video)
+                {
+                    current["videoReview"]=JsonSerializer.SerializeToNode(new {
+                        at=stamp,from=frame.second,seconds=frames.Select(f=>f.second),checks,outcome });
+                    // A sparse rescan cannot disprove an earlier positive. Never
+                    // pair an inconclusive description with a different image.
+                    if(confirmed==null)return;
+                    current["second"]=confirmed.second;
+                    current["frameRevision"]=stamp;
+                }
                 current["strength"]=check.strength;
                 current["reason"]=check.reason;
                 current["excerpt"]=check.observation;
-                current["nextStep"]=TimeSpan.FromSeconds(frame.second).ToString(@"hh\:mm\:ss")+" · "+check.observation;
+                current["nextStep"]=TimeSpan.FromSeconds(check.second).ToString(@"hh\:mm\:ss")+" · "+check.observation;
             }
             return store.Atomic(r=>{
                 var state=r.Get(StateKey);
                 if ((string?)r.Get(LeaseKey)?["id"]!=lease || !Allowed(r) || Candidate(state) is not {} current)
                     return "paused";
                 Apply(current);
+                if (video && confirmed!=null && !DiscoveryFrames.Save(r,current,confirmed.image,false))
+                    throw new InvalidDataException("Could not save the reviewed screenshot");
                 r.Set(StateKey,state!);
                 var feedback=r.Get(DiscoveryFeedback.Key);
                 if (feedback?[(string)current["id"]!]?["card"] is JsonObject saved && DiscoveryFrames.Key(saved)==key)
@@ -184,6 +228,7 @@ internal sealed partial class Discovery
                         DiscoveryFrames.Save(r,card,frame.image,true)) ? "ok" : "paused";
                 }
             }
+            catch (InputError) { status="paused"; }
             catch (OperationCanceledException) { status="timeout"; }
             catch (Exception e) when (e is not OutOfMemoryException) { status=review?"modelFailed":"browser"; }
             finally
