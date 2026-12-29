@@ -1,5 +1,5 @@
 // Only sample the video in the task's temporary, validated tab. Never request microphone or screen access.
-async (expected, audio, seekSecond) => {
+async (expected, audio, seekSeconds) => {
   const v=document.querySelector('video')
   const frames=[]
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -9,15 +9,16 @@ async (expected, audio, seekSecond) => {
   if(!valid())return {frames}
   v.muted=true
   let speech
-  if(seekSecond!=null && (!Number.isInteger(seekSecond)||seekSecond<0||seekSecond>=v.duration))return {frames}
-  for(const ratio of seekSecond==null?[.1,.5,.85]:[null]){
+  const targets=seekSeconds==null?[.1,.5,.85].map(r=>Math.max(0,Math.min(v.duration-.2,v.duration*r))):
+    [...new Set(seekSeconds)].filter(s=>Number.isInteger(s)&&s>=0&&s<v.duration).slice(0,2)
+  for(const [index,target] of targets.entries()){
     if(!valid())break
     try {
       v.pause()
-      v.currentTime=seekSecond??Math.max(0,Math.min(v.duration-.2,v.duration*ratio))
+      v.currentTime=target
       const deadline=performance.now()+3200
       while((v.seeking||v.readyState<2) && samePage() && performance.now()<deadline)await wait(100)
-      if(v.seeking||!valid()||!v.videoWidth||!v.videoHeight)continue
+      if(v.seeking||!valid()||!v.videoWidth||!v.videoHeight||Math.abs(v.currentTime-target)>.25)continue
       const c=document.createElement('canvas')
       const scale=Math.min(1,560/v.videoWidth,640/v.videoHeight)
       c.width=Math.max(1,Math.round(v.videoWidth*scale))
@@ -26,7 +27,7 @@ async (expected, audio, seekSecond) => {
       const image=c.toDataURL('image/jpeg',.68).split(',')[1]
       if(image?.length<160000)frames.push({image,second:Math.floor(v.currentTime)})
     } catch { /* Some origins disallow canvas reads. */ }
-    if(audio && ratio===.5 && valid() && !v.seeking && v.captureStream && typeof MediaRecorder==='function'){
+    if(audio && seekSeconds==null && index===1 && valid() && !v.seeking && v.captureStream && typeof MediaRecorder==='function'){
       let stream
       try {
         stream=v.captureStream()

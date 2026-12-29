@@ -84,7 +84,7 @@ internal sealed class BrowserReader : IDisposable
     }
 
     internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel,
-        bool audio = false, Uri? ownedEndpoint = null, SocialCard[]? covers = null, int? seekSecond = null)
+        bool audio = false, Uri? ownedEndpoint = null, SocialCard[]? covers = null, int[]? seekSeconds = null)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
@@ -150,7 +150,7 @@ internal sealed class BrowserReader : IDisposable
                     if (mode == "media")
                     {
                         var sample = await Call("Runtime.evaluate", new {
-                            expression = "(" + Sample.Value + ")(..." + JsonSerializer.Serialize(new object?[]{url,audio,seekSecond}) + ")",
+                            expression = "(" + Sample.Value + ")(..." + JsonSerializer.Serialize(new object?[]{url,audio,seekSeconds}) + ")",
                             contextId = world.GetProperty("executionContextId").GetInt32(), awaitPromise = true, returnByValue = true
                         }, token, session);
                         var payload = sample.Field("result").Field("value");

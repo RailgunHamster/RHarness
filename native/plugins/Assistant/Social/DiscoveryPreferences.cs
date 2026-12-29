@@ -127,6 +127,13 @@ internal static class DiscoveryPreferences
                 if (depth is not ("quick" or "read" or "av")) throw new InputError("请选择分析深度");
                 item["channels"] = JsonSerializer.SerializeToNode(channels);
                 item["depth"] = depth;
+                var required = Text(task.Field("visualTarget"),0,240);
+                if (required.Length>0)
+                {
+                    if (depth!="av") throw new InputError("画面要求需选择深入后采样视听");
+                    if (NewsScan.IsSensitive(required)) throw new InputError("请移除画面要求中的私密信息");
+                    item["visualTarget"]=required;
+                }
                 item["cover"] = Flag(task,"cover");
                 item["author"] = channels.Contains("author") ? site.Author(Text(task.Field("author"),1,240)) : "";
                 item["queries"] = JsonSerializer.SerializeToNode(List(task,"queries",4).Select(Keyword).Distinct().ToArray());

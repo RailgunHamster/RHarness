@@ -1136,7 +1136,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
     const feedback = runtime.store.get(KV.discovery.feedback) ?? {}
     const origin = storageIdentity().deviceId
     return (runtime.store.get(KV.discovery.state)?.candidates ?? [])
-      .filter(c => (!shared || c.share === true) && ids.has(c.id) && feedback[c.id]?.action !== 'dismiss')
+      .filter(c => (!c.strength || c.strength === 'clear') && (!shared || c.share === true) && ids.has(c.id) && feedback[c.id]?.action !== 'dismiss')
       .map(c => ({
         id:c.id, kind:'event', source:'主动发现', type:'discovery.news', severity:'info', at:c.firstSeenAt,
         origin, key:c.id, title:c.title.slice(0,200),
@@ -3619,6 +3619,7 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
             'POST discovery/config': 'discovery.configure', 'POST discovery/inspect': 'discovery.inspect',
             'POST discovery/run': 'discovery.run', 'POST discovery/history': 'discovery.history',
             'POST discovery/frame': 'discovery.frame', 'POST discovery/recapture': 'discovery.recapture',
+            'POST discovery/recheck': 'discovery.recheck',
             'POST discovery/preview': 'discovery.preview',
             'POST discovery/trial': 'discovery.trial',
             'POST discovery/feedback': 'discovery.feedback',

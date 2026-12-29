@@ -22,6 +22,7 @@ internal sealed partial class Discovery(string dir)
             return DiscoveryFrames.Read(records,request.Field("body").Text("id"));
         }),
         ["discovery.recapture"] = request => Recapture(request.Field("body")),
+        ["discovery.recheck"] = request => Recapture(request.Field("body"),review:true),
         ["discovery.history"] = request =>
         {
             var selected=request.Field("body").Text("id");
@@ -98,6 +99,14 @@ internal sealed partial class Discovery(string dir)
             return true;
         });
         state["candidates"] ??= new JsonArray();
+        var picks=state["candidates"]!.AsArray();
+        var pending=new JsonArray();
+        foreach(var card in picks.OfType<JsonObject>().Where(c=>(string?)c["strength"] is "possible" or "unconfirmed").ToArray())
+        {
+            picks.Remove(card);
+            pending.Add(card);
+        }
+        state["pendingReview"]=pending;
         // The same SQLite lease gates starts and visibility, even across gateway processes.
         state["running"] = running;
         state["enabled"] = DiscoveryConfiguration.Enabled(config);

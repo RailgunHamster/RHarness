@@ -129,7 +129,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         return label+(Number.isInteger(c.second)?' · '+Math.floor(c.second/60)+':'+String(c.second%60).padStart(2,'0'):'')
       }
       const stages={plan:t('生成检索词','Planning'),collect:t('读取列表','Fetching results'),read:t('读取详情','Reading details'),
-        screen:t('模型初筛','Screening'),media:t('采样视听','Sampling media'),judge:t('核对证据','Checking evidence')}
+        screen:t('模型初筛','Screening'),media:t('采样视听','Sampling media'),judge:t('核对证据','Checking evidence'),verifyFrame:t('独立复核','Independent review')}
+      const strengthLabel={clear:t('明确可见','Clearly visible'),possible:t('疑似符合','Possible match'),unconfirmed:t('无法确认','Unconfirmed')}
       const rejections={reference:t('引用编号无效','Invalid reference'),list:t('返回的列表格式或数量不符','Invalid list or item count'),
         observation:t('画面描述缺失或不符合要求','Missing or invalid frame description'),
         quote:t('文字引文无效或与原文不符','Invalid or unmatched quotation'),
@@ -151,7 +152,9 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         r.sampledFrames!=null&&t('取得画面 ','Sampled frames ')+r.sampledFrames,
         r.mediaError&&t('视听读取 ','Media ')+(statuses[r.mediaError]||r.mediaError),
         r.detail&&t('详情 ','Details ')+(statuses[r.detail]||r.detail),
-        r.frames!=null&&t('模型判断画面 ','Reviewed frames ')+r.frames,r.speech!=null&&t('转写 ','Transcripts ')+r.speech,
+        r.frames!=null&&t('模型判断画面 ','Reviewed frames ')+r.frames,
+        r.frameChecks&&t('独立复核 ','Frame checks ')+r.frameChecks,r.extraFrames&&t('补帧 ','Additional frames ')+r.extraFrames,
+        ...Object.keys(strengthLabel).map(k=>r[k]&&strengthLabel[k]+' '+r[k]),r.speech!=null&&t('转写 ','Transcripts ')+r.speech,
         r.visionUnavailable&&t('模型无法读取图片','Vision unavailable'),r.audioUnavailable&&t('转写不可用','ASR unavailable'),
         r.accepted!=null&&t('符合 ','Matches ')+r.accepted,
         r.checkedAt&&format(r.checkedAt),r.completed?t('已完成','Completed'):r.nextAt&&t('下次 ','Next ')+format(r.nextAt)
@@ -247,16 +250,17 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         host.load=load
         return host
       }
-      const recoverButton=x=>{
-        const button=action(t('补取截图','Retrieve frame')+' · '+offset(x.second),async()=>{
+      const recoverButton=(x,review=false)=>{
+        const path=review?'discovery/recheck':'discovery/recapture'
+        const button=action((review?t('复核截图','Recheck frame'):t('补取截图','Retrieve frame'))+' · '+offset(x.second),async()=>{
           const before=button.textContent, id=epoch
-          button.textContent=t('正在补取…','Retrieving…')
+          button.textContent=review?t('正在复核…','Reviewing…'):t('正在补取…','Retrieving…')
           try{
-            let job=await api('discovery/recapture',{id:x.captureId,generation})
-            for(let n=0;job.running&&n<48;n++){
+            let job=await api(path,{id:review?x.frameId:x.captureId,generation})
+            for(let n=0;job.running&&n<(review?100:48);n++){
               await new Promise(resolve=>setTimeout(resolve,1000))
               if(id!==epoch)return
-              job=await api('discovery/recapture',{ticket:job.ticket,generation})
+              job=await api(path,{ticket:job.ticket,generation})
             }
             if(id!==epoch)return
             if(job.status!=='ok')throw Error(statuses[job.status]||statuses.timeout)
@@ -265,9 +269,13 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             await loadResults()
           }finally{button.textContent=before}
         })
+        if(review){
+          button.title=t('用当前任务条件和模型只看这张截图。未通过会移到待复核。','Check this screenshot with the current model and task. Unconfirmed picks move to Pending review.')
+          return button
+        }
         return line(button,el('small',t('将访问原视频，可能计入观看记录。','Opens the source and may affect watch history.')))
       }
-      const outcome={...statuses,limit:t('本轮未读','Not read this run'),screenedOut:t('初筛未通过','Screened out'),
+      const outcome={...statuses,...strengthLabel,limit:t('本轮未读','Not read this run'),screenedOut:t('初筛未通过','Screened out'),
         notSelected:t('未入选','Not selected'),filtered:t('排除词过滤','Excluded'),visionUnavailable:t('画面未能判断','Vision unavailable'),
         running:t('查找中','Running'),interrupted:t('已中断','Interrupted'),partial:t('部分来源未完成','Incomplete sources'),limited:t('已达每日上限','Daily limit reached')}
       const describe=x=>x.stored?t('已存入精选','Saved'):x.matched?t('已命中，未存入','Matched, not saved'):
@@ -302,7 +310,9 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const hit=node('hit',t('命中','Matched'),x=>x.matched,[saved])
         const checks=[
           node('miss',t('未命中','No match'),x=>['noMatch','notSelected'].includes(x.outcome)),
-          node('unclear',t('证据不足或中断','Inconclusive'),x=>!x.matched&&x.passed&&x.read&&!['noMatch','notSelected'].includes(x.outcome)),
+          node('possible',strengthLabel.possible,x=>x.outcome==='possible'),
+          node('unconfirmed',strengthLabel.unconfirmed,x=>x.outcome==='unconfirmed'),
+          node('unclear',t('证据不足或中断','Inconclusive'),x=>!x.matched&&x.passed&&x.read&&!['noMatch','notSelected','possible','unconfirmed'].includes(x.outcome)),
           hit]
         const unread=node('limit',t('本轮暂缓','Deferred'),x=>x.outcome==='limit')
         const dropped=node('out',t('初筛未通过','Screened out'),x=>x.outcome==='screenedOut')
@@ -319,11 +329,12 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const title=run.label||sites[run.platform]||t('综合发现','Feeds')
         status.append(el('strong',title),el('small',[run.legacy?t('上一版记录','Legacy'):run.manual?t('手动','Manual'):t('自动','Scheduled'),
           ownerName,run.modelUsed||run.legacy?.modelUsed,formatRetry(run),run.endedAt&&Math.ceil((run.endedAt-run.startedAt)/1000)+t(' 秒','s')].filter(Boolean).join(' · ')))
+        if(run.visualTarget)status.append(el('small',t('画面要求 · ','Must show · ')+run.visualTarget))
         rail.append(status)
         const walk=(part,depth)=>{
           const group=el('div'), row=el('div'), kids=el('div')
           group.className='disc-limb';row.className='disc-vertex';kids.className='disc-kids'
-          const nested=part.children.filter(c=>c.items.length || !['limit','other','unclear','miss','notified'].includes(c.key))
+          const nested=part.children.filter(c=>c.items.length || !['limit','other','unclear','possible','unconfirmed','miss','notified'].includes(c.key))
           if(nested.length){
             const caret=el('button','⌄');caret.type='button'
             caret.setAttribute('aria-label',t('展开或折叠 ','Toggle ')+part.name)
@@ -431,6 +442,10 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         if(x.reason)entry.append(el('p',x.reason))
         if(x.proof)entry.append(el('small',proofLabel(x)))
         if(x.excerpt)entry.append(el('blockquote',x.excerpt))
+        if(x.extraSeconds?.length)entry.append(el('small',t('补帧 ','Additional frames ')+x.extraSeconds.map(offset).join(' / ')))
+        if(x.nearbyError)entry.append(el('small',t('补帧未完成 · ','Incomplete sampling · ')+(statuses[x.nearbyError]||x.nearbyError)))
+        for(const v of x.checks||[])entry.append(el('small',[offset(v.second),strengthLabel[v.strength],
+          v.strength==='clear'?null:v.observation,v.strength==='clear'?null:v.reason].filter(Boolean).join(' · ')))
         const context=[x.detail&&x.detail!=='ok'&&(statuses[x.detail]||x.detail),x.media&&x.media!=='ok'&&(statuses[x.media]||x.media),
           x.seconds?.length&&t('采样位置 ','Samples ')+x.seconds.map(offset).join(' · '),x.notice&&t('已写入助理提示','Notice created')].filter(Boolean)
         if(context.length)entry.append(el('small',context.join(' · ')))
@@ -541,7 +556,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             const names={...stages,plan:run.feed?t('浏览推荐流','Browse feed'):t('准备检索','Plan search'),collect:t('找到候选','Candidates'),read:t('读取内容','Review'),
               rank:t('筛选资讯','Rank news'),web:t('检索资讯','Search news'),store:t('存入精选','Save picks'),notify:t('助理提示','Notices')}
             const stageRows={collect:rows.filter(x=>x.source!=='web'),read:read.filter(x=>x.source!=='web'),
-              screen:run.feed?rows:read.filter(x=>x.source!=='web'),media:pass.filter(x=>x.read),judge:pass.filter(x=>x.read),store:matches,notify:stored,
+              screen:run.feed?rows:read.filter(x=>x.source!=='web'),media:pass.filter(x=>x.read),judge:pass.filter(x=>x.read),verifyFrame:rows.filter(x=>x.checks),store:matches,notify:stored,
               web:rows.filter(x=>x.source==='web'),rank:rows.filter(x=>x.source==='web')}
             const num=(n,zh,en)=>n+t(zh,en)
             for(const step of run.steps){
@@ -553,6 +568,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
                 screen:[num(group.filter(x=>x.passed).length,' 条通过',' passed'),num(rejected.length,' 条未通过',' rejected'),
                   group.filter(x=>!x.passed&&x.outcome!=='screenedOut').length&&t('另有未判定项','Some undecided')].filter(Boolean).join(' · '),
                 media:num(run.sampledFrames??group.reduce((n,x)=>n+(x.seconds?.length||0),0),' 帧',' frames'),
+                verifyFrame:[num(group.reduce((n,x)=>n+(x.checks?.length||0),0),' 帧复核',' frames checked'),
+                  ...Object.keys(strengthLabel).map(k=>strengthLabel[k]+' '+group.filter(x=>(x.strength||x.outcome)===k).length)].join(' · '),
                 judge:[num(matches.length,' 条命中',' matches'),run.frames!=null&&num(run.frames,' 帧已判断',' frames reviewed')].filter(Boolean).join(' · '),
                 store:num(stored.length,' 条已存入',' saved'),notify:run.notify?num(run.notices,' 条已写入',' created'):t('提示关闭','Disabled')
               }
@@ -674,14 +691,16 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           rail.append(details)
         }
         const bar=line()
-        for(const [id,name] of [['all',t('全部','All')],['save',t('稍后看','Saved')],['like',t('喜欢','Liked')],['dismiss',t('不感兴趣','Hidden')]]){
+        if(listing==='pending'&&!data.pendingReview?.length)listing='all'
+        const pending=data.pendingReview?.length?[['pending',t('待复核','Pending review')+' '+data.pendingReview.length]]:[]
+        for(const [id,name] of [['all',t('全部','All')],...pending,['save',t('稍后看','Saved')],['like',t('喜欢','Liked')],['dismiss',t('不感兴趣','Hidden')]]){
           const b=action(name,()=>{listing=id;display()});b.setAttribute('aria-pressed',String(id===listing));bar.append(b)
         }
         bar.classList.add('disc-filters');feed.append(bar)
-        const cards=listing==='save'?data.saved:(data.candidates || []).filter(c=>listing==='all'?c.feedback!=='dismiss':c.feedback===listing)
+        const cards=listing==='pending'?data.pendingReview:listing==='save'?data.saved:(data.candidates || []).filter(c=>listing==='all'?c.feedback!=='dismiss':c.feedback===listing)
         for(const candidate of cards || []) {
           const card=el('article')
-          card.append(el('small',[sites[candidate.platform],candidate.mode==='observe'?t('观察任务','Observation'):modes[candidate.mode],candidate.author,format(candidate.firstSeenAt)].filter(Boolean).join(' · ')),
+          card.append(el('small',[strengthLabel[candidate.strength],sites[candidate.platform],candidate.mode==='observe'?t('观察任务','Observation'):modes[candidate.mode],candidate.author,format(candidate.firstSeenAt)].filter(Boolean).join(' · ')),
             el('h3',candidate.title),el('p',candidate.reason))
           if(candidate.frameId)card.append(frameView(candidate))
           else if(candidate.captureId)card.append(recoverButton(candidate))
@@ -691,6 +710,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           }
           else if(candidate.excerpt || !candidate.platform) card.append(el('p',candidate.excerpt||candidate.nextStep))
           const controls=line()
+          if(editable&&candidate.frameId&&listing!=='save'&&cfg?.tasks?.some(x=>x.id===candidate.taskId&&x.depth==='av'))controls.append(recoverButton(candidate,true))
           for(const href of candidate.sources || []) {
             let url
             try {url=new URL(href)} catch {continue}
@@ -738,6 +758,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         const previous=latest
         latest=data
         const changed=!previous || data.running!==previous.running || data.checkedAt!==previous.checkedAt ||
+          data.pendingReview?.length!==previous.pendingReview?.length ||
           data.enabled!==previous.enabled || data.notify!==previous.notify
         if(page===3 && (!background||changed||data.running||!lastSnapshot))loadHistory()
         if(!background || changed){
@@ -979,6 +1000,9 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           const params=line();area.append(params)
           const depth=field(params,t('判断深度','Review depth'),options({quick:t('快速 · 卡片摘要','Quick · card text'),
             read:t('深入 · 正文和字幕','Read · text and captions'),av:t('深入后采样视听','Read then sample video')},task.depth||'read'))
+          const visualTarget=field(area,t('画面中必须出现（可选）','Required in the frame (optional)'),
+            input(task.visualTarget||'',t('描述必须看得见的物品或特征，不能只靠字幕','Describe what must be visible. Text alone will not qualify.')))
+          visualTarget.maxLength=240
           const limit=field(params,t('每轮最多查看','Review limit'),input(task.limit??2,'','number'));limit.min=1;limit.max=5
           const interval=field(params,t('间隔（小时）','Interval (hours)'),input(task.intervalHours??6,'','number'));interval.min=1;interval.max=168
           const advanced=el('details')
@@ -995,13 +1019,14 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             queries.parentElement.hidden=!enabled('search')
             detail.checked=social[platform.value].details.checked
             detail.parentElement.hidden=depth.value==='quick'
+            visualTarget.parentElement.hidden=depth.value!=='av'
             notice.textContent=[
               enabled('recommend')&&!enabled('search')&&!enabled('following')&&!enabled('author')&&t('先看首页推荐，再挑少量内容深入查看。没有合适的就等下一轮。','Screen the home feed first, then open only promising items. No search fallback.'),
               enabled('search')&&t('平台只收到公开检索词。','Only search phrases go to the site.'),
               t('目标与材料交给模型判断。','The model receives the goal and evidence.'),
               cover.checked&&t('含可读取的封面。','Includes accessible covers.'),
               depth.value!=='quick'&&t('试判也会打开详情。','Trial opens detail pages.'),
-              depth.value==='av'&&t('初筛通过后发送最多 3 帧给模型。仅入选时保留引用画面的缩略图。','Send up to three frames after screening. Only the cited thumbnail of a saved match is cached.'),
+              depth.value==='av'&&t('初筛后每条最多发送 3 帧。引用的截图会单独复核，疑似时最多再取 2 帧。仅缓存入选截图。','Up to 3 frames per video, then an independent check of the cited frame and up to 2 nearby frames if uncertain. Only a saved pick’s frame is cached.'),
               depth.value==='av'&&(snapshot.asrConfigured?t('本机转写约 4 秒音频。','Transcribes 4 seconds locally.'):t('未配置本地转写。','Local transcription unavailable.'))
             ].filter(Boolean).join(' ')
           }
@@ -1012,7 +1037,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           area.append(advanced,notice)
           const output=el('div');output.className='disc-watch';output.hidden=true;output.setAttribute('aria-live','polite');item.append(output)
           const read=()=>({channels:picks.filter(p=>p[1].checked).map(p=>p[0]),author:author.value.trim(),queries:split(queries),
-            depth:depth.value,limit:Number(limit.value),intervalHours:Number(interval.value),cover:cover.checked,context:context.checked})
+            depth:depth.value,...(depth.value==='av'&&visualTarget.value.trim()?{visualTarget:visualTarget.value.trim()}:{}),
+            limit:Number(limit.value),intervalHours:Number(interval.value),cover:cover.checked,context:context.checked})
           const review=async task=>{
             output.hidden=false
             if(!task.value||!task.channels.length){output.textContent=t('请填写目标并选择来源。','Add a goal and source.');return}

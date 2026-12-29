@@ -83,6 +83,8 @@ it('routes discovery and feedback to the tagged member, keeps local sources priv
     const frameId='a'.repeat(64)
     expect((await raw(b,'discovery/frame',{id:frameId,generation:0})).status).toBe(409)
     expect((await raw(b,'discovery/recapture',{id:frameId,generation:0})).status).toBe(409)
+    expect((await raw(b,'discovery/recheck',{id:frameId,generation:0})).status).toBe(409)
+    expect((await raw(b,'discovery/recheck',{id:frameId,generation:1})).ok).toBe(false)
     expect((await raw(b,'discovery/frame',{id:'device-group-identity',generation:1})).ok).toBe(false)
     expect((await raw(b,'discovery/recapture',{id:frameId,url:'https://example.test',generation:1})).ok).toBe(false)
     const db = new DatabaseSync(join(dir,'owner','orchestrator.sqlite'))

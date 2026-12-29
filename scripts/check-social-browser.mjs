@@ -20,7 +20,7 @@ const requests=[]
 let observing=false, forged=false, video=false, audioCalls=0, malformed=false
 const media=process.argv.includes('--media')
 const clip=join(temp,'test.webm')
-if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',"color=c=blue:s=160x90:r=6,drawbox=w=24:h=16:c=red:t=fill:enable='between(t,4,8)'",'-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
+if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',"color=c=blue:s=160x90:r=6,drawbox=w=24:h=16:c=red:t=fill:enable='between(t,4,8)',drawbox=x=60:w=20:h=20:c=yellow:t=fill:enable='between(t,2.5,3.5)'",'-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
 const phases=[]
 let citedImage
 const framesOnly=()=>malformed==='frameQuote'||malformed==='frameOnly'
@@ -43,11 +43,19 @@ const model=createHttpServer(async(req,res)=>{
     if(phase==='Generate')answer={queries:malformed==='emptyPlan'?[]:['掌机 功耗','便携设备 测试']}
     if(phase==='Select')answer={indices:input.cards.some(c=>c.title==='我最近折腾的小工具')?[1]:[]}
     if(phase==='Select' && malformed==='feedBatch')answer={indices:input.cards.length===3?[1,0,2]:[]}
+    if(phase==='Verify'){
+      assert.deepEqual(Object.keys(input).sort(),['criteria','goal','visualTarget'])
+      assert.equal(packet.messages[1].images.length,1)
+      assert.equal(packet.messages.length,2)
+      const partial=malformed==='possible'||malformed==='nearby'&&phases.at(-2).phase==='Judge'
+      const strength=partial?'possible':malformed==='invalidCheck'?'maybe':'clear'
+      answer={strength,visible:!partial&&malformed!=='invisible',observation:'独立判断画面中的色块',reason:'描述取自单独的一帧'}
+    }
     if(phase==='Judge'){
       const ev=input.cards[0].evidence.find(e=>e.type==='caption')
       answer={picks:[{index:0,evidence:ev?.index??0,quote:forged?'虚构的实验数据':'实测续航六小时',reason:'有续航对比和实测数据'}]}
     }
-    if(phase==='Judge' && video){
+    if(phase==='Judge' && video && input.cards[0].evidence.some(e=>e.type==='frame')){
       const choice=malformed==='savedFrame'?1:0
       const ev=input.cards[0].evidence.filter(e=>e.type==='frame')[choice]
       if(choice===1){
@@ -57,7 +65,8 @@ const model=createHttpServer(async(req,res)=>{
       }
       const prompt=packet.messages[0].content
       assert.ok(prompt.includes('"observation":'))
-      assert.equal(prompt.includes('"quote":'),!framesOnly())
+      assert.equal(prompt.includes('"quote":'),!framesOnly()&&!input.visualTarget)
+      if(input.visualTarget)assert.ok(input.cards[0].evidence.every(e=>e.type==='frame'))
       answer={picks:[{index:0,evidence:ev?.index,observation:'纯蓝色的测试画面',reason:'模拟采样判断'}]}
       if(malformed==='frameQuote')answer={picks:[{index:0,evidence:ev.index,quote:'这是文字引用',reason:'不能把引文当作画面'}]}
     }
@@ -105,6 +114,7 @@ try {
   profile = await chromium.launchPersistentContext(join(temp,'browser'),{
     channel:process.env.CHROME_CHANNEL || 'chrome', headless:true,
     serviceWorkers:'block',args:['--remote-debugging-port='+port,'--disable-background-networking',
+      '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
       '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows']})
   const fixtureImage=await profile.pages()[0].evaluate(()=>{
     const canvas=document.createElement('canvas')
@@ -212,7 +222,7 @@ try {
   await page.route('http://localhost/**',async route=>{
     const url=new URL(route.request().url())
     if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<meta name="viewport" content="width=device-width"><style>body{margin:0}rh-discovery{height:100dvh!important}</style><rh-discovery lang="zh"></rh-discovery>'})
-    const method=({'discovery':'status','history':'history','frame':'frame','recapture':'recapture','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
+    const method=({'discovery':'status','history':'history','frame':'frame','recapture':'recapture','recheck':'recheck','config':route.request().method()==='POST'?'configure':'settings','run':'run','preview':'preview','trial':'trial','feedback':'feedback'})[url.pathname.split('/').pop()]
     return method?route.fulfill({json:await call(method,route.request().postDataJSON()??{})}):route.abort()
   })
   await page.goto('http://localhost/')
@@ -407,14 +417,17 @@ try {
     const at=visits.length
     const deep=await trial({...task,depth:'av'})
     console.log('Sampled',deep.report)
-    assert.equal(deep.report.status,'ok')
+    assert.equal(deep.report.status,'ok',JSON.stringify(deep.report))
     assert.equal(deep.report.frames,3)
     assert.equal(deep.report.speech,1)
     assert.equal(audioCalls,1)
     assert.equal(deep.report.sampledFrames,3)
     assert.equal(visits.length-at,4)
     assert.ok(visits.at(-1).pathname.endsWith('2'))
-    const joint=phases.at(-1)
+    assert.equal(phases.at(-1).phase,'Verify')
+    assert.equal(deep.cards[0].strength,'clear')
+    assert.equal(deep.cards[0].excerpt,'独立判断画面中的色块')
+    const joint=phases.at(-2)
     assert.equal(joint.phase,'Judge')
     assert.equal(joint.images,3)
     assert.equal(joint.model,'test-vision')
@@ -428,7 +441,7 @@ try {
     video=false
     malformed='lateLogin'
     const gated=await trial({...task,depth:'av'})
-    assert.equal(gated.report.status,'login')
+    assert.equal(gated.report.status,'login',JSON.stringify(gated.report))
     assert.equal(gated.report.stage,'media')
     assert.equal(gated.cards.length,0)
     assert.equal(audioCalls,1)
@@ -438,12 +451,12 @@ try {
     malformed='retryFrame'
     const beforeRetry=visits.length
     const retried=await trial({...task,depth:'av'})
-    assert.equal(retried.report.status,'ok')
+    assert.equal(retried.report.status,'ok',JSON.stringify(retried.report))
     assert.equal(retried.report.formatRetry,'judge')
     assert.equal(retried.report.frames,3)
     assert.equal(visits.length-beforeRetry,4)
-    assert.deepEqual(phases.slice(-2).map(p=>[p.phase,p.images]),[['Judge',3],['Judge',3]])
-    assert.deepEqual(phases.at(-2).input,phases.at(-1).input)
+    assert.deepEqual(phases.slice(-3).map(p=>[p.phase,p.images]),[['Judge',3],['Judge',3],['Verify',1]])
+    assert.deepEqual(phases.at(-3).input,phases.at(-2).input)
     assert.ok(!JSON.stringify(retried).includes('general summary'))
     console.log('Verified a single format retry with the same video evidence and no repeated media access')
     malformed='frameQuote'
@@ -459,7 +472,30 @@ try {
     assert.equal(visual.report.speech,0)
     assert.equal(visual.report.frames,3)
     assert.equal(visual.cards[0].proof,'frame')
+    const required={...task,depth:'av',visualTarget:'可辨认的色块'}
+    for(const type of ['invisible','invalidCheck','possible','nearby']){
+      malformed=type
+      const start=visits.length, asr=audioCalls
+      const result=await trial(required)
+      assert.equal(phases.at(-1).input.visualTarget,required.visualTarget)
+      const nearby=['possible','nearby'].includes(type)
+      assert.equal(visits.length-start,nearby?5:4,JSON.stringify(result.report))
+      assert.equal(audioCalls-asr,1)
+      assert.equal(result.report.status,type==='nearby'?'ok':type==='invalidCheck'?'unverified':'noEvidence',JSON.stringify(result.report))
+      if(nearby){
+        assert.equal(result.report.extraFrames,1)
+        assert.equal(result.report.frameChecks,2)
+      }
+      if(type==='nearby')assert.equal(result.cards[0].second,3)
+      else assert.deepEqual(result.cards,[])
+      if(type==='possible')assert.equal(result.report.possible,1)
+      if(type==='invisible')assert.equal(result.report.unconfirmed,1)
+    }
     video=false
+    const noVideo=await trial(required)
+    assert.equal(noVideo.report.status,'noEvidence',JSON.stringify(noVideo.report))
+    assert.deepEqual(noVideo.cards,[])
+    console.log('Verified blind checks, missing visuals despite captions, ambiguous evidence, bounded resampling and updated timestamp')
     malformed=false
     console.log('Verified frame-only schema, rejected misplaced quotes and retained no rejected model text')
   }
@@ -665,6 +701,10 @@ try {
       assert.equal(card.frameKind,'matched')
       assert.equal(card.second,hit.seconds[1])
       assert.equal(hit.frameId,card.frameId)
+      assert.equal(hit.checks[0].strength,'clear')
+      assert.equal(history.run.frameChecks,1)
+      assert.equal(history.run.clear,1)
+      assert.equal(hit.checks[0].second,card.second)
       assert.equal(history.run.items.filter(x=>x.frameId).length,1)
       assert.equal(rows().length,1)
       assert.ok(!/\/9j\/|data:image/.test(JSON.stringify({picked,history})))
@@ -699,6 +739,22 @@ try {
       assert.equal(visits.length,before+1)
       assert.equal(phases.length,judgements)
       assert.equal(audioCalls,asr)
+      malformed='invisible'
+      await page.getByRole('button',{name:/复核截图/}).click({timeout:5000})
+      await page.getByRole('button',{name:'待复核 1'}).click({timeout:8000})
+      await page.locator('.disc-picks article').getByText(/无法确认/).first().waitFor({timeout:3000})
+      const held=await call('status')
+      assert.equal(held.pendingReview[0].frameId,card.frameId)
+      assert.equal(held.pendingReview[0].strength,'unconfirmed')
+      assert.ok(!held.candidates.some(x=>x.id===card.id))
+      assert.equal((await call('history')).run.items.find(x=>x.stored).strength,'clear')
+      malformed='savedFrame'
+      await page.getByRole('button',{name:/复核截图/}).click({timeout:5000})
+      await page.locator('.disc-picks article').getByText(/明确可见/).first().waitFor({timeout:8000})
+      assert.equal((await call('status')).pendingReview.length,0)
+      assert.equal(visits.length,before+1)
+      assert.equal(audioCalls,asr)
+      assert.equal(phases.length,judgements+2)
       await call('configure',{revision:av.revision,sources:recurring.sources})
       video=false
       console.log('Verified stored cited frame, picks, enlargement, inspector, grid, timeline and recovery without model or audio')

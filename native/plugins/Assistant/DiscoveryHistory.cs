@@ -27,7 +27,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
         {
             Data["label"]=Text((string?)task["value"],80);
             if(task["channels"] is JsonArray {Count:1} sources && (string?)sources[0]=="recommend") Data["feed"]=true;
-            foreach(var k in new[]{"platform","limit","depth","taskId"})
+            foreach(var k in new[]{"platform","limit","depth","taskId","visualTarget"})
                 Data[k]=task[k=="taskId"?"id":k]?.DeepClone();
         }
         Stage("plan");
@@ -79,7 +79,8 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
         if(report["status"]?.GetValue<string>()=="unverified")
             foreach(var row in rows.OfType<JsonObject>().Where(r=>r["judged"]!=null && r["outcome"]==null && r["matched"]==null))
                 row["outcome"]="unverified";
-        foreach(var k in new[]{"status","query","modelUsed","rejection","sampledFrames","frames","covers","formatRetry","nextAt","stage","visionUnavailable","mediaError"})
+        foreach(var k in new[]{"status","query","modelUsed","rejection","sampledFrames","frames","covers","formatRetry","nextAt","stage","visionUnavailable","mediaError",
+            "frameChecks","clear","possible","unconfirmed","extraFrames"})
             if(report[k]!=null)Data[k]=report[k]!.DeepClone();
     }
 
