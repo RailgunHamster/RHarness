@@ -147,8 +147,10 @@ internal sealed partial class Discovery
             if(video)
             {
                 using var browser=new DiscoveryBrowser();
+                var previous=(card["videoReview"]?["seconds"] as JsonArray ?? []).Select(s=>(int)s!).Take(5).ToList();
+                if ((int?)card["videoReview"]?["from"] is int original) previous.Add(original);
                 var page=await browser.Read(SocialSite.All.Single(s=>s.Id=="bilibili"),"media",
-                    (string)card["sources"]![0]!,options,timer.Token,reviewAt:frame.second);
+                    (string)card["sources"]![0]!,options,timer.Token,reviewAt:new(frame.second,previous.ToArray()));
                 if(page.State!="ok")return page.State;
                 frames=(page.Sample?.frames??[]).Where(f=>f.second>=0 && f.second!=frame.second &&
                     f.image.Length is >=20 and <=160000 && f.image.StartsWith("/9j/") && f.image!=frame.image)

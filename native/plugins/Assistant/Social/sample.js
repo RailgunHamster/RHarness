@@ -14,12 +14,16 @@ async (expected, audio, seekSeconds, reviewAt) => {
   // video, deliberately offset from the first pass at 10%, 50% and 85%.
   const targets=[]
   if(reviewAt!=null){
-    if(!Number.isInteger(reviewAt)||reviewAt<0)return {frames}
-    targets.push(...[reviewAt-2,reviewAt+2].filter(inRange))
-    for(const ratio of [.05,.35,.65,.95,.25,.75]){
-      const s=Math.floor(v.duration*ratio)
+    const {second,previous}=reviewAt
+    if(!Number.isInteger(second)||second<0||!Array.isArray(previous))return {frames}
+    const seen=new Set([second,...previous])
+    // On a repeat, seek nearby but skip the last batch and its original shot.
+    // Shifting each section also gives a different angle within the same scene.
+    for(const anchor of [second-2,second+2,...[.05,.35,.65,.95,.25,.75].map(r=>Math.floor(v.duration*r))]){
+      if(!inRange(anchor))continue
+      const s=[0,2,-2,4,-4,1,-1].map(d=>anchor+d).find(x=>inRange(x)&&!seen.has(x))
+      if(s!==undefined){targets.push(s);seen.add(s)}
       if(targets.length===5)break
-      if(inRange(s)&&s!==reviewAt&&!targets.includes(s))targets.push(s)
     }
   }else if(seekSeconds==null)targets.push(...[.1,.5,.85].map(r=>Math.max(0,Math.min(v.duration-.2,v.duration*r))))
   else targets.push(...[...new Set(seekSeconds)].filter(inRange).slice(0,2))
@@ -51,7 +55,9 @@ async (expected, audio, seekSeconds, reviewAt) => {
         const recorder=new MediaRecorder(new MediaStream(tracks),{mimeType:'audio/webm;codecs=opus',audioBitsPerSecond:32000})
         const second=Math.floor(v.currentTime)
         const blob=new Promise(r=>recorder.ondataavailable=e=>r(e.data))
-        await v.play()
+        // A tab that has never been visible may leave play() pending. Optional
+        // audio must not exhaust the page timeout and discard valid frames.
+        if(!await Promise.race([v.play().then(()=>true),wait(2000).then(()=>false)]))continue
         recorder.start()
         await wait(4000)
         recorder.stop()
@@ -64,7 +70,7 @@ async (expected, audio, seekSeconds, reviewAt) => {
           speech={second,webm:btoa(raw)}
         }
       } catch { /* No usable audio track. */ }
-      finally {stream?.getTracks().forEach(t=>t.stop())}
+      finally {v.pause();stream?.getTracks().forEach(t=>t.stop())}
     }
   }
   return {frames,speech}

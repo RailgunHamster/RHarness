@@ -20,7 +20,13 @@ internal static class VisualReview
         If the right kind of object is present but a defining feature is obscured or ambiguous, use possible.
         Use unconfirmed if no relevant object is visible or the visible features clearly rule out a match.
         Never count an entirely hidden object as partial evidence. visible is true only for direct, identifiable evidence.
-        Return exactly one valid JSON object with four fields. No markdown, comments or other output.
+        Return exactly one valid JSON object. No markdown, comments or other output. Answer IN THIS ORDER:
+        "view": the angle on the relevant object. Pick "above" if we mainly see its top, even diagonally
+        from above. Otherwise pick "side", "front", "back" or "unknown". In a collage use the clearest panel.
+        "needsHeight": boolean. Would a low or flat version of the object fail the visual target?
+        "profile": if height matters, locate TWO visible endpoints of the raised structure on the SAME object,
+        and describe the contour between them in the language of the goal (4-160 characters). If the lower
+        endpoint or the side contour is out of view, or height is irrelevant, return null. Do not estimate.
         "strength" must be one string from ["clear","possible","unconfirmed"]. "visible" must be a boolean.
         "observation" describes what is visible and where. "reason" explains what supports the result or is missing.
         Write these two strings in the language of the goal, 4-240 characters each. No URLs or private details.
@@ -69,6 +75,20 @@ internal static class VisualReview
             blocked(observation) || blocked(reason))
             throw new InvalidDataException("Invalid visual verification");
         if (strength=="clear" && visible!=JsonValueKind.True) strength="unconfirmed";
+        // Separate the angle and the visible geometry from the model's conclusion.
+        // A confident category label alone is insufficient when height is decisive.
+        var height = result.Field("needsHeight").ValueKind;
+        var profile = result.Text("profile")?.Trim();
+        if (strength=="clear" && (height is not (JsonValueKind.True or JsonValueKind.False) ||
+            height==JsonValueKind.True && (result.Text("view") is not ("side" or "back" or "front") ||
+                profile is not {Length: >=4 and <=160} || blocked(profile))))
+        {
+            strength="possible";
+            var zh=observation.Any(c=>c is >= '\u4e00' and <= '\u9fff');
+            observation=zh?"物品入镜，关键特征未核实。":"Object in view, defining feature unverified.";
+            reason=zh?"缺少足以确认的视角或轮廓证据。":"The viewing angle or outline is insufficient for confirmation.";
+        }
+        else if (strength=="clear" && height==JsonValueKind.True) observation=profile!;
         return new(strength,frame.second,observation,reason);
     }
 }

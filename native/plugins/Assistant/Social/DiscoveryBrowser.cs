@@ -112,7 +112,7 @@ internal sealed class DiscoveryBrowser : IDisposable
         Managed(settings)?.Open(ct) ?? Task.FromResult((int)settings["port"]!);
 
     internal async Task<PageResult> Read(SocialSite site,string mode,string url,JsonNode settings,
-        CancellationToken ct,bool audio=false,SocialCard[]? covers=null,int[]? seekSeconds=null,int? reviewAt=null)
+        CancellationToken ct,bool audio=false,SocialCard[]? covers=null,int[]? seekSeconds=null,ReviewPosition? reviewAt=null)
     {
         var session=Managed(settings);
         if (session == account && site.Id != "bilibili") return new("accountUnavailable", []);

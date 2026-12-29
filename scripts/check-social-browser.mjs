@@ -20,7 +20,10 @@ const requests=[]
 let observing=false, forged=false, video=false, audioCalls=0, malformed=false
 const media=process.argv.includes('--media')
 const clip=join(temp,'test.webm')
-if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',"color=c=blue:s=160x90:r=6,drawbox=w=24:h=16:c=red:t=fill:enable='between(t,4,8)',drawbox=x=60:w=20:h=20:c=yellow:t=fill:enable='between(t,2.5,3.5)',drawbox=x=30:w=16:h=16:c=white:t=fill:enable='between(t,3.8,4.3)',drawbox=x=90:w=16:h=16:c=green:t=fill:enable='between(t,7.8,8.3)'",'-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
+// Each second needs a distinct frame even after a repeat skips the first five shots.
+const markers=Array.from({length:12},(_,s)=>
+  `drawbox=x=${s*12}:y=20:w=12:h=28:c=yellow:t=fill:enable='between(t,${Math.max(0,s-.15)},${s+.8})'`).join(',')
+if(media)execFileSync('ffmpeg',['-v','error','-f','lavfi','-i',`color=c=blue:s=160x90:r=6,${markers}`,'-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t','12','-c:v','libvpx','-c:a','libopus',clip],{windowsHide:true})
 const phases=[]
 let citedImage
 const framesOnly=()=>malformed==='frameQuote'||malformed==='frameOnly'
@@ -56,6 +59,9 @@ const model=createHttpServer(async(req,res)=>{
       const partial=malformed==='possible'||malformed==='nearby'&&phases.at(-2).phase==='Judge'
       const strength=partial?'possible':malformed==='invalidCheck'?'maybe':'clear'
       answer={strength,visible:!partial&&malformed!=='invisible',observation:'独立判断画面中的色块',reason:'描述取自单独的一帧'}
+      answer.needsHeight=malformed==='above'||malformed==='profile'
+      answer.view=malformed==='above'?'above':'side'
+      answer.profile=answer.needsHeight?'侧面上端与底部之间有完整竖线':null
     }
     if(phase==='Judge'){
       const ev=input.cards[0].evidence.find(e=>e.type==='caption')
@@ -122,6 +128,11 @@ try {
     serviceWorkers:'block',args:['--remote-debugging-port='+port,'--disable-background-networking',
       '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
       '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows']})
+  // Match the owned headless player's foreground tab. Chromium can indefinitely
+  // defer play() in a never-visible tab even when timer throttling is disabled.
+  profile.on('page',p=>{
+    if(video)p.bringToFront().catch(()=>{})
+  })
   const fixtureImage=await profile.pages()[0].evaluate(()=>{
     const canvas=document.createElement('canvas')
     canvas.width=320;canvas.height=180
@@ -767,27 +778,31 @@ try {
         for(let i=0;i<240&&job.running;i++){await delay(250);job=await call('recheck',{ticket:job.ticket})}
         assert.equal(job.status,'ok')
       }
-      malformed='invisible'
+      malformed='above'
       await recheck('video')
       assert.equal(visits.at(-1).href,card.sources[0])
       const unchanged=(await call('status')).candidates.find(c=>c.id===card.id)
-      assert.equal(unchanged.videoReview.outcome,'unconfirmed')
+      assert.equal(unchanged.videoReview.outcome,'possible')
+      assert.deepEqual(unchanged.videoReview.seconds.slice(0,2),[card.second-2,card.second+2])
+      assert.ok(unchanged.videoReview.checks.every(check=>check.strength==='possible'))
       assert.equal(unchanged.videoReview.checks.length,2)
       assert.equal(unchanged.frameId,card.frameId)
       assert.equal(unchanged.strength,'clear')
+      malformed='invisible'
       await recheck('frame')
       assert.equal((await call('status')).pendingReview[0].id,card.id)
       await remount()
       await goTo('精选')
       await page.getByRole('button',{name:'待复核 1'}).click({timeout:9000})
-      malformed='savedFrame'
+      malformed='profile'
       await page.getByRole('button',{name:'补帧复核',exact:true}).click({timeout:6000})
       await page.locator('.disc-picks article').getByText(/补帧复核 · 明确可见/).first().waitFor({timeout:50000})
       const reviewed=await call('status'),updated=reviewed.candidates.find(c=>c.id===card.id)
       assert.deepEqual(phases.slice(-2).map(p=>p.phase),['Rank','Verify'])
       assert.equal(reviewed.pendingReview.length,0)
       assert.equal(updated.videoReview.from,card.second)
-      assert.deepEqual(updated.videoReview.seconds.slice(0,2),[card.second-2,card.second+2])
+      assert.ok(updated.videoReview.seconds.every(s=>s!==card.second&&!unchanged.videoReview.seconds.includes(s)))
+      assert.equal(updated.excerpt,'侧面上端与底部之间有完整竖线')
       assert.equal(updated.second,updated.videoReview.seconds[2])
       assert.equal(updated.second,updated.videoReview.checks[0].second)
       assert.equal(updated.firstSeenAt,card.firstSeenAt)

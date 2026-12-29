@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 internal record Caption(string text,int second);
 internal record SocialCard(string url, string title, string author, string excerpt, string? cover = null, Caption[]? cues = null, string? thumbnail = null);
 internal record VideoFrame(string image,int second);
+internal record ReviewPosition(int second,int[] previous);
 internal record AudioSample(string webm,int second);
 internal record VideoSample(VideoFrame[] frames,AudioSample? speech);
 internal record CoverSheet(string image,int[] indices);
@@ -84,7 +85,7 @@ internal sealed class BrowserReader : IDisposable
     }
 
     internal async Task<PageResult> Read(SocialSite site, string mode, string url, int port, bool guest, CancellationToken cancel,
-        bool audio = false, Uri? ownedEndpoint = null, SocialCard[]? covers = null, int[]? seekSeconds = null, int? reviewAt = null)
+        bool audio = false, Uri? ownedEndpoint = null, SocialCard[]? covers = null, int[]? seekSeconds = null, ReviewPosition? reviewAt = null)
     {
         if (guest && mode == "following") return new("login", []);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
