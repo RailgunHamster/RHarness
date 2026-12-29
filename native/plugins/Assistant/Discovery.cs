@@ -5,6 +5,11 @@ using RHarness.PluginSdk;
 internal sealed partial class Discovery(string dir)
 {
     private const string StateKey = "proactive-discovery-state-v2", LeaseKey = "proactive-discovery-run-v1";
+    // Each phase has one deadline. Allow extra time for cancellation and the final
+    // state transaction before another gateway can acquire the same lease.
+    private static readonly TimeSpan PhaseLimit = TimeSpan.FromMinutes(4);
+    private static long LeaseUntil => Now + (long)PhaseLimit.TotalMilliseconds + 30_000;
+    private static long TrialUntil => LeaseUntil + 30_000;
     private readonly NodeStore store = new(dir);
     private readonly DiscoveryConfiguration settings = new(dir);
     private int activeJobs;
@@ -186,7 +191,7 @@ internal sealed partial class Discovery(string dir)
             var saved = records.Get(StateKey) as JsonObject ?? new();
             if (!Owns(records) || LeaseActive(records.Get(LeaseKey)) || !force && (long?)saved["nextAt"] > Now ||
                 DiscoveryConfiguration.Revision(settings.Load()) != revision) return null;
-            records.Set(LeaseKey, new JsonObject { ["id"] = id, ["until"] = Now + 270_000 });
+            records.Set(LeaseKey, new JsonObject { ["id"] = id, ["until"] = LeaseUntil });
             return saved;
         });
         if (current == null) {
@@ -195,14 +200,14 @@ internal sealed partial class Discovery(string dir)
         }
         if (sample!=null)
         {
-            trial=new(id,Now+300_000,new {ticket=id,running=true});
+            trial=new(id,TrialUntil,new {ticket=id,running=true});
             config["social"]![(string)sample["platform"]!]!["details"]=(string?)sample["depth"]!="quick";
             current=new JsonObject();
         }
         Interlocked.Increment(ref activeJobs);
         _ = Task.Run(async () =>
         {
-            using var run = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+            using var run = new CancellationTokenSource(PhaseLimit);
             try { await Execute(id, revision, config, current, run,sample,force); }
             catch(Exception e) when(sample!=null && e is not OutOfMemoryException) { }
             finally {
@@ -254,7 +259,24 @@ internal sealed partial class Discovery(string dir)
                     return true;
                 });
             }) : null;
-            var observations=new ObservationScan(drivers,store,Consent,history);
+            void BeginFrameReview()
+            {
+                Consent();
+                var renewed=store.Atomic(records=>{
+                    var lease=records.Get(LeaseKey);
+                    if (!LeaseActive(lease) || (string?)lease?["id"]!=id || !Owns(records) ||
+                        DiscoveryConfiguration.Revision(settings.Load())!=revision) return false;
+                    lease!["until"]=LeaseUntil;
+                    records.Set(LeaseKey,lease);
+                    return true;
+                });
+                if (!renewed) run.Cancel();
+                run.Token.ThrowIfCancellationRequested();
+                run.CancelAfter(PhaseLimit);
+                if (sample!=null && trial is {} pending && pending.Ticket==id)
+                    trial=pending with { Until=TrialUntil };
+            }
+            var observations=new ObservationScan(drivers,store,Consent,history,BeginFrameReview);
             if(sample!=null)
             {
                 var preview=NewsScan.Baseline(current,now);

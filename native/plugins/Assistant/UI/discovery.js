@@ -130,6 +130,20 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
       }
       const stages={plan:t('生成检索词','Planning'),collect:t('读取列表','Fetching results'),read:t('读取详情','Reading details'),
         screen:t('模型初筛','Screening'),media:t('采样视听','Sampling media'),judge:t('核对证据','Checking evidence'),verifyFrame:t('独立复核','Independent review')}
+      const timedStage=r=>r.stage||r.steps?.findLast(s=>stages[s.key])?.key
+      const timeoutLabel=r=>{
+        const key=timedStage(r)
+        if(key==='verifyFrame')return t('画面复核超时','Frame verification timed out')
+        return stages[key]?stages[key]+t('超时',' timed out'):t('任务超时','Task timed out')
+      }
+      const runTimeout=r=>{
+        const key=timedStage(r), step=r.steps?.findLast(s=>s.key===key)
+        const seconds=step?.until>step?.at?Math.round((step.until-step.at)/1000):0
+        const frames=r.sampledFrames??r.items?.reduce((n,x)=>n+(x.seconds?.length||0),0)
+        return [timeoutLabel(r),seconds>0&&t('该阶段用时 '+seconds+' 秒',seconds+'s in this stage'),
+          key==='verifyFrame'&&frames>0&&t('已取 '+frames+' 帧',frames+' frames sampled'),
+          key==='verifyFrame'&&r.stored===0&&t('本轮未存入精选','No picks saved this run')].filter(Boolean).join(' · ')
+      }
       const strengthLabel={clear:t('明确可见','Clearly visible'),possible:t('疑似符合','Possible match'),unconfirmed:t('无法确认','Unconfirmed')}
       const rejections={reference:t('引用编号无效','Invalid reference'),list:t('返回的列表格式或数量不符','Invalid list or item count'),
         observation:t('画面描述缺失或不符合要求','Missing or invalid frame description'),
@@ -137,8 +151,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         reason:t('推荐理由缺失或不符合要求','Missing or invalid reason'),duplicate:t('同一内容重复入选','Duplicate pick')}
       const formatRetry=r=>r.formatRetry&&t('格式重试 · ','Format retry · ')+stages[r.formatRetry]
       const reportText=r=>[
-        r.feed&&t('首页推荐','Home feed'),r.accountBrowser&&t('B 站专用浏览器','Dedicated Bilibili browser'),stages[r.stage],r.modelUsed,
-        r.status==='offline'&&r.browserPort?
+        r.feed&&t('首页推荐','Home feed'),r.accountBrowser&&t('B 站专用浏览器','Dedicated Bilibili browser'),r.status!=='timeout'&&stages[r.stage],r.modelUsed,
+        r.status==='timeout'?timeoutLabel(r):r.status==='offline'&&r.browserPort?
           t(`${ownerName} 在线，但无法连接它的 Chrome。请在该节点打开专用浏览器，检查调试端口 ${r.browserPort} 后重试。`,
             `${ownerName} is online, but Chrome is unreachable. Open the dedicated browser on that device and check port ${r.browserPort}.`):
           r.status==='login'&&r.accountBrowser?statuses.accountLogin:r.status==='login'&&r.guest?statuses.guestLogin:statuses[r.status]||r.status,r.query&&t('本次检索 ','Searched ')+r.query,
@@ -370,7 +384,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         main.append(boardTop)
         const info=run.legacy?t('旧版只留下结果摘要和精选。','Only earlier picks and a summary are available.'):
           live?(stages[run.steps.at(-1)?.key]||t('读取中','Loading'))+'…':
-          run.status==='ok'?null:[outcome[run.status]||run.status,stages[run.stage],rejections[run.rejection]].filter(Boolean).join(' · ')
+          run.status==='ok'?null:run.status==='timeout'?runTimeout(run):[outcome[run.status]||run.status,stages[run.stage],rejections[run.rejection]].filter(Boolean).join(' · ')
         if(info){const note=el('p',info);note.className='disc-run-note';main.append(note)}
         main.append(grid);root.append(rail,main,side)
         const close=()=>{
@@ -526,7 +540,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
           select.setAttribute('aria-label',t('选择发现轮次','Choose run'))
           for(const r of runs){
             const option=el('option',[format(r.startedAt),sites[r.platform]||t('综合发现','Feeds'),
-              r.id==='previous'?t('历史摘要','Summary'):r.status==='ok'?t('已存入 ','Saved ')+r.stored:outcome[r.status]||r.status].join('  ·  '))
+              r.id==='previous'?t('历史摘要','Summary'):r.status==='ok'?t('已存入 ','Saved ')+r.stored:
+              r.status==='timeout'?timeoutLabel(r.id===run?.id?run:r):outcome[r.status]||r.status].join('  ·  '))
             option.value=r.id;option.selected=r.id===run?.id;select.append(option)
           }
           select.onchange=()=>{runId=select.value===runs[0].id?undefined:select.value;loadHistory()}
@@ -561,7 +576,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               el('small',[run.manual?t('手动查找','Manual'):t('自动查找','Scheduled'),ownerName,run.modelUsed,
                 run.endedAt&&Math.ceil((run.endedAt-run.startedAt)/1000)+t(' 秒','s')].filter(Boolean).join(' · ')))
             body.append(header)
-            if(!['ok','running'].includes(run.status))body.append(el('p',[outcome[run.status]||run.status,
+            if(!['ok','running'].includes(run.status))body.append(el('p',run.status==='timeout'?runTimeout(run):[outcome[run.status]||run.status,
               stages[run.stage],rejections[run.rejection],statuses[run.mediaError]].filter(Boolean).join(' · ')))
             const names={...stages,plan:run.feed?t('浏览推荐流','Browse feed'):t('准备检索','Plan search'),collect:t('找到候选','Candidates'),read:t('读取内容','Review'),
               rank:t('筛选资讯','Rank news'),web:t('检索资讯','Search news'),store:t('存入精选','Save picks'),notify:t('助理提示','Notices')}
@@ -585,7 +600,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
               }
               const entry=el('details'), summary=el('summary')
               entry.dataset.track=k;entry.className='disc-step'
-              const failed=run.stage===k && !['ok','noMatch','running'].includes(run.status)
+              const failed=(run.status==='timeout'?timedStage(run):run.stage)===k && !['ok','noMatch','running'].includes(run.status)
               entry.dataset.state=active?'active':failed?'failed':'done'
               summary.append(el('time',clock(step.at)),el('strong',names[k]),el('span',active?t('进行中…','In progress…'):!step.until?t('已中断','Interrupted'):info[k]??num(group.length,' 条',' items')))
               entry.append(summary)
@@ -680,7 +695,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
         }
         if(reports.length && !data.running){
           const last=[...reports].sort((a,b)=>(b.checkedAt||0)-(a.checkedAt||0))[0]
-          panel.append(el('p',[sites[last.platform],statuses[last.status]||last.status,
+          panel.append(el('p',[sites[last.platform],last.status==='timeout'?timeoutLabel(last):statuses[last.status]||last.status,
             t('候选 ','Candidates ')+last.count,t('已读 ','Reviewed ')+last.reviewed,t('符合 ','Matches ')+last.accepted].join(' · ')))
         }
         rail.append(panel)
@@ -1069,7 +1084,8 @@ if (typeof customElements !== 'undefined' && !customElements.get('rh-discovery')
             const rev=generation
             try{
               let state=await api('discovery/trial',{task,openDetails:task.depth!=='quick',generation:rev})
-              for(let i=0;state.running&&i<125;i++){
+              // AV can have two bounded phases. Keep following the same trial ticket.
+              for(let i=0;state.running&&i<(task.depth==='av'?245:125);i++){
                 await new Promise(resolve=>setTimeout(resolve,2000))
                 if(!output.isConnected)return
                 state=await api('discovery/trial',{ticket:state.ticket,generation:rev})

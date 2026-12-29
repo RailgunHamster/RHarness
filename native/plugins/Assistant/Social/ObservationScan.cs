@@ -5,8 +5,10 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 // Discovery terms retrieve candidates. Only evidence from a candidate can establish a match.
-internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store, Action consent, DiscoveryHistory? history)
+internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store, Action consent, DiscoveryHistory? history,
+    Action beginFrameReview)
 {
+    private static readonly TimeSpan VideoPhaseLimit=TimeSpan.FromSeconds(210);
     private sealed record Evidence(string type, string text, int? second = null, [property: System.Text.Json.Serialization.JsonIgnore] string? image = null);
     private sealed record Candidate(SocialCard card, string channel, List<Evidence> evidence);
     private const string Plan = """
@@ -82,8 +84,9 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
     private async Task<JsonElement> Ask(string prompt,object input,CancellationToken ct,string[]? images=null)
     {
         Guard();
-        // The entire review shares one deadline. Give a slower judgement the unused screening time.
+        ct.ThrowIfCancellationRequested();
         var answer=await drivers.Evaluate(prompt,input,ct,images);
+        ct.ThrowIfCancellationRequested();
         Guard();
         return answer;
     }
@@ -118,11 +121,9 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
             ["count"]=0,["reviewed"]=0,["accepted"]=0,["depth"]=(string)task["depth"]! };
         if((bool?)cfg["social"]![(string)task["platform"]!]!["accountBrowser"]==true)report["accountBrowser"]=true;
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        // The planning, screening and judgement calls are sequential. Leave room for
-        // captions, multiple frame batches and cleanup inside the four-minute lease budget.
-        timeout.CancelAfter(TimeSpan.FromSeconds((string)task["depth"]! == "av" ? 210 : 165));
+        timeout.CancelAfter((string)task["depth"]! == "av" ? VideoPhaseLimit : TimeSpan.FromSeconds(165));
         try {
-            var status=await Assess(task,cfg,state,context,budget,at,report,timeout.Token);
+            var status=await Assess(task,cfg,state,context,budget,at,report,timeout);
             report["status"]=status;
             if(status=="login")report["guest"]=(bool)cfg["social"]![(string)task["platform"]!]!["guest"]!;
             if(status=="offline")report["browserPort"]=(int)cfg["social"]![(string)task["platform"]!]!["port"]!;
@@ -141,8 +142,9 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
     }
 
     private async Task<string> Assess(JsonObject task,JsonObject cfg,JsonObject state,string[] context,int budget,
-        DateTimeOffset at,JsonObject report,CancellationToken ct)
+        DateTimeOffset at,JsonObject report,CancellationTokenSource timeout)
     {
+        var ct=timeout.Token;
         if (!drivers.CanEvaluate) return "needsModel";
         Guard();
         var site=SocialSite.All.Single(s=>s.Id==(string)task["platform"]!);
@@ -409,6 +411,12 @@ internal sealed class ObservationScan(DiscoveryDrivers drivers, NodeStore store,
         }
         if (proposed.Values.Any(p=>p.evidence.type=="frame"))
         {
+            // Only a nominated frame opens this second window. All proposals,
+            // format retries and nearby samples share it. Never reset per image.
+            ct.ThrowIfCancellationRequested();
+            beginFrameReview();
+            timeout.CancelAfter(VideoPhaseLimit);
+            ct.ThrowIfCancellationRequested();
             report["stage"]="verifyFrame";
             history?.Stage("verifyFrame");
         }

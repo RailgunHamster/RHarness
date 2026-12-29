@@ -141,7 +141,7 @@ internal sealed class DiscoveryHistory(DateTimeOffset start, bool manual, Action
     private static JsonObject Summary(JsonObject run)
     {
         var summary=new JsonObject();
-        foreach(var k in new[]{"id","label","startedAt","endedAt","status","platform","stored"})
+        foreach(var k in new[]{"id","label","startedAt","endedAt","status","stage","platform","stored"})
             if(run[k]!=null)summary[k]=run[k]!.DeepClone();
         return summary;
     }

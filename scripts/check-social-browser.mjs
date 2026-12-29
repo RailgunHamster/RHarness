@@ -19,6 +19,14 @@ const bin = join('.artifacts/native/assistant',rid,'RHarness.Assistant'+(process
 const requests=[]
 let observing=false, forged=false, video=false, audioCalls=0, malformed=false
 const media=process.argv.includes('--media')
+// With --media --slow-review, cross the old 210s/240s/270s deadlines in real time.
+const slowReview=process.argv.includes('--slow-review')
+let watchLease=false, beforeVerify
+function readLease(){
+  const db=new DatabaseSync(join(temp,'orchestrator.sqlite'),{readOnly:true})
+  try{return JSON.parse(db.prepare('SELECT value FROM kv WHERE key=?').get('proactive-discovery-run-v1').value)}
+  finally{db.close()}
+}
 const clip=join(temp,'test.webm')
 // Each second needs a distinct frame even after a repeat skips the first five shots.
 const markers=Array.from({length:12},(_,s)=>
@@ -41,6 +49,22 @@ const model=createHttpServer(async(req,res)=>{
   const input=JSON.parse(packet.messages[1].content)
   if(observing){
     const phase=packet.messages[0].content.split(' ')[0]
+    if(watchLease&&phase==='Judge'){
+      beforeVerify=readLease()
+      if(slowReview)await delay(119000)
+    }
+    if(watchLease&&phase==='Verify'){
+      const current=readLease()
+      assert.equal(current.id,beforeVerify.id)
+      assert.equal(current.history,beforeVerify.history)
+      assert.ok(current.until>beforeVerify.until)
+      if(slowReview){
+        await delay(Math.max(0,beforeVerify.until+5000-Date.now()))
+        assert.equal(readLease().id,beforeVerify.id)
+        assert.ok(readLease().until>Date.now())
+      }
+      console.log('Verified single renewal at independent frame review, original lease elapsed:',Date.now()>beforeVerify.until)
+    }
     phases.push({phase,input,model:packet.model,images:packet.messages[1].images?.length||0})
     let answer
     if(phase==='Generate')answer={queries:malformed==='emptyPlan'?[]:['掌机 功耗','便携设备 测试']}
@@ -186,7 +210,7 @@ try {
   const saved=await call('configure',{revision:settings.revision,sources})
   async function run(trigger='run') {
     await call(trigger)
-    for(let i=0;i<320;i++) {
+    for(let i=0;i<(watchLease&&slowReview?1650:320);i++) {
       const data=await call('status')
       if (!data.running) return data
       await delay(300)
@@ -690,6 +714,22 @@ try {
     put.run(key,JSON.stringify(entries))
     for(const x of entries)put.run(key+'/'+x.id,JSON.stringify(x))
     assert.equal((await call('history')).run.status,'interrupted')
+    // An older run can have a timeout without a stage in its index, and the
+    // last two timeline steps always concern storage and notifications.
+    entries[1].status='timeout'
+    put.run(key,JSON.stringify(entries))
+    put.run(key+'/run1',JSON.stringify({...entries[1],feed:true,sampledFrames:3,stored:0,
+      items:[{title:'测试视频',passed:true,read:true,seconds:[11,58,98]}],
+      steps:[{key:'verifyFrame',at:110000,until:204200},{key:'store',at:204200,until:204210},{key:'notify',at:204210,until:204220}]}))
+    await remount()
+    await goTo('发现过程')
+    await historyView.getByLabel('选择发现轮次').selectOption('run1',{timeout:10000})
+    const timeoutMessage='画面复核超时 · 该阶段用时 94 秒 · 已取 3 帧 · 本轮未存入精选'
+    await historyView.getByText(timeoutMessage,{exact:true}).waitFor({timeout:10000})
+    await historyView.getByRole('button',{name:'时间线',exact:true}).click()
+    await historyView.locator('.disc-log-view').getByText(timeoutMessage,{exact:true}).waitFor({timeout:10000})
+    await goTo('精选')
+    console.log('Verified stage-specific timeout in branches and timeline for older discovery records')
     malformed='emptyPlan'
     await run()
     const retained=await call('history')
@@ -710,7 +750,9 @@ try {
       video=true
       malformed='savedFrame'
       const av=await call('configure',{revision:settings.revision,sources:{...recurring.sources,tasks:[{...task,depth:'av',once:false}]}})
+      watchLease=true
       const picked=await run()
+      watchLease=false
       const card=picked.candidates.find(x=>x.proof==='frame')
       assert.ok(card?.frameId,JSON.stringify(picked.reports))
       const history=await call('history')
