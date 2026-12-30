@@ -384,6 +384,8 @@ export interface CollaborationSpace {
   auditOwnerDeviceId?: string
   /** Last explicit group action per native chat. Missing trackId records a removal. */
   nativeMembership?: Array<{ sessionRef: string; trackId?: string; at: number; eventId: string; position: number }>
+  /** Only explicit roster edits advance this clock. A later audit tick cannot restore a dissolved track. */
+  trackMembership?: Array<{ trackId: string; at: number; eventId: string; removed: boolean }>
   /** Optional, on-demand coordination by an existing member. */
   leadRef?: string
   shareHistory?: boolean

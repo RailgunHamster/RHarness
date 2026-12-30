@@ -223,6 +223,8 @@ const spaceActionSchema = z.object({
     'add_track',
     'update_track',
     'remove_track',
+    'dissolve_track',
+    'detach_auditor',
     'add_track_criterion',
     'update_track_criterion',
     'remove_track_criterion',
@@ -1550,10 +1552,44 @@ export class Federation {
 
   private readonly retryBindings = new Set<string>()
 
+  private async releaseTrack(spaceId: string, trackId: string, auditor?: string, expected?: string[]) {
+    await this.audit.release(pairs => {
+      const space = this.spaces.getSpace(spaceId)
+      const track = space && this.projectNativeTracks(space).tracks?.find(t => t.id === trackId)
+      if (!space || !track) throw new Error('任务线已变更，请刷新后重试')
+      const exec = track.executor.sessionRef
+      const selected = track.auditors.filter(a => !auditor || a.sessionRef === auditor)
+      const refs = [exec, ...selected.map(a => a.sessionRef)]
+      if ((expected && (expected.length !== refs.length || expected.some((id, i) => id !== refs[i]))) ||
+          (track.native && !auditor && !expected)) throw new Error('成员已变更，请刷新后重试')
+      const removed = pairs.filter(p => this.liveRef(p.executor) === this.liveRef(exec) &&
+        selected.some(a => a.sessionRef === p.auditor) &&
+        (track.native ? !p.managedBy : p.managedBy === spaceId) &&
+        !space.tracks?.some(t => !t.native && t.id !== trackId && t.executor.sessionRef === exec &&
+          t.auditors.some(a => a.sessionRef === p.auditor)))
+      if (track.native && removed.length !== selected.length) throw new Error('请从所属任务线解除审计')
+      this.spaces.releaseTrack(spaceId, trackId, auditor, track.native ? selected : undefined)
+      return removed
+    })
+    this.schedulePeerSync(true)
+    await this.updateWatch().catch(() => { this.refreshedAt = 0 })
+    return { ok: true, space: this.projectNativeTracks(this.spaces.getSpace(spaceId)!) }
+  }
+
   private async syncSpaceAuditBinding(space: CollaborationSpace): Promise<void> {
     // Replicas must not each start another set of automatic reviews on restart.
     if (space.auditOwnerDeviceId && space.auditOwnerDeviceId !== this.localDevice().deviceId) return
     this.retryBindings.delete(space.id)
+    if (space.trackMembership?.length) {
+      await this.audit.release(pairs => {
+        const current = this.spaces.getSpace(space.id)
+        return pairs.filter(p => p.managedBy === space.id && !current?.tracks?.some(t =>
+          !t.native && t.executor.sessionRef === p.executor && t.auditors.some(a => a.sessionRef === p.auditor)))
+      })
+      const current = this.spaces.getSpace(space.id)
+      if (!current) return
+      space = current
+    }
     const roster = this.spaceRoleRosterLine(space)
     const tracks = space.tracks
     if (tracks && tracks.length) {
@@ -1562,6 +1598,9 @@ export class Federation {
       for (const track of managed) {
         const paused = space.phase === 'paused' || track.phase === 'paused'
         for (const auditor of track.auditors) {
+          // A previous bind can yield while the user releases another auditor.
+          if (!this.spaces.getSpace(space.id)?.tracks?.some(t => t.id === track.id &&
+            t.executor.sessionRef === track.executor.sessionRef && t.auditors.some(a => a.sessionRef === auditor.sessionRef))) continue
           const promptLines = [
             `协作空间：${space.name}`,
             `空间总目标：${space.goal}`,
@@ -2321,6 +2360,18 @@ export class Federation {
       }
       case 'action': {
         const a = auditAction.parse(data)
+        if (a.action === 'unbind') {
+          const targets = this.audit.list().filter(p => p.executor === a.executor && (!a.auditor || p.auditor === a.auditor))
+          if (targets.length !== 1) throw new Error('请选择要解除的审计员，或在空间内解散任务线')
+          const target = targets[0]!
+          const managed = this.spaces.listSpaces().flatMap(s => (s.tracks ?? [])
+            .filter(t => !t.native && t.executor.sessionRef === target.executor && t.auditors.some(p => p.sessionRef === target.auditor))
+            .map(t => ({spaceId:s.id, trackId:t.id})))
+          if (managed.length > 1) throw new Error('请进入对应任务线解除审计')
+          if (managed[0]) return this.releaseTrack(managed[0].spaceId, managed[0].trackId, target.auditor, [target.executor, target.auditor])
+          // Even an older single-auditor UI cannot accidentally remove a newly added second reviewer.
+          a.auditor = target.auditor
+        }
         await this.audit.action(a.executor, a.action, a.text, a.auditor, { allowRunning: a.allowRunning })
         this.spaces.syncAuditStates(this.audit.list())
         await this.updateWatch().catch(() => { this.refreshedAt = 0 })
@@ -2659,6 +2710,12 @@ export class Federation {
             space: this.spaces.getSpace(a.spaceId) ?? updated,
             ...(wtRes?.created ? { worktree: wtRes.created } : {}),
           }
+        }
+        if (a.action === 'dissolve_track' || a.action === 'detach_auditor') {
+          if (!a.trackId) throw new Error('缺少任务线标识')
+          if (a.action === 'detach_auditor' && !a.auditor) throw new Error('请选择要解除的审计员')
+          if (a.action === 'dissolve_track' && a.auditor) throw new Error('解散任务线无需指定审计员')
+          return this.releaseTrack(a.spaceId, a.trackId, a.auditor, a.sessionRefs)
         }
         if (a.action === 'remove_track') {
           if (!a.trackId) throw new Error('缺少任务线标识')

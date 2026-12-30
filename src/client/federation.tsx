@@ -2945,7 +2945,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     checkpointEveryMinutes: 0,
     stopCondition: '',
   })
-  const [confirmAuditor, setConfirmAuditor] = useState<string | null>(null)
+  const [confirmAuditor, setConfirmAuditor] = useState<AuditState | null>(null)
   const [editing, setEditing] = useState('')
   const [addingExtra, setAddingExtra] = useState(false)
   useEffect(() => {
@@ -3079,9 +3079,25 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
     </>
   }
 
+  const labelFor = (ref: string) => {
+    const match = index.sessions.find(s => matchesSession(s, ref))
+    return match ? nameOf(match) : ref
+  }
+  const confirmUnbind = confirmAuditor && <Modal open title={zh ? '解除审计员绑定？' : 'Unbind this auditor?'}
+    closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog" onClose={() => setConfirmAuditor(null)}
+    footer={<><Button onClick={() => setConfirmAuditor(null)}>{zh ? '取消' : 'Cancel'}</Button>
+      <Button variant="primary" disabled={disabled} onClick={async () => {
+        const { executor, auditor } = confirmAuditor
+        if (await post('action', { executor, auditor, action:'unbind' })) setConfirmAuditor(null)
+      }}>{zh ? '确认解除' : 'Confirm unbind'}</Button></>}>
+    <p>{zh ? `「${labelFor(confirmAuditor.auditor)}」将不再审计「${labelFor(confirmAuditor.executor)}」。两条对话和其他审计关系都会保留。`
+      : `${labelFor(confirmAuditor.auditor)} will stop reviewing ${labelFor(confirmAuditor.executor)}. Both chats and other reviews are kept.`}</p>
+  </Modal>
+
   // Current session is an auditor reviewing 1 or M executors
   if (auditBindings.length && !execBindings.length) {
     return <div className="rf-form">
+      {confirmUnbind}
       {linkedSpace && <div className="rf-peer">
         <small>{zh ? '所属协作空间' : 'Space'}</small>
         <strong>{linkedSpace.name}</strong>
@@ -3099,6 +3115,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
             <strong>{peer ? nameOf(peer) : b.executor}</strong>
             <Button size="sm" variant="outline" icon={<Icon name="chevron-left" />} onClick={() => open(b.executor)}>
               {zh ? '返回执行会话' : 'Back to executor'}</Button>
+            <Button size="sm" variant="ghost" disabled={disabled} onClick={() => setConfirmAuditor(b)}>{zh ? '解除绑定' : 'Unbind'}</Button>
           </div>
           {b.phase === 'asked' && b.question && <Decision key={`${b.auditor}:${b.round}:${b.question}`} binding={b} includeAuditor={multiForExec} zh={zh} disabled={disabled} post={post} />}
           <p>{b.auto ? (zh ? `自动审计 · ${formatReworkLimits(b, zh)}` : `Automatic review · ${formatReworkLimits(b, zh)}`)
@@ -3178,7 +3195,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
           }}>{zh ? '修改审计设置' : 'Edit review settings'}</Button>
           <Button variant="ghost" size="sm" disabled={disabled} icon={<Icon name={b.phase === 'paused' ? 'play' : 'pause'} />} onClick={() => void act(b.phase === 'paused' ? 'resume' : 'pause')}>
             {b.phase === 'paused' ? (zh ? '恢复审计' : 'Resume review') : (zh ? '暂停审计' : 'Pause review')}</Button>
-          <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b.auditor)}>{zh ? '解除绑定' : 'Unbind'}</Button>
+          <Button variant="ghost" size="sm" disabled={disabled} onClick={() => setConfirmAuditor(b)}>{zh ? '解除绑定' : 'Unbind'}</Button>
         </div>
         <ReviewIssues binding={b} zh={zh} />
         <strong className="rf-log-head">{zh ? '审计记录' : 'Review history'}</strong>
@@ -3193,13 +3210,7 @@ function AuditPanel({ id, index, lang, disabled, idle, open, openSpace, openAgen
       setAuto(true)
       setAddingExtra(true)
     }}>{zh ? '＋ 追加审计员（1 对 N）' : '+ Add auditor (1:N)'}</Button>
-    <Modal open={confirmAuditor !== null} title={zh ? '解除审计员绑定？' : 'Unbind this auditor?'} closeLabel={zh ? '关闭' : 'Close'} className="rf-dialog"
-      onClose={() => setConfirmAuditor(null)} footer={<><Button onClick={() => setConfirmAuditor(null)}>{zh ? '取消' : 'Cancel'}</Button>
-        <Button variant="primary" disabled={disabled} onClick={() => {
-          const targetAud = confirmAuditor
-          setConfirmAuditor(null)
-          if (targetAud) void post('action', { executor: execBindings.find(b => b.auditor === targetAud)?.executor ?? executorRef, ...(isMulti ? { auditor: targetAud } : {}), action: 'unbind' })
-        }}>{zh ? '确认解除' : 'Confirm unbind'}</Button></>} />
+    {confirmUnbind}
   </div>
 }
 
@@ -3413,6 +3424,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
   const [addingTrack, setAddingTrack] = useState(false)
   const [editingTrack, setEditingTrack] = useState<SpaceTrack | null>(null)
   const [mergingTrack, setMergingTrack] = useState<SpaceTrack | null>(null)
+  const [release, setRelease] = useState<{spaceId:string; track:SpaceTrack; auditor?:SpaceTrack['auditors'][number]} | null>(null)
   const [relayText, setRelayText] = useTextDraft(`fed:space-relay:${spaceKey}`)
   const [relayRefs, setRelayRefs] = usePersistedState<string[]>(`fed:space-refs:${spaceKey}`, [])
   const [relayAttachments, setRelayAttachments] = usePersistedState<ResourceAttachment[]>(`fed:space-attachments-v1:${spaceKey}`, [])
@@ -3817,6 +3829,12 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                         { label: isLead ? (zh ? '取消总负责人' : 'Clear lead') : (zh ? '设为总负责人' : 'Make project lead'),
                           disabled: busy || sharedRoles.some(p => p.role === 'coordinator'),
                           onClick: () => void runAction({ spaceId: space.id, action: 'set_lead', ...(!isLead ? { sessionRef: ref } : {}) }) },
+                        ...tr.auditors.map(auditor => ({
+                          label: zh ? `解除审计 · ${liveMemberName(auditor.sessionRef, auditor.name)}` : `Unbind · ${liveMemberName(auditor.sessionRef, auditor.name)}`,
+                          disabled: busy, onClick: () => setRelease({ spaceId: space.id, track: tr, auditor }),
+                        })),
+                        ...(tr.auditors.length ? [{ label: zh ? '解散任务线' : 'Dissolve track', disabled: busy,
+                          onClick: () => setRelease({ spaceId: space.id, track: tr }) }] : []),
                         { label: zh ? '移出空间' : 'Remove from space', disabled: busy,
                           onClick: () => void runAction({ spaceId: space.id, action: 'remove_track', trackId: tr.id }) },
                       ]} />
@@ -3886,6 +3904,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                           {aud.focus && <span className="rf-badge">{aud.focus}</span>}
                           {aPhase && <Tag tone={aPhase[2]}>{aPhase[zh ? 0 : 1]}</Tag>}
                         </div>
+                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => setRelease({ spaceId: space.id, track: tr, auditor: aud })}>{zh ? '解除审计' : 'Unbind'}</Button>
                         <Button size="sm" variant="outline" onClick={() => openChat(aud.sessionRef)}>{zh ? '对话' : 'Chat'}</Button>
                       </div>
                     })}
@@ -3990,10 +4009,10 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                           onClick: () => setEditingTrack(tr),
                         },
                         {
-                          label: zh ? '移出任务线' : 'Remove track',
+                          label: zh ? '解散任务线' : 'Dissolve track',
                           danger: true,
                           disabled: busy,
-                          onClick: () => void runAction({ spaceId: space.id, action: 'remove_track', trackId: tr.id }),
+                          onClick: () => setRelease({ spaceId: space.id, track: tr }),
                         },
                       ]}
                     />
@@ -4305,6 +4324,25 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
       multiple
       onConfirm={setRelayAttachments}
     />
+    {release && release.spaceId === space?.id && <Modal open className="rf-dialog"
+      title={release.auditor ? (zh ? '解除审计？' : 'Unbind auditor?') : (zh ? '解散任务线？' : 'Dissolve track?')}
+      closeLabel={zh ? '关闭' : 'Close'} onClose={() => setRelease(null)}
+      footer={<><Button disabled={busy} onClick={() => setRelease(null)}>{zh ? '取消' : 'Cancel'}</Button>
+        <Button variant="primary" disabled={busy} onClick={async () => {
+          const {spaceId, track, auditor} = release
+          const sessionRefs = [track.executor.sessionRef, ...(auditor ? [auditor] : track.auditors).map(a => a.sessionRef)]
+          if (await runAction({ spaceId, trackId: track.id, sessionRefs, ...(auditor
+            ? {action:'detach_auditor', auditor:auditor.sessionRef} : {action:'dissolve_track'}) })) setRelease(null)
+        }}>{release.auditor ? (zh ? '确认解除' : 'Unbind') : (zh ? '确认解散' : 'Dissolve')}</Button></>}>
+      <strong>{release.track.name}</strong>
+      <p>{release.auditor
+        ? (zh ? `「${liveMemberName(release.auditor.sessionRef, release.auditor.name)}」将不再审计这条任务线，其他审计关系不变。`
+          : `${release.auditor.name} will stop reviewing this track. Other reviews are unaffected.`)
+        : (zh ? '结束这条任务线的审计和自动迭代。成员仍在空间内，可以随时重新组队。'
+          : 'End reviews and automatic iterations for this track. Members stay in the space and can regroup later.')}</p>
+      <p>{zh ? '保留原生对话、聊天记录及工作目录。正在运行的对话会继续。'
+        : 'Chats, history and working directories are kept. Running turns continue.'}</p>
+    </Modal>}
     {addingTrack && space && <TrackEditorModal index={index} space={space} zh={zh} close={() => setAddingTrack(false)} saved={() => { setAddingTrack(false); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {editingTrack && space && <TrackEditorModal index={index} space={space} track={editingTrack} zh={zh} close={() => setEditingTrack(null)} saved={() => { setEditingTrack(null); reload() }} reload={reload} onOpenAgents={openAgents} post={post} />}
     {mergingTrack && space && <MergePublishModal space={space} track={mergingTrack} zh={zh} close={() => setMergingTrack(null)} done={reload} />}

@@ -213,6 +213,100 @@ it('accepts unaudited native chats without creating reviews, sending messages or
   } finally { await fed.close() }
 })
 
+it('releases just the requested auditor and dissolves a track without losing chats or shared reviews', async () => {
+  const {start, send} = groupFixture()
+  let fed = start()
+  const index = () => fed.call('GET','index',{}) as Promise<NativeIndex>
+  const member = (sessionRef:string) => ({sessionRef})
+  try {
+    await index()
+    const {space} = await fed.call('POST','space-create',{name:'Release', tracks:[
+      {name:'A', executor:member('ecs'), auditors:[member('aud'),member('other')]},
+      {name:'B', executor:member('render'), auditors:[member('aud')]},
+    ]}) as {space:CollaborationSpace}
+    const trackId = space.tracks![0]!.id
+    const action = (input:object) => fed.call('POST','space-action',{spaceId:space.id,trackId,...input})
+    const pairs = async () => (await index()).bindings.map(b=>[b.executor,b.auditor].join('/')).sort()
+    expect(await pairs()).toEqual(['ecs/aud','ecs/other','render/aud'])
+    await expect(action({action:'dissolve_track',sessionRefs:['ecs','aud']})).rejects.toThrow('成员已变更')
+    await expect(action({action:'detach_auditor',auditor:'render'})).rejects.toThrow('已变更')
+    await fed.call('POST','action',{action:'unbind',executor:'ecs',auditor:'other'})
+    expect(await pairs()).toEqual(['ecs/aud','render/aud'])
+    await action({action:'add_criterion',text:'repeat sync'})
+    expect(await pairs()).toEqual(['ecs/aud','render/aud'])
+    await action({action:'dissolve_track',sessionRefs:['ecs','aud']})
+    expect(await pairs()).toEqual(['render/aud'])
+    await fed.close()
+    fed = start()
+    const current = (await index()).spaces![0]!
+    expect(current.tracks!.filter(t=>!t.native).map(t=>t.name)).toEqual(['B'])
+    expect(current.tracks!.filter(t=>t.native).map(t=>t.executor.sessionRef).sort()).toEqual(['ecs','other'])
+    expect(spaceRecipients(current,'all')).toHaveLength(4)
+    expect(await pairs()).toEqual(['render/aud'])
+    expect((await index()).sessions).toHaveLength(4)
+    const result = await action({action:'add_track',name:'New A',executor:member('ecs'),auditors:[member('other')]}) as {space:CollaborationSpace}
+    expect(result.space.tracks).toHaveLength(2)
+    expect(await pairs()).toEqual(['ecs/other','render/aud'])
+    expect(send).not.toHaveBeenCalled()
+  } finally { await fed.close() }
+})
+
+it('keeps both ends of an explicitly released native review and permits a fresh binding', async () => {
+  const {start, send} = groupFixture()
+  const fed = start()
+  const index = () => fed.call('GET','index',{}) as Promise<NativeIndex>
+  const bind = (auditor:string) => fed.call('POST','bind',{executor:'ecs',auditor,prompt:'',auto:true,maxReworks:2})
+  try {
+    await index()
+    await bind('aud')
+    await bind('other')
+    const {space} = await fed.call('POST','space-create',{name:'Native',sessionRefs:['ecs']}) as {space:CollaborationSpace}
+    const action = (input:object) => fed.call('POST','space-action',{spaceId:space.id,trackId:space.tracks![0]!.id,...input})
+    await action({action:'detach_auditor',auditor:'other',sessionRefs:['ecs','other']})
+    expect((await index()).bindings.map(b=>b.auditor)).toEqual(['aud'])
+    await action({action:'dissolve_track',sessionRefs:['ecs','aud']})
+    const after = await index()
+    expect(after.bindings).toEqual([])
+    expect(after.spaces![0]!.tracks!.map(t=>t.executor.sessionRef).sort()).toEqual(['aud','ecs','other'])
+    await bind('aud')
+    expect((await index()).bindings).toMatchObject([{executor:'ecs',auditor:'aud',phase:'waiting'}])
+    expect(send).not.toHaveBeenCalled()
+  } finally { await fed.close() }
+})
+
+it('does not revive a detached auditor or dissolved track from a newer offline audit snapshot', () => {
+  const local = new FederationSpaces(makeDir())
+  const peer = new FederationSpaces(makeDir())
+  const member = (id:string) => ({sessionRef:id, nativeSessionId:id, runtime:'codex' as const,
+    name:id, role:'executor' as const, deviceId:'desk', deviceName:'Desk'})
+  const clock = vi.spyOn(Date,'now').mockReturnValue(100)
+  try {
+    const sp = local.createSpace({name:'Sync',goal:'',participants:[],tracks:[
+      {name:'work',executor:member('exec'),auditors:[member('a'),member('b')]},
+    ]})
+    const trackId = sp.tracks![0]!.id
+    peer.mergeSnapshot(local.exportSnapshot())
+    clock.mockReturnValue(200)
+    local.releaseTrack(sp.id,trackId,'b')
+    clock.mockReturnValue(250)
+    peer.updateTrack(sp.id,trackId,{phase:'reviewing'})
+    peer.mergeSnapshot(local.exportSnapshot())
+    expect(peer.getSpace(sp.id)!.tracks![0]!.auditors.map(a=>a.sessionRef)).toEqual(['a'])
+    clock.mockReturnValue(300)
+    local.releaseTrack(sp.id,trackId)
+    clock.mockReturnValue(400)
+    peer.updateTrack(sp.id,trackId,{phase:'approved'})
+    peer.addNativeSessions(sp.id,[member('new')])
+    local.mergeSnapshot(peer.exportSnapshot())
+    peer.mergeSnapshot(local.exportSnapshot())
+    for (const store of [local,peer]) {
+      const tracks = store.getSpace(sp.id)!.tracks!
+      expect(tracks.every(t=>t.native && !t.auditors.length)).toBe(true)
+      expect(tracks.map(t=>t.executor.sessionRef).sort()).toEqual(['a','b','exec','new'])
+    }
+  } finally {clock.mockRestore(); local.close(); peer.close()}
+})
+
 it('keeps two chat additions when a disconnected replica returns with a later audit update', () => {
   const dir = makeDir()
   let local = new FederationSpaces(dir, () => 'desk')

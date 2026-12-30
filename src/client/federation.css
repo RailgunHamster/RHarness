@@ -505,7 +505,13 @@
 .rf-track-role-info > .rf-badge[data-rt] { min-width: 78px; }
 .rf-track-role-info strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.35; }
 .rf-track-role-info small { flex-shrink: 0; white-space: nowrap; line-height: 1.35; }
-.rf-track-auditors { display: grid; gap: 6px; }
+.rf-track-auditors { display: grid; gap: 6px; container: track-auditors / inline-size; }
+.rf-track-auditors .rf-track-role-info { flex-wrap: wrap; }
+.rf-track-auditors .rf-track-role-info strong { flex: 1 1 9rem; }
+@container track-auditors (max-width: 440px) {
+  .rf-track-role-row { align-items: flex-start; }
+  .rf-track-role-info strong { order: -1; flex-basis: 100%; }
+}
 .rf-track-draft { display: grid; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--rail); border: 1px solid var(--line); }
 .rf-audit-card { display: grid; gap: 10px; padding: 11px 12px; border-radius: 10px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--line); }
 .rf-events-box { padding: 12px 14px; border-radius: 12px; background: var(--rail); border: 1px solid var(--line); display: grid; gap: 8px; }

@@ -718,7 +718,7 @@ it('pairs distinct free main sessions, switches to the auditor and back, answers
   index.bindings[1]!.phase = 'paused'; await click('暂停审计'); await click('恢复审计')
   await click('解除绑定'); await click('确认解除')
   expect(bodies('action')).toEqual(['submit', 'answer', 'pause', 'resume', 'unbind'].map(action => ({
-    executor: first.id, action, ...(action === 'answer' ? { text: 'main' } : {}),
+    executor: first.id, action, ...(action === 'unbind' ? { auditor: second.id } : {}), ...(action === 'answer' ? { text: 'main' } : {}),
   })))
 })
 
@@ -1167,6 +1167,19 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   await act(async () => { targetBtn.click() })
   expect(host.querySelector('[role="listbox"][aria-label="target"]')).toBeNull()
   expect([...host.querySelectorAll<HTMLButtonElement>('.rf-track-card button')].some(b => b.textContent?.includes('合入并发布'))).toBe(true)
+  await act(async () => {
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>('.rf-track-auditors button')]
+    buttons.filter(b => b.textContent === '解除审计')[1]!.click()
+  })
+  await click('确认解除')
+  expect(bodies('space-action').at(-1)).toEqual({spaceId:'sp-demoengine', trackId:'tr-ecs', action:'detach_auditor',
+    auditor:third.id, sessionRefs:[first.id, third.id]})
+  await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="任务线操作"]')!.click() })
+  await click('解散任务线')
+  expect(document.body.textContent).toContain('原生对话、聊天记录')
+  await click('确认解散')
+  expect(bodies('space-action').at(-1)).toEqual({spaceId:'sp-demoengine', trackId:'tr-ecs', action:'dissolve_track',
+    sessionRefs:[first.id,second.id,third.id]})
 })
 
 it('pauses only on complete exit without losing position or restarting on re-entry', async () => {
@@ -1400,7 +1413,7 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   expect(trackItems).toContain('暂停自动审计')
   expect(trackItems).toContain('⏹ 停止执行者')
   expect(trackItems).toContain('编辑任务线')
-  expect(trackItems).toContain('移出任务线')
+  expect(trackItems).toContain('解散任务线')
   // Re-clicking an open ActionMenu button closes it cleanly
   await act(async () => { trackMenuBtn.click() })
   expect(host.querySelector('.rf-menu-popover')).toBeNull()

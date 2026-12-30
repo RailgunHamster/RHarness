@@ -136,26 +136,71 @@ function readSpace(state: string): CollaborationSpace {
 
 type Membership = NonNullable<CollaborationSpace['nativeMembership']>[number]
 
-function recordMembership(space: CollaborationSpace, track: SpaceTrack, event: SpaceEvent, position = 0) {
+function recordMembership(space: CollaborationSpace, track: SpaceTrack, event: SpaceEvent, position = 0, present = true) {
   const sessionRef = track.executor.sessionRef
   const changes = space.nativeMembership ??= []
   const previous = changes.find(m => m.sessionRef === sessionRef)
   const at = Math.max(event.at, (previous?.at ?? 0) + 1)
-  const change = { sessionRef, eventId: event.id, at, position, ...(event.kind === 'track_added' ? { trackId: track.id } : {}) }
+  const change = { sessionRef, eventId: event.id, at, position, ...(present ? { trackId: track.id } : {}) }
   if (previous) changes.splice(changes.indexOf(previous), 1)
   changes.push(change)
 }
 
-// A later audit tick can advance the entire space without observing an earlier join.
-// Only merge explicit native membership edits. Missing tracks in legacy snapshots
-// carry no intent, and managed tracks and their audit state stay with the winner.
+function recordRoster(space: CollaborationSpace, trackId: string, event: SpaceEvent, removed: boolean) {
+  const previous = space.trackMembership?.find(m => m.trackId === trackId)
+  space.trackMembership = (space.trackMembership ?? []).filter(m => m.trackId !== trackId)
+  space.trackMembership.push({trackId, at: Math.max(event.at, (previous?.at ?? 0) + 1), eventId: event.id, removed})
+}
+
+function keepChats(space: CollaborationSpace, members: SpaceParticipant[], event: SpaceEvent) {
+  const known = new Set(collectSpaceParticipants(space).map(p => p.sessionRef))
+  const tracks = space.tracks ??= []
+  for (const [position, member] of members.entries()) {
+    if (known.has(member.sessionRef)) continue
+    known.add(member.sessionRef)
+    const track: SpaceTrack = {
+      id: `track-${randomUUID().slice(0, 8)}`, native: true, name: member.name,
+      goal: '', executor: {...member, role:'executor'}, auditors: [], criteria: [], rules: { ...space.rules, autoReview: false },
+      phase: 'waiting', round: 0, createdAt: event.at, updatedAt: event.at,
+    }
+    tracks.push(track)
+    recordMembership(space, track, event, position)
+  }
+}
+
+function clearFormerRoles(space: CollaborationSpace, refs: Set<string>) {
+  space.participants = space.participants.filter(p =>
+    !refs.has(p.sessionRef) || (p.role !== 'executor' && p.role !== 'auditor'))
+}
+
+function releaseBacklog(space: CollaborationSpace, trackId: string) {
+  for (const item of space.backlog ?? []) if (item.trackId === trackId) delete item.trackId
+}
+
+// Only explicit roster edits supersede newer audit progress, never absence in a legacy snapshot.
 function mergeMembership(base: CollaborationSpace, other: CollaborationSpace): CollaborationSpace {
-  if (!other.nativeMembership?.length) return base
+  if (!other.nativeMembership?.length && !other.trackMembership?.length) return base
   const latest = new Map(base.nativeMembership?.map(m => [m.sessionRef, m]))
   const imported = new Set<string>()
+  const roster = new Map(base.trackMembership?.map(m => [m.trackId, m]))
+  for (const change of other.trackMembership ?? []) {
+    const prev = roster.get(change.trackId)
+    if (prev && (prev.at > change.at || (prev.at === change.at &&
+      (prev.removed !== change.removed ? prev.removed : prev.eventId >= change.eventId)))) continue
+    const replacement = other.tracks?.find(t => !t.native && t.id === change.trackId)
+    if (!change.removed && !replacement) continue
+    roster.set(change.trackId, change)
+    imported.add(change.eventId)
+    const old = base.tracks?.find(t => t.id === change.trackId)
+    const remaining = (base.tracks ?? []).filter(t => t.id !== change.trackId)
+    if (replacement && !change.removed) remaining.push(replacement)
+    base = { ...base, tracks: remaining, trackMembership: [...roster.values()] }
+    if (old) clearFormerRoles(base, new Set([old.executor.sessionRef, ...old.auditors.map(a => a.sessionRef)]))
+    if (change.removed) releaseBacklog(base, change.trackId)
+  }
   const newer = (a: Membership, b: Membership) => a.at !== b.at ? a.at > b.at :
     Boolean(a.trackId) !== Boolean(b.trackId) ? !a.trackId : a.eventId > b.eventId
-  for (const m of other.nativeMembership) {
+  for (const m of other.nativeMembership ?? []) {
     const current = latest.get(m.sessionRef)
     if (current && !newer(m, current)) continue
     latest.set(m.sessionRef, m)
@@ -649,19 +694,48 @@ export class FederationSpaces {
       id: randomUUID().slice(0, 12), at: now, kind: 'track_added', actor: '用户', role: 'user',
       text: `加入对话：${members.map(p => p.name).join('、')}`,
     }
-    for (const [position, executor] of members.entries()) {
-      const track: SpaceTrack = {
-        id: `track-${randomUUID().slice(0, 8)}`, native: true, name: executor.name,
-        goal: '', executor, auditors: [], criteria: [], rules: { ...space.rules, autoReview: false },
-        phase: 'waiting', round: 0, createdAt: now, updatedAt: now,
-      }
-      tracks.push(track)
-      recordMembership(space, track, event, position)
-    }
+    keepChats(space, members, event)
     space.events.push(event)
     return this.saveSpace(space)
   }
 
+  /** Break review links without touching the underlying harness, worktree or other tracks. */
+  releaseTrack(spaceId: string, trackId: string, auditor?: string, nativeAuditors?: SpaceTrackAuditor[]) {
+    const space = this.getSpace(spaceId)
+    const track = space?.tracks?.find(t => t.id === trackId)
+    if (!space || !track) throw new Error('任务线已变更，请刷新后重试')
+    const roster = track.native ? nativeAuditors ?? [] : track.auditors
+    const leaving = roster.filter(a => !auditor || a.sessionRef === auditor)
+    if ((auditor || track.native) && !leaving.length) throw new Error('审计绑定已变更，请刷新后重试')
+    const former: SpaceParticipant[] = leaving.map(({focus: _focus, ...a}) => ({...a, role:'auditor'}))
+    const event: SpaceEvent = {
+      id: randomUUID().slice(0, 12), at: Date.now(), actor: '用户', role: 'user',
+      kind: auditor ? 'track_updated' : 'track_removed',
+      text: auditor ? `解除「${track.name}」的审计员「${leaving[0]!.name}」，保留对话` : `解散任务线「${track.name}」，保留组内对话`,
+    }
+    if (!track.native) {
+      if (!auditor) {
+        space.tracks = space.tracks!.filter(t => t !== track)
+        former.unshift(track.executor)
+        releaseBacklog(space, trackId)
+      } else {
+        track.auditors = roster.filter(a => a.sessionRef !== auditor)
+        if (!track.auditors.length) track.rules.autoReview = false
+        delete track.review
+        delete track.approvedDigest
+        delete track.question
+        delete track.questionAuditor
+        if (track.phase !== 'paused' || !track.auditors.length) track.phase = 'waiting'
+        track.updatedAt = event.at
+      }
+      clearFormerRoles(space, new Set(former.map(p => p.sessionRef)))
+      recordRoster(space, trackId, event, !auditor)
+    }
+    keepChats(space, former, event)
+    this.recomputeSpaceFromTracks(space)
+    space.events.push(event)
+    return this.saveSpace(space)
+  }
   addTrack(
     spaceId: string,
     input: {
@@ -696,16 +770,21 @@ export class FederationSpaces {
       createdAt: now,
       updatedAt: now,
     }
-    space.tracks = [...(space.tracks ?? []), track]
+    const refs = new Set([track.executor.sessionRef, ...track.auditors.map(a => a.sessionRef)])
+    const members = (space.tracks ?? []).filter(t => t.native && refs.has(t.executor.sessionRef))
+    space.tracks = [...(space.tracks ?? []).filter(t => !members.includes(t)), track]
     this.recomputeSpaceFromTracks(space)
-    space.events.push({
+    const event: SpaceEvent = {
       id: randomUUID().slice(0, 12),
       at: now,
       kind: 'track_added',
       actor: '用户',
       role: 'user',
       text: `新增任务线「${track.name}」（执行：${track.executor.name}，审计：${track.auditors.map(a => a.name).join('、') || '暂无'}）`,
-    })
+    }
+    for (const member of members) recordMembership(space, member, event, 0, false)
+    recordRoster(space, track.id, event, false)
+    space.events.push(event)
     return { space: this.saveSpace(space), track }
   }
 
@@ -768,7 +847,11 @@ export class FederationSpaces {
     else if (patch.questionAuditor !== undefined) track.questionAuditor = patch.questionAuditor
     track.updatedAt = Date.now()
     this.recomputeSpaceFromTracks(space)
-    if (event) space.events.push({ ...event, id: randomUUID().slice(0, 12), at: Date.now() })
+    if (event) {
+      const entry = { ...event, id: randomUUID().slice(0, 12), at: Date.now() }
+      if (patch.auditors || patch.executor) recordRoster(space, track.id, entry, false)
+      space.events.push(entry)
+    }
     return this.saveSpace(space)
   }
 
@@ -793,7 +876,8 @@ export class FederationSpaces {
       role: 'user',
       text: `移除任务线「${removed.name}」`,
     }
-    if (removed.native) recordMembership(space, removed, event)
+    if (removed.native) recordMembership(space, removed, event, 0, false)
+    else recordRoster(space, trackId, event, true)
     space.events.push(event)
     return { space: this.saveSpace(space), removed }
   }
@@ -1249,6 +1333,7 @@ export class FederationSpaces {
       const merged = !existing ? space : space.updatedAt > existing.updatedAt
         ? mergeMembership(space, existing) : mergeMembership(existing, space)
       if (merged === existing) continue
+      if (merged.trackMembership?.length) this.recomputeSpaceFromTracks(merged)
       // A merge is not a local edit. Keep the chosen revision to avoid a sync loop.
       this.db.prepare('INSERT INTO spaces VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, state=excluded.state')
         .run(merged.id, merged.updatedAt, JSON.stringify(merged))

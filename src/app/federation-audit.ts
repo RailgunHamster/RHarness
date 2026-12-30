@@ -372,7 +372,8 @@ export class FederationAudit {
         ...(reviewTimeoutMinutes ? {reviewTimeoutMinutes} : {}),
         ...(requireEvidence ? {requireEvidence} : {}),
         ...(askOnConflict ? {askOnConflict} : {}),
-        ...(managedBy ? { managedBy } : {}),
+        // Editing settings from the chat panel does not transfer ownership away from a track.
+        managedBy: managedBy ?? previous?.managedBy,
         ...(cleanFocus ? { focus: cleanFocus } : {}),
         ...(cleanUnlimited ? { unlimitedReworks: true } : {}),
         ...(cleanDuration ? { maxDurationMinutes: cleanDuration } : {}),
@@ -415,6 +416,16 @@ export class FederationAudit {
       }
     })
     return changed
+  }
+
+  /** Serialize roster edits with replies and review dispatch. Only the selected pairs can be removed. */
+  release(change: (pairs: ReadonlyArray<Pick<Binding, 'executor' | 'auditor' | 'managedBy'>>) =>
+    Array<{executor:string; auditor:string}>) {
+    return this.serialize(async () => {
+      const pairs = change(this.bindings())
+      const remove = this.db.prepare('DELETE FROM bindings WHERE executor=? AND auditor=?')
+      for (const pair of pairs) remove.run(pair.executor, pair.auditor)
+    })
   }
 
   action(executor: string, action: Action, text?: string, auditor?: string, opts?: { allowRunning?: boolean }): Promise<void> {
