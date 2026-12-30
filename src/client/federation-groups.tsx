@@ -1,4 +1,5 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import type { CollaborationSpace, NativeIndex, NativeSession, SpaceParticipant, SpaceTrackAuditor } from '../app/federation-types.ts'
 import { Button, Icon, Input, Modal, Switch } from './controls.tsx'
 import { SelectMenu } from './select-menu.tsx'
@@ -52,7 +53,112 @@ export function buildSessionGroups(spaces: CollaborationSpace[], sessions: Nativ
   return { groups, ungrouped: sessions.filter(s => !grouped.has(s.id)) }
 }
 
-export function SessionTree({ tree, order, matches, filtering, activeSpace, openSpace, addTo, render, zh }: {
+type Item = { session: NativeSession; from?: CollaborationSpace; trackId?: string }
+type Drag = {item: Item; x:number; y:number; over?:string; remove?:boolean}
+type Membership = (body:object) => Promise<boolean>
+
+// Only pointer gestures started on this tree can change membership. Never
+// interpret OS file drops, clipboard text or a foreign tab as a session ID.
+function useMembershipDrag(tree: ReturnType<typeof buildSessionGroups>, zh:boolean, change?: Membership) {
+  const [drag, setDrag] = useState<Drag>()
+  const cancel = useRef<() => void>(() => {})
+  const latest = useRef({tree,change})
+  latest.current = {tree,change}
+  useEffect(() => () => cancel.current(), [])
+  function begin(e: ReactPointerEvent<HTMLDivElement>, item: Item) {
+    if (!change || e.button !== 0 || e.isPrimary === false ||
+        (e.pointerType !== 'mouse' && !(e.target as HTMLElement).closest('.rf-grip'))) return
+    const list = e.currentTarget.closest<HTMLElement>('.rf-list')
+    if (!list) return
+    cancel.current()
+    const start = {x:e.clientX,y:e.clientY,id:e.pointerId}
+    let moving = false, frame = 0, last: PointerEvent | undefined
+    const hit = (p:PointerEvent): Drag => {
+      const x=p.clientX, y=p.clientY
+      const element = document.elementFromPoint?.(x,y) ?? p.target as Element
+      const node = element?.closest?.<HTMLElement>('[data-drop-space],[data-drop-out]')
+      if (!node || !list.contains(node)) return {item,x,y}
+      return {item,x,y,over:node.dataset.dropSpace,remove:node.hasAttribute('data-drop-out')}
+    }
+    const scroll = () => {
+      if (!last) return
+      const box=list.getBoundingClientRect()
+      if (last.clientX>=box.left && last.clientX<=box.right && last.clientY>=box.top && last.clientY<=box.bottom) {
+        const delta=last.clientY<box.top+36 ? -8 : last.clientY>box.bottom-40 ? 8 : 0
+        if (delta) {list.scrollTop+=delta; setDrag(hit(last))}
+      }
+      frame=requestAnimationFrame(scroll)
+    }
+    const suppress = (event:MouseEvent) => {
+      if (!list.contains(event.target as Node)) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    }
+    const move = (p:PointerEvent) => {
+      if (p.pointerId!==start.id) return
+      if (!moving && Math.hypot(p.clientX-start.x,p.clientY-start.y)<7) return
+      p.preventDefault()
+      last=p
+      if (!moving) {
+        moving=true
+        list.classList.add('is-moving')
+        document.addEventListener('click',suppress,true)
+        frame=requestAnimationFrame(scroll)
+      }
+      setDrag(hit(p))
+    }
+    const stop = () => {
+      document.removeEventListener('pointermove',move,true)
+      document.removeEventListener('pointerup',up,true)
+      document.removeEventListener('pointercancel',stop,true)
+      document.removeEventListener('keydown',key,true)
+      window.removeEventListener('blur',stop)
+      if (moving) {
+        cancelAnimationFrame(frame)
+        list.classList.remove('is-moving')
+        setDrag(undefined)
+        // Keep only the synthetic click following this drop. Synchronous
+        // unmount or another gesture must also release the document listener.
+        const release=()=>document.removeEventListener('click',suppress,true)
+        const id=setTimeout(release,0)
+        cancel.current=()=>{clearTimeout(id);release()}
+      } else cancel.current=()=>{}
+    }
+    const key=(ev:KeyboardEvent) => {if(ev.key==='Escape'){ev.preventDefault();ev.stopPropagation();stop()}}
+    const up = (p:PointerEvent) => {
+      if (p.pointerId!==start.id) return
+      const drop=moving && hit(p)
+      stop()
+      const {tree,change}=latest.current
+      if (!drop || !change) return
+      const group=tree.groups.find(g=>g.space.id===drop.over)
+      if (drop.remove && item.from && item.trackId) {
+        const source=tree.groups.find(g=>g.space.id===item.from?.id)
+        const track=source?.space.tracks?.find(t=>t.native && t.id===item.trackId)
+        if (track && matchesRef(item.session,track.executor.sessionRef)) {
+          void change({action:'remove_track',spaceId:source!.space.id,trackId:track.id,sessionRef:track.executor.sessionRef})
+        }
+      } else if (!drop.remove && group && !hasChat(group,item.session.id)) {
+        if (group.space.shareHistory && !window.confirm(zh
+          ? '「'+group.space.name+'」已允许 MCP 读取入组前的聊天记录。仍要加入这条对话吗？'
+          : 'MCP can read earlier chat history in '+group.space.name+'. Add this chat?')) return
+        void change({action:'add_sessions',spaceId:group.space.id,sessionRefs:[item.session.id]})
+      }
+    }
+    cancel.current=stop
+    document.addEventListener('pointermove',move,{capture:true,passive:false})
+    document.addEventListener('pointerup',up,true)
+    document.addEventListener('pointercancel',stop,true)
+    document.addEventListener('keydown',key,true)
+    window.addEventListener('blur',stop)
+  }
+  return {drag,begin}
+}
+const matchesRef=(s:NativeSession,ref:string) => s.id===ref || !!s.aliases?.includes(ref)
+const hasChat=(group:{rows:Row[]},id:string) => group.rows.some(r=>r.session.id===id || r.auditors.some(a=>a.id===id))
+
+export function SessionTree({ tree, order, matches, filtering, activeSpace, openSpace, addTo, change, render, zh }: {
+  change?: Membership
   tree: ReturnType<typeof buildSessionGroups>
   order: SessionSort
   matches: (session: NativeSession) => boolean
@@ -86,12 +192,31 @@ export function SessionTree({ tree, order, matches, filtering, activeSpace, open
   }, [tree, order, zh])
   const toggle = (id: string) => setCollapsed(prev => prev.includes(id) ? prev.filter(k => k !== id) : [...prev, id])
   const rest = ungrouped.filter(matches)
+  const {drag,begin}=useMembershipDrag(tree,zh,change)
+  function entry(session:NativeSession, from?:CollaborationSpace, label?:string) {
+    if (!change || !groups.length) return render(session,label)
+    const trackId=from?.tracks?.find(t=>t.native && matchesRef(session,t.executor.sessionRef))?.id
+    return <div key={session.id} className="rf-move-row" onPointerDown={e=>begin(e,{session,from,trackId})}
+      onDragStart={e=>e.preventDefault()}>
+      {render(session,label)}
+      <span className="rf-grip" aria-hidden="true" title={zh?'拖到组名加入，拖到移出区退出':'Drag to a group or drop outside it'}
+        onContextMenu={e=>{e.preventDefault();e.stopPropagation()}}>⠿</span>
+    </div>
+  }
+  const over=groups.find(g=>g.space.id===drag?.over)
   return <>
+    {drag && createPortal(<div className="rf-drag-bubble" style={{left:Math.max(6,Math.min(drag.x+12,window.innerWidth-225)),top:Math.max(6,drag.y-51)}}>
+      {drag.remove && drag.item.trackId ? (zh?'移出此组':'Remove from group') : over
+        ? hasChat(over,drag.item.session.id) ? (zh?'已在组内':'Already a member')
+          : (zh?'加入 ':'Add to ')+over.space.name
+        : drag.item.session.title}
+    </div>,document.body)}
     {groups.map(({ space, rows }) => {
       const expanded = filtering || !collapsed.includes(space.id)
       const visible = rows.filter(row => matches(row.session) || row.auditors.some(matches))
-      if (filtering && !visible.length) return null
-      return <div key={space.id} className="rf-folder">
+      if (filtering && !visible.length && !drag) return null
+      return <div key={space.id} className="rf-folder" data-drop-space={space.id}
+        data-hover={drag?.over===space.id && !hasChat({rows},drag.item.session.id) || undefined}>
         <div className="rf-folder-head">
           <button type="button" aria-label={space.name + (zh ? ' 展开或收起' : ' toggle')} aria-expanded={expanded}
             disabled={filtering} onClick={() => toggle(space.id)}><Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={14} /></button>
@@ -105,20 +230,24 @@ export function SessionTree({ tree, order, matches, filtering, activeSpace, open
         </div>
         {expanded && <div className="rf-folder-children">
           {visible.map(({ session, lead, auditors }) => <div key={session.id}>
-            {matches(session) && render(session, lead ? (zh ? '总负责人' : 'Lead') : undefined)}
+            {matches(session) && entry(session,space,lead ? (zh ? '总负责人' : 'Lead') : undefined)}
             {!!auditors.length && <div className="rf-folder-audits">
-              {auditors.filter(matches).map(a => render(a, zh ? '审计员' : 'Auditor'))}
+              {auditors.filter(matches).map(a => entry(a,space,zh ? '审计员' : 'Auditor'))}
             </div>}
           </div>)}
         </div>}
       </div>
     })}
-    {!!groups.length && !!rest.length && <button type="button" className="rf-ungrouped" aria-expanded={filtering || !collapsed.includes('_')}
+    {!!groups.length && !!rest.length && <button type="button" className="rf-ungrouped" data-drop-out="" aria-expanded={filtering || !collapsed.includes('_')}
       disabled={filtering} onClick={() => toggle('_')}>
       <Icon name={filtering || !collapsed.includes('_') ? 'chevron-down' : 'chevron-right'} size={14} />
       {zh ? '未分组' : 'Ungrouped'} <small>{rest.length}</small>
     </button>}
-    {(!groups.length || filtering || !collapsed.includes('_')) && rest.map(s => render(s))}
+    {(!groups.length || filtering || !collapsed.includes('_')) && rest.map(s => entry(s))}
+    {drag?.item.from && <div role="status" className="rf-drop-out" data-drop-out="" data-hover={drag.remove && !!drag.item.trackId}>
+      {drag.item.trackId ? (zh?'移出「'+drag.item.from.name+'」':'Remove from '+drag.item.from.name)
+        : (zh?'请先拆散任务线，再移出对话':'Split the track before removing this chat')}
+    </div>}
   </>
 }
 

@@ -2,17 +2,15 @@
 
 ## 只使用 RTeam
 
-先在自己的电脑安装 Git、Node.js 24 和 pnpm 11，并登录要使用的原生编程工具。以下命令只构建并启动 RTeam，无需安装桌面客户端。
+先在自己的电脑安装 Git、Node.js 24 和 pnpm 11，登录要使用的原生编程工具。[让 AI 部署](apps/rteam-source/AGENTS.md) 时也请让它完成接入检查。以下命令自动安装依赖、构建并启动或复用 RTeam。Windows 桌面控制需本人同意。
 
 ```sh
 git clone --depth 1 https://github.com/RailgunHamster/RHarness.git
 cd RHarness
-pnpm install --frozen-lockfile
-pnpm build:rteam
-pnpm start:rteam
+node scripts/rteam.mjs setup --start
 ```
 
-打开终端打印的地址，通常是 [http://127.0.0.1:4328/rteam/](http://127.0.0.1:4328/rteam/)。已有兼容节点时会复用该节点。更新时在仓库根目录运行 `git pull --ff-only`，然后重新执行上面的三条 pnpm 命令。
+在另一个终端运行 `node scripts/rteam.mjs doctor`，打开打印的地址，通常是 [http://127.0.0.1:4328/rteam/](http://127.0.0.1:4328/rteam/)。更新时先运行 `git pull --ff-only`，然后重新执行 setup，重启自己管理的服务后再检查。若旧克隆提示历史已分叉，请保留本地工作并重新克隆。
 
 [使用与部署说明](apps/RTeam.md) · [反馈问题或建议](https://github.com/RailgunHamster/RHarness/issues/new/choose)
 

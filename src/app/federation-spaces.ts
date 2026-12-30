@@ -711,7 +711,7 @@ export class FederationSpaces {
     const event: SpaceEvent = {
       id: randomUUID().slice(0, 12), at: Date.now(), actor: '用户', role: 'user',
       kind: auditor ? 'track_updated' : 'track_removed',
-      text: auditor ? `解除「${track.name}」的审计员「${leaving[0]!.name}」，保留对话` : `解散任务线「${track.name}」，保留组内对话`,
+      text: auditor ? `解除「${track.name}」的审计员「${leaving[0]!.name}」，保留对话` : `拆散任务线「${track.name}」，保留组内对话`,
     }
     if (!track.native) {
       if (!auditor) {
@@ -739,6 +739,7 @@ export class FederationSpaces {
   addTrack(
     spaceId: string,
     input: {
+      auditOwnerDeviceId?: string
       id?: string
       iterationConfig?: Partial<SpaceIterationConfig>
       name: string
@@ -771,6 +772,7 @@ export class FederationSpaces {
       updatedAt: now,
     }
     const refs = new Set([track.executor.sessionRef, ...track.auditors.map(a => a.sessionRef)])
+    if (input.auditOwnerDeviceId) space.auditOwnerDeviceId ??= input.auditOwnerDeviceId
     const members = (space.tracks ?? []).filter(t => t.native && refs.has(t.executor.sessionRef))
     space.tracks = [...(space.tracks ?? []).filter(t => !members.includes(t)), track]
     this.recomputeSpaceFromTracks(space)

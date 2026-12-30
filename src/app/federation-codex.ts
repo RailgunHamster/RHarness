@@ -1,5 +1,6 @@
 import { ArchiveCache, needsArchive, type HistoryRequest } from './federation-history.ts'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { codexBridgeStatus } from './desktop-status.ts'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import { MessageSearch, scanRecords } from './federation-search.ts'
@@ -47,6 +48,28 @@ const DELIVERY_LINE = /(?:^|\n)\[RH:DELIVER\]\s*$/
 const DELIVERY_HINT =
   '\n\n[RHarness] 此会话已连接独立审计员。仅在正式交付完整成果时，在最终回复末尾单独一行写 [RH:DELIVER]；普通沟通或未完成时不要加此标记。'
 
+// A fresh Store install may only ship codex.exe inside the signed desktop
+// package. Look it up asynchronously once for a connected desktop. Invalidate
+// a removed binary on update, and keep user overrides ahead of this fallback.
+let desktopBinary: string | undefined
+let packagedLookup: Promise<void> | undefined
+async function findPackagedCodex() {
+  if (process.platform !== 'win32' || !process.env.LOCALAPPDATA ||
+      !existsSync(join(process.env.LOCALAPPDATA,'RHarness','CodexBridge','bridge.json'))) return
+  if (packagedLookup) return packagedLookup
+  packagedLookup = (async()=>{
+    if ((await codexBridgeStatus()).state !== 'connected') return
+    const ps=join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe')
+    const command = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation'
+    await new Promise<void>(done=>execFile(ps,['-NoProfile','-NonInteractive','-Command',command],
+      {windowsHide:true,timeout:10000,encoding:'utf8'},(err,output)=>{
+        if (!err && isAbsolute(output.trim())) desktopBinary=join(output.trim(),'app','resources','codex.exe')
+        done()
+      }))
+  })()
+  try { await packagedLookup } finally { packagedLookup=undefined }
+}
+
 export function findCodexBinary(): string | undefined {
   const override = process.env.RHARNESS_CODEX_COMMAND
   if (override && statSync(override, { throwIfNoEntry: false })?.isFile()) return override
@@ -57,6 +80,7 @@ export function findCodexBinary(): string | undefined {
     ...pathDirs.map(dir => join(dir, executable)),
     join(home, 'plugins', '.plugin-appserver', executable),
     join(home, '.sandbox-bin', executable),
+    ...(desktopBinary ? [desktopBinary] : []),
   ]
   return candidates.find(file => isAbsolute(file) && statSync(file, { throwIfNoEntry: false })?.isFile())
 }
@@ -578,7 +602,7 @@ export class CodexConnector implements NativeRuntimeAdapter {
 
   async probe() {
     const bin = this.findBinary()
-    if (!bin) return { available: false, detail: '本机未检测到 codex 可执行文件' }
+    if (!bin && this.findBinary !== findCodexBinary) return { available: false, detail: '本机未检测到 codex 可执行文件' }
     try {
       await this.ensureStarted()
       return { available: true, detail: '已通过 codex app-server 连接本地 Codex 原生线程' }
@@ -587,11 +611,17 @@ export class CodexConnector implements NativeRuntimeAdapter {
     }
   }
 
-  private ensureStarted(): Promise<void> {
+  private async ensureStarted(): Promise<void> {
     if (this.closed) return Promise.reject(new Error('Codex 连接器已关闭'))
     if (this.ready && this.proc && !this.proc.killed) return this.ready
-    const bin = this.findBinary()
-    if (!bin) return Promise.reject(Object.assign(new Error('本机未安装 Codex CLI / App Server'), { notSent: true }))
+    let bin = this.findBinary()
+    if (!bin && this.findBinary === findCodexBinary && process.platform === 'win32') {
+      await findPackagedCodex()
+      if (this.closed) throw new Error('Codex 连接器已关闭')
+      if (this.ready && this.proc && !this.proc.killed) return this.ready
+      bin = this.findBinary()
+    }
+    if (!bin) throw Object.assign(new Error('本机未安装 Codex CLI / App Server'), { notSent: true })
 
     this.ready = (async () => {
       const child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })

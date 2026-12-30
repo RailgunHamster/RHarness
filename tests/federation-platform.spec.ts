@@ -195,6 +195,39 @@ it('reads device identity and title overrides once per index, including hundreds
   } finally { await fed.close() }
 })
 
+it.each(['ecs','aud'])('pairs from either group member %s and splits into ordinary chats after restart', async anchor => {
+  const {start,send}=groupFixture()
+  let fed=start()
+  const index=()=>fed.call('GET','index',{}) as Promise<NativeIndex>
+  try {
+    await index()
+    const {space}=await fed.call('POST','space-create',{name:'Team',sessionRefs:['ecs','aud']}) as {space:CollaborationSpace}
+    const trackId=space.tracks!.find(t=>t.executor.sessionRef===anchor)!.id
+    const action=(data:object)=>fed.call('POST','space-action',{spaceId:space.id,trackId,...data})
+    await expect(action({action:'remove_track',sessionRef:'other'})).rejects.toThrow('已变更')
+    await expect(action({action:'pair_sessions',sessionRefs:[anchor,anchor]})).rejects.toThrow('不同')
+    const pair={action:'pair_sessions',sessionRefs:['ecs','aud']}
+    const result=await action(pair) as {space:CollaborationSpace}
+    expect(result.space.tracks).toHaveLength(1)
+    expect((await index()).bindings).toMatchObject([{executor:'ecs',auditor:'aud'}])
+    await expect(action(pair)).rejects.toThrow('成员已变更')
+    await expect(action({action:'remove_track',trackId:result.space.tracks![0]!.id})).rejects.toThrow('先拆散')
+    await action({...pair,action:'dissolve_track',trackId:result.space.tracks![0]!.id})
+    const check=async()=>{
+      const current=await index()
+      expect(current.bindings).toEqual([])
+      const rows=current.spaces![0]!.tracks!
+      expect(rows.map(t=>t.executor.sessionRef).sort()).toEqual(['aud','ecs'])
+      for (const t of rows) expect(t).toMatchObject({native:true,auditors:[],rules:{autoReview:false}})
+    }
+    await check()
+    await fed.close()
+    fed=start()
+    await check()
+    expect(send).not.toHaveBeenCalled()
+  } finally { await fed.close() }
+})
+
 it('accepts unaudited native chats without creating reviews, sending messages or requiring an auditor', async () => {
   const {start, send} = groupFixture()
   const fed = start()

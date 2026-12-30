@@ -3425,6 +3425,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
   const [editingTrack, setEditingTrack] = useState<SpaceTrack | null>(null)
   const [mergingTrack, setMergingTrack] = useState<SpaceTrack | null>(null)
   const [release, setRelease] = useState<{spaceId:string; track:SpaceTrack; auditor?:SpaceTrack['auditors'][number]} | null>(null)
+  const [pair, setPair] = useState<{spaceId:string; track:SpaceTrack; asAuditor:boolean; peer?:string} | null>(null)
   const [relayText, setRelayText] = useTextDraft(`fed:space-relay:${spaceKey}`)
   const [relayRefs, setRelayRefs] = usePersistedState<string[]>(`fed:space-refs:${spaceKey}`, [])
   const [relayAttachments, setRelayAttachments] = usePersistedState<ResourceAttachment[]>(`fed:space-attachments-v1:${spaceKey}`, [])
@@ -3516,10 +3517,24 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
   }
 
   const bindingByPair = new Map<string, AuditState>()
+  const pairing = pair && pair.spaceId === space?.id ? pair : null
+  const candidates = pairing ? index.sessions.filter(s => {
+    const is = (ref:string) => s.id===ref || s.aliases?.includes(ref)
+    return !is(pairing.track.executor.sessionRef) && !s.empty &&
+      !(space?.leadRef && !pairing.asAuditor && is(space.leadRef)) &&
+      !index.bindings.some(b=>is(b.executor) || (pairing.asAuditor && is(b.auditor))) &&
+      !space?.tracks?.some(t=>!t.native && (is(t.executor.sessionRef) || (pairing.asAuditor && t.auditors.some(a=>is(a.sessionRef)))))
+  }) : []
   for (const b of index.bindings) bindingByPair.set(`${b.executor}\0${b.auditor}`, b)
 
   const tracks = space?.tracks ?? []
   const sharedRoles = (space?.participants ?? []).filter(p => p.role !== 'executor' && p.role !== 'auditor')
+  const roleActions = (tr:SpaceTrack) => !space || !tr.native || tr.auditors.length ? [] : [
+    {label:zh?'作为执行者 · 添加审计员':'Execute · Add auditor',disabled:busy,
+      onClick:()=>setPair({spaceId:space.id,track:tr,asAuditor:false})},
+    {label:zh?'作为审计员 · 添加执行者':'Audit · Add executor',disabled:busy || space.leadRef===tr.executor.sessionRef,
+      onClick:()=>setPair({spaceId:space.id,track:tr,asAuditor:true})},
+  ]
   const managed = tracks.filter(t => !t.native)
   const simple = !!space && !space.participants.length && tracks.every(t => t.native)
   const lead = tracks.find(t => t.executor.sessionRef === space?.leadRef)?.executor ?? sharedRoles.find(p => p.role === 'coordinator')
@@ -3826,6 +3841,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                         <small>{[isLead ? (zh ? '总负责人' : 'Lead') : '', RUNTIME_LABELS[tr.executor.runtime], tr.executor.deviceName, session?.model].filter(Boolean).join(' · ')}</small>
                       </button>
                       <ActionMenu label={zh ? '对话操作' : 'Chat actions'} items={[
+                        ...roleActions(tr),
                         { label: isLead ? (zh ? '取消总负责人' : 'Clear lead') : (zh ? '设为总负责人' : 'Make project lead'),
                           disabled: busy || sharedRoles.some(p => p.role === 'coordinator'),
                           onClick: () => void runAction({ spaceId: space.id, action: 'set_lead', ...(!isLead ? { sessionRef: ref } : {}) }) },
@@ -3833,7 +3849,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                           label: zh ? `解除审计 · ${liveMemberName(auditor.sessionRef, auditor.name)}` : `Unbind · ${liveMemberName(auditor.sessionRef, auditor.name)}`,
                           disabled: busy, onClick: () => setRelease({ spaceId: space.id, track: tr, auditor }),
                         })),
-                        ...(tr.auditors.length ? [{ label: zh ? '解散任务线' : 'Dissolve track', disabled: busy,
+                        ...(tr.auditors.length ? [{ label: zh ? '拆散任务线' : 'Split track', disabled: busy,
                           onClick: () => setRelease({ spaceId: space.id, track: tr }) }] : []),
                         { label: zh ? '移出空间' : 'Remove from space', disabled: busy,
                           onClick: () => void runAction({ spaceId: space.id, action: 'remove_track', trackId: tr.id }) },
@@ -4009,8 +4025,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
                           onClick: () => setEditingTrack(tr),
                         },
                         {
-                          label: zh ? '解散任务线' : 'Dissolve track',
-                          danger: true,
+                          label: zh ? '拆散任务线' : 'Split track',
                           disabled: busy,
                           onClick: () => setRelease({ spaceId: space.id, track: tr }),
                         },
@@ -4267,6 +4282,7 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
         </> : <>
           {tracks.map(t => <div key={t.id} className="rf-row">
             <Button size="sm" variant="ghost" onClick={() => openChat(t.executor.sessionRef)}>{t.name}</Button>
+            {!!roleActions(t).length && <ActionMenu label={zh?'配置审计':'Configure review'} items={roleActions(t)} />}
             <Button size="sm" disabled={busy || sharedRoles.some(p => p.role === 'coordinator')} onClick={() => void runAction({
               spaceId: space.id, action: 'set_lead', ...(space.leadRef !== t.executor.sessionRef ? { sessionRef: t.executor.sessionRef } : {}),
             })}>{space.leadRef === t.executor.sessionRef ? (zh ? '取消总负责人' : 'Clear lead') : (zh ? '设为总负责人' : 'Make lead')}</Button>
@@ -4324,8 +4340,26 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
       multiple
       onConfirm={setRelayAttachments}
     />
+    {pairing && !pairing.peer && <SessionPickerModal mode="single" open value="" sessions={candidates}
+      devices={index.devices} lang={lang} zh={zh}
+      title={pairing.asAuditor ? (zh?'选择执行者':'Choose executor') : (zh?'选择审计员':'Choose auditor')}
+      onSelect={peer=>setPair({...pairing,peer})} onClose={()=>setPair(prev=>prev?.peer ? prev : null)} />}
+    {pairing?.peer && <Modal open className="rf-dialog" title={zh?'建立审计任务线？':'Create review track?'} closeLabel={zh?'关闭':'Close'}
+      onClose={()=>setPair(null)} footer={<>
+        <Button disabled={busy} onClick={()=>setPair(null)}>{zh?'取消':'Cancel'}</Button>
+        <Button variant="primary" disabled={busy || !candidates.some(s=>s.id===pairing.peer)} onClick={async ()=>{
+          const refs=[pairing.track.executor.sessionRef,pairing.peer!]
+          if (await runAction({spaceId:pairing.spaceId,trackId:pairing.track.id,action:'pair_sessions',
+            sessionRefs:pairing.asAuditor ? refs.reverse() : refs})) setPair(null)
+        }}>{zh?'建立并启用审计':'Enable review'}</Button>
+      </>}>
+      <p>{zh?'执行者 · ':'Executor · '}{pairing.asAuditor ? liveMemberName(pairing.peer,pairing.peer) : liveMemberName(pairing.track.executor.sessionRef,pairing.track.name)}</p>
+      <p>{zh?'审计员 · ':'Auditor · '}{pairing.asAuditor ? liveMemberName(pairing.track.executor.sessionRef,pairing.track.name) : liveMemberName(pairing.peer,pairing.peer)}</p>
+      <p>{zh?'两条对话都会留在这个组。审计会将任务要求和交付内容发送给审计员及其模型服务。'
+        :'Both chats will belong to this group. Review shares requirements and deliveries with the auditor and its model provider.'}</p>
+    </Modal>}
     {release && release.spaceId === space?.id && <Modal open className="rf-dialog"
-      title={release.auditor ? (zh ? '解除审计？' : 'Unbind auditor?') : (zh ? '解散任务线？' : 'Dissolve track?')}
+      title={release.auditor ? (zh ? '解除审计？' : 'Unbind auditor?') : (zh ? '拆散任务线？' : 'Split track?')}
       closeLabel={zh ? '关闭' : 'Close'} onClose={() => setRelease(null)}
       footer={<><Button disabled={busy} onClick={() => setRelease(null)}>{zh ? '取消' : 'Cancel'}</Button>
         <Button variant="primary" disabled={busy} onClick={async () => {
@@ -4333,13 +4367,13 @@ function SpacesWorkspace({ composerKeys, index, lang, sidebar, group, newMember,
           const sessionRefs = [track.executor.sessionRef, ...(auditor ? [auditor] : track.auditors).map(a => a.sessionRef)]
           if (await runAction({ spaceId, trackId: track.id, sessionRefs, ...(auditor
             ? {action:'detach_auditor', auditor:auditor.sessionRef} : {action:'dissolve_track'}) })) setRelease(null)
-        }}>{release.auditor ? (zh ? '确认解除' : 'Unbind') : (zh ? '确认解散' : 'Dissolve')}</Button></>}>
+        }}>{release.auditor ? (zh ? '确认解除' : 'Unbind') : (zh ? '确认拆散' : 'Split')}</Button></>}>
       <strong>{release.track.name}</strong>
       <p>{release.auditor
         ? (zh ? `「${liveMemberName(release.auditor.sessionRef, release.auditor.name)}」将不再审计这条任务线，其他审计关系不变。`
           : `${release.auditor.name} will stop reviewing this track. Other reviews are unaffected.`)
-        : (zh ? '结束这条任务线的审计和自动迭代。成员仍在空间内，可以随时重新组队。'
-          : 'End reviews and automatic iterations for this track. Members stay in the space and can regroup later.')}</p>
+        : (zh ? '结束这条线的审计和自动迭代。执行者与审计员会作为普通对话在组内并排显示，仍参与其他任务线的成员保留原有关系。'
+          : 'End reviews and automatic iterations. Chats stay side by side in the group. Other active tracks are preserved.')}</p>
       <p>{zh ? '保留原生对话、聊天记录及工作目录。正在运行的对话会继续。'
         : 'Chats, history and working directories are kept. Running turns continue.'}</p>
     </Modal>}
@@ -4395,14 +4429,51 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
     },
   }, null, 2)
 
+  const bridges = (index.runtimes ?? []).filter(rt=>rt.desktopBridge && rt.desktopBridge.state !== 'unsupported')
+  const labels = {
+    missing: zh?'未安装':'Not installed', disabled:zh?'未启用':'Disabled', connected:zh?'桌面已连接':'Connected',
+    waiting:zh?'等待客户端':'Waiting for app', conflict:zh?'配置冲突':'Conflict',
+    offline:zh?'服务未运行':'Stopped', unsupported:zh?'不支持':'Unsupported',
+  }
   return <div className="rf-agents-page">
     {notice && <div className="rf-banner" role="status">{notice}<Button size="sm" onClick={() => setNotice('')}>{zh ? '关闭' : 'Dismiss'}</Button></div>}
 
+    {!!bridges.length && <section className="rf-section">
+      <div className="rf-row">
+        <h2>{zh?'桌面桥接':'Desktop bridges'}</h2>
+        <Button size="sm" icon={<Icon name="refresh" />} onClick={reload}>{zh?'刷新状态':'Refresh'}</Button>
+      </div>
+      <div className="rf-bridge-list">{bridges.map(rt=>{
+        const b=rt.desktopBridge!
+        const codex=rt.runtime==='codex'
+        const stale=!!rt.indexState
+        const setup=b.state==='missing' || b.state==='disabled'
+        const help=stale ? (zh?'节点离线或状态过期，请刷新后确认。':'Cached status. Check the device and refresh.')
+          : b.state==='connected' && !rt.available ? (zh?'桌面已连接，平台会话列表不可用。请检查登录和 CLI。':'Desktop connected, but session listing is unavailable. Check sign-in and CLI.')
+          : setup ? (zh?'在该电脑的项目目录授权启用。':'Enable in the project folder on this computer.')
+          : b.state==='waiting' ? codex
+            ? (zh?'桥接正在监听。任务结束后完全退出并重新打开 Codex。':'Listening. Fully quit and reopen Codex when idle.')
+            : (zh?'请用同一用户在 Grok Build 窗口显示未归档对话。':'Show an unarchived Grok Build chat under the same user.')
+          : b.state!=='connected' ? (zh?'请检查用户登录任务及桥接配置，勿覆盖已有连接。':'Check the logon task and settings. Preserve existing connections.')
+          : codex ? (zh?'打开正在运行的原对话，核对本轮的插话和停止权限。':'Open a running chat to verify turn controls.')
+          : (zh?'已匹配 '+b.visible+' 条可见对话':'Matched '+b.visible+' visible chats')
+        return <div className="rf-bridge-item" key={rt.deviceId+rt.runtime}>
+          <div className="rf-row"><strong>{codex?'Codex':'Grok Build'}</strong>
+            <Tag tone={!stale && b.state==='connected'?'success':'neutral'}>{stale?(zh?'待刷新':'Stale'):labels[b.state]}</Tag>
+          </div>
+          <small>{rt.deviceName}</small><p>{help}</p>
+          {!stale && setup && <code>node scripts/rteam.mjs setup --enable={codex?'codex':'grok'}</code>}
+          {!stale && b.state==='connected' && !codex && <small>{[
+            [zh?'发送':'Send',b.send], [zh?'插话':'Steer',b.steer], [zh?'停止':'Stop',b.cancel],
+          ].map(([name,ok])=>name+(ok?' ✓':' —')).join(' · ')}</small>}
+        </div>
+      })}</div>
+    </section>}
     <section className="rf-section">
       <div className="rf-row">
         <div>
-          <h2><Icon name="session" />{zh ? '跨设备原生平台连接矩阵' : 'Native Runtime Capability Matrix'}</h2>
-          <p>{zh ? '如实展示设备组内每台设备的各原生 Agent 运行时状态与真实支持的能力边界。' : 'Live availability and real capabilities across all devices in the group.'}</p>
+          <h2><Icon name="session" />{zh ? '平台接入' : 'Native runtimes'}</h2>
+          <p>{zh ? '下表为平台适配器的能力。原对话的可用操作取决于当前窗口和运行状态。' : 'Adapter capabilities. Desktop controls depend on the current window and turn.'}</p>
         </div>
         <Button size="sm" icon={<Icon name="refresh" />} onClick={reload}>{zh ? '重新探测' : 'Refresh'}</Button>
       </div>
@@ -4418,6 +4489,7 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
               <th>{zh ? '实时' : 'Live'}</th>
               <th>{zh ? '发送' : 'Send'}</th>
               <th>{zh ? '中途引导' : 'Steer'}</th>
+              <th>{zh ? '停止' : 'Stop'}</th>
               <th>{zh ? '官方打开' : 'Native'}</th>
               <th>{zh ? '并发控制' : 'Co-op'}</th>
               <th>{zh ? '说明' : 'Detail'}</th>
@@ -4429,12 +4501,13 @@ function AgentsAndRuntimesView({ index, lang, openChat, reload, post }: {
               <td><span className="rf-badge" data-rt={rt.runtime}>{rt.label}</span></td>
               <td><Tag tone={rt.available ? 'success' : 'neutral'}>{rt.available ? (zh ? '已连接' : 'Online') : (zh ? '未连接' : 'Offline')}</Tag></td>
               <td>{rt.indexState && !rt.sessionCount ? '—' : rt.sessionCount}</td>
-              <td>{rt.capabilities.history ? '✓' : '—'}</td>
-              <td>{rt.capabilities.streaming ? '✓' : '—'}</td>
-              <td>{rt.capabilities.send ? '✓' : '—'}</td>
-              <td>{rt.capabilities.steer ? '✓' : '—'}</td>
-              <td>{rt.capabilities.nativeOpen ? '✓' : '—'}</td>
-              <td>{rt.capabilities.concurrentControl ? '✓' : '—'}</td>
+              <td>{rt.available && !rt.indexState && rt.capabilities.history ? '✓' : '—'}</td>
+              <td>{rt.available && !rt.indexState && rt.capabilities.streaming ? '✓' : '—'}</td>
+              <td>{rt.available && !rt.indexState && rt.capabilities.send ? '✓' : '—'}</td>
+              <td>{rt.available && !rt.indexState && rt.capabilities.steer ? '✓' : '—'}</td>
+              <td>{rt.available && !rt.indexState && rt.capabilities.cancel ? '✓' : '—'}</td>
+              <td>{rt.available && !rt.indexState && rt.capabilities.nativeOpen ? '✓' : '—'}</td>
+              <td>{rt.available && !rt.indexState && rt.capabilities.concurrentControl ? '✓' : '—'}</td>
               <td><small>{rt.detail || '—'}</small></td>
             </tr>)}
           </tbody>
@@ -5207,6 +5280,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
         {(!index || (index.indexPending && !visible.length)) && !error && <p role="status">{zh ? '正在加载会话列表…' : 'Loading chats…'}</p>}
         {index && !index.indexPending && !incomplete.length && !visible.length && !searchBusy && (searchScope !== 'content' || contentHits) && <p>{filtering ? (zh ? '没有匹配的会话' : 'No matches') : (zh ? '还没有主会话' : 'No main sessions yet')}</p>}
         {index && <SessionTree tree={tree} order={sort.value} matches={matches} zh={zh}
+          change={!busy && !paused && !selection && !indexStale ? body=>post('space-action',body) : undefined}
           filtering={filtering}
           activeSpace={section === 'spaces' ? spaceId || index.spaces?.[0]?.id || '' : ''}
           openSpace={next => { openSpace(next); onChoose?.() }}

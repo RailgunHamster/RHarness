@@ -36,7 +36,14 @@ export function androidUpdates(...products: string[]) {
   }
 }
 
+// The Windows installer copies this self-contained worker outside the checkout.
+export const codexBridge = {
+  entry: { 'codex-bridge': 'src/app/codex-bridge.ts' }, deps: { alwaysBundle: ['ws'] },
+  outDir: 'lib', format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: false, clean: false,
+} satisfies import('tsdown').UserConfig
+
 export default defineConfig([
+  codexBridge,
   { ...teamClient,
     // The exported project declares React as a dependency. Its web entry runs
     // directly in a browser, without an import map or a second bundler.

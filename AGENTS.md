@@ -1,5 +1,9 @@
 # RHarness (`dsh-superagent`) 项目说明
 
+## 只部署 RTeam
+
+收到仓库链接并要求安装、更新或验证 RTeam 时，先阅读 [部署流程](apps/rteam-source/AGENTS.md) 和 [安装说明](apps/RTeam.md)。按当前用户同意的范围运行 `node scripts/rteam.mjs setup`，启动或复用本机服务，再运行 `node scripts/rteam.mjs doctor`。逐项报告真实的桥接状态。部署 RTeam 不涉及提交代码、上游设备组或发布 RHarness。
+
 本项目采用 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) 架构，使用 TypeScript、Node.js 24、React、SQLite (`node:sqlite`) 与 `tsdown` 构建。
 
 - 架构与设计原则遵循编号文档：[000 Philosophy](docs/000-philosophy.md) 至 [008 Cookbook](docs/008-cookbook.md)。

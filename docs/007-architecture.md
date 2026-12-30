@@ -358,6 +358,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-cursor.ts` | Grok Build desktop history and signed-in Agent CLI streaming adapter with stable `cursor` references |
 | `src/app/grok-build.ts` | Grok Build agent host catalogue, top-level JSONL transcripts and read-only recovery of migrated conversations without a transcript |
 | `src/app/grok-desktop.ts`, `scripts/grok-bridge.mjs` | Optional Windows UI Automation controls for the uniquely visible desktop UUID. Prompt text travels over stdin. The desktop owns the model and settings. |
+| `src/app/desktop-status.ts`, `scripts/rteam.mjs` | RTeam deployment, local opt-in and redacted bridge diagnostics for the runtime list and command line |
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-index.ts` | Limits concurrent session file reads while indexing the full conversation history |

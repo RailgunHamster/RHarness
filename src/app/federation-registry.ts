@@ -20,6 +20,7 @@ import { AntigravityConnector } from './federation-antigravity.ts'
 import { CursorConnector } from './federation-cursor.ts'
 import { ClaudeConnector } from './federation-claude.ts'
 import { ChatGptWorkspaceConnector } from './federation-chatgpt.ts'
+import { codexBridgeStatus, grokBridgeStatus } from './desktop-status.ts'
 
 const indexPending = Symbol('index pending')
 
@@ -112,6 +113,7 @@ export class LocalRuntimeRegistry {
     // interfaces synchronously, blocking video streams and other adapters' RPCs.
     const dev = this.device()
     const runtimes: RuntimeStatus[] = []
+    const desktop = codexBridgeStatus()
     const sessions: NativeSession[] = []
     let dshUrl = ''
 
@@ -181,6 +183,10 @@ export class LocalRuntimeRegistry {
       }),
     )
 
+    for (const rt of runtimes) {
+      if (rt.runtime === 'codex') rt.desktopBridge = await desktop
+      if (rt.runtime === 'cursor') rt.desktopBridge = grokBridgeStatus(rt.indexState ? [] : sessions.filter(s => s.runtime === 'cursor'))
+    }
     const order: Record<RuntimeId, number> = { dsh: 1, codex: 2, antigravity: 3, cursor: 4, claude: 5, chatgpt: 6 }
     runtimes.sort((a, b) => order[a.runtime] - order[b.runtime])
     const uniqueSessions = new Map<string, NativeSession>()

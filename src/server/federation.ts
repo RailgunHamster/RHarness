@@ -211,6 +211,7 @@ const spaceActionSchema = z.object({
   shareHistory: z.boolean().optional(),
   action: z.enum([
     'add_sessions',
+    'pair_sessions',
     'set_lead',
     'edit_group',
     'relay',
@@ -2362,7 +2363,7 @@ export class Federation {
         const a = auditAction.parse(data)
         if (a.action === 'unbind') {
           const targets = this.audit.list().filter(p => p.executor === a.executor && (!a.auditor || p.auditor === a.auditor))
-          if (targets.length !== 1) throw new Error('请选择要解除的审计员，或在空间内解散任务线')
+          if (targets.length !== 1) throw new Error('请选择要解除的审计员，或在空间内拆散任务线')
           const target = targets[0]!
           const managed = this.spaces.listSpaces().flatMap(s => (s.tracks ?? [])
             .filter(t => !t.native && t.executor.sessionRef === target.executor && t.auditors.some(p => p.sessionRef === target.auditor))
@@ -2479,6 +2480,33 @@ export class Federation {
           const updated = this.spaces.addNativeSessions(a.spaceId, this.groupMembers(a.sessionRefs, stored))
           this.schedulePeerSync(true)
           return { ok: true, space: this.projectNativeTracks(updated) }
+        }
+        if (a.action === 'pair_sessions') {
+          const source = stored.tracks?.find(t => t.native && t.id === a.trackId)
+          if (!source || a.sessionRefs?.length !== 2) throw new Error('成员已变更，请重新选择')
+          const executor = this.liveRef(a.sessionRefs[0]!)
+          const auditor = this.liveRef(a.sessionRefs[1]!)
+          if (executor === auditor || ![executor,auditor].includes(this.liveRef(source.executor.sessionRef)))
+            throw new Error('请选择两个不同的原生对话')
+          if (stored.leadRef && this.liveRef(stored.leadRef) === auditor)
+            throw new Error('请先取消这条对话的总负责人身份')
+          const active = (stored.tracks ?? []).filter(t => !t.native)
+          if (active.some(t => [executor,auditor].includes(this.liveRef(t.executor.sessionRef)) ||
+            t.auditors.some(p => this.liveRef(p.sessionRef) === executor)) ||
+            this.audit.list().some(b => [executor,auditor].includes(this.liveRef(b.executor)) ||
+              this.liveRef(b.auditor) === executor || (b.backupAuditor && this.liveRef(b.backupAuditor) === executor)))
+            throw new Error('已有任务线或角色冲突。请在原任务线编辑审计员，独立绑定不会被覆盖。')
+          // Keep stored aliases for membership tombstones during a migration.
+          const member = (ref: string) => stored.tracks?.find(t => t.native && this.liveRef(t.executor.sessionRef) === ref)?.executor.sessionRef ?? ref
+          const exec = this.buildParticipant({sessionRef:member(executor),role:'executor'})
+          const review = this.buildTrackAuditor({sessionRef:member(auditor)})
+          const {space:updated,track} = this.spaces.addTrack(space.id,{
+            executor:exec, auditors:[review], name:exec.name, rules:{autoReview:true},
+            auditOwnerDeviceId:this.localDevice().deviceId,
+          })
+          await this.syncSpaceAuditBinding(updated)
+          this.schedulePeerSync(true)
+          return {ok:true,space:updated,track}
         }
         if (a.action === 'set_lead' || a.action === 'edit_group') {
           const lead = a.sessionRef && space.tracks?.find(t => this.liveRef(t.executor.sessionRef) === this.liveRef(a.sessionRef!))
@@ -2714,11 +2742,14 @@ export class Federation {
         if (a.action === 'dissolve_track' || a.action === 'detach_auditor') {
           if (!a.trackId) throw new Error('缺少任务线标识')
           if (a.action === 'detach_auditor' && !a.auditor) throw new Error('请选择要解除的审计员')
-          if (a.action === 'dissolve_track' && a.auditor) throw new Error('解散任务线无需指定审计员')
+          if (a.action === 'dissolve_track' && a.auditor) throw new Error('拆散任务线无需指定审计员')
           return this.releaseTrack(a.spaceId, a.trackId, a.auditor, a.sessionRefs)
         }
         if (a.action === 'remove_track') {
           if (!a.trackId) throw new Error('缺少任务线标识')
+          if (stored.tracks?.some(t => !t.native && t.id === a.trackId)) throw new Error('请先拆散任务线，再移出对话')
+          if (a.sessionRef && !stored.tracks?.some(t => t.native && t.id === a.trackId && t.executor.sessionRef === a.sessionRef))
+            throw new Error('对话分组已变更，请刷新后重试')
           const { space: updated } = this.spaces.removeTrack(a.spaceId, a.trackId)
           this.schedulePeerSync(true)
           return { ok: true, space: updated }

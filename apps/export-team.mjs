@@ -40,7 +40,7 @@ function include(file) {
   for (const { fileName: name } of ts.preProcessFile(text,true,true).importedFiles)
     if (name.startsWith('.')) include(posix.join(posix.dirname(file),name.split('?')[0]))
 }
-for (const entry of ['src/client/rteam-web.tsx','src/client/css.d.ts','src/server/rteam.ts','tests/team.spec.ts','rteam.config.ts']) include(entry)
+for (const entry of ['src/client/rteam-web.tsx','src/client/css.d.ts','src/server/rteam.ts','src/app/codex-bridge.ts','tests/team.spec.ts','rteam.config.ts']) include(entry)
 for (const file of ['apps/android/AndroidManifest.xml','apps/android/MainActivity.java','apps/android/ClientUpdate.java','apps/windows/Client.csproj','apps/windows/Program.cs','apps/macos/build.sh','apps/macos/Client.swift','apps/macos/Icon.swift','apps/build.mjs']) put(src,file)
 put(src,'.gitignore','node_modules/\nlib/\n.artifacts/\n.rteam/\n.rharness*/\nbug-reports/\n*.log\n.env*\n*.p12\n*.jks\napps/windows/bin/\napps/windows/obj/\n')
 put(src,'.gitattributes','* text=auto\n*.sh text eol=lf\n')
@@ -52,13 +52,14 @@ const deps = names => Object.fromEntries(names.map(id => {
   return [id,version]
 }))
 const base = { name:'rteam', version:pkg.version, type:'module', license:'MIT', engines:{node:'>=24'} }
+const commands = {setup:pkg.scripts.setup, doctor:pkg.scripts.doctor}
 put(src,'package.json',{...base, packageManager:'pnpm@10.33.2', scripts:{
-  build:'tsdown --config rteam.config.ts', start:'node lib/rteam.js', test:'vitest run', clients:'node apps/build.mjs',
+  ...commands, build:'tsdown --config rteam.config.ts', start:'node lib/rteam.js', test:'vitest run', clients:'node apps/build.mjs',
   check:'tsc --noEmit && pnpm test && pnpm build',
 }, dependencies:deps(['@deepseek-ai/cordis','react','react-dom','ws','zod']),
 devDependencies:deps(['marked','typescript','tsdown','vitest','@types/node','@types/ws','@types/react','@types/react-dom'])})
 put(src,'tsconfig.json',{...JSON.parse(readFileSync('tsconfig.json','utf8')), include:['src','tests','rteam.config.ts']})
-put(node,'package.json',{...base, scripts:{start:'node rteam.js'}})
+put(node,'package.json',{...base, scripts:{...commands,start:'node rteam.js'}})
 if (existsSync('lib/client-updates/RTeam.json')) {
   for (const name of ['RTeam.json','RTeam.apk']) {
     const file = 'client-updates/' + name
@@ -67,10 +68,10 @@ if (existsSync('lib/client-updates/RTeam.json')) {
     if (!readFileSync(join(node, file)).equals(bytes)) throw Error('Corrupt update asset: ' + name)
   }
 }
-for (const name of ['rteam.js','rteam-web.js']) {
+for (const name of ['rteam.js','rteam-web.js','codex-bridge.js']) {
   const contents = readFileSync(join('lib',name),'utf8')
   if (/^import .* from ["'](?!node:)/m.test(contents)) throw Error(name + ' requires external modules')
-  put(node,name,contents)
+  put(node,name === 'codex-bridge.js' ? 'lib/'+name : name,contents)
 }
 put(node,'Start.cmd','@echo off\r\ncd /d "%~dp0"\r\nnode rteam.js\r\npause\r\n')
 let notices = ''
@@ -87,6 +88,9 @@ license('@deepseek-ai/cosmokit',license('@deepseek-ai/cordis'))
 license('scheduler',license('react-dom'))
 for (const name of ['react','ws','zod','marked']) license(name)
 for (const dir of [src,node]) {
+  put(dir,'scripts/codex-bridge.ps1')
+  put(dir,'scripts/rteam.mjs')
+  put(dir,'AGENTS.md',readFileSync('apps/rteam-source/AGENTS.md','utf8'))
   put(dir,'scripts/latest-report.mjs')
   put(dir,'scripts/grok-bridge.mjs')
   put(dir,'LICENSE')

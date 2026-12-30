@@ -172,18 +172,18 @@ export function traceRequest(path: string, method: string, body?: unknown) {
   const route = parts.slice(0, parts[0] === 'federation' || parts[0] === 'cluster-update' ? 2 : 1)
     .map(part => /^[a-z-]{1,48}$/.test(part) ? part : '-').join('/')
   const fields = body as { requestId?: unknown; mode?: unknown; text?: unknown; action?: unknown
-    spaceId?: unknown; sessionRefs?: unknown; trackId?: unknown } | undefined
+    spaceId?: unknown; sessionRefs?: unknown; trackId?: unknown; sessionRef?: unknown } | undefined
   const requestId = typeof fields?.requestId === 'string' ? fields.requestId : undefined
   const action = typeof fields?.action === 'string' && /^[a-z_-]{1,40}$/.test(fields.action) ? fields.action : undefined
   trace.record('request', { op, route, method, requestId, action })
   if (route === 'federation/space-action' && typeof fields?.spaceId === 'string') {
     const target = fields.spaceId
-    if (action === 'add_sessions' && Array.isArray(fields.sessionRefs)) {
+    if (action && ['add_sessions','pair_sessions','dissolve_track','detach_auditor'].includes(action) && Array.isArray(fields.sessionRefs)) {
       for (const session of fields.sessionRefs.slice(0, 32)) {
         if (typeof session === 'string') trace.record('workspace', { op, action, target, session })
       }
     } else if (action === 'remove_track' && typeof fields.trackId === 'string') {
-      trace.record('workspace', { op, action, target, session: fields.trackId })
+      trace.record('workspace', { op, action, target, session: typeof fields.sessionRef === 'string' ? fields.sessionRef : fields.trackId })
     }
   }
   if (route === 'federation/send' && typeof fields?.text === 'string') {

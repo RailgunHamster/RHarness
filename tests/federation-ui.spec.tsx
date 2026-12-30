@@ -474,6 +474,57 @@ it('groups selected chats with a name only, without sending a message or rebuild
   expect(window.location.hash).toBe('#spaces?space=group-1')
 })
 
+function ordinaryGroup(refs:string[]) {
+  const tracks=refs.map(ref=>({
+    id:ref, name:ref, native:true, goal:'', executor:{sessionRef:ref,name:ref,runtime:'dsh' as const,
+      role:'executor' as const,deviceName:'local',deviceId:'local',nativeSessionId:ref},
+    auditors:[],criteria:[],phase:'waiting' as const,round:0,createdAt:1,updatedAt:1,
+    rules:{autoReview:false,maxReworks:2,syncRequirements:false,askOnConflict:true},
+  }))
+  index.spaces=[{...tracks[0]!,id:'g',name:'Team',tracks,participants:[],events:[]}]
+  index.sessions=[first,second]
+}
+
+it.each([true,false])('confirms both roles from an ordinary conversation, as auditor = %s',async asAuditor=>{
+  ordinaryGroup([first.id,second.id])
+  await mount()
+  await openGroup()
+  await act(async()=>{host.querySelector<HTMLButtonElement>('.rf-native-card [aria-label="对话操作"]')!.click()})
+  await click(asAuditor?'作为审计员 · 添加执行者':'作为执行者 · 添加审计员')
+  const choices=document.querySelectorAll<HTMLButtonElement>('.rf-sp-modal .rf-sp-item')
+  expect(choices).toHaveLength(1)
+  await act(async()=>{choices[0]!.click()})
+  expect(bodies('space-action')).toEqual([])
+  await click('建立并启用审计')
+  expect(bodies('space-action')).toEqual([{spaceId:'g',action:'pair_sessions',trackId:first.id,
+    sessionRefs:asAuditor?[second.id,first.id]:[first.id,second.id]}])
+})
+
+it('drags a chat into a group and removes only the member dropped on the exit target',async()=>{
+  ordinaryGroup([first.id])
+  await mount()
+  const point=(target:string,type:string,y:number)=>act(async()=>{
+    const event=new MouseEvent('pointer'+type,{bubbles:true,cancelable:true,clientX:24,clientY:y,button:0})
+    Object.defineProperties(event,{pointerId:{value:1},pointerType:{value:'mouse'}})
+    host.querySelector(target)!.dispatchEvent(event)
+  })
+  const member='.rf-folder-children .rf-move-row .rf-session'
+  await point('.rf-list > .rf-move-row .rf-session','down',155)
+  await point('.rf-folder-head','move',60)
+  await point('.rf-folder-head','up',60)
+  await point(member,'down',80)
+  await point('.rf-folder-head','move',60)
+  await point('.rf-folder-head','up',60)
+  await point(member,'down',80)
+  await point('.rf-folder-head','move',61)
+  await point('.rf-drop-out','up',240)
+  expect(bodies('space-action')).toEqual([
+    {action:'add_sessions',spaceId:'g',sessionRefs:[second.id]},
+    {action:'remove_track',spaceId:'g',trackId:first.id,sessionRef:first.id},
+  ])
+  expect(bodies('send')).toHaveLength(0)
+})
+
 it('keeps live aliases, shared chats and offline members in the tree, nesting attached auditors once', async () => {
   const member = (ref: string) => ({ sessionRef: ref, name: ref, runtime: 'dsh' as const,
     deviceName: 'local', deviceId: 'local', nativeSessionId: ref })
@@ -1195,9 +1246,9 @@ it('renders 1:N auditors in native chat panel and multi-track project spaces in 
   expect(bodies('space-action').at(-1)).toEqual({spaceId:'sp-demoengine', trackId:'tr-ecs', action:'detach_auditor',
     auditor:third.id, sessionRefs:[first.id, third.id]})
   await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="任务线操作"]')!.click() })
-  await click('解散任务线')
+  await click('拆散任务线')
   expect(document.body.textContent).toContain('原生对话、聊天记录')
-  await click('确认解散')
+  await click('确认拆散')
   expect(bodies('space-action').at(-1)).toEqual({spaceId:'sp-demoengine', trackId:'tr-ecs', action:'dissolve_track',
     sessionRefs:[first.id,second.id,third.id]})
 })
@@ -1433,7 +1484,7 @@ it('declutters Spaces workspace: collapses right drawer by default, ignores lega
   expect(trackItems).toContain('暂停自动审计')
   expect(trackItems).toContain('⏹ 停止执行者')
   expect(trackItems).toContain('编辑任务线')
-  expect(trackItems).toContain('解散任务线')
+  expect(trackItems).toContain('拆散任务线')
   // Re-clicking an open ActionMenu button closes it cleanly
   await act(async () => { trackMenuBtn.click() })
   expect(host.querySelector('.rf-menu-popover')).toBeNull()

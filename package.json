@@ -51,6 +51,8 @@
     "manifestVersion": 1
   },
  "scripts": {
+ "setup": "node scripts/rteam.mjs setup",
+ "doctor": "node scripts/rteam.mjs doctor",
  "build:clients": "node apps/build.mjs",
  "pack:rteam": "pnpm build:rteam && node apps/export-team.mjs",
  "build:rteam": "tsdown --config rteam.config.ts",

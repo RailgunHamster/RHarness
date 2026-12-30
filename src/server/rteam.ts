@@ -10,6 +10,7 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { sendJson } from './federation-http.ts'
 import { serveMarkdownAsset } from './markdown-assets.ts'
+export { codexBridgeStatus, grokBridgeStatus } from '../app/desktop-status.ts'
 
 interface Options {
   stateDir: string

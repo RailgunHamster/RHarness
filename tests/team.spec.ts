@@ -11,6 +11,45 @@ import { teamProfile } from '../src/server/server-profile.ts'
 const headers = { 'x-orchestrator-request': '1' }
 afterEach(() => vi.unstubAllGlobals())
 
+it('checks bridge health without returning configuration or treating desktop access as CLI access', async()=>{
+  const {codexBridgeStatus,grokBridgeStatus}=await import('../src/app/desktop-status.ts')
+  const home=mkdtempSync(join(tmpdir(),'team-probes-'))
+  try {
+    const http=vi.fn()
+    vi.stubGlobal('fetch',http)
+    expect(await codexBridgeStatus('')).toEqual({state:'unsupported'})
+    expect(await codexBridgeStatus(home)).toEqual({state:'conflict'})
+    const path=join(home,'bridge.json')
+    const service='RHarness.CodexBridge'
+    writeFileSync(path,JSON.stringify({service,port:4328,path:'/invalid'}))
+    expect(await codexBridgeStatus(home)).toEqual({state:'conflict'})
+    expect(http).not.toHaveBeenCalled()
+    writeFileSync(path,JSON.stringify({service,port:4328,path:'/'+ 'a'.repeat(64)}))
+    http.mockRejectedValueOnce(Error('unreachable'))
+    expect(await codexBridgeStatus(home)).toEqual({state:'offline'})
+    for (const connected of [0,1]) {
+      http.mockResolvedValueOnce(Response.json({service,connected,private:'excluded'}))
+      expect(await codexBridgeStatus(home)).toEqual({state:connected?'connected':'waiting'})
+    }
+    expect(grokBridgeStatus([],home,true).state).toBe('disabled')
+    writeFileSync(join(home,'.rharness-grok-bridge.enabled'),'')
+    expect(grokBridgeStatus([],home,true).state).toBe('waiting')
+    const cli=new URL('../scripts/rteam.mjs',import.meta.url)
+    const {setupBridges,summarize}=await import(cli.href)
+    const install=vi.fn(), confirm=vi.fn(), inspect=vi.fn(async()=>({state:'waiting'}))
+    const input={states:{codex:{state:'missing'},grok:{state:'disabled'}},detected:()=>true,interactive:false,install,confirm,inspect}
+    expect(await setupBridges(input)).toEqual({codex:'pending',grok:'pending'})
+    expect(confirm).not.toHaveBeenCalled()
+    expect(install).not.toHaveBeenCalled()
+    expect(await setupBridges({...input,selected:['codex','grok']})).toEqual({codex:'enabled',grok:'enabled'})
+    expect(await setupBridges({...input,states:{codex:{state:'connected'},grok:{state:'offline'}}})).toEqual({codex:'reused',grok:'repair'})
+    expect(install.mock.calls).toEqual([['codex'],['grok']])
+    const row={runtime:'cursor',deviceId:'l',available:true,desktopBridge:{state:'connected',send:true}}
+    expect(summarize({devices:[{local:true,deviceId:'l'}],runtimes:[row,{...row,deviceId:'peer'}]}))
+      .toMatchObject([{runtime:'cursor',send:false,desktop:{state:'connected',send:true}}])
+  } finally { rmSync(home,{recursive:true,force:true}) }
+})
+
 it('lists Grok Build desktop chats once and reads migrated archives without exposing internal prompts', async () => {
   const home = mkdtempSync(join(tmpdir(), 'grok-desktop-'))
   const base = join(home, '.grok', 'agent-host-daemon')

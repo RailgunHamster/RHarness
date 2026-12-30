@@ -26,7 +26,16 @@ export interface RuntimeCapabilities {
   concurrentControl: boolean
 }
 
+export interface DesktopStatus {
+  state: 'missing' | 'disabled' | 'unsupported' | 'offline' | 'conflict' | 'connected' | 'waiting'
+  visible?: number
+  send?: boolean
+  steer?: boolean
+  cancel?: boolean
+}
+
 export interface RuntimeStatus {
+  desktopBridge?: DesktopStatus
   runtime: RuntimeId
   label: string
   deviceId: string
