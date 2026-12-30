@@ -10,7 +10,7 @@ const RUNTIME_LABELS: Record<RuntimeId, string> = {
   dsh: 'DSH',
   codex: 'Codex',
   antigravity: 'Antigravity',
-  cursor: 'Cursor',
+  cursor: 'Grok Build (Cursor)',
   claude: 'Claude Code',
   chatgpt: 'ChatGPT',
 }

@@ -69,7 +69,7 @@ const RUNTIME_LABELS: Record<RuntimeId, string> = {
   dsh: 'DSH',
   codex: 'Codex',
   antigravity: 'Antigravity',
-  cursor: 'Cursor',
+  cursor: 'Grok Build (Cursor)',
   claude: 'Claude Code',
   chatgpt: 'ChatGPT',
 }
@@ -107,11 +107,11 @@ const RUNTIME_CREATION_SPECS: Record<RuntimeId, {
     canCreate: true,
   },
   cursor: {
-    protocol: 'Cursor Agent CLI (cursor-agent --resume --output-format stream-json)',
-    zhSummary: '调用本机 Cursor Agent CLI 创建真实对话线程，通过 --resume 双向续聊并支持流式输出；无 CLI/登录态时自动降级为桌面端会话库只读。',
-    enSummary: 'Creates a real Cursor chat thread via cursor-agent CLI and resumes it with streaming output; falls back to Desktop transcript read-only when unavailable.',
-    zhDefaults: '自动复用 Cursor Desktop 登录态（或 CURSOR_API_KEY）；未指定模型时使用 Cursor 默认 auto 模型。',
-    enDefaults: 'Reuses Cursor Desktop auth (or CURSOR_API_KEY); defaults to auto model when unspecified.',
+    protocol: 'Grok Build · Agent CLI + Desktop',
+    zhSummary: '读取 Grok Build 桌面端的新建及迁移会话。在这里通过 Agent CLI 新建的会话支持发送和续聊。桌面历史只读。',
+    enSummary: 'Browse current and migrated Grok Build desktop chats. Chats created here use Agent CLI for sending and resuming. Desktop history is read-only.',
+    zhDefaults: '使用 Agent CLI 自己的登录状态和模型列表，未指定模型时使用 Auto。',
+    enDefaults: 'Uses the Agent CLI login and model list. The default model is Auto.',
     canCreate: true,
   },
   claude: {
@@ -1387,7 +1387,7 @@ function CreateSession({
           />
         </div>
         {runtime === 'cursor' && (modelError || (!modelsStale && !data?.models.length)) &&
-          <Button size="sm" onClick={() => setModelRetry(i => i + 1)}>{zh ? '重新读取 Cursor 模型' : 'Retry Cursor models'}</Button>}
+          <Button size="sm" onClick={() => setModelRetry(i => i + 1)}>{zh ? '重新读取 Grok Build 模型' : 'Retry Grok Build models'}</Button>}
         {!!selected?.efforts.length && <div className="rf-field"><span>{zh ? '推理强度' : 'Reasoning effort'}</span>
           <SelectMenu
             ariaLabel={zh ? '推理强度' : 'Reasoning effort'}
@@ -5267,7 +5267,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
           }
         }}>
           {!id ? <div className="rf-empty"><Icon name="session" size={32} /><h2>{zh ? '跨平台原生会话' : 'Native AI Sessions'}</h2>
-            <p>{zh ? '选择任意设备上的 DSH、Codex、Antigravity、Cursor、Claude 或 ChatGPT 会话，在这里双向聊天，或将其编入协作空间。' : 'Select any native session across your devices to chat or form a collaboration space.'}</p></div> : <>
+            <p>{zh ? '选择任意设备上的 DSH、Codex、Antigravity、Grok Build (Cursor)、Claude 或 ChatGPT 会话，在这里双向聊天，或将其编入协作空间。' : 'Select any native session across your devices to chat or form a collaboration space.'}</p></div> : <>
             <header className="rf-row rf-conversation-head">
               <Button size="sm" variant="ghost" className="rf-back-btn" aria-label={zh ? '返回列表' : 'Back to list'} icon={<Icon name="chevron-left" size={16} />} onClick={backToList} />
               <Button size="sm" variant="ghost" className="rf-sessions-toggle" aria-label={zh ? '展开或收起会话列表' : 'Toggle session list'} aria-expanded={sessionsOpen} icon={<Icon name="panel" size={17} />} onClick={() => setSessionsOpen(v => !v)} />
@@ -5405,6 +5405,10 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                 jumpSignal={jumpSignal}
               />
             ) : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
+            {activeRuntime === 'cursor' && active?.id === id && active.capabilities?.send === false ?
+              <div className="rf-compose" role="status"><small>{zh
+                ? 'Grok Build · 当前会话只读。请在原客户端继续，或在这里新建 CLI 会话。'
+                : 'Grok Build · Read-only chat. Continue in the original client or start a new CLI chat here.'}</small></div> :
             <form ref={chatMention.wrapRef} className="rf-compose" data-update-busy={busy || chatUploading || sessionControlBusy || !!waiting || !!view?.running} onSubmit={e => { e.preventDefault(); void send() }}>
               {!!displayedQueue.length && <div className="rf-native-queue" role="status" aria-live="polite">
                 <div className="rf-native-queue-title"><Icon name="clock" size={14} />
@@ -5619,7 +5623,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                   <Button type="submit" size="sm" variant="primary" disabled={disabled || !!waiting || chatUploading || (!draft.trim() && !chatAttachments.length)} aria-label={zh ? '发送' : 'Send'} title={zh ? '发送' : 'Send'} icon={<Icon name="send" size={19} />}><span>{zh ? '发送' : 'Send'}</span></Button>
                 </div>
               </div>
-            </form>
+            </form>}
           </>}
         </section>
 

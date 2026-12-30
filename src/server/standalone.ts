@@ -3,8 +3,6 @@ import { serveWebEntry, webEntry } from './client-updates.ts'
 import { acceptsRoute, serverProfile, unavailablePlugins, type NodeSelection } from './server-profile.ts'
 export { closeStandaloneListener } from './server-core.ts'
 import { readJsonBody, sendJson } from './federation-http.ts'
-import { CursorConnector } from '../app/federation-cursor.ts'
-import { discoverCursorCatalog, resolveCursorAuthToken } from '../app/local-drivers.ts'
 import { randomUUID } from 'node:crypto'
 /**
  * Standalone HTTP server and process entry for `dsh-superagent`.
@@ -7700,7 +7698,6 @@ export async function startStandaloneServer(options: StandaloneServerOptions = {
   const listenHost = options.host ?? process.env.DSH_SUPERAGENT_HOST ?? '0.0.0.0'
   await core.coordination(packagePath('lib', 'rteam-web.js'), liveAgents ? {
       stateDir,
-      cursor: new CursorConnector(undefined, undefined, undefined, resolveCursorAuthToken, discoverCursorCatalog, stateDir),
       peers: {
         // Signing and session references only need the current persisted
         // identity. Resolve routes separately from the paired claims.

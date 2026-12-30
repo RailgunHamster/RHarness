@@ -137,7 +137,7 @@ export class LocalRuntimeRegistry {
               : runtime === 'antigravity' && !caps.send
                 ? `桌面端只读 · ${tagged.length} 个主会话（安装 agy CLI 后可双向发消息）`
                 : runtime === 'cursor' && !caps.send
-                  ? `桌面端只读 · ${tagged.length} 个主会话（登录 Cursor Desktop 或配置 CURSOR_API_KEY 后可双向发消息）`
+                  ? `Grok Build 桌面端只读 · ${tagged.length} 个主会话（登录 Agent CLI 后可新建对话）`
                   : `在线 · ${tagged.length} 个主会话`,
             capabilities: caps,
             sessionCount: tagged.length,

@@ -53,6 +53,7 @@ export async function discoverAntigravity(): Promise<CatalogGroup | undefined> {
 export function findCursorAgentBundle(): { nodeExe: string; indexJs: string; version: string } | undefined {
   const roots = [
     process.env.RHARNESS_CURSOR_AGENT_DIR,
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'cursor-agent', 'versions') : undefined,
     process.env.APPDATA
       ? join(process.env.APPDATA, 'Cursor', 'User', 'globalStorage', 'anysphere.cursor-agent-worker', 'agent-cli', '.local', 'share', 'cursor-agent', 'versions')
       : undefined,
@@ -62,7 +63,7 @@ export function findCursorAgentBundle(): { nodeExe: string; indexJs: string; ver
   for (const versionsDir of roots) {
     try {
       const entries = readdirSync(versionsDir, { withFileTypes: true })
-        .filter(e => e.isDirectory())
+        .filter(e => e.isDirectory() && !e.name.startsWith('.'))
         .map(e => ({ name: e.name, dir: join(versionsDir, e.name), mtime: statSync(join(versionsDir, e.name)).mtimeMs }))
         .sort((a, b) => b.mtime - a.mtime)
       for (const entry of entries) {
@@ -82,7 +83,7 @@ export function findCursorAgentBundle(): { nodeExe: string; indexJs: string; ver
 }
 
 export function cursorEnvironmentToken() {
-  return (process.env.CURSOR_API_KEY ?? process.env.CURSOR_AUTH_TOKEN)?.trim() || undefined
+  return (process.env.GROK_BUILD_API_KEY || process.env.CURSOR_API_KEY || process.env.CURSOR_AUTH_TOKEN)?.trim() || undefined
 }
 
 /** Query the local Cursor Agent CLI (`cursor-agent models`) for the account's live model list. */
@@ -118,7 +119,7 @@ export async function queryCursorCatalog(token = cursorEnvironmentToken()): Prom
     if (!models.length) continue
     return {
       id: 'cursor',
-      name: `Cursor Agent (本地 CLI ${bundle.version})`,
+      name: `Grok Build Agent (本地 CLI ${bundle.version})`,
       models,
     }
   }

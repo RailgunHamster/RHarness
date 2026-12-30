@@ -3,12 +3,10 @@ import { appendProgress, visibleActivity } from './federation-activity.ts'
 import { mapSessionFiles } from './federation-index.ts'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { open, readdir, readFile, stat } from 'node:fs/promises'
+import { open, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { grokSessions, grokStoredTranscript, type GrokSession } from './grok-build.ts'
 import { createInterface } from 'node:readline'
-import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import {
   queryCursorCatalog as discoverCursorCatalog,
@@ -77,45 +75,6 @@ interface CursorDraft {
   messages: NativeMessage[]
 }
 
-interface ScannedCursorTranscript {
-  id: string
-  projSlug: string
-  filePath: string
-  createdAt: number
-  updatedAt: number
-  size: number
-}
-
-interface ComposerMeta {
-  name?: string
-  createdAt?: number
-  lastUpdatedAt?: number
-  model?: string
-  mode?: 'ask' | 'plan' | 'normal'
-}
-
-function normalizeCursorSlug(rawPath: string): string {
-  return rawPath
-    .replace(/\s+@\s+[^@]+$/, '')
-    .replace(/[:\\/ ]+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .toLowerCase()
-}
-
-export function decodeCursorProjectCwd(
-  slug: string,
-  knownDisplayPaths: Iterable<string>,
-): string | undefined {
-  const target = slug.toLowerCase()
-  for (const raw of knownDisplayPaths) {
-    const cleaned = raw.replace(/\s+@\s+[^@]+$/, '').trim()
-    if (!cleaned) continue
-    if (normalizeCursorSlug(cleaned) === target) return cleaned
-  }
-  return undefined
-}
-
 function extractTextBlocks(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
@@ -140,11 +99,21 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number, offs
     if (!line.trim()) continue
     let row: Record<string, unknown>
     try { row = JSON.parse(line) as Record<string, unknown> } catch { continue }
-    const role = row.role
+    const role = row?.role
+    if (row?.type === 'turn_ended' && row.status !== 'success' && messages.length) {
+      const last = messages.at(-1)!
+      last.cliEnd = row.status === 'cancelled' || row.status === 'canceled' ? 'cancelled' : 'failed'
+      if (last.role === 'assistant') last.final = false
+      continue
+    }
     if (role !== 'user' && role !== 'assistant') continue
+    if (row.private || row.hidden || row.redacted) continue
     const msgObj = (row.message && typeof row.message === 'object' ? row.message : row) as Record<string, unknown>
-    const content = msgObj.content
-    if (Array.isArray(content) && !row.private && !row.hidden && !row.redacted) {
+    if (msgObj.private || msgObj.hidden || msgObj.redacted) continue
+    const content = Array.isArray(msgObj.content)
+      ? msgObj.content.filter(p => p && !p.hidden && !p.redacted && !p.private)
+      : msgObj.content
+    if (Array.isArray(content)) {
       for (const part of content) {
         if (!part || part.private || part.hidden || part.redacted) continue
         if (role === 'assistant' && part.type === 'tool_use' && typeof part.id === 'string' &&
@@ -185,165 +154,6 @@ export function parseCursorTranscript(raw: string, fallbackTimeMs?: number, offs
   return offset === undefined ? messages.slice(-180) : messages
 }
 
-function readKnownCursorPaths(home: string): string[] {
-  const paths: string[] = []
-  try {
-    const cliState = join(home, '.cursor', 'agent-cli-state.json')
-    if (existsSync(cliState)) {
-      const parsed = JSON.parse(readFileSync(cliState, 'utf8')) as {
-        workerIdsByDisplayName?: Record<string, string>
-      }
-      for (const k of Object.keys(parsed.workerIdsByDisplayName ?? {})) {
-        paths.push(k)
-      }
-    }
-  } catch {}
-  try {
-    const repoList = join(home, '.cursor', 'unified_repo_list.json')
-    if (existsSync(repoList)) {
-      const raw = JSON.parse(readFileSync(repoList, 'utf8')) as unknown
-      if (Array.isArray(raw)) {
-        for (const item of raw) {
-          if (typeof item === 'string') paths.push(item)
-          else if (item && typeof item === 'object') {
-            const p = (item as { path?: unknown; fsPath?: unknown; workspacePath?: unknown }).path
-              ?? (item as { fsPath?: unknown }).fsPath
-              ?? (item as { workspacePath?: unknown }).workspacePath
-            if (typeof p === 'string') paths.push(p)
-          }
-        }
-      }
-    }
-  } catch {}
-  return paths
-}
-
-async function readKnownCursorPathsAsync(home: string): Promise<string[]> {
-  const paths: string[] = []
-  try {
-    const cliState = join(home, '.cursor', 'agent-cli-state.json')
-    if (existsSync(cliState)) {
-      const parsed = JSON.parse(await readFile(cliState, 'utf8')) as {
-        workerIdsByDisplayName?: Record<string, string>
-      }
-      for (const k of Object.keys(parsed.workerIdsByDisplayName ?? {})) {
-        paths.push(k)
-      }
-    }
-  } catch {}
-  try {
-    const repoList = join(home, '.cursor', 'unified_repo_list.json')
-    if (existsSync(repoList)) {
-      const raw = JSON.parse(await readFile(repoList, 'utf8')) as unknown
-      if (Array.isArray(raw)) {
-        for (const item of raw) {
-          if (typeof item === 'string') paths.push(item)
-          else if (item && typeof item === 'object') {
-            const rec = item as { path?: unknown; fsPath?: unknown; workspacePath?: unknown }
-            const p = rec.path ?? rec.fsPath ?? rec.workspacePath
-            if (typeof p === 'string') paths.push(p)
-          }
-        }
-      }
-    }
-  } catch {}
-  return paths
-}
-
-export function readCursorComposerMeta(ids: string[], appDataDir?: string): Map<string, ComposerMeta> {
-  const out = new Map<string, ComposerMeta>()
-  if (!appDataDir || !ids.length) return out
-  const dbPath = join(appDataDir, 'Cursor', 'User', 'globalStorage', 'state.vscdb')
-  if (!existsSync(dbPath)) return out
-  let db: DatabaseSync | undefined
-  try {
-    db = new DatabaseSync(dbPath, { open: true, readOnly: true })
-    const keys = ids.map(id => `composerData:${id}`)
-    const chunkSize = 80
-    for (let i = 0; i < keys.length; i += chunkSize) {
-      const slice = keys.slice(i, i + chunkSize)
-      const placeholders = slice.map(() => '?').join(',')
-      const rows = db.prepare(`SELECT key, value FROM cursorDiskKV WHERE key IN (${placeholders})`).all(...slice) as Array<{ key?: string; value?: string }>
-      for (const row of rows) {
-        if (!row.key || !row.value) continue
-        const id = row.key.slice('composerData:'.length)
-        try {
-          const parsed = JSON.parse(String(row.value)) as {
-            name?: unknown
-            createdAt?: unknown
-            lastUpdatedAt?: unknown
-            unifiedMode?: unknown
-            modelConfig?: { modelName?: unknown }
-          }
-          out.set(id, {
-            ...(parsed.unifiedMode === 'agent' ? {mode:'normal' as const}
-              : parsed.unifiedMode === 'plan' || parsed.unifiedMode === 'ask' ? {mode:parsed.unifiedMode} : {}),
-            ...(typeof parsed.name === 'string' && parsed.name.trim() ? { name: parsed.name.trim() } : {}),
-            ...(typeof parsed.createdAt === 'number' && Number.isFinite(parsed.createdAt) ? { createdAt: parsed.createdAt } : {}),
-            ...(typeof parsed.lastUpdatedAt === 'number' && Number.isFinite(parsed.lastUpdatedAt) ? { lastUpdatedAt: parsed.lastUpdatedAt } : {}),
-            ...(typeof parsed.modelConfig?.modelName === 'string' && parsed.modelConfig.modelName.trim()
-              ? { model: parsed.modelConfig.modelName.trim() }
-              : {}),
-          })
-        } catch {}
-      }
-    }
-  } catch {
-    // state.vscdb may be missing or locked while Cursor Desktop updates it; degrade cleanly.
-  } finally {
-    try { db?.close() } catch {}
-  }
-  return out
-}
-
-async function scanCursorTranscripts(home: string, limit?: number): Promise<ScannedCursorTranscript[]> {
-  const root = join(home, '.cursor', 'projects')
-  let projects
-  try { projects = await readdir(root, { withFileTypes: true }) } catch { return [] }
-  const found: ScannedCursorTranscript[] = []
-  await Promise.all(projects.map(async proj => {
-    if (!proj.isDirectory()) return
-    const trDir = join(root, proj.name, 'agent-transcripts')
-    let entries
-    try { entries = await readdir(trDir, { withFileTypes: true }) } catch { return }
-    await Promise.all(entries.map(async entry => {
-      const full = join(trDir, entry.name)
-      try {
-        if (entry.isDirectory() && UUID_RE.test(entry.name)) {
-          const inner = join(full, `${entry.name}.jsonl`)
-          const st = await stat(inner)
-          if (st.isFile() && st.size > 0) {
-            found.push({
-              id: entry.name,
-              projSlug: proj.name,
-              filePath: inner,
-              createdAt: Math.round(st.birthtimeMs || st.ctimeMs),
-              updatedAt: Math.round(st.mtimeMs),
-              size: st.size,
-            })
-          }
-        } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-          const id = entry.name.slice(0, -6)
-          if (!UUID_RE.test(id)) return
-          const st = await stat(full)
-          if (st.size > 0) {
-            found.push({
-              id,
-              projSlug: proj.name,
-              filePath: full,
-              createdAt: Math.round(st.birthtimeMs || st.ctimeMs),
-              updatedAt: Math.round(st.mtimeMs),
-              size: st.size,
-            })
-          }
-        }
-      } catch {}
-    }))
-  }))
-  found.sort((a, b) => b.updatedAt - a.updatedAt)
-  return found.slice(0, limit)
-}
-
 async function readFirstUserQueryPreview(filePath: string): Promise<string | undefined> {
   let fh
   try {
@@ -382,26 +192,25 @@ async function readTailUtf8(filePath: string, maxBytes = 4 * 1024 * 1024): Promi
   }
 }
 
-/** Native Cursor runtime adapter supporting Desktop transcripts + Cursor Agent CLI (`--resume --output-format stream-json`). */
+/** Native Cursor runtime adapter supporting Desktop transcripts + Grok Build Agent CLI (`--resume --output-format stream-json`). */
 export class CursorConnector implements NativeRuntimeAdapter {
   readonly runtime = 'cursor' as const
-  readonly label = 'Cursor'
+  readonly label = 'Grok Build (Cursor)'
 
   private drafts = new Map<string, CursorDraft>()
   private active = new Map<string, { abort: AbortController; live: string; progress: string }>()
   private watched = new Set<string>()
   private sent = new Set<string>()
-  private fileMap = new Map<string, ScannedCursorTranscript>()
+  private fileMap = new Map<string, GrokSession>()
   private modelOverrides = new Map<string, { model: string; effort?: string }>()
-  private knownPathsCache?: { at: number; paths: string[] }
-  private metaCache?: { at: number; map: Map<string, ComposerMeta> }
-  private cachedIndex?: { at: number; sessions: NativeSession[] }
+  private auth?: { entry: string; until: number; loggedIn: boolean }
+  private checking?: Promise<void>
   private modelRequest?: Promise<NativeModel[]>
   private cachedModels?: { at: number; models: NativeModel[] }
 
   constructor(
     private readonly home = homedir(),
-    private readonly appDataDir = process.env.APPDATA,
+    _appDataDir?: string,
     private readonly findBundle: () => { nodeExe: string; indexJs: string; version: string } | undefined = findCursorAgentBundle,
     private readonly resolveToken: () => string | undefined = resolveCursorAuthToken,
     private readonly discoverCatalog: () => Promise<CatalogGroup | undefined> = discoverCursorCatalog,
@@ -424,79 +233,47 @@ export class CursorConnector implements NativeRuntimeAdapter {
   }
 
   get capabilities(): RuntimeCapabilities {
-    return this.findBundle() && this.resolveToken() ? CURSOR_CAPABILITIES : CURSOR_DESKTOP_CAPABILITIES
+    const bundle = this.findBundle()
+    return bundle && (this.resolveToken() || (this.auth?.entry === bundle.indexJs && this.auth.loggedIn && Date.now() < this.auth.until))
+      ? CURSOR_CAPABILITIES : CURSOR_DESKTOP_CAPABILITIES
   }
 
-  private async getKnownPaths(): Promise<string[]> {
-    if (this.knownPathsCache && Date.now() - this.knownPathsCache.at < 30_000) return this.knownPathsCache.paths
-    const paths = await readKnownCursorPathsAsync(this.home)
-    this.knownPathsCache = { at: Date.now(), paths }
-    return paths
-  }
-
-  private getMeta(ids: string[]): Map<string, ComposerMeta> {
-    if (this.metaCache && Date.now() - this.metaCache.at < 8_000 && ids.every(id => this.metaCache!.map.has(id))) {
-      return this.metaCache.map
-    }
-    const map = readCursorComposerMeta(ids, this.appDataDir)
-    this.metaCache = { at: Date.now(), map }
-    return map
+  private async checkLogin() {
+    const bundle = this.findBundle()
+    if (!bundle || this.resolveToken() || (this.auth?.entry === bundle.indexJs && Date.now() < this.auth.until)) return
+    // Use only the CLI's own sign-in verdict. Never read the IDE's credential store.
+    this.checking ??= execFileAsync(bundle.nodeExe, [bundle.indexJs, 'status', '--format', 'json'], {
+      windowsHide: true, encoding:'utf8', timeout: 12_000, maxBuffer: 256 * 1024,
+    }).then(({stdout}) => JSON.parse(stdout).isAuthenticated === true).catch(() => false)
+      .then(loggedIn => { this.auth = {entry:bundle.indexJs, until:Date.now() + (loggedIn ? 60_000 : 15_000), loggedIn} })
+      .finally(() => { this.checking = undefined })
+    await this.checking
   }
 
   async probe() {
-    const bundle = this.findBundle()
-    const token = this.resolveToken()
-    if (bundle && token) {
-      return { available: true, detail: `已连接 Cursor Agent CLI (${bundle.version})` }
-    }
-    const transcripts = await scanCursorTranscripts(this.home, 1)
-    if (transcripts.length > 0) {
-      return {
-        available: true,
-        detail: bundle
-          ? '已连接 Cursor 桌面端会话库（只读；登录 Cursor Desktop 或设置 CURSOR_API_KEY 后可双向发消息）'
-          : '已连接 Cursor 桌面端会话库（只读；未检测到 Cursor Agent CLI）',
-      }
-    }
-    return { available: false, detail: '本机未检测到 Cursor Agent CLI 或桌面端会话库 (~/.cursor/projects)' }
+    await this.checkLogin()
+    if (this.capabilities.send) return {available:true, detail:'已连接 Grok Build Agent CLI'}
+    if ((await grokSessions(this.home)).size) return {available:true, detail:'Grok Build 桌面会话只读，CLI 未安装或未登录'}
+    return {available:false, detail:'未检测到 Grok Build 会话或已登录的 Agent CLI'}
   }
 
   async index() {
-    const bundle = this.findBundle()
-    const token = this.resolveToken()
-    const caps = bundle && token ? CURSOR_CAPABILITIES : CURSOR_DESKTOP_CAPABILITIES
-    const transcripts = await scanCursorTranscripts(this.home)
-    if (!bundle && !transcripts.length && !this.drafts.size) {
-      throw Object.assign(new Error('本机未检测到 Cursor Agent CLI 或桌面端会话库'), { notSent: true })
+    // CLI cold starts can exceed the registry's index deadline. Publish
+    // desktop history now and refresh CLI capabilities on the next poll.
+    void this.checkLogin()
+    const files = await grokSessions(this.home)
+    const caps = this.capabilities
+    if (!this.findBundle() && !files.size && !this.drafts.size) {
+      throw Object.assign(new Error('本机未检测到 Grok Build CLI 或新版桌面端会话库'), { notSent: true })
     }
-    for (const t of transcripts) this.fileMap.set(t.id, t)
-
-    let sessions: NativeSession[]
-    if (this.cachedIndex && Date.now() - this.cachedIndex.at < 4_000) {
-      sessions = this.cachedIndex.sessions
-    } else {
-      const knownPaths = await this.getKnownPaths()
-      const metaMap = this.getMeta(transcripts.map(t => t.id))
-      sessions = await mapSessionFiles(transcripts, async t => {
-        const meta = metaMap.get(t.id)
-        const title = meta?.name || await readFirstUserQueryPreview(t.filePath) || `Cursor · ${t.id.slice(0, 8)}`
-        const cwd = decodeCursorProjectCwd(t.projSlug, knownPaths)
-        return {
-          id: t.id,
-          nativeSessionId: t.id,
-          runtime: 'cursor' as const,
-          title,
-          ...(cwd ? { cwd } : {}),
-          ...(meta?.model ? { model: meta.model } : {}),
-          running: this.active.has(t.id),
-          nativeHint: caps.send ? 'Cursor Agent CLI' : 'Cursor Desktop（只读）',
-          createdAt: meta?.createdAt ?? t.createdAt,
-          updatedAt: Math.max(meta?.lastUpdatedAt ?? 0, t.updatedAt) || t.updatedAt,
-          capabilities: caps,
-        } satisfies NativeSession
-      })
-      this.cachedIndex = { at: Date.now(), sessions }
-    }
+    this.fileMap = files
+    const sessions: NativeSession[] = await mapSessionFiles([...files.values()], async t => ({
+      id: t.id, nativeSessionId: t.id, runtime: 'cursor' as const,
+      title: t.title || (t.filePath && await readFirstUserQueryPreview(t.filePath)) || 'Grok Build · ' + t.id.slice(0, 8),
+      cwd: t.cwd, running: this.active.has(t.id),
+      nativeHint: t.archived ? 'Grok Build · 已归档（只读）' : 'Grok Build 桌面会话（只读）',
+      createdAt: t.createdAt, updatedAt: t.updatedAt, capabilities: CURSOR_DESKTOP_CAPABILITIES,
+    } satisfies NativeSession))
 
     const merged = new Map<string, NativeSession>()
     for (const d of this.drafts.values()) {
@@ -509,7 +286,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
         ...(d.cwd ? { cwd: d.cwd } : {}),
         ...(d.reportedModel || d.model ? { model: d.reportedModel ?? d.model } : {}),
         running: this.active.has(d.id),
-        nativeHint: isPendingDraft ? '草稿 · 发送首条消息后正式落盘' : 'Cursor Agent CLI',
+        nativeHint: isPendingDraft ? '草稿 · 发送首条消息后正式落盘' : 'Grok Build Agent CLI',
         createdAt: d.createdAt,
         updatedAt: d.updatedAt,
         ...(isPendingDraft ? { empty: true } : {}),
@@ -554,21 +331,23 @@ export class CursorConnector implements NativeRuntimeAdapter {
   async view(id: string, page?: HistoryRequest): Promise<NativeView> {
     let hasMore = false
     const draft = this.drafts.get(id)
-    let scanned = this.fileMap.get(id)
-    if (!scanned) {
-      const list = await scanCursorTranscripts(this.home)
-      for (const item of list) this.fileMap.set(item.id, item)
-      scanned = this.fileMap.get(id)
-    }
-    const meta = this.getMeta([id]).get(id)
+    if (draft) void this.checkLogin()
+    if (!this.fileMap.has(id) && !draft) this.fileMap = await grokSessions(this.home)
+    const scanned = this.fileMap.get(id)
+    if (!draft && !scanned) throw new Error('新版 Grok Build 中找不到该对话')
     let messages: NativeMessage[] = draft ? [...draft.messages] : []
-    if (scanned) {
+    if (scanned?.database) {
+      const raw = await grokStoredTranscript(scanned)
+      const parsed = parseCursorTranscript(raw, scanned.updatedAt, page ? 0 : undefined)
+      if (parsed.length > messages.length) messages = parsed
+    } else if (scanned?.filePath) {
+      const path = scanned.filePath
       if (page) {
         const {raw, offset} = await readTranscript(scanned.filePath)
         hasMore = offset > 0
         let parsed = parseCursorTranscript(raw, scanned.updatedAt, offset)
         if (hasMore && (needsArchive(page) || !parsed.length)) {
-          parsed = await this.archive.get(scanned.filePath, () => transcriptMessages(scanned.filePath, (line, start) => parseCursorTranscript(line, scanned!.updatedAt, start)))
+          parsed = await this.archive.get(path, () => transcriptMessages(path, (line, start) => parseCursorTranscript(line, scanned!.updatedAt, start)))
           hasMore = false
         }
         if (parsed.length >= messages.length || hasMore && parsed.length) messages = parsed
@@ -579,35 +358,32 @@ export class CursorConnector implements NativeRuntimeAdapter {
       }
     }
     const turn = this.active.get(id)
-    const knownPaths = await this.getKnownPaths()
-    const cwd = draft?.cwd ?? (scanned ? decodeCursorProjectCwd(scanned.projSlug, knownPaths) : undefined)
-    const title = draft?.title
-      ?? meta?.name
-      ?? (scanned ? await readFirstUserQueryPreview(scanned.filePath) : undefined)
-      ?? `Cursor · ${id.slice(0, 8)}`
+    const cwd = draft?.cwd ?? scanned?.cwd
+    const title = draft?.title || scanned?.title || (scanned?.filePath && await readFirstUserQueryPreview(scanned.filePath)) || 'Grok Build · ' + id.slice(0,8)
     const last = messages.at(-1)
-    const lastEnd = turn ? undefined : cliEndReason(messages, draft)
+    // A database-only projection does not carry a terminal event.
+    const lastEnd = turn || (!draft && (scanned?.database || last?.role === 'user') && !last?.cliEnd)
+      ? undefined : cliEndReason(messages, draft)
     const delivered = lastEnd === 'completed' && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
-    const caps = this.capabilities
+    const caps = draft ? this.capabilities : CURSOR_DESKTOP_CAPABILITIES
     const ov = this.modelOverrides.get(id)
-    const effectiveModel = meta?.model ?? draft?.reportedModel ?? ov?.model ?? draft?.model
+    const effectiveModel = draft?.reportedModel ?? ov?.model ?? draft?.model
     return {
       id,
       nativeSessionId: id,
       runtime: 'cursor',
-      permissions: meta?.mode ? {runtime:'cursor', cursorMode:meta.mode}
-        : draft?.cursorMode ? {runtime:'cursor', cursorMode:draft.cursorMode} : undefined,
+      permissions: draft?.cursorMode ? {runtime:'cursor', cursorMode:draft.cursorMode} : undefined,
       ...(ov && effectiveModel !== ov.model ? {nextModel:ov} : {}),
       title,
       ...(cwd ? { cwd } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(ov?.effort ? { effort: ov.effort } : {}),
       running: !!turn,
-      nativeHint: caps.send ? 'Cursor Agent CLI' : 'Cursor Desktop（只读）',
-      createdAt: draft?.createdAt ?? meta?.createdAt ?? scanned?.createdAt,
-      updatedAt: Math.max(draft?.updatedAt ?? 0, meta?.lastUpdatedAt ?? 0, scanned?.updatedAt ?? 0) || undefined,
+      nativeHint: draft ? 'Grok Build Agent CLI' : scanned?.archived ? 'Grok Build · 已归档（只读）' : 'Grok Build 桌面会话（只读）',
+      createdAt: draft?.createdAt ?? scanned?.createdAt,
+      updatedAt: Math.max(draft?.updatedAt ?? 0, scanned?.updatedAt ?? 0) || undefined,
       capabilities: caps,
       messages,
       ...(hasMore ? {hasMore:true} : {}),
@@ -622,9 +398,10 @@ export class CursorConnector implements NativeRuntimeAdapter {
 
   async create(options: NativeCreation): Promise<{ id: string }> {
     const bundle = this.findBundle()
+    await this.checkLogin()
     const token = this.resolveToken()
-    if (!bundle || !token) {
-      throw Object.assign(new Error('本机未检测到 Cursor Agent CLI 或登录令牌（请登录 Cursor Desktop 或设置 CURSOR_API_KEY）'), { notSent: true })
+    if (!bundle || !this.capabilities.send) {
+      throw Object.assign(new Error('本机未检测到 Grok Build Agent CLI 或登录状态（请登录 Agent CLI）'), { notSent: true })
     }
     let id: string = randomUUID()
     try {
@@ -632,7 +409,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
         windowsHide: true,
         timeout: 12_000,
         encoding: 'utf8',
-        env: { ...process.env, CURSOR_AUTH_TOKEN: token },
+        env: token ? { ...process.env, CURSOR_AUTH_TOKEN: token } : process.env,
       })
       const candidate = stdout.trim().split(/\r?\n/).at(-1)?.trim()
       if (candidate && UUID_RE.test(candidate)) id = candidate
@@ -640,7 +417,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     const now = Date.now()
     this.drafts.set(id, {
       id,
-      title: options.title?.trim() || `Cursor · ${id.slice(0, 8)}`,
+      title: options.title?.trim() || `Grok Build · ${id.slice(0, 8)}`,
       cwd: options.cwd,
       model: options.model,
       cursorMode: options.cursorMode ?? 'normal',
@@ -650,11 +427,11 @@ export class CursorConnector implements NativeRuntimeAdapter {
       messages: [],
     })
     this.persistDrafts()
-    this.cachedIndex = undefined
     return { id }
   }
 
   async setModel(id: string, opts: { provider?: string; model: string; effort?: string }) {
+    if (!this.drafts.has(id)) throw new Error('Grok Build 桌面会话只读')
     this.modelOverrides.set(id, { model: opts.model, effort: opts.effort })
     const draft = this.drafts.get(id)
     if (draft) {
@@ -668,30 +445,18 @@ export class CursorConnector implements NativeRuntimeAdapter {
   async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
+    const draft = this.drafts.get(id)
+    if (!draft) throw Object.assign(new Error('Grok Build 桌面会话只读，无法确认 CLI 可续聊原会话。请在桌面端继续。'), {notSent:true})
     const bundle = this.findBundle()
+    await this.checkLogin()
     const token = this.resolveToken()
-    if (!bundle || !token) {
-      throw Object.assign(new Error('本机 Cursor 当前为桌面端只读模式（未检测到 Cursor Agent CLI 或登录令牌）'), { notSent: true })
+    if (!bundle || !this.capabilities.send) {
+      throw Object.assign(new Error('本机 Grok Build 当前只读，请安装并登录 Agent CLI'), { notSent: true })
     }
-    if (this.active.has(id)) throw Object.assign(new Error('Cursor 会话正在执行中'), { notSent: true })
+    if (this.sent.has(dedup)) return
+    if (this.active.has(id)) throw Object.assign(new Error('Grok Build 会话正在执行中'), { notSent: true })
     if (permissions?.runtime === 'cursor' && permissions.cursorSandbox === 'enabled' && this.capabilities.supportsCursorSandbox === false) {
       throw Object.assign(new Error('此节点不支持 Cursor 沙箱。请在对话权限中改选原生默认设置。'), { notSent: true })
-    }
-
-    let draft = this.drafts.get(id)
-    if (!draft) {
-      const scanned = this.fileMap.get(id)
-      const knownPaths = await this.getKnownPaths()
-      const cwd = scanned ? decodeCursorProjectCwd(scanned.projSlug, knownPaths) : undefined
-      draft = {
-        id,
-        title: `Cursor · ${id.slice(0, 8)}`,
-        cwd,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        messages: [],
-      }
-      this.drafts.set(id, draft)
     }
 
     const turnNo = (draft.messages.at(-1)?.turn ?? 0) + 1
@@ -728,14 +493,13 @@ export class CursorConnector implements NativeRuntimeAdapter {
     const activeTurn = { abort, live: '', progress: '' }
     this.active.set(id, activeTurn)
     this.sent.add(dedup)
-    this.cachedIndex = undefined
 
     const child = spawn(bundle.nodeExe, args, {
       cwd: draft.cwd || process.cwd(),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       signal: abort.signal,
-      env: { ...process.env, CURSOR_AUTH_TOKEN: token },
+      env: token ? { ...process.env, CURSOR_AUTH_TOKEN: token } : process.env,
     })
     let stderrBuf = ''
     child.stderr?.setEncoding('utf8').on('data', chunk => {
@@ -768,12 +532,11 @@ export class CursorConnector implements NativeRuntimeAdapter {
       if (this.active.get(id) === activeTurn) this.active.delete(id)
       if (draft!.messages.at(-1)?.requestId !== requestId) return
       finishCliTurn(draft!, {
-        label: 'Cursor Agent CLI', turn: turnNo, code, aborted: abort.signal.aborted,
+        label: 'Grok Build Agent CLI', turn: turnNo, code, aborted: abort.signal.aborted,
         body: collector.text || activeTurn.live, progress: activeTurn.progress,
         failure: launchError ?? collector.failure, stderr: stderrBuf,
       })
       this.persistDrafts()
-      this.cachedIndex = undefined
     }
     child.on('close', code => finish(code))
     child.on('error', err => finish(null, err.message))
@@ -793,7 +556,6 @@ export class CursorConnector implements NativeRuntimeAdapter {
     }
     this.drafts.delete(id)
     this.persistDrafts()
-    this.cachedIndex = undefined
   }
 
   async watch(ids: string[]): Promise<void> {
@@ -805,5 +567,3 @@ export class CursorConnector implements NativeRuntimeAdapter {
     this.active.clear()
   }
 }
-
-export { readKnownCursorPaths }

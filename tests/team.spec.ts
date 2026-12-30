@@ -1,6 +1,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { CursorConnector } from '../src/app/federation-cursor.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { existingCoordinator, startTeam } from '../src/server/rteam.ts'
 import { ServerCore } from '../src/server/server-core.ts'
@@ -8,6 +10,81 @@ import { teamProfile } from '../src/server/server-profile.ts'
 
 const headers = { 'x-orchestrator-request': '1' }
 afterEach(() => vi.unstubAllGlobals())
+
+it('lists Grok Build desktop chats once and reads migrated archives without exposing internal prompts', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'grok-desktop-'))
+  const base = join(home, '.grok', 'agent-host-daemon')
+  const live = 'aaaa0000-1111-2222-3333-444444444444'
+  const archived = 'bbbb0000-1111-2222-3333-444444444444'
+  const child = 'cccc0000-1111-2222-3333-444444444444'
+  const connector = new CursorConnector(home, undefined, () => undefined, () => undefined)
+  try {
+    for (const id of [live, archived, child, 'task-' + child]) {
+      const dir = join(base, 'sessions', id)
+      mkdirSync(dir, {recursive:true})
+      writeFileSync(join(dir,'meta.json'),JSON.stringify({
+        schemaVersion:1, sessionId:id, title:id, workspacePaths:[home], isArchived:id===archived,
+        createdAtMs:1000, updatedAtMs:2000, origin:id===live?'host-native':'migrated-from-renderer-cas',
+      }))
+      writeFileSync(join(dir,'session.sqlite'),'')
+    }
+    const folder = join(base,'projects','example','agent-transcripts',live)
+    mkdirSync(join(folder,'subagents'),{recursive:true})
+    writeFileSync(join(folder,'subagents',child+'.jsonl'),'{}')
+    writeFileSync(join(folder,live+'.jsonl'),[
+      {role:'user',message:{content:[{type:'text',text:'hello'}]}},
+      {role:'assistant',message:{content:[{type:'text',text:'partial [RH:DELIVER]'}]}},
+      {type:'turn_ended',status:'error'},
+    ].map(r=>JSON.stringify(r)).join('\n'))
+    const file = join(base,'sessions',archived,'session.sqlite')
+    const db = new DatabaseSync(file)
+    try {
+      db.exec('CREATE TABLE ItemTable(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value BLOB)')
+      db.prepare('INSERT INTO ItemTable VALUES (?,?)').run('agentHost:sessionManifest',JSON.stringify({
+        manifestVersion:2, sessionId:archived, listHeads:{prompt:4},
+      }))
+      const items = [
+        {role:'user',content:'context'},
+        {role:'user',content:[{type:'text',text:'context'},{type:'text',text:'<user_query>hello</user_query>'}]},
+        {role:'tool',content:[{type:'text',text:'internal'}]},
+        {role:'assistant',content:[{type:'text',text:'private',hidden:true},{type:'text',text:'reply'}]},
+        {role:'assistant',content:[{type:'text',text:'obsolete'}]},
+      ]
+      const insert = db.prepare('INSERT INTO cursorDiskKV VALUES (?,?)')
+      for (const [i,item] of items.entries()) {
+        const ref = Buffer.alloc(32,i+1)
+        insert.run('agentHost:prompt:'+String(i).padStart(12,'0'),ref)
+        insert.run('agentKv:blob:'+ref.toString('hex'),Buffer.from(JSON.stringify(item)))
+      }
+    } finally { db.close() }
+    const before = readFileSync(file)
+    const {sessions} = await connector.index()
+    expect(sessions.map(s=>s.id).sort()).toEqual([live,archived])
+    expect(sessions.every(s=>s.runtime==='cursor' && s.cwd===home && !s.capabilities?.send)).toBe(true)
+    expect(await connector.view(live)).toMatchObject({lastEnd:'failed',delivered:undefined})
+    expect((await connector.view(archived)).messages.map(m=>m.text)).toEqual(['hello','reply'])
+    expect(readFileSync(file).equals(before)).toBe(true)
+    await expect(connector.send(live,'test','test')).rejects.toMatchObject({notSent:true})
+  } finally {
+    connector.close()
+    rmSync(home,{recursive:true,force:true})
+  }
+})
+
+it('uses the signed-in Agent CLI without requiring an API key or attaching to a desktop session', async () => {
+  const home = mkdtempSync(join(tmpdir(),'grok-auth-'))
+  const cli = join(home,'agent.cjs')
+  const connector = new CursorConnector(home, undefined, () => ({nodeExe:process.execPath,indexJs:cli,version:'qa'}), () => undefined)
+  try {
+    writeFileSync(cli, "if(process.argv.slice(2).join(' ')==='status --format json') console.log(JSON.stringify({isAuthenticated:true}))")
+    expect((await connector.probe()).available).toBe(true)
+    expect(connector.capabilities.create).toBe(true)
+    await expect(connector.send('desktop','hello','test')).rejects.toMatchObject({notSent:true})
+  } finally {
+    connector.close()
+    rmSync(home,{recursive:true,force:true})
+  }
+})
 
 it('serves versioned UI bundles and only the companion APK for the active product', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'team-release-'))

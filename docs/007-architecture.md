@@ -355,7 +355,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-codex.ts` | Pages through the native Codex thread index. Steering and interruption require the app server running the turn. Other clients can add and withdraw their own queued messages. |
 | `src/app/federation-codex-queue.ts` | Native Codex submission receipts, pending message previews, ownership checks and withdrawal |
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
-| `src/app/federation-cursor.ts` | Native Cursor Desktop transcript discovery (`state.vscdb` titles/timestamps) and Cursor Agent CLI (`--resume --output-format stream-json`) streaming adapter |
+| `src/app/federation-cursor.ts` | Grok Build desktop history and signed-in Agent CLI streaming adapter with stable `cursor` references |
+| `src/app/grok-build.ts` | Grok Build agent host catalogue, top-level JSONL transcripts and read-only recovery of migrated conversations without a transcript |
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-index.ts` | Limits concurrent session file reads while indexing the full conversation history |

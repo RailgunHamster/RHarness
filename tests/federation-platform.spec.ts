@@ -17,7 +17,7 @@ import { CodexConnector, projectCodexRolloutTail, projectCodexThread } from '../
 import { RolloutStatus } from '../src/app/federation-codex-state.ts'
 import { agyPermissionArgs, cursorPermissionArgs, permissionsSchema } from '../src/app/federation-permissions.ts'
 import { queryCursorCatalog } from '../src/app/native-catalog.ts'
-import { CursorConnector, decodeCursorProjectCwd, parseCursorTranscript } from '../src/app/federation-cursor.ts'
+import { CursorConnector, parseCursorTranscript } from '../src/app/federation-cursor.ts'
 import { parseDshGoalFromJsonl, parseDshMetaFromJsonl, searchDshMessages } from '../src/app/federation-dsh.ts'
 import { createDeviceDirectory, listDeviceDirectories, saveUploadedDeviceFile } from '../src/app/federation-fs.ts'
 import { callFederationPeer, FederationPeerReceiver } from '../src/app/federation-peer.ts'
@@ -92,7 +92,7 @@ it('indexes desktop histories past the old per-runtime cutoffs', async () => {
   const home = makeDir()
   const claude = join(home, '.claude')
   const projects = join(claude, 'projects', 'project')
-  const cursor = join(home, '.cursor', 'projects', 'project', 'agent-transcripts')
+  const cursor = join(home, '.grok', 'agent-host-daemon', 'projects', 'project', 'agent-transcripts')
   mkdirSync(projects, {recursive:true})
   mkdirSync(cursor, {recursive:true})
   for (let i = 0; i < 81; i++) {
@@ -1910,8 +1910,7 @@ it('decouples space pause (auto-review gate only) from stop_executor (halts exec
   }
 })
 
-it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd, and detects CLI vs read-only mode', async () => {
-  expect(decodeCursorProjectCwd('d-git-RHarness', ['d:\\example\\RHarness @ Desktop-A'])).toBe('d:\\example\\RHarness')
+it('discovers Grok Build transcripts with migrated metadata and separates desktop history from CLI chat', async () => {
   const parsedMsgs = parseCursorTranscript([
     JSON.stringify({
       role: 'user',
@@ -1930,30 +1929,22 @@ it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd,
   const fakeHome = makeDir()
   const fakeAppData = makeDir()
   const chatId = '10000000-0000-4000-8000-000000000003'
-  const trDir = join(fakeHome, '.cursor', 'projects', 'd-git-RHarness', 'agent-transcripts', chatId)
-  mkdirSync(trDir, { recursive: true })
-  writeFileSync(join(fakeHome, '.cursor', 'agent-cli-state.json'), JSON.stringify({
-    workerIdsByDisplayName: { 'd:\\example\\RHarness @ Desktop-A': 'worker-1' },
+  const base = join(fakeHome, '.grok', 'agent-host-daemon')
+  const trDir = join(base, 'projects', 'd-git-RHarness', 'agent-transcripts', chatId)
+  mkdirSync(trDir, {recursive:true})
+  const folder = join(base, 'sessions', chatId)
+  mkdirSync(folder,{recursive:true})
+  writeFileSync(join(folder,'meta.json'),JSON.stringify({
+    schemaVersion:1,sessionId:chatId,origin:'migrated-from-renderer-cas',title:'Example design review',
+    createdAtMs:1700000000000,updatedAtMs:1700000010000,workspacePaths:['d:\\example\\RHarness'],
   }))
+  const old = join(fakeHome,'.cursor','projects','old','agent-transcripts')
+  mkdirSync(old, {recursive:true})
+  writeFileSync(join(old, '00000000-0000-4000-8000-000000000001.jsonl'), '{}')
   writeFileSync(join(trDir, `${chatId}.jsonl`), [
     JSON.stringify({ role: 'user', message: { content: [{ type: 'text', text: '<user_query>\n设计讨论\n</user_query>' }] } }),
     JSON.stringify({ role: 'assistant', message: { content: [{ type: 'text', text: '这是方案回复。\n[RH:DELIVER]' }] } }),
   ].join('\n'))
-
-  const globalStorage = join(fakeAppData, 'Cursor', 'User', 'globalStorage')
-  mkdirSync(globalStorage, { recursive: true })
-  const db = new DatabaseSync(join(globalStorage, 'state.vscdb'))
-  db.exec('CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)')
-  db.prepare('INSERT INTO cursorDiskKV VALUES (?, ?)').run(
-    `composerData:${chatId}`,
-    JSON.stringify({
-      name: 'Example design review',
-      createdAt: 1700000000000,
-      lastUpdatedAt: 1700000010000,
-      modelConfig: { modelName: 'gemini-4-carbon' },
-    }),
-  )
-  db.close()
 
   // Read-only fallback when CLI/token is missing
   const ro = new CursorConnector(fakeHome, fakeAppData, () => undefined, () => undefined, async () => undefined)
@@ -1964,7 +1955,6 @@ it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd,
     id: chatId,
     title: 'Example design review',
     cwd: 'd:\\example\\RHarness',
-    model: 'gemini-4-carbon',
     createdAt: 1700000000000,
   })
   expect(idx.sessions[0]!.updatedAt).toBeGreaterThanOrEqual(1700000010000)
@@ -1982,6 +1972,8 @@ it('discovers Cursor Desktop transcripts with state.vscdb metadata, decodes cwd,
   )
   expect(rw.capabilities.send).toBe(true)
   expect(rw.capabilities.create).toBe(true)
+  expect((await rw.index()).sessions[0]!.capabilities?.send).toBe(false)
+  await expect(rw.send(chatId,'hi','req-2')).rejects.toMatchObject({notSent:true})
   expect((await rw.probe()).available).toBe(true)
   expect((await rw.models()).models).toEqual([{ provider: 'cursor', runtime: 'cursor', id: 'auto', name: 'Auto', efforts: [] }])
 })
