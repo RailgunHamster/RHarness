@@ -59,6 +59,26 @@ afterEach(async () => {
   host.remove(); vi.useRealTimers(); vi.unstubAllGlobals()
 })
 
+it.each([true,false])('uses native Grok controls, preserving stop even when the desktop draft blocks sending (%s)', async blocked => {
+  const chat: NativeView = {...view(), runtime:'cursor', running:true, grokDesktop:true,
+    capabilities:{list:true, history:true, streaming:false, send:!blocked, queue:!blocked,
+      cancel:true, steer:false, create:false, nativeOpen:false, concurrentControl:false}}
+  index.sessions = [chat]
+  transport.mockImplementation(async (url,req) => {
+    if (url === server+'index') return Response.json(index)
+    if (url.startsWith(server+'view?')) return Response.json(chat)
+    if (req.method === 'POST') return Response.json({ok:true})
+    return Response.json({models:[]})
+  })
+  await mount()
+  await selectSession(first.title)
+  expect(Boolean(host.querySelector('.rf-compose textarea'))).toBe(!blocked)
+  expect(host.querySelector('.rf-compose-controls')).toBeNull()
+  expect(host.querySelector('.rf-compose')?.textContent).not.toContain('即时引导')
+  await click('停止')
+  expect(bodies('cancel')).toEqual([{id:first.id}])
+})
+
 it('suspends background reads, resumes once after duplicate foreground events and never submits the draft', async () => {
   await mount()
   await selectSession(first.title)

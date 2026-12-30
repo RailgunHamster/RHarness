@@ -88,6 +88,7 @@ license('scheduler',license('react-dom'))
 for (const name of ['react','ws','zod','marked']) license(name)
 for (const dir of [src,node]) {
   put(dir,'scripts/latest-report.mjs')
+  put(dir,'scripts/grok-bridge.mjs')
   put(dir,'LICENSE')
   put(dir,'THIRD-PARTY.txt',notices)
   put(dir,'README.md',readFileSync('apps/RTeam.md','utf8'))

@@ -357,6 +357,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/federation-antigravity.ts` | Native Antigravity CLI (`agy`) conversation discovery, transcript reader and streaming turn adapter |
 | `src/app/federation-cursor.ts` | Grok Build desktop history and signed-in Agent CLI streaming adapter with stable `cursor` references |
 | `src/app/grok-build.ts` | Grok Build agent host catalogue, top-level JSONL transcripts and read-only recovery of migrated conversations without a transcript |
+| `src/app/grok-desktop.ts`, `scripts/grok-bridge.mjs` | Optional Windows UI Automation controls for the uniquely visible desktop UUID. Prompt text travels over stdin. The desktop owns the model and settings. |
 | `src/app/federation-claude.ts` | Native Claude Code CLI conversation discovery and streaming adapter |
 | `src/app/federation-chatgpt.ts` | Official ChatGPT Workspace Agents trigger connector with `conversation_url` tracking |
 | `src/app/federation-index.ts` | Limits concurrent session file reads while indexing the full conversation history |
@@ -596,6 +597,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/federation-ui.spec.tsx` | Native session switching, draft isolation, reconnecting, Spaces and reviewer controls |
 | `tests/federation-history.spec.ts` | Recent pages, cross-page navigation, archive completeness, stable UTF-8 and compressed log offsets |
 | `tests/federation-bridge.spec.ts` | Browser pairing, local-only route admission, native projections and delivery boundaries |
+| `tests/grok-desktop.spec.ts` | Desktop session identity, draft protection, native commands, uncertain delivery and duplicate requests |
 | `tests/federation-platform.spec.ts` | Cordis `dsh-federation` plugin, multi-runtime adapters (Codex/AGY/Claude/ChatGPT), 13-tool MCP Server and signed cross-device peer RPC |
 | `tests/federation-codex-queue.spec.ts` | Desktop-owned and local Codex queue delivery, setting changes, durable receipts and withdrawal |
 | `tests/codex-bridge.spec.ts` | Desktop identity checks, loopback upgrade validation, service reuse, concurrent startup and proxy recovery |

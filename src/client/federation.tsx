@@ -108,8 +108,8 @@ const RUNTIME_CREATION_SPECS: Record<RuntimeId, {
   },
   cursor: {
     protocol: 'Grok Build · Agent CLI + Desktop',
-    zhSummary: '读取 Grok Build 桌面端的新建及迁移会话。在这里通过 Agent CLI 新建的会话支持发送和续聊。桌面历史只读。',
-    enSummary: 'Browse current and migrated Grok Build desktop chats. Chats created here use Agent CLI for sending and resuming. Desktop history is read-only.',
+    zhSummary: 'Windows 节点可启用桌面桥接，操作当前可见的原对话。其他桌面历史只读。新建对话使用 Agent CLI。',
+    enSummary: 'Opt into the Windows bridge to control a visible desktop chat. Other desktop history stays read-only. New chats use Agent CLI.',
     zhDefaults: '使用 Agent CLI 自己的登录状态和模型列表，未指定模型时使用 Auto。',
     enDefaults: 'Uses the Agent CLI login and model list. The default model is Auto.',
     canCreate: true,
@@ -4798,7 +4798,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   const activeRuntime = (active?.runtime ?? 'dsh') as RuntimeId
   const activeDeviceId = active?.deviceId ?? index?.localDeviceId ?? ''
   const hasModelMeta = Boolean(active?.model || view?.provider || active?.capabilities?.create)
-  const modelsQuery = section === 'chats' && id && !index?.pairing && activeRuntime !== 'chatgpt' && (hasModelMeta || activeRuntime === 'cursor')
+  const modelsQuery = section === 'chats' && id && !index?.pairing && activeRuntime !== 'chatgpt' && !active?.grokDesktop && (hasModelMeta || activeRuntime === 'cursor')
     ? `models?${new URLSearchParams({ ...(activeDeviceId ? { deviceId: activeDeviceId } : {}), runtime: activeRuntime }).toString()}`
     : ''
   const [modelRetry, setModelRetry] = useState(0)
@@ -5022,7 +5022,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
   }, [index])
 
   async function send(retryId?: string, allowNativeSettings = false) {
-    if (disabled || (waiting && !retryId) || (!draft.trim() && !chatAttachments.length)) return
+    if (disabled || active?.capabilities?.send === false || (waiting && !retryId) || (!draft.trim() && !chatAttachments.length)) return
     if (retryId && (!waiting || writerWait.requestId !== retryId || writerWait.until <= Date.now())) {
       setWriterWait(null)
       return
@@ -5444,9 +5444,13 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
               />
             ) : <div className="rf-empty">{!error && !paused && (zh ? '正在读取会话…' : 'Loading session…')}</div>}
             {activeRuntime === 'cursor' && active?.id === id && active.capabilities?.send === false ?
-              <div className="rf-compose" role="status"><small>{zh
-                ? 'Grok Build · 当前会话只读。请在原客户端继续，或在这里新建 CLI 会话。'
-                : 'Grok Build · Read-only chat. Continue in the original client or start a new CLI chat here.'}</small></div> :
+              <div className="rf-compose" role="status"><small>{active.grokDesktop
+                ? (zh ? '桌面输入框有草稿、附件或暂不可用，已暂停发送。' : 'Desktop input is occupied or unavailable. Sending is paused.')
+                : (zh ? 'Grok Build · 当前会话只读。请在 Windows 节点启用桌面桥接并显示原对话，或新建 CLI 会话。'
+                  : 'Grok Build · Read-only. Enable the Windows bridge and show this chat, or start a CLI chat.')}</small>
+                {active.grokDesktop && view?.running && active.capabilities.cancel &&
+                  <Button size="sm" disabled={disabled} onClick={() => void post('cancel',{id})}>{zh ? '停止' : 'Stop'}</Button>}
+              </div> :
             <form ref={chatMention.wrapRef} className="rf-compose" data-update-busy={busy || chatUploading || sessionControlBusy || !!waiting || !!view?.running} onSubmit={e => { e.preventDefault(); void send() }}>
               {!!displayedQueue.length && <div className="rf-native-queue" role="status" aria-live="polite">
                 <div className="rf-native-queue-title"><Icon name="clock" size={14} />
@@ -5539,7 +5543,7 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                 }}
                 onKeyDown={e => composerKeys.handle(e, chatMention.handleKeyDown, setDraft)}
               />
-              {(view || modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && (
+              {(view || modelOptions.length > 0 || activeRuntime === 'dsh') && activeRuntime !== 'chatgpt' && !active?.grokDesktop && (
                 <div className="rf-compose-controls">
                   {view?.nextModel && <small>{zh ? '下轮 · ' : 'Next · '}{[view.nextModel.model, view.nextModel.effort].filter(Boolean).join(' · ')}</small>}
                   {modelOptions.length > 0 && (
@@ -5622,7 +5626,10 @@ export function FederationView({ lang, memory, onClientSettings, navHost }: { la
                 {view?.codexSharedTurnId && <span className="rf-owner-mode" title={zh ? '插话和停止只作用于当前轮次，沿用原客户端的模型与权限' : 'Steer or stop only the current turn with its native settings'}>
                   <Icon name="running" size={14} />{view.codexNativeSocket ? (zh ? '原生服务已连接' : 'Native server connected') : (zh ? '桌面已连接' : 'Desktop connected')}
                 </span>}
-                {view?.codexExternal
+                {active?.grokDesktop && <span className="rf-owner-mode"><Icon name="running" size={14} />{zh ? 'Grok Build · 桌面已连接' : 'Grok Build · Desktop connected'}</span>}
+                {active?.grokDesktop && !active.capabilities?.steer
+                  ? (active.running && <small>{zh ? '仅尝试原生排队' : 'Native queue only'}</small>)
+                  : view?.codexExternal
                   ? <span className="rf-owner-mode" title={zh ? '原客户端未开放当前轮次的实时控制，只能排队发送' : 'The original client has not exposed live controls for this turn. Messages can only be queued.'}><Icon name="clock" size={14} />
                     {view.running ? (zh ? '原客户端 · 本轮结束后发送' : 'Native client · After this turn')
                       : (zh ? '原客户端 · 排队' : 'Native client · Queue')}</span>

@@ -136,6 +136,8 @@ export class LocalRuntimeRegistry {
               ? (tagged.length ? '已登记代理（未配置 Token）' : '未配置 ChatGPT Workspace Token 和代理')
               : runtime === 'antigravity' && !caps.send
                 ? `桌面端只读 · ${tagged.length} 个主会话（安装 agy CLI 后可双向发消息）`
+                : runtime === 'cursor' && tagged.some(s => s.grokDesktop)
+                  ? `Grok Build 桌面已连接 · ${tagged.filter(s => s.grokDesktop).length} 个可见会话`
                 : runtime === 'cursor' && !caps.send
                   ? `Grok Build 桌面端只读 · ${tagged.length} 个主会话（登录 Agent CLI 后可新建对话）`
                   : `在线 · ${tagged.length} 个主会话`,

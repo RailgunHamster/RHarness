@@ -52,6 +52,8 @@ export interface NativeSession {
   model?: string
   url?: string
   nativeHint?: string
+  /** The Windows desktop client owns this prompt, model and permission settings. */
+  grokDesktop?: boolean
   createdAt?: number
   updatedAt?: number
   empty?: boolean

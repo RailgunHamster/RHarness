@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { open, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { grokSessions, grokStoredTranscript, type GrokSession } from './grok-build.ts'
+import { desktopError, grokDesktop, type GrokDesktop, type GrokPanel } from './grok-desktop.ts'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import {
@@ -56,6 +57,21 @@ export const CURSOR_DESKTOP_CAPABILITIES: RuntimeCapabilities = {
 }
 
 const execFileAsync = promisify(execFile)
+
+function desktopStatus(session: GrokSession, panel?: GrokPanel) {
+  if (session.archived || !panel) return {
+    running:false, capabilities:CURSOR_DESKTOP_CAPABILITIES,
+    nativeHint:session.archived ? 'Grok Build · 已归档（只读）' : 'Grok Build 桌面会话（只读）',
+  }
+  return {
+    running:panel.running, grokDesktop:true,
+    nativeHint:panel.blocked ? 'Grok Build · 桌面草稿受保护' : 'Grok Build · 桌面已连接',
+    capabilities:{
+      ...CURSOR_DESKTOP_CAPABILITIES, send:!panel.blocked, queue:!panel.blocked,
+      steer:panel.running && !panel.blocked && panel.steer, cancel:panel.running && panel.cancel,
+    },
+  }
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const DELIVERY_LINE = /(?:^|\n)\[RH:DELIVER\]\s*$/
 const DELIVERY_HINT =
@@ -202,6 +218,8 @@ export class CursorConnector implements NativeRuntimeAdapter {
   private watched = new Set<string>()
   private sent = new Set<string>()
   private fileMap = new Map<string, GrokSession>()
+  private desktopBusy = new Set<string>()
+  private desktopRequests = new Map<string,Promise<void>>()
   private modelOverrides = new Map<string, { model: string; effort?: string }>()
   private auth?: { entry: string; until: number; loggedIn: boolean }
   private checking?: Promise<void>
@@ -215,6 +233,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     private readonly resolveToken: () => string | undefined = resolveCursorAuthToken,
     private readonly discoverCatalog: () => Promise<CatalogGroup | undefined> = discoverCursorCatalog,
     private readonly stateDir?: string,
+    private readonly desktop: GrokDesktop = grokDesktop(home),
   ) {
     for (const d of loadPersistedDrafts<CursorDraft>(this.stateDir, 'cursor')) {
       if (d?.id) {
@@ -253,7 +272,11 @@ export class CursorConnector implements NativeRuntimeAdapter {
   async probe() {
     await this.checkLogin()
     if (this.capabilities.send) return {available:true, detail:'已连接 Grok Build Agent CLI'}
-    if ((await grokSessions(this.home)).size) return {available:true, detail:'Grok Build 桌面会话只读，CLI 未安装或未登录'}
+    const files = await grokSessions(this.home)
+    if (files.size) {
+      const linked = [...(await this.desktop.panels()).keys()].some(id => files.has(id) && !files.get(id)?.archived)
+      return {available:true, detail:linked ? '已连接 Grok Build 桌面端' : 'Grok Build 桌面会话只读，CLI 未安装或未登录'}
+    }
     return {available:false, detail:'未检测到 Grok Build 会话或已登录的 Agent CLI'}
   }
 
@@ -267,12 +290,12 @@ export class CursorConnector implements NativeRuntimeAdapter {
       throw Object.assign(new Error('本机未检测到 Grok Build CLI 或新版桌面端会话库'), { notSent: true })
     }
     this.fileMap = files
+    const panels = files.size ? await this.desktop.panels() : new Map<string,GrokPanel>()
     const sessions: NativeSession[] = await mapSessionFiles([...files.values()], async t => ({
       id: t.id, nativeSessionId: t.id, runtime: 'cursor' as const,
       title: t.title || (t.filePath && await readFirstUserQueryPreview(t.filePath)) || 'Grok Build · ' + t.id.slice(0, 8),
-      cwd: t.cwd, running: this.active.has(t.id),
-      nativeHint: t.archived ? 'Grok Build · 已归档（只读）' : 'Grok Build 桌面会话（只读）',
-      createdAt: t.createdAt, updatedAt: t.updatedAt, capabilities: CURSOR_DESKTOP_CAPABILITIES,
+      cwd: t.cwd, ...desktopStatus(t, panels.get(t.id)),
+      createdAt: t.createdAt, updatedAt: t.updatedAt,
     } satisfies NativeSession))
 
     const merged = new Map<string, NativeSession>()
@@ -296,7 +319,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
     for (const s of sessions) {
       if (merged.has(s.id)) {
         const existing = merged.get(s.id)!
-        existing.running = existing.running || s.running
+        // CLI drafts retain a single owner even if also visible in the IDE.
         existing.updatedAt = Math.max(existing.updatedAt ?? 0, s.updatedAt ?? 0)
         if (!existing.model && s.model) existing.model = s.model
       } else {
@@ -367,7 +390,8 @@ export class CursorConnector implements NativeRuntimeAdapter {
     const delivered = lastEnd === 'completed' && last?.role === 'assistant' && last.final !== false && DELIVERY_LINE.test(last.text)
       ? last.seq
       : undefined
-    const caps = draft ? this.capabilities : CURSOR_DESKTOP_CAPABILITIES
+    const status = draft ? {running:!!turn, nativeHint:'Grok Build Agent CLI', capabilities:this.capabilities}
+      : desktopStatus(scanned!, (await this.desktop.panels()).get(id))
     const ov = this.modelOverrides.get(id)
     const effectiveModel = draft?.reportedModel ?? ov?.model ?? draft?.model
     return {
@@ -380,11 +404,9 @@ export class CursorConnector implements NativeRuntimeAdapter {
       ...(cwd ? { cwd } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(ov?.effort ? { effort: ov.effort } : {}),
-      running: !!turn,
-      nativeHint: draft ? 'Grok Build Agent CLI' : scanned?.archived ? 'Grok Build · 已归档（只读）' : 'Grok Build 桌面会话（只读）',
+      ...status,
       createdAt: draft?.createdAt ?? scanned?.createdAt,
       updatedAt: Math.max(draft?.updatedAt ?? 0, scanned?.updatedAt ?? 0) || undefined,
-      capabilities: caps,
       messages,
       ...(hasMore ? {hasMore:true} : {}),
       cursor: last?.seq ?? 0,
@@ -442,11 +464,46 @@ export class CursorConnector implements NativeRuntimeAdapter {
     return { provider: opts.provider ?? 'cursor', model: opts.model, ...(opts.effort ? { effort: opts.effort } : {}) }
   }
 
-  async send(id: string, text: string, requestId: string, _mode?: 'steer' | 'queue', permissions?: NativePermissions): Promise<void> {
+  private async desktopControl(id: string, mode: 'steer' | 'queue' | 'stop', text?: string) {
+    if (this.desktopBusy.has(id)) throw desktopError('changed')
+    this.desktopBusy.add(id)
+    try {
+      const session = (await grokSessions(this.home)).get(id)
+      const panel = session && !session.archived && (await this.desktop.panels()).get(id)
+      if (!panel || panel.id !== id) {
+        throw Object.assign(new Error('Grok Build 桌面会话只读，请启用桥接并在原窗口显示此对话。'), {notSent:true})
+      }
+      if (mode === 'stop') {
+        if (!panel.running || !panel.cancel) throw desktopError('changed')
+        return await this.desktop.perform(panel,'stop')
+      }
+      if (panel.blocked) throw desktopError('draft')
+      if (mode === 'steer' && (!panel.running || !panel.steer)) throw desktopError('unsupported')
+      await this.desktop.perform(panel, panel.running ? mode : 'send', text)
+    } finally {
+      this.desktopBusy.delete(id)
+    }
+  }
+
+  async send(id: string, text: string, requestId: string, mode: 'steer' | 'queue' = 'queue', permissions?: NativePermissions): Promise<void> {
     const dedup = `${id}:${requestId}`
     if (this.sent.has(dedup)) return
     const draft = this.drafts.get(id)
-    if (!draft) throw Object.assign(new Error('Grok Build 桌面会话只读，无法确认 CLI 可续聊原会话。请在桌面端继续。'), {notSent:true})
+    if (!draft) {
+      const prior = this.desktopRequests.get(dedup)
+      if (prior) return prior
+      if (permissions) throw desktopError('unsupported')
+      const task = this.desktopControl(id, mode, text)
+      this.desktopRequests.set(dedup, task)
+      // A timeout after Invoke is ambiguous. Never retry it on a second endpoint.
+      try { await task } catch (error) {
+        if ((error as {notSent?:boolean}).notSent) this.desktopRequests.delete(dedup)
+        throw error
+      } finally {
+        if (this.desktopRequests.size > 1024) this.desktopRequests.delete(this.desktopRequests.keys().next().value!)
+      }
+      return
+    }
     const bundle = this.findBundle()
     await this.checkLogin()
     const token = this.resolveToken()
@@ -543,6 +600,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
   }
 
   async cancel(id: string): Promise<void> {
+    if (!this.drafts.has(id)) return this.desktopControl(id,'stop')
     this.active.get(id)?.abort.abort()
     this.active.delete(id)
   }
@@ -563,6 +621,7 @@ export class CursorConnector implements NativeRuntimeAdapter {
   }
 
   close(): void {
+    this.desktop.close()
     for (const turn of this.active.values()) turn.abort.abort()
     this.active.clear()
   }
