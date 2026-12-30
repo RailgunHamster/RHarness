@@ -37,7 +37,22 @@ export function androidUpdates(...products: string[]) {
 }
 
 export default defineConfig([
-  { ...teamClient, plugins: [raw, androidUpdates('RTeam')] },
+  { ...teamClient,
+    // The exported project declares React as a dependency. Its web entry runs
+    // directly in a browser, without an import map or a second bundler.
+    deps: { alwaysBundle: [/^react(?:-dom)?(?:\/|$)/, 'scheduler', 'marked'] },
+    plugins: [raw, androidUpdates('RTeam'), {
+      name: 'rteam-browser-imports',
+      generateBundle(_, bundle) {
+        for (const chunk of Object.values(bundle)) {
+          if (chunk.type !== 'chunk') continue
+          for (const id of [...chunk.imports, ...chunk.dynamicImports]) {
+            if (!Object.hasOwn(bundle, id)) throw Error('Unbundled RTeam browser import: ' + id)
+          }
+        }
+      },
+    }],
+  },
   { entry: { rteam: 'src/server/rteam.ts' }, outDir: 'lib', format: 'esm', fixedExtension: false,
     platform: 'node', target: 'es2024', dts: false, clean: false,
     deps: { alwaysBundle: [/@deepseek-ai\//, /@cordis/, /@satorijs/, 'zod', 'ws'] },

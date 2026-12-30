@@ -1,5 +1,21 @@
 # RHarness (`dsh-superagent`)
 
+## 只使用 RTeam
+
+先在自己的电脑安装 Git、Node.js 24 和 pnpm 11，并登录要使用的原生编程工具。以下命令只构建并启动 RTeam，无需安装桌面客户端。
+
+```sh
+git clone --depth 1 https://github.com/RailgunHamster/RHarness.git
+cd RHarness
+pnpm install --frozen-lockfile
+pnpm build:rteam
+pnpm start:rteam
+```
+
+打开终端打印的地址，通常是 [http://127.0.0.1:4328/rteam/](http://127.0.0.1:4328/rteam/)。已有兼容节点时会复用该节点。更新时在仓库根目录运行 `git pull --ff-only`，然后重新执行上面的三条 pnpm 命令。
+
+[使用与部署说明](apps/RTeam.md) · [反馈问题或建议](https://github.com/RailgunHamster/RHarness/issues/new/choose)
+
 ## Windows、macOS 和 Android 客户端
 
 Windows 运行对应的 `*-Setup.exe`，Android 安装对应的 APK。macOS 13 及以上安装 Apple 命令行工具后，在源码根目录执行 `bash apps/macos/build.sh --install-system` 安装到 `/Applications`。只为当前用户安装时使用 `bash apps/macos/build.sh --install`，应用安装到 `~/Applications`，使用本机临时签名。首次连接填写可信节点的源地址。桌面端可通过“节点设置”更改地址。Android 端在 RHarness 的“更多 → 客户端设置”或 RTeam 右上角的设置图标中更改节点和刷新页面。长按消息正文可选择并复制文字。RHarness 打开完整工作区，RTeam 打开 `/rteam/`，两者在同一节点共用一套协调中介、原生会话和审计记录。安装任一客户端都不会在设备上启动新的协调中介。Windows 使用 Edge WebView2，Android 使用系统 WebView。按返回键或从屏幕左侧向右滑，依次退出弹层、审计面板和当前对话。

@@ -2,6 +2,48 @@
 
 RTeam 用同一个界面管理不同原生客户端里的对话。直接给执行者发消息，按需把已有对话加入协作空间，指定审计员，跨任务线协调时再启用总负责人。需要先在服务器上安装和登录要使用的原生工具。Cursor CLI 使用当前进程已配置的 CURSOR_API_KEY 或 CURSOR_AUTH_TOKEN。
 
+## 从源码开始
+
+在你平时使用编程工具的电脑上部署。先准备 Git 和 Node.js 24，在本机打开你打算使用的原生工具，登录并创建一条测试对话。
+
+### 直接从 RHarness 仓库部署
+
+使用 pnpm 11，若未安装可执行 `npm install --global pnpm@11.7.0`。这条路径会安装主仓库的依赖，只构建并启动 RTeam。
+
+```sh
+git clone --depth 1 https://github.com/RailgunHamster/RHarness.git
+cd RHarness
+pnpm install --frozen-lockfile
+pnpm build:rteam
+pnpm start:rteam
+```
+
+### 使用单独导出的 RTeam 源码
+
+如果拿到的是 `RTeam-source.zip` 或独立的 RTeam 仓库，进入其根目录，确认 `package.json` 的 `name` 为 `rteam`。此版本使用 pnpm 10，可执行 `npm install --global pnpm@10.33.2` 安装。以下命令会检查类型、运行测试、构建并启动服务。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm check
+pnpm start
+```
+
+### 第一次使用
+
+打开终端打印的地址，独立启动时通常是 [http://127.0.0.1:4328/rteam/](http://127.0.0.1:4328/rteam/)。如果本机已有兼容的 RHarness 节点，RTeam 会打印该节点的地址并退出，这是正常的。浏览器就能使用，无需再安装客户端。
+
+1. 在会话列表里找到刚才的测试对话，直接给执行者发消息。
+2. 要分组时，点「新建协作空间」，添加已有对话。默认不启用审计。
+3. 需要互审时再为任务线指定审计员，跨任务线协调时按需添加总负责人。
+
+独立服务运行时保留终端。按 Ctrl+C 停止，再次启动时运行所选部署方式的最后一条命令。个人状态默认保存在用户主目录的 `.rteam`，更新源码时保留该目录。用 Git 部署的用户可停止独立服务，在仓库内执行 `git pull --ff-only`，然后重新执行对应的三条 pnpm 命令。
+
+## 反馈和贡献
+
+请在 [GitHub Issues](https://github.com/RailgunHamster/RHarness/issues/new/choose) 选择「RTeam 问题反馈」或「RTeam 功能建议」。应用内「报告问题」只提交到配置的接收节点，不会自动创建 GitHub Issue。请只提供脱敏的复现步骤和报错，勿公开原始诊断包、对话、草稿、项目路径、凭据或节点地址。
+
+提交代码时请从自己的分支发起 Pull Request，说明解决的问题、复现方法和 `pnpm check` 的结果。
+
 ## 连接已有节点
 
 在 Windows、macOS 或 Android 客户端中填入可信节点的源地址，例如 `https://node.example.org`。浏览器可直接打开该地址下的 `/rteam/`。客户端加载节点提供的界面，所以更新节点后刷新即可。Windows 上首次运行会优先使用同一用户的 RHarness 客户端保存的地址，随后探测本机默认端口。各端分别保存节点。桌面端在“节点设置”里更改地址。
@@ -35,9 +77,9 @@ RHarness 节点同时提供完整界面和 RTeam 界面，两个入口共用协�
 
 Android 支持系统返回、左侧边缘右滑和顶部返回按钮。Windows 支持 Alt + 左箭头、鼠标后退键和顶部返回。返回优先关闭弹层，然后关闭审计面板、返回会话列表。在列表根部，Android 系统返回将应用置于后台。视频完全滚出可视区后暂停，重新可见时可从原时间继续。HTML 文件和 HTML 代码块支持静态预览与源码查看，预览不运行脚本、提交表单或加载外部资源。
 
-## 从源码构建
+## 构建可选客户端
 
-源码包在独立目录内运行 `pnpm install`、`npm run check`、`npm start`。核心由 `@deepseek-ai/cordis` 提供，服务入口 `src/server/rteam.ts` 只注册协调插件和 HTTP 界面适配插件。原生会话、权限、审计、空间协议在 federation 系列文件中实现。客户端入口为 `src/client/rteam-web.tsx`。
+核心由 `@deepseek-ai/cordis` 提供，服务入口 `src/server/rteam.ts` 只注册协调插件和 HTTP 界面适配插件。原生会话、权限、审计、空间协议在 federation 系列文件中实现。客户端入口为 `src/client/rteam-web.tsx`。
 
 * Windows x64 使用 .NET 10 SDK 和 WebView2，运行 `npm run clients -- windows`。安装程序按当前用户写入本地应用目录并创建开始菜单快捷方式。卸载时先退出客户端，删除该快捷方式和当前用户本地应用目录内的 RTeam/Client 文件夹。
 * Android 使用 JDK 21、ANDROID_HOME、Android SDK Platform 35 和 Build Tools 35.0.0，运行 `npm run clients -- android`。支持 Android 8 及更新的系统，建议使用最新系统 WebView。可通过 CLIENT_KEYSTORE 和 CLIENT_PASS 指定自有的 PKCS12 签名。没有指定时自动生成本地签名，妥善备份 .artifacts/apps/private，后续升级需使用相同签名。切勿把私钥、密码或服务状态目录上传到仓库。

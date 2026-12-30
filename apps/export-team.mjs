@@ -17,6 +17,12 @@ const get = id => pkg.dependencies[id] || pkg.devDependencies[id] || pkg.peerDep
 function put(folder, file, contents) {
   const path = join(folder, file)
   mkdirSync(dirname(path), { recursive: true })
+  // Exported sources are text. A Windows checkout must not break the macOS shell script.
+  if (folder === src) {
+    contents ??= readFileSync(file, 'utf8')
+    if (Buffer.isBuffer(contents)) contents = contents.toString('utf8')
+    if (typeof contents === 'string') contents = contents.replace(/\r\n/g, '\n')
+  }
   if (contents === undefined) copyFileSync(file, path)
   else writeFileSync(path, typeof contents === 'string' || Buffer.isBuffer(contents) ? contents : JSON.stringify(contents, null, 2) + '\n')
 }
@@ -36,16 +42,19 @@ function include(file) {
 }
 for (const entry of ['src/client/rteam-web.tsx','src/client/css.d.ts','src/server/rteam.ts','tests/team.spec.ts','rteam.config.ts']) include(entry)
 for (const file of ['apps/android/AndroidManifest.xml','apps/android/MainActivity.java','apps/android/ClientUpdate.java','apps/windows/Client.csproj','apps/windows/Program.cs','apps/macos/build.sh','apps/macos/Client.swift','apps/macos/Icon.swift','apps/build.mjs']) put(src,file)
-put(src,'.gitignore','node_modules/\nlib/\n.artifacts/\n.env*\n*.p12\n*.jks\napps/windows/bin/\napps/windows/obj/\n')
+put(src,'.gitignore','node_modules/\nlib/\n.artifacts/\n.rteam/\n.rharness*/\nbug-reports/\n*.log\n.env*\n*.p12\n*.jks\napps/windows/bin/\napps/windows/obj/\n')
+put(src,'.gitattributes','* text=auto\n*.sh text eol=lf\n')
+put(src,'pnpm-lock.yaml',readFileSync('apps/rteam-source/pnpm-lock.yaml'))
+for (const file of ['rteam-bug.md','rteam-feature.md']) put(src,'.github/ISSUE_TEMPLATE/'+file)
 const deps = names => Object.fromEntries(names.map(id => {
   const version = get(id)
   if (!version) throw Error('Missing dependency ' + id)
   return [id,version]
 }))
 const base = { name:'rteam', version:pkg.version, type:'module', license:'MIT', engines:{node:'>=24'} }
-put(src,'package.json',{...base, scripts:{
+put(src,'package.json',{...base, packageManager:'pnpm@10.33.2', scripts:{
   build:'tsdown --config rteam.config.ts', start:'node lib/rteam.js', test:'vitest run', clients:'node apps/build.mjs',
-  check:'tsc --noEmit && npm test && npm run build',
+  check:'tsc --noEmit && pnpm test && pnpm build',
 }, dependencies:deps(['@deepseek-ai/cordis','react','react-dom','ws','zod']),
 devDependencies:deps(['marked','typescript','tsdown','vitest','@types/node','@types/ws','@types/react','@types/react-dom'])})
 put(src,'tsconfig.json',{...JSON.parse(readFileSync('tsconfig.json','utf8')), include:['src','tests','rteam.config.ts']})
